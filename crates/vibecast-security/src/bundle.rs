@@ -3,8 +3,11 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use md5::{Digest, Md5};
+use sha2::Sha256;
 
 use crate::error::SecurityError;
+use crate::store::{cert_validity, first_pem_der};
+use crate::tls::certified_key;
 
 /// Current wall-clock time as whole seconds since the Unix epoch.
 pub(crate) fn now_unix() -> i64 {
@@ -43,6 +46,34 @@ pub struct CertificateBundle {
 }
 
 impl CertificateBundle {
+    /// Build a runtime bundle from a standalone PEM TLS certificate and key pair.
+    ///
+    /// Intended for deployments where Cast device-auth signatures come from a
+    /// [`DeviceAuthSigner`] rather than precomputed manifest entries. Validates
+    /// that the private key matches the certificate's public key.
+    pub fn from_tls_pem(
+        peer_cert_pem: Vec<u8>,
+        peer_key_pem: Vec<u8>,
+        crl: Option<Vec<u8>>,
+    ) -> Result<Self, SecurityError> {
+        let peer_cert_der = first_pem_der(&peer_cert_pem, "tls_cert")?;
+        let (not_valid_before, not_valid_after) = cert_validity(&peer_cert_der, "tls_cert")?;
+        let bundle = Self {
+            peer_cert_pem,
+            peer_key_pem,
+            device_cert_der: peer_cert_der.clone(),
+            peer_cert_der,
+            intermediate_certs_der: Vec::new(),
+            signature_sha1: Vec::new(),
+            signature_sha256: Vec::new(),
+            not_valid_before,
+            not_valid_after,
+            crl,
+        };
+        certified_key(&bundle)?;
+        Ok(bundle)
+    }
+
     /// Whether this peer certificate is valid at `unix_secs`.
     #[must_use]
     pub fn is_valid_at(&self, unix_secs: i64) -> bool {
@@ -59,6 +90,12 @@ impl CertificateBundle {
     #[must_use]
     pub fn cert_digest_md5(&self) -> String {
         hex::encode(Md5::digest(&self.peer_cert_der))
+    }
+
+    /// Lowercase SHA-256 hex digest of the peer certificate DER.
+    #[must_use]
+    pub fn peer_cert_sha256_hex(&self) -> String {
+        hex::encode(Sha256::digest(&self.peer_cert_der))
     }
 
     /// The device certificate's SubjectPublicKeyInfo in DER, for the eureka

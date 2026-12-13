@@ -193,3 +193,22 @@ fn tls_server_config_builds_and_resolver_hot_reloads() {
     // Hot-reload with the same bundle succeeds (exercises key reload path).
     resolver.update(bundle).unwrap();
 }
+
+#[test]
+fn from_tls_pem_validates_key_match_and_computes_sha256() {
+    let (cert_a, key_a, der_a) = cert("A", (2000, 1, 1), (2099, 1, 1));
+    let (_cert_b, key_b, _) = cert("B", (2000, 1, 1), (2099, 1, 1));
+
+    let bundle = CertificateBundle::from_tls_pem(
+        cert_a.as_bytes().to_vec(),
+        key_a.into_bytes(),
+        Some(vec![1, 2, 3]),
+    )
+    .expect("matching cert and key should load");
+    assert_eq!(bundle.peer_cert_der, der_a);
+    assert_eq!(bundle.peer_cert_sha256_hex().len(), 64);
+    assert_eq!(bundle.crl.as_deref(), Some(&[1, 2, 3][..]));
+
+    let mismatch = CertificateBundle::from_tls_pem(cert_a.into_bytes(), key_b.into_bytes(), None);
+    assert!(matches!(mismatch, Err(SecurityError::Tls(_))));
+}

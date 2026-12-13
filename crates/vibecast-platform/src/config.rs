@@ -54,6 +54,34 @@ pub struct Config {
     pub volume: VolumeConfig,
     /// Cast firmware identity + streaming-API capabilities.
     pub cast: CastConfig,
+    /// Cast device-authentication / TLS identity provider configuration.
+    pub auth: AuthConfig,
+}
+
+/// `[auth].provider` backend selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthProviderKind {
+    /// Static manifest (`certs.json`) with pre-signed entries (default).
+    #[default]
+    Manifest,
+    /// External loopback HTTP identity + challenge-signing bridge.
+    External,
+}
+
+/// `[auth]` section.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthConfig {
+    /// Identity provider backend (`"manifest"` or `"external"`).
+    pub provider: AuthProviderKind,
+    /// Loopback HTTP base URL for `provider = "external"` (e.g. `http://127.0.0.1:8011`).
+    pub url: Option<String>,
+    /// Local PEM private-key path matching the external TLS cert (relative paths
+    /// resolve from the data dir).
+    pub tls_key: Option<String>,
+    /// Allow signing when the receiver TLS cert differs from the signer's peer cert.
+    pub allow_cert_mismatch: bool,
 }
 
 /// `[device]` section.
@@ -263,5 +291,31 @@ mod tests {
             header,
             r#"{"display_supported":true,"hi_res_audio_supported":false,"remote_control_input_supported":true,"touch_input_supported":false}"#
         );
+    }
+
+    #[test]
+    fn auth_config_defaults_and_parses_external_provider() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.auth.provider, AuthProviderKind::Manifest);
+        assert_eq!(default_cfg.auth.url, None);
+        assert_eq!(default_cfg.auth.tls_key, None);
+        assert!(!default_cfg.auth.allow_cert_mismatch);
+
+        let ext_cfg: Config = toml::from_str(
+            r#"
+            [auth]
+            provider = "external"
+            url = "http://127.0.0.1:8011"
+            tls_key = "key.pem"
+            allow_cert_mismatch = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(ext_cfg.auth.provider, AuthProviderKind::External);
+        assert_eq!(ext_cfg.auth.url.as_deref(), Some("http://127.0.0.1:8011"));
+        assert_eq!(ext_cfg.auth.tls_key.as_deref(), Some("key.pem"));
+        assert!(ext_cfg.auth.allow_cert_mismatch);
+
+        assert!(toml::from_str::<Config>("[auth]\nprovider = \"bogus\"\n").is_err());
     }
 }

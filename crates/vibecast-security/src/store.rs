@@ -183,11 +183,11 @@ fn all_pem_ders(pem: &[u8], field: &'static str) -> Result<Vec<Vec<u8>>, Securit
     Ok(ders)
 }
 
-fn first_pem_der(pem: &[u8], field: &'static str) -> Result<Vec<u8>, SecurityError> {
+pub(crate) fn first_pem_der(pem: &[u8], field: &'static str) -> Result<Vec<u8>, SecurityError> {
     all_pem_ders(pem, field).map(|mut ders| ders.swap_remove(0))
 }
 
-fn cert_validity(der: &[u8], field: &'static str) -> Result<(i64, i64), SecurityError> {
+pub(crate) fn cert_validity(der: &[u8], field: &'static str) -> Result<(i64, i64), SecurityError> {
     let (_, cert) = x509_parser::parse_x509_certificate(der).map_err(|e| SecurityError::Cert {
         field,
         reason: e.to_string(),
