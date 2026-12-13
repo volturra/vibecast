@@ -253,20 +253,24 @@ pub async fn run(
                         "external auth provider requires `auth.url` (`--auth-url`)".into(),
                     )
                 })?;
-                let tls_key = config.auth.tls_key.as_ref().map(|raw| {
-                    let path = PathBuf::from(raw);
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        data_dir.join(path)
-                    }
-                });
+                let tls_key = config
+                    .auth
+                    .tls_key
+                    .as_ref()
+                    .map(|raw| resolve_data_path(&data_dir, raw));
+                let bearer_token = config
+                    .auth
+                    .token_file
+                    .as_ref()
+                    .map(|raw| read_token_file(&resolve_data_path(&data_dir, raw)))
+                    .transpose()?;
                 Arc::new(
                     ExternalIdentityProvider::connect(
                         http.clone(),
                         ExternalAuthConfig {
                             url,
                             tls_key,
+                            bearer_token,
                             allow_cert_mismatch: config.auth.allow_cert_mismatch,
                         },
                     )
@@ -362,6 +366,32 @@ pub async fn run(
         player_port,
         local_ip,
     })
+}
+
+fn resolve_data_path(data_dir: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        data_dir.join(path)
+    }
+}
+
+fn read_token_file(path: &Path) -> Result<String, PlatformError> {
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        PlatformError::AuthProvider(format!(
+            "reading external auth token file {}: {err}",
+            path.display()
+        ))
+    })?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(PlatformError::AuthProvider(format!(
+            "external auth token file {} is empty",
+            path.display()
+        )));
+    }
+    Ok(trimmed)
 }
 
 fn load_or_create_installation_id(data_dir: &Path) -> Result<uuid::Uuid, PlatformError> {

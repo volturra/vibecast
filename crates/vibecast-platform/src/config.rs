@@ -80,6 +80,9 @@ pub struct AuthConfig {
     /// Local PEM private-key path matching the external TLS cert (relative paths
     /// resolve from the data dir).
     pub tls_key: Option<String>,
+    /// File holding the shared bearer token sent to the external bridge
+    /// (relative paths resolve from the data dir).
+    pub token_file: Option<String>,
     /// Allow signing when the receiver TLS cert differs from the signer's peer cert.
     pub allow_cert_mismatch: bool,
 }
@@ -299,6 +302,7 @@ mod tests {
         assert_eq!(default_cfg.auth.provider, AuthProviderKind::Manifest);
         assert_eq!(default_cfg.auth.url, None);
         assert_eq!(default_cfg.auth.tls_key, None);
+        assert_eq!(default_cfg.auth.token_file, None);
         assert!(!default_cfg.auth.allow_cert_mismatch);
 
         let ext_cfg: Config = toml::from_str(
@@ -307,6 +311,7 @@ mod tests {
             provider = "external"
             url = "http://127.0.0.1:8011"
             tls_key = "key.pem"
+            token_file = "signer.token"
             allow_cert_mismatch = true
             "#,
         )
@@ -314,6 +319,7 @@ mod tests {
         assert_eq!(ext_cfg.auth.provider, AuthProviderKind::External);
         assert_eq!(ext_cfg.auth.url.as_deref(), Some("http://127.0.0.1:8011"));
         assert_eq!(ext_cfg.auth.tls_key.as_deref(), Some("key.pem"));
+        assert_eq!(ext_cfg.auth.token_file.as_deref(), Some("signer.token"));
         assert!(ext_cfg.auth.allow_cert_mismatch);
 
         assert!(toml::from_str::<Config>("[auth]\nprovider = \"bogus\"\n").is_err());

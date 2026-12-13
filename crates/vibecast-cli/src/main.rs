@@ -69,6 +69,11 @@ struct Args {
     #[arg(long, global = true)]
     auth_tls_key: Option<PathBuf>,
 
+    /// Bearer token file path when using `--auth-provider external` (relative
+    /// paths resolve from the data dir).
+    #[arg(long, global = true)]
+    auth_token_file: Option<PathBuf>,
+
     /// Allow signing even when local TLS peer cert differs from signer's cert.
     #[arg(long, global = true)]
     auth_allow_cert_mismatch: bool,
@@ -146,6 +151,9 @@ fn apply_cli_overrides(args: &Args, config: &mut Config) {
     if let Some(tls_key) = args.auth_tls_key.as_ref() {
         config.auth.tls_key = Some(tls_key.to_string_lossy().into_owned());
     }
+    if let Some(token_file) = args.auth_token_file.as_ref() {
+        config.auth.token_file = Some(token_file.to_string_lossy().into_owned());
+    }
     if args.auth_allow_cert_mismatch {
         config.auth.allow_cert_mismatch = true;
     }
@@ -216,6 +224,8 @@ mod tests {
             "http://127.0.0.1:18130",
             "--auth-tls-key",
             "/tmp/key.pem",
+            "--auth-token-file",
+            "/tmp/signer.token",
             "--auth-allow-cert-mismatch",
         ])
         .unwrap();
@@ -227,6 +237,7 @@ mod tests {
             Some("http://127.0.0.1:18130")
         );
         assert_eq!(config.auth.tls_key.as_deref(), Some("/tmp/key.pem"));
+        assert_eq!(config.auth.token_file.as_deref(), Some("/tmp/signer.token"));
         assert!(config.auth.allow_cert_mismatch);
     }
 }

@@ -84,14 +84,27 @@ impl IdentityProvider for ManifestIdentityProvider {
 }
 
 /// Settings for connecting to an external loopback HTTP identity/signing bridge.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExternalAuthConfig {
     /// Loopback HTTP base URL (e.g. `http://127.0.0.1:8011`).
     pub url: String,
     /// Optional local PEM private-key file paired with the bridge's TLS cert.
     pub tls_key: Option<PathBuf>,
+    /// Optional shared bearer token sent in `Authorization: Bearer ...`.
+    pub bearer_token: Option<String>,
     /// Allow signing when the active TLS peer cert differs from the signer's cert.
     pub allow_cert_mismatch: bool,
+}
+
+impl std::fmt::Debug for ExternalAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalAuthConfig")
+            .field("url", &self.url)
+            .field("tls_key", &self.tls_key)
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("allow_cert_mismatch", &self.allow_cert_mismatch)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +133,7 @@ pub struct ExternalIdentityProvider {
     http: reqwest::Client,
     base_url: String,
     local_tls_key: Option<PathBuf>,
+    bearer_token: Option<String>,
     bundle: RwLock<CertificateBundle>,
     rotation_notify: Arc<Notify>,
     signer: Arc<dyn DeviceAuthSigner>,
@@ -130,6 +144,7 @@ impl std::fmt::Debug for ExternalIdentityProvider {
         f.debug_struct("ExternalIdentityProvider")
             .field("base_url", &self.base_url)
             .field("has_local_tls_key", &self.local_tls_key.is_some())
+            .field("has_bearer_token", &self.bearer_token.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -142,12 +157,18 @@ impl ExternalIdentityProvider {
         config: ExternalAuthConfig,
     ) -> Result<Self, PlatformError> {
         let base_url = normalize_loopback_base_url(&config.url)?;
-        let initial_bundle =
-            fetch_external_bundle(&http, &base_url, config.tls_key.as_deref()).await?;
+        let initial_bundle = fetch_external_bundle(
+            &http,
+            &base_url,
+            config.tls_key.as_deref(),
+            config.bearer_token.as_deref(),
+        )
+        .await?;
         let rotation_notify = Arc::new(Notify::new());
         let signer: Arc<dyn DeviceAuthSigner> = Arc::new(ExternalHttpSigner {
             http: http.clone(),
             sign_url: format!("{base_url}/sign"),
+            bearer_token: config.bearer_token.clone(),
             allow_cert_mismatch: config.allow_cert_mismatch,
             rotation_notify: Arc::clone(&rotation_notify),
         });
@@ -155,6 +176,7 @@ impl ExternalIdentityProvider {
             http,
             base_url,
             local_tls_key: config.tls_key,
+            bearer_token: config.bearer_token,
             bundle: RwLock::new(initial_bundle),
             rotation_notify,
             signer,
@@ -180,9 +202,13 @@ impl IdentityProvider for ExternalIdentityProvider {
     }
 
     async fn refresh(&self) -> Result<Option<CertificateBundle>, PlatformError> {
-        let next =
-            fetch_external_bundle(&self.http, &self.base_url, self.local_tls_key.as_deref())
-                .await?;
+        let next = fetch_external_bundle(
+            &self.http,
+            &self.base_url,
+            self.local_tls_key.as_deref(),
+            self.bearer_token.as_deref(),
+        )
+        .await?;
         let mut guard = self.bundle.write().expect("identity bundle rwlock poisoned");
         if guard.peer_cert_der == next.peer_cert_der && guard.peer_key_pem == next.peer_key_pem {
             return Ok(None);
@@ -192,12 +218,22 @@ impl IdentityProvider for ExternalIdentityProvider {
     }
 }
 
-#[derive(Debug)]
 struct ExternalHttpSigner {
     http: reqwest::Client,
     sign_url: String,
+    bearer_token: Option<String>,
     allow_cert_mismatch: bool,
     rotation_notify: Arc<Notify>,
+}
+
+impl std::fmt::Debug for ExternalHttpSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalHttpSigner")
+            .field("sign_url", &self.sign_url)
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("allow_cert_mismatch", &self.allow_cert_mismatch)
+            .finish()
+    }
 }
 
 impl DeviceAuthSigner for ExternalHttpSigner {
@@ -213,14 +249,15 @@ impl DeviceAuthSigner for ExternalHttpSigner {
                 challenge_b64: BASE64_STANDARD.encode(&challenge_payload),
                 expected_tls_cert_sha256,
             };
-            let response = match self
+            let mut req_builder = self
                 .http
                 .post(&self.sign_url)
                 .timeout(Duration::from_secs(5))
-                .json(&request)
-                .send()
-                .await
-            {
+                .json(&request);
+            if let Some(token) = &self.bearer_token {
+                req_builder = req_builder.bearer_auth(token);
+            }
+            let response = match req_builder.send().await {
                 Ok(resp) => resp,
                 Err(error) => {
                     tracing::warn!(%error, "external device-auth signer request failed");
@@ -281,16 +318,17 @@ async fn fetch_external_bundle(
     http: &reqwest::Client,
     base_url: &str,
     local_tls_key: Option<&std::path::Path>,
+    bearer_token: Option<&str>,
 ) -> Result<CertificateBundle, PlatformError> {
     let url = format!("{base_url}/identity");
-    let response = http
-        .get(&url)
-        .timeout(Duration::from_secs(5))
+    let mut req = http.get(&url).timeout(Duration::from_secs(5));
+    if let Some(token) = bearer_token {
+        req = req.bearer_auth(token);
+    }
+    let response = req
         .send()
         .await
-        .map_err(|err| {
-            PlatformError::AuthProvider(format!("request to `{url}` failed: {err}"))
-        })?;
+        .map_err(|err| PlatformError::AuthProvider(format!("request to `{url}` failed: {err}")))?;
     let status = response.status();
     if !status.is_success() {
         return Err(PlatformError::AuthProvider(format!(
@@ -308,14 +346,20 @@ async fn fetch_external_bundle(
                 path.display()
             ))
         })?,
-        None => body
-            .tls_key_pem
-            .map(String::into_bytes)
-            .ok_or_else(|| {
+        None => {
+            if bearer_token.is_none() {
+                return Err(PlatformError::AuthProvider(
+                    "receiving `tls_key_pem` over HTTP requires `auth.token_file` (`--auth-token-file`)"
+                        .into(),
+                ));
+            }
+            body.tls_key_pem.map(String::into_bytes).ok_or_else(|| {
                 PlatformError::AuthProvider(
-                    "external auth requires local `tls_key` or `tls_key_pem` from /identity".into(),
+                    "external auth requires local `tls_key` or `tls_key_pem` from /identity"
+                        .into(),
                 )
-            })?,
+            })?
+        }
     };
     let crl = body
         .crl_b64
@@ -338,7 +382,7 @@ mod tests {
     use super::*;
     use axum::{
         extract::State,
-        http::StatusCode,
+        http::{header, HeaderMap, StatusCode},
         routing::{get, post},
         Json, Router,
     };
@@ -373,17 +417,51 @@ mod tests {
     struct MockBridgeState {
         active_cert_pem: Arc<RwLock<String>>,
         active_sha256: Arc<RwLock<String>>,
+        expected_token: String,
+        include_key_pem: bool,
+        key_pem: String,
     }
 
-    async fn get_identity(State(state): State<MockBridgeState>) -> Json<serde_json::Value> {
+    fn authorized(headers: &HeaderMap, expected: &str) -> bool {
+        let Some(val) = headers.get(header::AUTHORIZATION) else {
+            return false;
+        };
+        let Ok(raw) = val.to_str() else {
+            return false;
+        };
+        raw.strip_prefix("Bearer ")
+            .is_some_and(|tok| tok == expected)
+    }
+
+    async fn get_identity(
+        State(state): State<MockBridgeState>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        if !authorized(&headers, &state.expected_token) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "unauthorized" })),
+            );
+        }
         let pem = state.active_cert_pem.read().unwrap().clone();
-        Json(serde_json::json!({ "tls_cert_pem": pem }))
+        let mut body = serde_json::json!({ "tls_cert_pem": pem });
+        if state.include_key_pem {
+            body["tls_key_pem"] = serde_json::json!(state.key_pem);
+        }
+        (StatusCode::OK, Json(body))
     }
 
     async fn post_sign(
         State(state): State<MockBridgeState>,
+        headers: HeaderMap,
         Json(req): Json<serde_json::Value>,
     ) -> (StatusCode, Json<serde_json::Value>) {
+        if !authorized(&headers, &state.expected_token) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "unauthorized" })),
+            );
+        }
         let active = state.active_sha256.read().unwrap().clone();
         let expected = req
             .get("expected_tls_cert_sha256")
@@ -419,6 +497,9 @@ mod tests {
         let state = MockBridgeState {
             active_cert_pem: Arc::new(RwLock::new(cert1_pem)),
             active_sha256: Arc::new(RwLock::new(sha2_hex(&cert1_der))),
+            expected_token: "secret-bridge-token".into(),
+            include_key_pem: false,
+            key_pem: key_pem.clone(),
         };
         let app = Router::new()
             .route("/identity", get(get_identity))
@@ -432,16 +513,48 @@ mod tests {
         });
 
         let http = reqwest::Client::new();
+
+        // Missing or wrong bearer token must be rejected by the bridge.
+        let unauth = ExternalIdentityProvider::connect(
+            http.clone(),
+            ExternalAuthConfig {
+                url: format!("http://{addr}"),
+                tls_key: Some(key_path.clone()),
+                bearer_token: None,
+                allow_cert_mismatch: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(unauth, PlatformError::AuthProvider(_)));
+
+        // Receiving tls_key_pem without a bearer token must be rejected locally too.
+        let key_without_token = ExternalIdentityProvider::connect(
+            http.clone(),
+            ExternalAuthConfig {
+                url: format!("http://{addr}"),
+                tls_key: None,
+                bearer_token: None,
+                allow_cert_mismatch: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(key_without_token, PlatformError::AuthProvider(_)));
+
         let provider = ExternalIdentityProvider::connect(
             http.clone(),
             ExternalAuthConfig {
                 url: format!("http://{addr}"),
                 tls_key: Some(key_path.clone()),
+                bearer_token: Some("secret-bridge-token".into()),
                 allow_cert_mismatch: false,
             },
         )
         .await
         .unwrap();
+
+        assert!(!format!("{provider:?}").contains("secret-bridge-token"));
 
         assert_eq!(provider.active_bundle().peer_cert_der, cert1_der);
         assert!(provider.refresh().await.unwrap().is_none());
@@ -485,6 +598,7 @@ mod tests {
             ExternalAuthConfig {
                 url: format!("http://{addr}"),
                 tls_key: Some(bad_key_path),
+                bearer_token: Some("secret-bridge-token".into()),
                 allow_cert_mismatch: false,
             },
         )
