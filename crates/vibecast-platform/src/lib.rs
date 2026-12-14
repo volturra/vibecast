@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+mod auth;
 mod config;
 mod manager;
 
@@ -52,9 +53,12 @@ use vibecast_settings::{
 
 use manager::{EurekaConfig, ManagerConfig, PlayerManager};
 
+pub use auth::{
+    ExternalAuthConfig, ExternalIdentityProvider, IdentityProvider, ManifestIdentityProvider,
+};
 pub use config::{
-    CastConfig, CastDeviceCapabilities, Config, ConfigError, DeviceConfig, NetworkConfig,
-    VolumeConfig,
+    AuthConfig, AuthProviderKind, CastConfig, CastDeviceCapabilities, Config, ConfigError,
+    DeviceConfig, NetworkConfig, VolumeConfig,
 };
 pub use manager::{PlayerObserver, PlayerStarted};
 
@@ -85,6 +89,8 @@ pub struct PlatformInputs {
     /// site-local IPv4) should supply it explicitly rather than relying on the
     /// heuristic.
     pub local_ip: Option<String>,
+    /// Optional explicit identity/device-auth provider overriding `config.auth`.
+    pub auth_provider: Option<Arc<dyn IdentityProvider>>,
 }
 
 /// Errors assembling or starting the receiver.
@@ -120,6 +126,9 @@ pub enum PlatformError {
     /// Loading certificate material or building the TLS config failed.
     #[error("certificate/TLS setup failed")]
     Certs(#[from] SecurityError),
+    /// Configuring or querying the external identity/auth provider failed.
+    #[error("auth provider error: {0}")]
+    AuthProvider(String),
     /// Building the app registry failed (e.g. a duplicate app id).
     #[error("building app registry")]
     Registry(#[from] RegistryError),
@@ -216,6 +225,7 @@ pub async fn run(
         certs_path,
         advertise_mdns,
         local_ip,
+        auth_provider,
     } = inputs;
 
     let model = config.device.model.clone();
@@ -227,9 +237,49 @@ pub async fn run(
     })?;
     let installation_id = load_or_create_installation_id(&data_dir)?;
 
-    // --- certificates (shared across every per-player receiver) ---
-    let store = CertificateStore::from_manifest_path(&certs_path)?;
-    let bundle = store.active_bundle().clone();
+    // --- shared HTTP client (User-Agent + CAST-DEVICE-CAPABILITIES + timeout) ---
+    let http = build_http_client(&config)?;
+
+    // --- certificates / identity provider (shared across every per-player receiver) ---
+    let identity_provider: Arc<dyn IdentityProvider> = match auth_provider {
+        Some(provider) => provider,
+        None => match config.auth.provider {
+            AuthProviderKind::Manifest => Arc::new(ManifestIdentityProvider::new(
+                CertificateStore::from_manifest_path(&certs_path)?,
+            )),
+            AuthProviderKind::External => {
+                let url = config.auth.url.clone().ok_or_else(|| {
+                    PlatformError::AuthProvider(
+                        "external auth provider requires `auth.url` (`--auth-url`)".into(),
+                    )
+                })?;
+                let tls_key = config
+                    .auth
+                    .tls_key
+                    .as_ref()
+                    .map(|raw| resolve_data_path(&data_dir, raw));
+                let bearer_token = config
+                    .auth
+                    .token_file
+                    .as_ref()
+                    .map(|raw| read_token_file(&resolve_data_path(&data_dir, raw)))
+                    .transpose()?;
+                Arc::new(
+                    ExternalIdentityProvider::connect(
+                        http.clone(),
+                        ExternalAuthConfig {
+                            url,
+                            tls_key,
+                            bearer_token,
+                            allow_cert_mismatch: config.auth.allow_cert_mismatch,
+                        },
+                    )
+                    .await?,
+                )
+            }
+        },
+    };
+    let bundle = identity_provider.active_bundle();
     let resolver = CertResolver::new(&bundle)?;
 
     // --- apps ---
@@ -258,11 +308,13 @@ pub async fn run(
     )
     .await?;
 
-    // --- shared HTTP client (User-Agent + CAST-DEVICE-CAPABILITIES + timeout) ---
-    let http = build_http_client(&config)?;
-
-    // Device-auth CRL: prefer the manifest's embedded CRL, else fetch from Google.
-    let crl = resolve_crl(&http, bundle.crl.clone()).await;
+    // Device-auth CRL: prefer the bundle's embedded CRL, else fetch from Google
+    // when using static signatures.
+    let crl = if identity_provider.signer().is_some() {
+        bundle.crl.clone()
+    } else {
+        resolve_crl(&http, bundle.crl.clone()).await
+    };
 
     // --- shared player bridge (registration + proxy hosting) ---
     let (events_tx, events_rx) = mpsc::channel(64);
@@ -287,7 +339,7 @@ pub async fn run(
         user_agent: config.cast.user_agent.clone(),
         cast_device_capabilities: config.cast.device_capabilities.header_value(),
         resolver,
-        store,
+        identity_provider,
         crl,
         bind_host,
         local_ip: local_ip.clone(),
@@ -314,6 +366,32 @@ pub async fn run(
         player_port,
         local_ip,
     })
+}
+
+fn resolve_data_path(data_dir: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        data_dir.join(path)
+    }
+}
+
+fn read_token_file(path: &Path) -> Result<String, PlatformError> {
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        PlatformError::AuthProvider(format!(
+            "reading external auth token file {}: {err}",
+            path.display()
+        ))
+    })?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(PlatformError::AuthProvider(format!(
+            "external auth token file {} is empty",
+            path.display()
+        )));
+    }
+    Ok(trimmed)
 }
 
 fn load_or_create_installation_id(data_dir: &Path) -> Result<uuid::Uuid, PlatformError> {

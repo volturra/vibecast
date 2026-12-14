@@ -289,6 +289,7 @@ fn build_config(config: ServerConfig) -> (Config, PlatformInputs) {
         // mDNS from Rust.
         advertise_mdns: false,
         local_ip: config.local_ip.filter(|ip| !ip.trim().is_empty()),
+        auth_provider: None,
     };
     (platform_config, inputs)
 }
@@ -305,9 +306,9 @@ impl From<PlatformError> for ReceiverError {
         let message = error_chain(&error);
         match error {
             PlatformError::Bind { port, .. } => ReceiverError::BindFailed { port },
-            PlatformError::Certs(_) | PlatformError::InvalidHeader(_) => {
-                ReceiverError::Certs { reason: message }
-            }
+            PlatformError::Certs(_)
+            | PlatformError::AuthProvider(_)
+            | PlatformError::InvalidHeader(_) => ReceiverError::Certs { reason: message },
             PlatformError::Registry(_)
             | PlatformError::SettingsCatalog(_)
             | PlatformError::Settings(_) => ReceiverError::Config { reason: message },

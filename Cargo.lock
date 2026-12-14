@@ -3510,10 +3510,15 @@ name = "vibecast-platform"
 version = "0.2.1"
 dependencies = [
  "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "hex",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -3628,6 +3633,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "vibecast-proto",
  "x509-parser 0.16.0",

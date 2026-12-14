@@ -13,7 +13,7 @@ use vibecast_proto::{
 use vibecast_security::{AuthErrorType, CertificateBundle};
 
 use crate::{message, namespace as ns};
-use crate::{AuthMaterial, CastServer, ConnectionHandle, ServerEvent};
+use crate::{AuthMaterial, CastServer, ConnectionHandle, DeviceAuthFuture, DeviceAuthSigner, ServerEvent};
 
 fn dummy_bundle() -> CertificateBundle {
     CertificateBundle {
@@ -34,6 +34,7 @@ fn dummy_auth() -> AuthMaterial {
     AuthMaterial {
         bundle: dummy_bundle(),
         crl: None,
+        signer: None,
     }
 }
 
@@ -197,7 +198,14 @@ fn real_auth_material() -> (AuthMaterial, Vec<u8>) {
         not_valid_after: i64::MAX,
         crl: None,
     };
-    (AuthMaterial { bundle, crl: None }, signature_sha256)
+    (
+        AuthMaterial {
+            bundle,
+            crl: None,
+            signer: None,
+        },
+        signature_sha256,
+    )
 }
 
 #[derive(Debug)]
@@ -306,4 +314,86 @@ async fn tls_handshake_then_device_auth_roundtrip() {
     assert_eq!(response.signature, expected_sig);
 
     serve.abort();
+}
+
+#[derive(Debug)]
+struct FakeSigner {
+    expected_cert: Vec<u8>,
+    reply: Result<Vec<u8>, AuthErrorType>,
+}
+
+impl DeviceAuthSigner for FakeSigner {
+    fn sign(&self, _challenge_payload: Vec<u8>, peer_cert_der: Vec<u8>) -> DeviceAuthFuture<'_> {
+        let expected = self.expected_cert.clone();
+        let reply = self.reply.clone();
+        Box::pin(async move {
+            assert_eq!(peer_cert_der, expected);
+            reply
+        })
+    }
+}
+
+#[tokio::test]
+async fn custom_signer_overrides_static_bundle_and_maps_errors() {
+    let custom_reply = DeviceAuthMessage {
+        challenge: None,
+        response: Some(vibecast_proto::AuthResponse {
+            signature: vec![0xDE, 0xAD],
+            client_auth_certificate: vec![9, 9],
+            intermediate_certificate: vec![],
+            signature_algorithm: Some(SignatureAlgorithm::RsassaPkcs1v15 as i32),
+            sender_nonce: Some(vec![1, 2, 3, 4]),
+            hash_algorithm: Some(HashAlgorithm::Sha256 as i32),
+            crl: None,
+        }),
+        error: None,
+    }
+    .encode_to_vec();
+
+    let mut auth_ok = dummy_auth();
+    auth_ok.signer = Some(Arc::new(FakeSigner {
+        expected_cert: vec![1, 2, 3],
+        reply: Ok(custom_reply),
+    }));
+    let (mut client, _events, _handle) = connect(auth_ok).await;
+    let payload =
+        challenge(HashAlgorithm::Sha256, SignatureAlgorithm::RsassaPkcs1v15).encode_to_vec();
+    client
+        .send(message::build_binary(
+            "sender-0",
+            "receiver-0",
+            ns::DEVICE_AUTH,
+            payload.clone(),
+        ))
+        .await
+        .unwrap();
+
+    let reply = client.next().await.unwrap().unwrap();
+    let decoded = DeviceAuthMessage::decode(reply.payload_binary.as_deref().unwrap()).unwrap();
+    let resp = decoded.response.unwrap();
+    assert_eq!(resp.signature, vec![0xDE, 0xAD]);
+    assert_eq!(resp.sender_nonce, Some(vec![1, 2, 3, 4]));
+
+    let mut auth_err = dummy_auth();
+    auth_err.signer = Some(Arc::new(FakeSigner {
+        expected_cert: vec![1, 2, 3],
+        reply: Err(AuthErrorType::InternalError),
+    }));
+    let (mut err_client, _events2, _handle2) = connect(auth_err).await;
+    err_client
+        .send(message::build_binary(
+            "sender-0",
+            "receiver-0",
+            ns::DEVICE_AUTH,
+            payload,
+        ))
+        .await
+        .unwrap();
+    let err_reply = err_client.next().await.unwrap().unwrap();
+    let err_msg = DeviceAuthMessage::decode(err_reply.payload_binary.as_deref().unwrap()).unwrap();
+    assert!(err_msg.response.is_none());
+    assert_eq!(
+        err_msg.error.unwrap().error_type,
+        AuthErrorType::InternalError as i32
+    );
 }

@@ -61,12 +61,15 @@ pub fn server_config(resolver: Arc<dyn ResolvesServerCert>) -> Result<ServerConf
     Ok(config)
 }
 
-fn certified_key(bundle: &CertificateBundle) -> Result<CertifiedKey, SecurityError> {
+pub(crate) fn certified_key(bundle: &CertificateBundle) -> Result<CertifiedKey, SecurityError> {
     let cert_chain = vec![CertificateDer::from(bundle.peer_cert_der.clone())];
     let key = load_private_key(&bundle.peer_key_pem)?;
     let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|e| SecurityError::Tls(format!("unsupported private key: {e}")))?;
-    Ok(CertifiedKey::new(cert_chain, signing_key))
+    let ck = CertifiedKey::new(cert_chain, signing_key);
+    ck.keys_match()
+        .map_err(|e| SecurityError::Tls(format!("TLS certificate/private key mismatch: {e}")))?;
+    Ok(ck)
 }
 
 fn load_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SecurityError> {

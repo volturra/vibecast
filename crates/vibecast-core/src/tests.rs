@@ -211,6 +211,7 @@ fn dummy_auth() -> AuthMaterial {
             crl: None,
         },
         crl: None,
+        signer: None,
     }
 }
 

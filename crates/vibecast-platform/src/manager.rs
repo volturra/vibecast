@@ -28,8 +28,10 @@ use vibecast_receiver::{
 use vibecast_sdk::{
     DrmCapability, DrmSecurityLevel, DrmSystem, Platform, PlayerCapabilities, Resolution,
 };
-use vibecast_security::{CertResolver, CertificateStore};
+use vibecast_security::CertResolver;
 use vibecast_settings::PlayerSettings;
+
+use crate::IdentityProvider;
 
 /// Facts about a player's receiver, reported to a frontend that owns discovery
 /// (e.g. Android `NsdManager`) so it can advertise the service per player.
@@ -79,7 +81,7 @@ pub(crate) struct ManagerConfig {
     pub user_agent: String,
     pub cast_device_capabilities: String,
     pub resolver: Arc<CertResolver>,
-    pub store: CertificateStore,
+    pub identity_provider: Arc<dyn IdentityProvider>,
     pub crl: Option<Vec<u8>>,
     pub bind_host: String,
     pub local_ip: String,
@@ -123,11 +125,13 @@ impl PlayerManager {
         let period = Duration::from_secs_f64(self.config.cert_rotation_poll.max(1.0));
         let mut ticker = tokio::time::interval(period);
         ticker.tick().await; // consume the immediate first tick
+        let rotation_notify = self.config.identity_provider.rotation_notify();
 
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 _ = ticker.tick() => self.rotate_certificates().await,
+                () = wait_rotation(rotation_notify.as_deref()) => self.rotate_certificates().await,
                 event = events.recv() => match event {
                     Some(PlayerEvent::Registered {
                         registration,
@@ -194,6 +198,7 @@ impl PlayerManager {
             resolver: self.config.resolver.clone(),
             bundle: self.bundle.clone(),
             crl: self.config.crl.clone(),
+            signer: self.config.identity_provider.signer(),
             bind_host: self.config.bind_host.clone(),
             // Dynamic ports: each per-player receiver binds OS-assigned ports.
             cast_port: 0,
@@ -250,8 +255,8 @@ impl PlayerManager {
     }
 
     async fn rotate_certificates(&mut self) {
-        let rotated = match self.config.store.rotate_if_needed(unix_now()) {
-            Ok(Some(bundle)) => bundle.clone(),
+        let rotated = match self.config.identity_provider.refresh().await {
+            Ok(Some(bundle)) => bundle,
             Ok(None) => return,
             Err(error) => {
                 tracing::error!(%error, "certificate rotation check failed");
@@ -265,6 +270,7 @@ impl PlayerManager {
         // New receivers registered after this point use the rotated bundle.
         self.bundle = rotated.clone();
         let crl = rotated.crl.clone().or_else(|| self.config.crl.clone());
+        let signer = self.config.identity_provider.signer();
         for tracked in self.receivers.values() {
             tracked
                 .receiver
@@ -272,6 +278,7 @@ impl PlayerManager {
                 .update_auth(AuthMaterial {
                     bundle: rotated.clone(),
                     crl: crl.clone(),
+                    signer: signer.clone(),
                 });
         }
         tracing::info!("rotated active certificate (TLS + device-auth)");
@@ -351,15 +358,15 @@ fn non_empty_or<T>(value: Vec<T>, fallback: Vec<T>) -> Vec<T> {
     }
 }
 
-fn player_device_id(installation_id: &uuid::Uuid, player_id: &str) -> String {
-    uuid::Uuid::new_v5(installation_id, player_id.as_bytes()).to_string()
+async fn wait_rotation(notify: Option<&tokio::sync::Notify>) {
+    match notify {
+        Some(n) => n.notified().await,
+        None => std::future::pending().await,
+    }
 }
 
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+fn player_device_id(installation_id: &uuid::Uuid, player_id: &str) -> String {
+    uuid::Uuid::new_v5(installation_id, player_id.as_bytes()).to_string()
 }
 
 #[cfg(test)]

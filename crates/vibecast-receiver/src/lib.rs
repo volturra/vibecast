@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use vibecast_cast::{AuthMaterial, CastServer, ServerEvent};
+use vibecast_cast::{AuthMaterial, CastServer, DeviceAuthSigner, ServerEvent};
 use vibecast_core::{AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubConfig};
 use vibecast_discovery::{CastAdvertisement, DiscoveryError, EurekaIdentity, EurekaServer};
 use vibecast_messages::Volume;
@@ -67,6 +67,8 @@ pub struct ReceiverParams {
     pub bundle: CertificateBundle,
     /// Device-auth CRL, if any.
     pub crl: Option<Vec<u8>>,
+    /// Optional dynamic device-auth signer overriding static bundle signatures.
+    pub signer: Option<Arc<dyn DeviceAuthSigner>>,
     /// Host to bind listeners on.
     pub bind_host: String,
     /// CastV2 TLS port (`0` binds an OS-assigned port).
@@ -199,6 +201,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         resolver,
         bundle,
         crl,
+        signer,
         bind_host,
         cast_port,
         eureka_http_port,
@@ -301,6 +304,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
     let auth = AuthMaterial {
         bundle: bundle.clone(),
         crl,
+        signer,
     };
     let cast_server = Arc::new(CastServer::new(cast_tls, auth, events_tx));
     spawn_server_forward(&tasks, shutdown.clone(), events_rx, hub_handle.clone());

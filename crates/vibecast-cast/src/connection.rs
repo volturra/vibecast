@@ -22,6 +22,17 @@ use vibecast_security::{build_auth_error, build_auth_response, AuthErrorType, Ce
 use crate::error::CastError;
 use crate::{message, namespace as ns};
 
+/// Boxed future returned by [`DeviceAuthSigner::sign`].
+pub type DeviceAuthFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<u8>, AuthErrorType>> + Send + 'a>,
+>;
+
+/// Optional dynamic device-authentication challenge signer.
+pub trait DeviceAuthSigner: Send + Sync + std::fmt::Debug {
+    /// Sign an encoded `DeviceAuthMessage` challenge for `peer_cert_der`.
+    fn sign(&self, challenge_payload: Vec<u8>, peer_cert_der: Vec<u8>) -> DeviceAuthFuture<'_>;
+}
+
 /// Device-auth material captured for the lifetime of a connection.
 #[derive(Clone, Debug)]
 pub struct AuthMaterial {
@@ -29,6 +40,8 @@ pub struct AuthMaterial {
     pub bundle: CertificateBundle,
     /// Server-level CRL override; when `None`, the bundle's own CRL is used.
     pub crl: Option<Vec<u8>>,
+    /// Optional dynamic signer overriding static bundle signatures.
+    pub signer: Option<Arc<dyn DeviceAuthSigner>>,
 }
 
 /// A cloneable handle for sending messages to one connected sender.
@@ -192,8 +205,17 @@ async fn dispatch(
     match message.namespace.as_str() {
         ns::DEVICE_AUTH => {
             tracing::debug!(peer = %handle.peer, "device auth challenge");
-            let Some(payload) = device_auth_response(&message, auth) else {
-                return true;
+            let payload = if let Some(signer) = &auth.signer {
+                let raw = message.payload_binary.unwrap_or_default();
+                match signer.sign(raw, auth.bundle.peer_cert_der.clone()).await {
+                    Ok(reply) => reply,
+                    Err(err_type) => build_auth_error(err_type),
+                }
+            } else {
+                let Some(payload) = device_auth_response(&message, auth) else {
+                    return true;
+                };
+                payload
             };
             handle
                 .send_binary(
