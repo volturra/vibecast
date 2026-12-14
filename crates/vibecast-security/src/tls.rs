@@ -48,16 +48,47 @@ impl ResolvesServerCert for CertResolver {
     }
 }
 
+struct StaticCertResolver(Arc<CertifiedKey>);
+
+impl std::fmt::Debug for StaticCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticCertResolver").finish_non_exhaustive()
+    }
+}
+
+impl ResolvesServerCert for StaticCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+fn server_config_builder(
+) -> Result<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>, SecurityError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| SecurityError::Tls(e.to_string()))
+}
+
 /// Build a `ServerConfig` that resolves its certificate via `resolver`.
 ///
 /// No client authentication is required (matching a real Cast receiver).
 pub fn server_config(resolver: Arc<dyn ResolvesServerCert>) -> Result<ServerConfig, SecurityError> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| SecurityError::Tls(e.to_string()))?
+    let config = server_config_builder()?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
+    Ok(config)
+}
+
+/// Build a fixed single-certificate `ServerConfig` for one bundle.
+///
+/// Pairing this config with the bundle's `AuthMaterial` lets TLS accept and
+/// DeviceAuth swap certificates atomically with zero cross-rotation skew.
+pub fn server_config_for_bundle(bundle: &CertificateBundle) -> Result<ServerConfig, SecurityError> {
+    let key = Arc::new(certified_key(bundle)?);
+    let config = server_config_builder()?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(StaticCertResolver(key)));
     Ok(config)
 }
 

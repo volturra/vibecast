@@ -9,8 +9,12 @@
 use url::Url;
 use xot::{NameId, Node, Xot};
 
-/// Cap on `<Pattern r="...">` expansion to bound worst-case memory.
+/// Cap on `<Pattern r="...">` expansion nodes (including cloned descendants).
 const MAX_PATTERN_REPEAT: i64 = 20_000;
+/// Cap on cumulative serialized bytes produced by `<Pattern>` expansion.
+const MAX_EXPANDED_PATTERN_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum XML nesting depth permitted during DASH normalization.
+const MAX_XML_DEPTH: usize = 256;
 
 /// Known manifest container types handled by the proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,12 +122,18 @@ fn with_query(url: &str, query: &str) -> String {
     format!("{path}{separator}{query}{fragment}")
 }
 
-fn append_dash_segment_query(manifest: &str, query: &str) -> String {
+fn parse_dash_doc(manifest: &str) -> Option<(Xot, Node)> {
     let mut xot = Xot::new();
-    let Ok(root) = xot.parse(manifest) else {
-        return manifest.to_string();
-    };
-    let Ok(doc_el) = xot.document_element(root) else {
+    let root = xot.parse(manifest).ok()?;
+    let doc_el = xot.document_element(root).ok()?;
+    if !xml_depth_within(&xot, doc_el, MAX_XML_DEPTH) {
+        return None;
+    }
+    Some((xot, doc_el))
+}
+
+fn append_dash_segment_query(manifest: &str, query: &str) -> String {
+    let Some((mut xot, doc_el)) = parse_dash_doc(manifest) else {
         return manifest.to_string();
     };
 
@@ -272,11 +282,7 @@ fn map_hls_uri_attrs(line: &str, mut map: impl FnMut(&str) -> String) -> String 
 // -- DASH ------------------------------------------------------------------
 
 fn transform_dash(manifest: &str, upstream_url: &str) -> String {
-    let mut xot = Xot::new();
-    let Ok(root) = xot.parse(manifest) else {
-        return manifest.to_string();
-    };
-    let Ok(doc_el) = xot.document_element(root) else {
+    let Some((mut xot, doc_el)) = parse_dash_doc(manifest) else {
         return manifest.to_string();
     };
 
@@ -296,6 +302,8 @@ fn expand_dash_patterns(xot: &mut Xot, doc_el: Node) -> bool {
     let mut timelines = Vec::new();
     collect_by_local(xot, doc_el, "SegmentTimeline", &mut timelines);
 
+    let mut remaining_nodes = MAX_PATTERN_REPEAT as usize;
+    let mut remaining_bytes = MAX_EXPANDED_PATTERN_BYTES;
     let mut changed = false;
     for timeline in timelines {
         let patterns: Vec<Node> = xot
@@ -303,7 +311,14 @@ fn expand_dash_patterns(xot: &mut Xot, doc_el: Node) -> bool {
             .filter(|child| local_name(xot, *child) == Some("Pattern"))
             .collect();
         for pattern in patterns {
-            let Some(expanded) = expand_pattern(xot, pattern, r_name, t_name) else {
+            let Some(expanded) = expand_pattern(
+                xot,
+                pattern,
+                r_name,
+                t_name,
+                &mut remaining_nodes,
+                &mut remaining_bytes,
+            ) else {
                 continue;
             };
             for segment in expanded {
@@ -321,6 +336,8 @@ fn expand_pattern(
     pattern: Node,
     r_name: NameId,
     t_name: NameId,
+    remaining_nodes: &mut usize,
+    remaining_bytes: &mut usize,
 ) -> Option<Vec<Node>> {
     let raw_repeat = xot
         .attributes(pattern)
@@ -330,7 +347,7 @@ fn expand_pattern(
     if raw_repeat < 0 {
         return None;
     }
-    let repeat = raw_repeat + 1;
+    let repeat = raw_repeat.checked_add(1)?;
     if repeat > MAX_PATTERN_REPEAT {
         return None;
     }
@@ -343,8 +360,29 @@ fn expand_pattern(
         .children(pattern)
         .filter(|child| local_name(xot, *child) == Some("S"))
         .collect();
+    if segments.is_empty() {
+        return None;
+    }
 
-    let mut expanded = Vec::new();
+    let mut nodes_per_repeat: usize = 0;
+    let mut bytes_per_repeat: usize = 0;
+    for &segment in &segments {
+        nodes_per_repeat = nodes_per_repeat.checked_add(subtree_node_count(xot, segment))?;
+        let serialized_len = xot.to_string(segment).ok()?.len();
+        bytes_per_repeat = bytes_per_repeat.checked_add(serialized_len)?;
+    }
+
+    let repeat_usize = usize::try_from(repeat).ok()?;
+    let total_nodes = repeat_usize.checked_mul(nodes_per_repeat)?;
+    let total_bytes = repeat_usize.checked_mul(bytes_per_repeat)?;
+    if total_nodes > *remaining_nodes || total_bytes > *remaining_bytes {
+        return None;
+    }
+    *remaining_nodes -= total_nodes;
+    *remaining_bytes -= total_bytes;
+
+    let top_segments = repeat_usize.checked_mul(segments.len())?;
+    let mut expanded = Vec::with_capacity(top_segments);
     for repeat_index in 0..repeat {
         for (segment_index, &segment) in segments.iter().enumerate() {
             let copy = xot.clone_node(segment);
@@ -421,12 +459,41 @@ fn set_element_text(xot: &mut Xot, node: Node, value: &str) {
     let _ = xot.append(node, text_node);
 }
 
-fn collect_by_local(xot: &Xot, node: Node, target: &str, out: &mut Vec<Node>) {
-    for child in xot.children(node) {
-        if local_name(xot, child) == Some(target) {
-            out.push(child);
+fn xml_depth_within(xot: &Xot, root: Node, max_depth: usize) -> bool {
+    let mut stack = vec![(root, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return false;
         }
-        collect_by_local(xot, child, target, out);
+        let next_depth = depth + 1;
+        for child in xot.children(node) {
+            stack.push((child, next_depth));
+        }
+    }
+    true
+}
+
+fn subtree_node_count(xot: &Xot, root: Node) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        count = count.saturating_add(1);
+        stack.extend(xot.children(node));
+    }
+    count
+}
+
+fn collect_by_local(xot: &Xot, root: Node, target: &str, out: &mut Vec<Node>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut children: Vec<Node> = xot.children(node).collect();
+        for &child in &children {
+            if local_name(xot, child) == Some(target) {
+                out.push(child);
+            }
+        }
+        children.reverse();
+        stack.extend(children);
     }
 }
 
@@ -497,25 +564,7 @@ fn transform_hls(manifest: &str, base_url: &str) -> String {
 }
 
 fn rewrite_hls_uri_attrs(line: &str, base_url: &str) -> String {
-    const MARKER: &str = "URI=\"";
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(position) = rest.find(MARKER) {
-        let (before, after) = rest.split_at(position);
-        out.push_str(before);
-        out.push_str(MARKER);
-        let after = &after[MARKER.len()..];
-        if let Some(end) = after.find('"') {
-            out.push_str(&absolutize_uri(&after[..end], base_url));
-            out.push('"');
-            rest = &after[end + 1..];
-        } else {
-            out.push_str(after);
-            rest = "";
-        }
-    }
-    out.push_str(rest);
-    out
+    map_hls_uri_attrs(line, |uri| absolutize_uri(uri, base_url))
 }
 
 fn split_lines_keepends(text: &str) -> Vec<&str> {
@@ -813,5 +862,66 @@ segment-2.ts\n";
             normalize_manifest_bytes(body, "https://example.com/video.mp4", Some("video/mp4"));
         assert_eq!(normalized, body);
         assert_eq!(content_type, "video/mp4");
+    }
+
+    #[test]
+    fn dash_pattern_rejects_i64_max_overflow_and_bounds_total_nodes() {
+        let overflow_mpd = r#"<MPD><Period><AdaptationSet><Representation><SegmentTemplate><SegmentTimeline><Pattern r="9223372036854775807"><S d="1"/></Pattern></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+        let (out, _) = normalize_manifest_bytes(
+            overflow_mpd.as_bytes(),
+            "https://example.com/manifest.mpd",
+            Some("application/dash+xml"),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("<Pattern"));
+
+        // 50 <S/> segments * (500 + 1) = 25,050 > MAX_PATTERN_REPEAT (20,000), must not expand.
+        let s_elems = "<S d=\"1\"/>".repeat(50);
+        let bomb_mpd = format!(
+            r#"<MPD><Period><AdaptationSet><Representation><SegmentTemplate><SegmentTimeline><Pattern r="500">{s_elems}</Pattern></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#
+        );
+        let (bomb_out, _) = normalize_manifest_bytes(
+            bomb_mpd.as_bytes(),
+            "https://example.com/manifest.mpd",
+            Some("application/dash+xml"),
+        );
+        let bomb_text = String::from_utf8(bomb_out).unwrap();
+        assert!(bomb_text.contains("<Pattern"));
+
+        // Nested child bloat inside <S> must also respect node and byte amplification budgets.
+        let nested_children = "<C/>".repeat(10);
+        let child_bomb_mpd = format!(
+            r#"<MPD><Period><AdaptationSet><Representation><SegmentTemplate><SegmentTimeline><Pattern r="2500"><S d="1">{nested_children}</S></Pattern></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#
+        );
+        let (child_out, _) = normalize_manifest_bytes(
+            child_bomb_mpd.as_bytes(),
+            "https://example.com/manifest.mpd",
+            Some("application/dash+xml"),
+        );
+        assert!(String::from_utf8(child_out).unwrap().contains("<Pattern"));
+
+        let fat_attr = "a".repeat(2048);
+        let byte_bomb_mpd = format!(
+            r#"<MPD><Period><AdaptationSet><Representation><SegmentTemplate><SegmentTimeline><Pattern r="10000"><S d="1" x="{fat_attr}"/></Pattern></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#
+        );
+        let (byte_out, _) = normalize_manifest_bytes(
+            byte_bomb_mpd.as_bytes(),
+            "https://example.com/manifest.mpd",
+            Some("application/dash+xml"),
+        );
+        assert!(String::from_utf8(byte_out).unwrap().contains("<Pattern"));
+    }
+
+    #[test]
+    fn dash_normalization_handles_deeply_nested_xml_without_stack_overflow() {
+        let depth = 10_000;
+        let deep_mpd = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        let (out, content_type) = normalize_manifest_bytes(
+            deep_mpd.as_bytes(),
+            "https://example.com/deep.mpd",
+            Some("application/dash+xml"),
+        );
+        assert_eq!(out, deep_mpd.as_bytes());
+        assert_eq!(content_type, "application/dash+xml");
     }
 }

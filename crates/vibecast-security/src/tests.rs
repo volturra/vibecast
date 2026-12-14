@@ -212,3 +212,18 @@ fn from_tls_pem_validates_key_match_and_computes_sha256() {
     let mismatch = CertificateBundle::from_tls_pem(cert_a.into_bytes(), key_b.into_bytes(), None);
     assert!(matches!(mismatch, Err(SecurityError::Tls(_))));
 }
+
+#[test]
+fn from_tls_pem_rejects_expired_and_selects_certificate_block_from_combined_pem() {
+    let (expired_cert, expired_key, _) = cert("Expired", (2000, 1, 1), (2020, 1, 1));
+    let expired_err =
+        CertificateBundle::from_tls_pem(expired_cert.into_bytes(), expired_key.into_bytes(), None);
+    assert!(matches!(expired_err, Err(SecurityError::Cert { .. })));
+
+    let (valid_cert, valid_key, valid_der) = cert("Valid", (2000, 1, 1), (2099, 1, 1));
+    let combined = format!("{valid_key}\n{valid_cert}");
+    let bundle =
+        CertificateBundle::from_tls_pem(combined.into_bytes(), valid_key.into_bytes(), None)
+            .expect("combined key+cert PEM should select CERTIFICATE block");
+    assert_eq!(bundle.peer_cert_der, valid_der);
+}

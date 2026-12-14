@@ -396,4 +396,117 @@ async fn custom_signer_overrides_static_bundle_and_maps_errors() {
         err_msg.error.unwrap().error_type,
         AuthErrorType::InternalError as i32
     );
+
+    // Empty/missing challenge payload on external signer must fail closed without invoking signer.
+    let mut reject_auth = dummy_auth();
+    reject_auth.signer = Some(Arc::new(FakeSigner {
+        expected_cert: vec![1, 2, 3],
+        reply: Ok(vec![]),
+    }));
+    let (mut reject_client, _events3, _handle3) = connect(reject_auth).await;
+    reject_client
+        .send(message::build_binary(
+            "sender-0",
+            "receiver-0",
+            ns::DEVICE_AUTH,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    let reject_reply = reject_client.next().await.unwrap().unwrap();
+    let reject_msg = DeviceAuthMessage::decode(reject_reply.payload_binary.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        reject_msg.error.unwrap().error_type,
+        AuthErrorType::InternalError as i32
+    );
+}
+
+#[tokio::test]
+async fn cast_server_update_auth_swaps_tls_and_device_auth_atomically() {
+    let (auth_a, sig_a) = real_auth_material();
+    let (auth_b, sig_b) = real_auth_material();
+    let cert_a_der = auth_a.bundle.peer_cert_der.clone();
+    let cert_b_der = auth_b.bundle.peer_cert_der.clone();
+
+    let resolver = vibecast_security::CertResolver::new(&auth_a.bundle).unwrap();
+    let config = vibecast_security::server_config(resolver).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events_tx, mut events_rx) = mpsc::channel(16);
+    let server = Arc::new(CastServer::new(config, auth_a, events_tx));
+    let serve = {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        })
+    };
+
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config()));
+    let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+
+    // Connection A connects before rotation, rotates server to B mid-session, then verifies DeviceAuth still matches A.
+    let stream_a = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls_a = connector.connect(server_name.clone(), stream_a).await.unwrap();
+    let peer_a = tls_a
+        .get_ref()
+        .1
+        .peer_certificates()
+        .unwrap()[0]
+        .as_ref()
+        .to_vec();
+    assert_eq!(peer_a, cert_a_der);
+    let _ = events_rx.recv().await.unwrap();
+
+    server.update_auth(auth_b);
+
+    let stream_b = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls_b = connector.connect(server_name, stream_b).await.unwrap();
+    let peer_b = tls_b
+        .get_ref()
+        .1
+        .peer_certificates()
+        .unwrap()[0]
+        .as_ref()
+        .to_vec();
+    assert_eq!(peer_b, cert_b_der);
+    let _ = events_rx.recv().await.unwrap();
+
+    let mut client_a = Framed::new(tls_a, CastCodec);
+    let payload =
+        challenge(HashAlgorithm::Sha256, SignatureAlgorithm::RsassaPkcs1v15).encode_to_vec();
+    client_a
+        .send(message::build_binary(
+            "sender-a",
+            "receiver-0",
+            ns::DEVICE_AUTH,
+            payload.clone(),
+        ))
+        .await
+        .unwrap();
+    let reply_a = client_a.next().await.unwrap().unwrap();
+    let resp_a = DeviceAuthMessage::decode(reply_a.payload_binary.as_deref().unwrap())
+        .unwrap()
+        .response
+        .unwrap();
+    assert_eq!(resp_a.signature, sig_a);
+
+    let mut client_b = Framed::new(tls_b, CastCodec);
+    client_b
+        .send(message::build_binary(
+            "sender-b",
+            "receiver-0",
+            ns::DEVICE_AUTH,
+            payload,
+        ))
+        .await
+        .unwrap();
+    let reply_b = client_b.next().await.unwrap().unwrap();
+    let resp_b = DeviceAuthMessage::decode(reply_b.payload_binary.as_deref().unwrap())
+        .unwrap()
+        .response
+        .unwrap();
+    assert_eq!(resp_b.signature, sig_b);
+
+    serve.abort();
 }

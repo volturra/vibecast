@@ -18,6 +18,7 @@ members = [
     "crates/vibecast-apps-primevideo",
     "crates/vibecast-apps-youtube",
     "crates/vibecast-apps-dazn",
+    "crates/vibecast-apps-default-media",
     "crates/vibecast-core",
     "crates/vibecast-receiver",
     "crates/vibecast-platform",

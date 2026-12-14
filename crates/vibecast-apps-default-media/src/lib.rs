@@ -1,0 +1,333 @@
+//! Google Default Media Receiver (`CC1AD845`) source provider.
+//!
+//! Resolves direct HTTP(S) audio and video URLs sent by generic Cast senders
+//! (Home Assistant, Chrome, Pocket Casts, Jellyfin, etc.) into canonical
+//! [`PlaybackMedia`] for negotiation by the core `MediaPipeline`.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use vibecast_sdk::{
+    normalize_stream_type, validate_outbound_dns, validate_outbound_url, AppContext, AppManifest,
+    AppProvider, AppSession, LaunchCredentials, LaunchError, LoadRequest, MediaImage,
+    MediaResolveError, PlaybackMedia, PlaybackStream,
+};
+
+const APP_ID: &str = "CC1AD845";
+
+/// Built-in Cast Default Media Receiver (`CC1AD845`).
+#[derive(Debug, Default)]
+pub struct DefaultMedia {
+    allow_loopback: bool,
+}
+
+impl DefaultMedia {
+    /// Construct a [`DefaultMedia`] provider that blocks loopback, unspecified,
+    /// link-local, ULA, CGNAT, broadcast, multicast, unresolvable DNS, and
+    /// credential-bearing URLs.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            allow_loopback: false,
+        }
+    }
+
+    /// Construct a [`DefaultMedia`] provider that permits loopback URLs (for local tests).
+    #[must_use]
+    pub fn allowing_loopback() -> Self {
+        Self {
+            allow_loopback: true,
+        }
+    }
+}
+
+#[async_trait]
+impl AppProvider for DefaultMedia {
+    fn manifest(&self) -> AppManifest {
+        AppManifest::without_settings("default_media", &[APP_ID], "Default Media Receiver")
+    }
+
+    async fn launch(
+        &self,
+        _ctx: &AppContext,
+        _credentials: LaunchCredentials,
+    ) -> Result<Arc<dyn AppSession>, LaunchError> {
+        Ok(Arc::new(DefaultMediaSession {
+            allow_loopback: self.allow_loopback,
+        }))
+    }
+}
+
+struct DefaultMediaSession {
+    allow_loopback: bool,
+}
+
+async fn validate_media_url(
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<(String, String), MediaResolveError> {
+    let parsed = validate_outbound_url(raw, allow_loopback)
+        .map_err(MediaResolveError::invalid_request)?;
+    validate_outbound_dns(&parsed, allow_loopback)
+        .await
+        .map_err(MediaResolveError::invalid_request)?;
+    let path = parsed.path().to_string();
+    Ok((parsed.to_string(), path))
+}
+
+fn infer_mime_from_path(path: &str) -> Option<&'static str> {
+    let ext = path
+        .rsplit('/')
+        .next()
+        .and_then(|file| file.rsplit_once('.'))
+        .map(|(_, ext)| ext.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "flac" => Some("audio/flac"),
+        "m4a" => Some("audio/mp4"),
+        "aac" => Some("audio/aac"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "opus" => Some("audio/opus"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "m3u8" => Some("application/vnd.apple.mpegurl"),
+        "mpd" => Some("application/dash+xml"),
+        _ => None,
+    }
+}
+
+#[async_trait]
+impl AppSession for DefaultMediaSession {
+    async fn resolve_media(
+        &self,
+        ctx: &AppContext,
+        request: &LoadRequest,
+    ) -> Result<PlaybackMedia, MediaResolveError> {
+        let raw_url = request
+            .media
+            .content_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| request.media.content_id.trim());
+
+        if raw_url.is_empty() {
+            return Err(MediaResolveError::invalid_request(
+                "LOAD missing contentId and contentUrl",
+            ));
+        }
+
+        let (validated_url, validated_path) = validate_media_url(raw_url, self.allow_loopback).await?;
+
+        let content_type = if request.media.content_type.trim().is_empty() {
+            infer_mime_from_path(&validated_path)
+                .unwrap_or("application/octet-stream")
+                .to_string()
+        } else {
+            request.media.content_type.trim().to_string()
+        };
+
+        let mut media = PlaybackMedia::new(
+            ctx.session_id.clone(),
+            vec![PlaybackStream::url(validated_url.clone(), content_type)],
+            normalize_stream_type(request.media.stream_type),
+        );
+        media.content_id = if request.media.content_id.trim().is_empty() {
+            Some(validated_url)
+        } else {
+            Some(request.media.content_id.clone())
+        };
+        media.duration = request.media.duration;
+        media.autoplay = request.autoplay;
+        media.start_time = request.current_time;
+        media.custom_data = request.media.custom_data.clone();
+        if let Some(meta) = &request.media.metadata {
+            media.title = meta.title.clone();
+            media.subtitle = meta.subtitle.clone();
+            for img in &meta.images {
+                match validate_media_url(&img.url, self.allow_loopback).await {
+                    Ok((validated_img, _)) => media.images.push(MediaImage {
+                        url: validated_img,
+                        height: img.height,
+                        width: img.width,
+                    }),
+                    Err(error) => {
+                        tracing::debug!(url = %img.url, reason = %error.reason(), "dropping invalid metadata image URL");
+                    }
+                }
+            }
+        }
+        Ok(media)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibecast_sdk::{MediaInfo, MediaMetadata, NoopSenderChannel, ReceiverContext, StreamType};
+
+    fn test_ctx() -> AppContext {
+        AppContext::new(
+            "sess-default",
+            "sess-default",
+            APP_ID,
+            reqwest::Client::new(),
+            ReceiverContext {
+                friendly_name: "Speaker".into(),
+                device_model: "Cast Audio".into(),
+                device_id: "dev-1".into(),
+                data_dir: std::env::temp_dir(),
+                user_agent: String::new(),
+                cast_device_capabilities: String::new(),
+                capabilities: Default::default(),
+            },
+            Arc::new(NoopSenderChannel),
+        )
+    }
+
+    fn req_with(content_id: &str, content_type: &str, images: Vec<MediaImage>) -> LoadRequest {
+        LoadRequest {
+            request_id: 2,
+            media: MediaInfo {
+                content_id: content_id.into(),
+                content_type: content_type.into(),
+                stream_type: StreamType::Buffered,
+                metadata: if images.is_empty() {
+                    None
+                } else {
+                    Some(MediaMetadata {
+                        images,
+                        ..MediaMetadata::default()
+                    })
+                },
+                duration: None,
+                custom_data: None,
+                content_url: None,
+                media_category: None,
+                start_absolute_time: None,
+                is_live_media: None,
+            },
+            autoplay: true,
+            current_time: 0.0,
+            custom_data: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolves_valid_http_audio_url_with_metadata() {
+        let app = DefaultMedia::new();
+        assert_eq!(app.manifest().app_ids, &["CC1AD845"]);
+        let ctx = test_ctx();
+        let session = app.launch(&ctx, LaunchCredentials::default()).await.unwrap();
+
+        let request = LoadRequest {
+            request_id: 1,
+            media: MediaInfo {
+                content_id: "https://93.184.216.34/track.wav".into(),
+                content_type: "audio/wav".into(),
+                stream_type: StreamType::None,
+                metadata: Some(MediaMetadata {
+                    title: Some("Track 1".into()),
+                    subtitle: Some("Artist".into()),
+                    images: vec![
+                        MediaImage {
+                            url: "https://93.184.216.34/cover.jpg".into(),
+                            height: None,
+                            width: None,
+                        },
+                        MediaImage {
+                            url: "javascript:alert(1)".into(),
+                            height: None,
+                            width: None,
+                        },
+                        MediaImage {
+                            url: "http://[fd00:ec2::254]/cover.jpg".into(),
+                            height: None,
+                            width: None,
+                        },
+                    ],
+                    ..MediaMetadata::default()
+                }),
+                duration: Some(12.5),
+                custom_data: None,
+                content_url: None,
+                media_category: None,
+                start_absolute_time: None,
+                is_live_media: None,
+            },
+            autoplay: true,
+            current_time: 1.5,
+            custom_data: None,
+        };
+
+        let resolved = session.resolve_media(&ctx, &request).await.unwrap();
+        assert_eq!(resolved.streams.len(), 1);
+        assert_eq!(
+            resolved.streams[0].source.as_url(),
+            Some("https://93.184.216.34/track.wav")
+        );
+        assert_eq!(resolved.streams[0].content_type, "audio/wav");
+        assert_eq!(resolved.stream_type, StreamType::Buffered);
+        assert_eq!(resolved.title.as_deref(), Some("Track 1"));
+        assert_eq!(resolved.subtitle.as_deref(), Some("Artist"));
+        assert_eq!(resolved.duration, Some(12.5));
+        assert_eq!(resolved.start_time, 1.5);
+        assert_eq!(resolved.images.len(), 1);
+        assert_eq!(resolved.images[0].url, "https://93.184.216.34/cover.jpg");
+    }
+
+    #[tokio::test]
+    async fn rejects_ssrf_credentials_unresolvable_dns_and_infers_mime_from_extension() {
+        let ctx = test_ctx();
+        let session = DefaultMedia::new()
+            .launch(&ctx, LaunchCredentials::default())
+            .await
+            .unwrap();
+
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://127.0.0.1:8011/identity",
+            "http://localhost/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://255.255.255.255/broadcast.mp3",
+            "http://[::1]/local",
+            "http://[::ffff:127.0.0.1]/mapped",
+            "https://user:pass@93.184.216.34/audio.mp3",
+            "https://unresolvable.invalid/audio.mp3",
+        ] {
+            let req = req_with(bad, "audio/mpeg", Vec::new());
+            assert!(
+                session.resolve_media(&ctx, &req).await.is_err(),
+                "should reject {bad}"
+            );
+        }
+
+        let inferred = session
+            .resolve_media(
+                &ctx,
+                &req_with("https://93.184.216.34/podcast.mp3?token=1", "", Vec::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inferred.streams[0].content_type, "audio/mpeg");
+
+        let loopback_session = DefaultMedia::allowing_loopback()
+            .launch(&ctx, LaunchCredentials::default())
+            .await
+            .unwrap();
+        assert!(loopback_session
+            .resolve_media(
+                &ctx,
+                &req_with("http://127.0.0.1:8080/test.wav", "", Vec::new()),
+            )
+            .await
+            .is_ok());
+    }
+}

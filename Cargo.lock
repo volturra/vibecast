@@ -3302,6 +3302,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibecast-apps-default-media"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "tokio",
+ "tracing",
+ "vibecast-sdk",
+]
+
+[[package]]
 name = "vibecast-apps-primevideo"
 version = "0.2.1"
 dependencies = [
@@ -3399,8 +3410,10 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "tracing",
+ "url",
  "vibecast-messages",
  "vibecast-player-api",
+ "vibecast-sdk",
  "vibecast-settings",
 ]
 
@@ -3512,20 +3525,20 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "hex",
  "rcgen",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
- "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "toml 0.8.23",
  "tracing",
+ "url",
  "uuid",
  "vibecast-apps-dazn",
+ "vibecast-apps-default-media",
  "vibecast-apps-primevideo",
  "vibecast-apps-svtplay",
  "vibecast-apps-tv4play",
@@ -3589,6 +3602,7 @@ name = "vibecast-receiver"
 version = "0.2.1"
 dependencies = [
  "reqwest",
+ "rustls",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -3615,6 +3629,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "vibecast-messages",
  "vibecast-settings",
 ]

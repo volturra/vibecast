@@ -24,7 +24,10 @@ use vibecast_settings::{
     MemorySettingsPersistence, PlayerSettings, SettingsCatalog, SettingsService,
 };
 
-use crate::{AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubConfig, ProxyRegistrar};
+use crate::{
+    AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubConfig, MediaPipeline,
+    MediaProcessError, MediaProcessor, ProcessingContext, ProxyRegistrar,
+};
 
 // -- fakes -----------------------------------------------------------------
 
@@ -257,6 +260,19 @@ async fn setup() -> Harness {
 }
 
 async fn setup_with_player_settings(player_settings: PlayerSettings) -> Harness {
+    setup_harness(
+        PlayerCapabilities::default(),
+        MediaPipeline::with_default_processors(),
+        player_settings,
+    )
+    .await
+}
+
+async fn setup_harness(
+    capabilities: PlayerCapabilities,
+    pipeline: MediaPipeline,
+    player_settings: PlayerSettings,
+) -> Harness {
     let (server_end, client_end) = tokio::io::duplex(64 * 1024);
     let (events_tx, mut events_rx) = mpsc::channel::<ServerEvent>(32);
     tokio::spawn(run_connection(
@@ -283,7 +299,8 @@ async fn setup_with_player_settings(player_settings: PlayerSettings) -> Harness 
         volume: attenuation_volume(),
         user_agent: String::new(),
         cast_device_capabilities: String::new(),
-        capabilities: PlayerCapabilities::default(),
+        capabilities,
+        pipeline,
         player_settings,
     });
     let hub_handle = hub.handle();
@@ -833,4 +850,409 @@ async fn platform_set_volume_broadcasts_receiver_status() {
     assert_eq!(reply["status"]["volume"]["level"], 0.5);
     // muted was omitted, so it stays at its prior value.
     assert_eq!(reply["status"]["volume"]["muted"], false);
+}
+
+#[derive(Debug)]
+struct TestRewriteProcessor;
+
+#[async_trait]
+impl MediaProcessor for TestRewriteProcessor {
+    fn name(&self) -> &'static str {
+        "test-rewrite"
+    }
+
+    async fn process(
+        &self,
+        _ctx: &ProcessingContext,
+        mut media: vibecast_sdk::PlaybackMedia,
+    ) -> Result<vibecast_sdk::PlaybackMedia, MediaProcessError> {
+        media.streams[0].source =
+            vibecast_sdk::StreamSource::Url("https://cdn.example/transcoded.mp3".into());
+        media.streams[0].content_type = "audio/mpeg".into();
+        Ok(media)
+    }
+}
+
+#[derive(Debug)]
+struct TestRejectProcessor;
+
+#[async_trait]
+impl MediaProcessor for TestRejectProcessor {
+    fn name(&self) -> &'static str {
+        "test-reject"
+    }
+
+    async fn process(
+        &self,
+        _ctx: &ProcessingContext,
+        _media: vibecast_sdk::PlaybackMedia,
+    ) -> Result<vibecast_sdk::PlaybackMedia, MediaProcessError> {
+        Err(MediaProcessError::IncompatibleMedia("unsupported sink".into()))
+    }
+}
+
+#[derive(Debug)]
+struct EmptyStreamsProcessor;
+
+#[async_trait]
+impl MediaProcessor for EmptyStreamsProcessor {
+    fn name(&self) -> &'static str {
+        "strip-all"
+    }
+
+    async fn process(
+        &self,
+        _ctx: &ProcessingContext,
+        mut media: vibecast_sdk::PlaybackMedia,
+    ) -> Result<vibecast_sdk::PlaybackMedia, MediaProcessError> {
+        media.streams.clear();
+        Ok(media)
+    }
+}
+
+async fn setup_with_pipeline(
+    capabilities: PlayerCapabilities,
+    pipeline: MediaPipeline,
+) -> Harness {
+    let catalog = SettingsCatalog::new(vec![fake_manifest().settings]).unwrap();
+    let service = SettingsService::new(catalog, Arc::new(MemorySettingsPersistence::default()))
+        .await
+        .unwrap();
+    let player_settings = service.player("player-pipe").unwrap();
+    setup_harness(capabilities, pipeline, player_settings).await
+}
+
+#[tokio::test]
+async fn hub_runs_media_pipeline_before_player_load_and_maps_errors() {
+    let harness = setup_with_pipeline(
+        PlayerCapabilities::default(),
+        MediaPipeline::with_default_processors().with_processor(Arc::new(TestRewriteProcessor)),
+    )
+    .await;
+    let mut client = harness.client;
+    let player = harness.player;
+    let transport_id = launch(&mut client).await;
+    send(&mut client, ns::CONNECTION, &transport_id, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(&mut client).await;
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport_id,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"ok","contentType":"video/mp4"}}"#,
+    )
+    .await;
+    let _loading = next_json(&mut client).await;
+    let buffering = next_json(&mut client).await;
+    assert_eq!(buffering["status"][0]["media"]["mediaCategory"], "AUDIO");
+    match player.commands().last().unwrap() {
+        PlayerCommand::Load { media, .. } => {
+            assert_eq!(media.streams[0].url, "https://cdn.example/transcoded.mp3");
+            assert_eq!(media.streams[0].content_type, "audio/mpeg");
+        }
+        other => panic!("expected Load, got {other:?}"),
+    }
+
+    // Pipeline error maps cleanly to LOAD_FAILED.
+    let harness2 = setup_with_pipeline(
+        PlayerCapabilities::default(),
+        MediaPipeline::new(vec![Arc::new(TestRejectProcessor)]),
+    )
+    .await;
+    let mut client2 = harness2.client;
+    let t2 = launch(&mut client2).await;
+    send(&mut client2, ns::CONNECTION, &t2, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(&mut client2).await;
+    send(
+        &mut client2,
+        ns::MEDIA,
+        &t2,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"ok","contentType":"video/mp4"}}"#,
+    )
+    .await;
+    let _loading2 = next_json(&mut client2).await;
+    let err_msg = next_json(&mut client2).await;
+    assert_eq!(err_msg["type"], "LOAD_FAILED");
+
+    // Empty stream list produced by a processor also maps to LOAD_FAILED without Load command.
+    let harness3 = setup_with_pipeline(
+        PlayerCapabilities::default(),
+        MediaPipeline::new(vec![Arc::new(EmptyStreamsProcessor)]),
+    )
+    .await;
+    let mut client3 = harness3.client;
+    let player3 = harness3.player;
+    let t3 = launch(&mut client3).await;
+    send(&mut client3, ns::CONNECTION, &t3, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(&mut client3).await;
+    send(
+        &mut client3,
+        ns::MEDIA,
+        &t3,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"ok","contentType":"audio/mpeg"}}"#,
+    )
+    .await;
+    let _loading3 = next_json(&mut client3).await;
+    let err3 = next_json(&mut client3).await;
+    assert_eq!(err3["type"], "LOAD_FAILED");
+    assert!(player3.commands().is_empty());
+}
+
+#[tokio::test]
+async fn audio_sink_device_info_clears_video_out_and_loading_uses_audio_category() {
+    let mut audio_caps = PlayerCapabilities::default();
+    audio_caps.sink_kind = vibecast_sdk::SinkKind::Audio;
+    audio_caps.video_codecs.clear();
+    let harness = setup_with_pipeline(audio_caps, MediaPipeline::with_default_processors()).await;
+    let mut client = harness.client;
+
+    send(&mut client, ns::CONNECTION, "receiver-0", r#"{"type":"CONNECT"}"#).await;
+    send(
+        &mut client,
+        ns::DISCOVERY,
+        "receiver-0",
+        r#"{"type":"GET_DEVICE_INFO","requestId":9}"#,
+    )
+    .await;
+    let info = next_json(&mut client).await;
+    assert_eq!(info["type"], "DEVICE_INFO");
+    assert_eq!(info["deviceCapabilities"], 4100);
+
+    let transport_id = launch(&mut client).await;
+    send(&mut client, ns::CONNECTION, &transport_id, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(&mut client).await;
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport_id,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"ok","contentType":"audio/wav"}}"#,
+    )
+    .await;
+    let loading = next_json(&mut client).await;
+    assert_eq!(
+        loading["status"][0]["extendedStatus"]["media"]["mediaCategory"],
+        "AUDIO"
+    );
+}
+
+#[derive(Debug)]
+struct StopTrackingProcessor {
+    stops: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl vibecast_sdk::MediaProcessor for StopTrackingProcessor {
+    fn name(&self) -> &'static str {
+        "stop-tracker"
+    }
+
+    async fn process(
+        &self,
+        _ctx: &vibecast_sdk::ProcessingContext,
+        media: PlaybackMedia,
+    ) -> Result<PlaybackMedia, vibecast_sdk::MediaProcessError> {
+        Ok(media)
+    }
+
+    async fn on_session_stop(&self, session_id: &str) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        self.stops.lock().unwrap().push(session_id.to_string());
+    }
+}
+
+#[tokio::test]
+async fn hub_notifies_pipeline_on_idle_and_drains_on_shutdown() {
+    let stops = Arc::new(Mutex::new(Vec::new()));
+    let harness = setup_with_pipeline(
+        PlayerCapabilities::default(),
+        MediaPipeline::new(vec![Arc::new(StopTrackingProcessor {
+            stops: stops.clone(),
+        })]),
+    )
+    .await;
+    let mut client = harness.client;
+    let hub = harness.hub;
+    let transport_id = launch(&mut client).await;
+    send(&mut client, ns::CONNECTION, &transport_id, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(&mut client).await;
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport_id,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"ok","contentType":"audio/wav"}}"#,
+    )
+    .await;
+    let _loading = next_json(&mut client).await;
+    let _buffering = next_json(&mut client).await;
+
+    // Natural transition to Idle must invoke on_session_stop and shutdown must wait for it.
+    hub.send_player_report(PlayerReport::State {
+        session_id: transport_id.clone(),
+        player_state: vibecast_sdk::PlayerState::Idle,
+        current_time: 0.0,
+        duration: None,
+        idle_reason: Some(vibecast_messages::IdleReason::Finished),
+    })
+    .await
+    .unwrap();
+    let _idle = next_json(&mut client).await;
+    hub.shutdown().await;
+    assert_eq!(stops.lock().unwrap().as_slice(), &[transport_id]);
+}
+
+#[derive(Debug)]
+struct ResolveErrorOnSecondLoadApp {
+    count: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl AppSession for ResolveErrorOnSecondLoadApp {
+    async fn resolve_media(
+        &self,
+        _ctx: &AppContext,
+        request: &LoadRequest,
+    ) -> Result<PlaybackMedia, MediaResolveError> {
+        let idx = self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if idx == 0 {
+            let mut media = PlaybackMedia::new(
+                "s",
+                vec![PlaybackStream::url("http://93.184.216.34/a.mp3", "audio/mpeg")],
+                StreamType::Buffered,
+            );
+            media.duration = Some(10.0);
+            Ok(media)
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let _ = request;
+            Err(MediaResolveError::invalid_request("bad second load"))
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_error_does_not_abort_inflight_load_and_pipeline_stops_keep_order() {
+    let stops = Arc::new(Mutex::new(Vec::new()));
+    let app_id = "APP1";
+    struct FixedProvider(Arc<ResolveErrorOnSecondLoadApp>);
+    #[async_trait]
+    impl AppProvider for FixedProvider {
+        fn manifest(&self) -> AppManifest {
+            fake_manifest()
+        }
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let app_impl = Arc::new(ResolveErrorOnSecondLoadApp {
+        count: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let registry = AppRegistry::new(vec![Arc::new(FixedProvider(app_impl))]).unwrap();
+    let player = Arc::new(FakePlayer::default());
+
+    #[derive(Default)]
+    struct NoopProxy;
+    impl ProxyRegistrar for NoopProxy {
+        fn register_license(&self, _session_id: &str, _handler: Arc<dyn LicenseHandler>) -> String {
+            String::new()
+        }
+        fn unregister_license(&self, _session_id: &str) {}
+        fn register_manifest(&self, _session_id: &str, _handler: Arc<dyn ManifestHandler>) -> String {
+            String::new()
+        }
+        fn unregister_manifest(&self, _session_id: &str) {}
+    }
+
+    let settings = SettingsService::new(
+        SettingsCatalog::new(vec![fake_manifest().settings]).unwrap(),
+        Arc::new(MemorySettingsPersistence::default()),
+    )
+    .await
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("vibecast-hub-race-{}", uuid::Uuid::new_v4()));
+    let hub = DeviceHub::new(HubConfig {
+        identity: DeviceIdentity::new("Test".into(), "Model".into(), "dev-1".into()),
+        registry,
+        player,
+        proxy: Arc::new(NoopProxy),
+        http: reqwest::Client::new(),
+        data_dir: dir.clone(),
+        volume: attenuation_volume(),
+        user_agent: "vibecast-test".into(),
+        cast_device_capabilities: "{}".into(),
+        capabilities: PlayerCapabilities::default(),
+        pipeline: MediaPipeline::new(vec![Arc::new(StopTrackingProcessor {
+            stops: stops.clone(),
+        })]),
+        player_settings: settings.player("p1").unwrap(),
+    });
+    let handle = hub.handle();
+    let hub_task = tokio::spawn(hub.run());
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let (srv_ev_tx, mut srv_ev_rx) = mpsc::channel(32);
+    let fwd_handle = handle.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = srv_ev_rx.recv().await {
+            let _ = fwd_handle.send_server_event(ev).await;
+        }
+    });
+    tokio::spawn(run_connection(
+        server_io,
+        1,
+        Arc::from("peer"),
+        Arc::new(dummy_auth()),
+        srv_ev_tx,
+    ));
+    let mut client = Framed::new(client_io, CastCodec::default());
+    send(&mut client, ns::CONNECTION, "receiver-0", r#"{"type":"CONNECT"}"#).await;
+    let launch_req = serde_json::json!({"type":"LAUNCH","requestId":1,"appId":app_id}).to_string();
+    send(&mut client, ns::RECEIVER, "receiver-0", &launch_req).await;
+    let status = next_json(&mut client).await;
+    let transport_id = status["status"]["applications"][0]["transportId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send(&mut client, ns::CONNECTION, &transport_id, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(&mut client).await;
+
+    // First load succeeds and runs pipeline.
+    send(&mut client, ns::MEDIA, &transport_id, r#"{"type":"LOAD","requestId":2,"media":{"contentId":"1"}}"#).await;
+    let _l1 = next_json(&mut client).await;
+    let _b1 = next_json(&mut client).await;
+
+    // Start second load (takes 60ms to resolve); send a stale Idle/Error from stream #1 immediately.
+    send(&mut client, ns::MEDIA, &transport_id, r#"{"type":"LOAD","requestId":3,"media":{"contentId":"2"}}"#).await;
+    let _l2 = next_json(&mut client).await;
+    handle
+        .send_player_report(PlayerReport::State {
+            session_id: transport_id.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 0.0,
+            duration: None,
+            idle_reason: Some(vibecast_messages::IdleReason::Error),
+        })
+        .await
+        .unwrap();
+
+    // Wait for second load to complete with LOAD_FAILED -> fail_to_idle (single stop, not twice).
+    // Note: apply_state for the stale Idle/Error emits a MEDIA_STATUS before LOAD_FAILED arrives.
+    let mut got_load_failed = false;
+    for _ in 0..4 {
+        let msg = next_json(&mut client).await;
+        if msg["type"] == "LOAD_FAILED" {
+            got_load_failed = true;
+            break;
+        }
+    }
+    assert!(got_load_failed, "expected LOAD_FAILED after stale Idle/Error");
+    let _idle2 = next_json(&mut client).await;
+
+    handle.shutdown().await;
+    let _ = hub_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stops.lock().unwrap().len(), 1);
 }

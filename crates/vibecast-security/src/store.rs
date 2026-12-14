@@ -72,6 +72,7 @@ impl CertificateStore {
         if next == self.active {
             return Ok(None);
         }
+        let _ = crate::tls::certified_key(&self.bundles[next])?;
         self.active = next;
         Ok(Some(&self.bundles[self.active]))
     }
@@ -131,7 +132,7 @@ impl RawManifest {
             let peer_cert_der = first_pem_der(cert.pu.as_bytes(), "pu")?;
             let (not_valid_before, not_valid_after) = cert_validity(&peer_cert_der, "pu")?;
 
-            bundles.push(CertificateBundle {
+            let bundle = CertificateBundle {
                 peer_cert_pem: cert.pu.into_bytes(),
                 peer_key_pem: cert.pr.into_bytes(),
                 peer_cert_der,
@@ -142,7 +143,9 @@ impl RawManifest {
                 not_valid_before,
                 not_valid_after,
                 crl: crl.clone(),
-            });
+            };
+            let _ = crate::tls::certified_key(&bundle)?;
+            bundles.push(bundle);
         }
         Ok(bundles)
     }
@@ -164,7 +167,7 @@ fn decode_b64(value: &str, field: &'static str) -> Result<Vec<u8>, SecurityError
         .map_err(|source| SecurityError::Base64 { field, source })
 }
 
-/// Decode all PEM blocks in `pem` into their DER contents.
+/// Decode all `CERTIFICATE` PEM blocks in `pem` into their DER contents.
 fn all_pem_ders(pem: &[u8], field: &'static str) -> Result<Vec<Vec<u8>>, SecurityError> {
     let mut ders = Vec::new();
     for item in x509_parser::pem::Pem::iter_from_buffer(pem) {
@@ -172,7 +175,9 @@ fn all_pem_ders(pem: &[u8], field: &'static str) -> Result<Vec<Vec<u8>>, Securit
             field,
             reason: e.to_string(),
         })?;
-        ders.push(block.contents);
+        if block.label == "CERTIFICATE" {
+            ders.push(block.contents);
+        }
     }
     if ders.is_empty() {
         return Err(SecurityError::Cert {

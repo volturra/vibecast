@@ -4,7 +4,7 @@
 //! (8008) and HTTPS (8443); the payload is byte-for-byte identical modulo key
 //! ordering, which senders don't depend on.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use axum::extract::{Query, State};
@@ -244,12 +244,13 @@ impl EurekaIdentity {
 
 struct EurekaState {
     identity: EurekaIdentity,
-    public_key_b64: String,
+    public_key_b64: RwLock<String>,
     token_hash: String,
     started: Instant,
 }
 
 /// Serves the eureka discovery endpoint over HTTP and/or HTTPS.
+#[derive(Clone)]
 pub struct EurekaServer {
     state: Arc<EurekaState>,
 }
@@ -266,11 +267,22 @@ impl EurekaServer {
         Ok(Self {
             state: Arc::new(EurekaState {
                 identity,
-                public_key_b64,
+                public_key_b64: RwLock::new(public_key_b64),
                 token_hash,
                 started: Instant::now(),
             }),
         })
+    }
+
+    /// Update the advertised `public_key` when the active certificate rotates.
+    pub fn update_certificate(&self, bundle: &CertificateBundle) -> Result<(), DiscoveryError> {
+        let next = BASE64_STANDARD.encode(bundle.device_public_key_der()?);
+        *self
+            .state
+            .public_key_b64
+            .write()
+            .expect("eureka public_key lock poisoned") = next;
+        Ok(())
     }
 
     /// The axum router exposing `/setup/eureka_info`.
@@ -331,6 +343,11 @@ fn build_payload(state: &EurekaState, params: Option<&[String]>) -> Value {
     let id = &state.identity;
     let product_name = product_name(&id.device_model);
     let cloud_device_id = cloud_device_id(&id.ssdp_udn);
+    let public_key_b64 = state
+        .public_key_b64
+        .read()
+        .expect("eureka public_key lock poisoned")
+        .clone();
 
     let info = EurekaInfo {
         bssid: String::new(),
@@ -350,7 +367,7 @@ fn build_payload(state: &EurekaState, params: Option<&[String]>) -> Value {
         mac_address: "00:00:00:00:00:00".into(),
         name: id.friendly_name.clone(),
         opt_in: OptIn::default(),
-        public_key: state.public_key_b64.clone(),
+        public_key: public_key_b64.clone(),
         release_track: String::new(),
         setup_state: 60,
         setup_stats: SetupStats::default(),
@@ -372,7 +389,7 @@ fn build_payload(state: &EurekaState, params: Option<&[String]>) -> Value {
             manufacturer: id.manufacturer.clone(),
             model_name: id.device_model.clone(),
             product_name,
-            public_key: state.public_key_b64.clone(),
+            public_key: public_key_b64,
             ssdp_udn: id.ssdp_udn.clone(),
             uptime,
             weave_device_id: String::new(),

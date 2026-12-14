@@ -25,6 +25,7 @@ vibecast-settings = { path = "../vibecast-settings" }
 
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
+rustls = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

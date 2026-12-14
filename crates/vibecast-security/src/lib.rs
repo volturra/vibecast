@@ -19,10 +19,10 @@ mod tls;
 mod tests;
 
 pub use auth::{build_auth_error, build_auth_response};
-pub use bundle::CertificateBundle;
+pub use bundle::{now_unix, sha256_hex, CertificateBundle};
 pub use error::SecurityError;
 pub use store::CertificateStore;
-pub use tls::{server_config, CertResolver};
+pub use tls::{server_config, server_config_for_bundle, CertResolver};
 
 // Re-export the deviceauth enums so callers configure auth without depending on
 // vibecast-proto directly.

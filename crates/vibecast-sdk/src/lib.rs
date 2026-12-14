@@ -29,7 +29,7 @@
 //!      (e.g. broadcast progress on a custom namespace).
 //!    - [`AppSession::on_sender_connected`] / [`AppSession::on_stop`] for
 //!      lifecycle hooks.
-//! 4. Register the provider in `crates/vibecast-cli/src/main.rs::apps`.
+//! 4. Register the provider in `vibecast-platform` (`build_app_providers` or `PlatformInputs::extra_apps`).
 //!
 //! `vibecast-apps-svtplay` is the reference app — model new apps on it.
 //!
@@ -83,14 +83,27 @@ mod capabilities;
 mod context;
 mod error;
 mod license;
+pub mod net;
+pub mod pipeline;
 mod types;
 
-pub use capabilities::{DrmCapability, DrmSecurityLevel, Platform, PlayerCapabilities, Resolution};
+pub use capabilities::{
+    DrmCapability, DrmSecurityLevel, Platform, PlayerCapabilities, Resolution, SinkKind,
+};
 pub use context::{
     AppContext, NoopSenderChannel, PlaybackController, ReceiverContext, SenderChannel,
 };
 pub use error::{LaunchError, MediaResolveCode, MediaResolveError};
 pub use license::{LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRoute};
+pub use net::{
+    build_hardened_http_client, filter_resolved_addrs, format_url_host, is_loopback_host_str,
+    is_loopback_ip, is_restricted_ip, read_body_bounded, validate_outbound_dns,
+    validate_outbound_parsed_url, validate_outbound_url, SsrfSafeResolver,
+};
+pub use pipeline::{
+    base_mime, infer_container, is_audio_mime, is_video_mime, MediaPipeline, MediaProcessError,
+    MediaProcessor, ProcessingContext, ProfileNegotiator,
+};
 pub use types::{
     DrmInfo, DrmSystem, LaunchCredentials, PlaybackMedia, PlaybackState, PlaybackStream,
     StreamSource,

@@ -100,7 +100,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let mut config = Config::load(&data_dir)?;
 
     // CLI flags override config.
-    apply_cli_overrides(&args, &mut config);
+    apply_cli_overrides(&args, &mut config)?;
 
     let certs_path = resolve_certs_path(&args, &config, &data_dir);
 
@@ -110,17 +110,18 @@ async fn run(args: Args) -> anyhow::Result<()> {
         advertise_mdns: true,
         // Desktop derives the reported LAN IP from the routed interface.
         local_ip: None,
-        auth_provider: None,
+        ..PlatformInputs::default()
     };
 
     let receiver = vibecast_platform::run(config, inputs, None)
         .await
         .context("starting receiver")?;
 
+    let url_host = vibecast_platform::format_url_host(&receiver.local_ip);
     tracing::info!(
         ip = %receiver.local_ip,
-        register = format_args!("ws://{}:{}/player", receiver.local_ip, receiver.player_port),
-        web = format_args!("http://{}:{}/", receiver.local_ip, receiver.player_port),
+        register = format_args!("ws://{}:{}/player", url_host, receiver.player_port),
+        web = format_args!("http://{}:{}/", url_host, receiver.player_port),
         "vibecast server started; waiting for players to register"
     );
 
@@ -132,7 +133,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn apply_cli_overrides(args: &Args, config: &mut Config) {
+fn apply_cli_overrides(args: &Args, config: &mut Config) -> anyhow::Result<()> {
     if let Some(model) = args.model.clone() {
         config.device.model = model;
     }
@@ -149,26 +150,29 @@ fn apply_cli_overrides(args: &Args, config: &mut Config) {
         config.auth.url = Some(url);
     }
     if let Some(tls_key) = args.auth_tls_key.as_ref() {
-        config.auth.tls_key = Some(tls_key.to_string_lossy().into_owned());
+        let utf8 = tls_key
+            .to_str()
+            .context("--auth-tls-key must be valid UTF-8")?;
+        config.auth.tls_key = Some(utf8.to_owned());
     }
     if let Some(token_file) = args.auth_token_file.as_ref() {
-        config.auth.token_file = Some(token_file.to_string_lossy().into_owned());
+        let utf8 = token_file
+            .to_str()
+            .context("--auth-token-file must be valid UTF-8")?;
+        config.auth.token_file = Some(utf8.to_owned());
     }
     if args.auth_allow_cert_mismatch {
         config.auth.allow_cert_mismatch = true;
     }
+    Ok(())
 }
 
 fn resolve_certs_path(args: &Args, config: &Config, data_dir: &std::path::Path) -> PathBuf {
-    if let Some(certs) = &args.certs {
-        return certs.clone();
-    }
-    let configured = PathBuf::from(&config.device.certs);
-    if configured.is_absolute() {
-        configured
-    } else {
-        data_dir.join(configured)
-    }
+    let raw = args
+        .certs
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new(&config.device.certs));
+    vibecast_platform::resolve_path(data_dir, raw)
 }
 
 fn init_tracing(log_level: Option<&str>) {
@@ -212,6 +216,12 @@ mod tests {
         let config = Config::default();
         let path = resolve_certs_path(&args, &config, std::path::Path::new("/data"));
         assert_eq!(path, PathBuf::from("/data/certs.json"));
+
+        let rel_args = Args::try_parse_from(["vibecast", "--certs", "custom/certs.json"]).unwrap();
+        assert_eq!(
+            resolve_certs_path(&rel_args, &config, std::path::Path::new("/data")),
+            PathBuf::from("/data/custom/certs.json")
+        );
     }
 
     #[test]
@@ -230,7 +240,7 @@ mod tests {
         ])
         .unwrap();
         let mut config = Config::default();
-        apply_cli_overrides(&args, &mut config);
+        apply_cli_overrides(&args, &mut config).unwrap();
         assert_eq!(config.auth.provider, AuthProviderKind::External);
         assert_eq!(
             config.auth.url.as_deref(),

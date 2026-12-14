@@ -21,6 +21,13 @@ const SERVICE_TYPE: &str = "_googlecast._tcp.local.";
 const INSTANCE_PREFIX: &str = "vibecast-";
 const MAX_LABEL_LENGTH: usize = 63;
 
+/// Cast capability bit indicating video output (`VIDEO_OUT`).
+pub const CAP_VIDEO_OUT: u32 = 1 << 0;
+/// Default mDNS `ca` bitfield advertised by video receivers (`VIDEO_OUT` set).
+pub const DEFAULT_VIDEO_CAPS: u32 = 463_365;
+/// Default mDNS `ca` bitfield advertised by audio-only receivers (`VIDEO_OUT` cleared).
+pub const DEFAULT_AUDIO_CAPS: u32 = DEFAULT_VIDEO_CAPS & !CAP_VIDEO_OUT;
+
 /// Structured Cast TXT record payload (short keys are the on-wire names).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CastServiceTxt {
@@ -52,15 +59,31 @@ pub struct CastServiceTxt {
     pub rm: String,
 }
 
+fn sanitize_txt_value(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let mut end = max_bytes;
+    while !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_string()
+}
+
 impl CastServiceTxt {
     fn new(model: &str, friendly_name: &str, clean_id: &str, cd: String, bs: &str) -> Self {
         Self {
             ve: "05".into(),
-            md: model.into(),
-            friendly_name: friendly_name.into(),
+            md: sanitize_txt_value(model, 200),
+            friendly_name: sanitize_txt_value(friendly_name, 200),
             id: clean_id.into(),
             cd,
-            ca: "463365".into(),
+            ca: DEFAULT_VIDEO_CAPS.to_string(),
             bs: bs.into(),
             st: "0".into(),
             nf: "1".into(),
@@ -172,6 +195,14 @@ impl CastAdvertisement {
                 &compute_bs(device_id),
             ),
         }
+    }
+
+    /// Override the advertised `ca` capability bitfield (for example
+    /// [`DEFAULT_AUDIO_CAPS`] on audio-only sinks).
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: u32) -> Self {
+        self.txt.ca = capabilities.to_string();
+        self
     }
 
     /// The advertised TXT record.
@@ -357,5 +388,14 @@ mod tests {
         assert_eq!(base.get_property_val_str("md").unwrap(), "Chromecast");
         // Only the base service is advertised; no DNS-SD subtypes.
         assert_eq!(base.get_subtype().as_deref(), None);
+    }
+
+    #[test]
+    fn capability_masks_toggle_video_out_bit() {
+        assert_ne!(DEFAULT_VIDEO_CAPS & CAP_VIDEO_OUT, 0);
+        assert_eq!(DEFAULT_AUDIO_CAPS & CAP_VIDEO_OUT, 0);
+        let ad = CastAdvertisement::new("Kitchen", "Cast Audio", "dev-audio", 8009)
+            .with_capabilities(DEFAULT_AUDIO_CAPS);
+        assert_eq!(ad.txt().ca, "463364");
     }
 }

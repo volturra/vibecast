@@ -10,11 +10,18 @@ use crate::store::{cert_validity, first_pem_der};
 use crate::tls::certified_key;
 
 /// Current wall-clock time as whole seconds since the Unix epoch.
-pub(crate) fn now_unix() -> i64 {
+#[must_use]
+pub fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Lowercase SHA-256 hex digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// All cryptographic material needed for Cast device authentication and TLS.
@@ -49,8 +56,9 @@ impl CertificateBundle {
     /// Build a runtime bundle from a standalone PEM TLS certificate and key pair.
     ///
     /// Intended for deployments where Cast device-auth signatures come from a
-    /// [`DeviceAuthSigner`] rather than precomputed manifest entries. Validates
-    /// that the private key matches the certificate's public key.
+    /// `DeviceAuthSigner` rather than precomputed manifest entries. Validates
+    /// that the private key matches the certificate's public key and that the
+    /// certificate is currently within its validity window.
     pub fn from_tls_pem(
         peer_cert_pem: Vec<u8>,
         peer_key_pem: Vec<u8>,
@@ -70,6 +78,12 @@ impl CertificateBundle {
             not_valid_after,
             crl,
         };
+        if !bundle.is_valid() {
+            return Err(SecurityError::Cert {
+                field: "tls_cert",
+                reason: "certificate is expired or not yet valid".into(),
+            });
+        }
         certified_key(&bundle)?;
         Ok(bundle)
     }
@@ -95,7 +109,7 @@ impl CertificateBundle {
     /// Lowercase SHA-256 hex digest of the peer certificate DER.
     #[must_use]
     pub fn peer_cert_sha256_hex(&self) -> String {
-        hex::encode(Sha256::digest(&self.peer_cert_der))
+        sha256_hex(&self.peer_cert_der)
     }
 
     /// The device certificate's SubjectPublicKeyInfo in DER, for the eureka

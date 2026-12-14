@@ -9,6 +9,17 @@
 
 use crate::types::DrmSystem;
 
+/// High-level output class of a registered sink; drives discovery flags and
+/// stream negotiation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SinkKind {
+    /// Video + audio sink (default, matches Chromecast TV receivers).
+    #[default]
+    Video,
+    /// Audio-only sink (speakers, Chromecast Audio, headless audio adapters).
+    Audio,
+}
+
 /// The runtime platform a player executes on.
 ///
 /// Coarse hint some services use to shape their playback request (device type,
@@ -110,6 +121,8 @@ impl Resolution {
 /// translate these into their backend's own vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerCapabilities {
+    /// Output sink class (`Video` vs `Audio`).
+    pub sink_kind: SinkKind,
     /// The player's runtime platform.
     pub platform: Platform,
     /// DRM systems the player supports, with security levels.
@@ -118,6 +131,9 @@ pub struct PlayerCapabilities {
     pub video_codecs: Vec<String>,
     /// Audio codecs the player can decode (neutral tokens).
     pub audio_codecs: Vec<String>,
+    /// Preferred container / manifest formats (e.g. `mp4`, `mp3`, `flac`,
+    /// `dash`, `hls`); empty means unrestricted.
+    pub containers: Vec<String>,
     /// Maximum video output resolution.
     pub max_resolution: Resolution,
     /// HDR formats the player can output; empty means SDR only.
@@ -147,10 +163,60 @@ impl PlayerCapabilities {
             .and_then(|cap| cap.security_level)
     }
 
+    /// Whether this sink accepts audio only (`sink_kind == Audio` or no video codecs).
+    #[must_use]
+    pub fn is_audio_only(&self) -> bool {
+        self.sink_kind == SinkKind::Audio || self.video_codecs.is_empty()
+    }
+
+    /// Whether this sink advertises video output.
+    #[must_use]
+    pub fn supports_video(&self) -> bool {
+        !self.is_audio_only()
+    }
+
     /// Whether the player can decode the given (neutral-token) video codec.
     #[must_use]
     pub fn supports_video_codec(&self, codec: &str) -> bool {
-        self.video_codecs.iter().any(|c| c == codec)
+        let needle = codec.trim();
+        !needle.is_empty()
+            && self
+                .video_codecs
+                .iter()
+                .any(|c| c.trim().eq_ignore_ascii_case(needle))
+    }
+
+    /// Whether the player can decode the given (neutral-token) audio codec.
+    #[must_use]
+    pub fn supports_audio_codec(&self, codec: &str) -> bool {
+        let needle = codec.trim();
+        !needle.is_empty()
+            && self
+                .audio_codecs
+                .iter()
+                .any(|c| c.trim().eq_ignore_ascii_case(needle))
+    }
+
+    /// Whether the sink declared any non-empty container preferences.
+    #[must_use]
+    pub fn has_container_preferences(&self) -> bool {
+        self.containers.iter().any(|c| !c.trim().is_empty())
+    }
+
+    /// Whether `container` is acceptable to the sink (`true` when no
+    /// non-empty containers are configured).
+    #[must_use]
+    pub fn supports_container(&self, container: &str) -> bool {
+        let needle = container.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        if !self.has_container_preferences() {
+            return true;
+        }
+        self.containers
+            .iter()
+            .any(|c| c.trim().eq_ignore_ascii_case(needle))
     }
 
     /// Whether the player can output any HDR format.
@@ -165,15 +231,43 @@ impl Default for PlayerCapabilities {
     /// asserted. Used as a fallback until a player reports its real profile.
     fn default() -> Self {
         Self {
+            sink_kind: SinkKind::Video,
             platform: Platform::Other("unknown".to_string()),
             drm: Vec::new(),
             video_codecs: vec!["h264".to_string(), "hevc".to_string()],
             audio_codecs: vec!["aac".to_string()],
+            containers: Vec::new(),
             max_resolution: Resolution::hd_1080(),
             hdr_formats: Vec::new(),
             frame_rates: vec![24, 25, 30, 50, 60],
             subtitle_formats: Vec::new(),
             hdcp_level: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_sink_capabilities_helpers() {
+        let video = PlayerCapabilities::default();
+        assert!(!video.is_audio_only());
+        assert!(video.supports_video());
+        assert!(video.supports_container("dash"));
+
+        let audio = PlayerCapabilities {
+            sink_kind: SinkKind::Audio,
+            video_codecs: Vec::new(),
+            audio_codecs: vec!["aac".into(), "mp3".into()],
+            containers: vec!["mp3".into(), "mp4".into()],
+            ..PlayerCapabilities::default()
+        };
+        assert!(audio.is_audio_only());
+        assert!(!audio.supports_video());
+        assert!(audio.supports_audio_codec("mp3"));
+        assert!(audio.supports_container("MP3"));
+        assert!(!audio.supports_container("dash"));
     }
 }

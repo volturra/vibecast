@@ -25,8 +25,13 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use vibecast_cast::{AuthMaterial, CastServer, DeviceAuthSigner, ServerEvent};
-use vibecast_core::{AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubConfig};
-use vibecast_discovery::{CastAdvertisement, DiscoveryError, EurekaIdentity, EurekaServer};
+use vibecast_core::{
+    AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubConfig, MediaPipeline,
+};
+use vibecast_discovery::{
+    CastAdvertisement, DiscoveryError, EurekaIdentity, EurekaServer, DEFAULT_AUDIO_CAPS,
+    DEFAULT_VIDEO_CAPS,
+};
 use vibecast_messages::Volume;
 use vibecast_player_api::{Player, PlayerReport, ProxyRegistrar};
 use vibecast_sdk::PlayerCapabilities;
@@ -51,6 +56,8 @@ pub struct ReceiverParams {
     pub http: reqwest::Client,
     /// Base data directory.
     pub data_dir: PathBuf,
+    /// Allow proxy fetches against loopback targets (disabled by default).
+    pub allow_loopback_proxy: bool,
     /// Initial receiver volume.
     pub volume: Volume,
     /// User-Agent for app sessions.
@@ -59,6 +66,8 @@ pub struct ReceiverParams {
     pub cast_device_capabilities: String,
     /// Capabilities of the player bound to this receiver.
     pub capabilities: PlayerCapabilities,
+    /// Media processing pipeline run before player load.
+    pub pipeline: MediaPipeline,
     /// Live settings scoped to the player bound to this receiver.
     pub player_settings: PlayerSettings,
     /// Shared TLS cert resolver (rotation updates this once for all receivers).
@@ -101,6 +110,9 @@ pub enum ReceiverError {
         #[source]
         source: std::io::Error,
     },
+    /// The mDNS responder task failed unexpectedly during startup.
+    #[error("mDNS startup task failed")]
+    MdnsTask(#[from] tokio::task::JoinError),
 }
 
 /// The optional live mDNS responder advertising this receiver.
@@ -114,11 +126,14 @@ struct Advertiser {
 }
 
 impl Advertiser {
-    /// Stop advertising (a no-op without a live responder).
-    fn stop(&mut self) {
+    /// Stop advertising asynchronously so mDNS goodbye timeout never blocks a Tokio worker.
+    async fn stop(&mut self) {
         #[cfg(feature = "mdns")]
-        if let Some(responder) = &mut self.responder {
-            responder.stop();
+        if let Some(mut responder) = self.responder.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                responder.stop();
+            })
+            .await;
         }
     }
 }
@@ -127,13 +142,32 @@ impl Advertiser {
 /// running receiver from an external rotation loop.
 #[derive(Clone)]
 pub struct RotationHandle {
+    resolver: Arc<CertResolver>,
     cast_server: Arc<CastServer>,
+    eureka: Arc<EurekaServer>,
 }
 
 impl RotationHandle {
-    /// Hot-swap the device-auth material for future connections.
+    /// Hot-swap the device-auth material, TLS config (including Eureka TLS
+    /// via [`CertResolver`]), and Eureka `public_key` for future requests.
     pub fn update_auth(&self, auth: AuthMaterial) {
+        if let Err(error) = self.resolver.update(&auth.bundle) {
+            tracing::error!(%error, "failed to hot-swap CertResolver on rotation");
+            return;
+        }
+        if let Err(error) = self.eureka.update_certificate(&auth.bundle) {
+            tracing::warn!(%error, "failed to update eureka public key on rotation");
+        }
         self.cast_server.update_auth(auth);
+    }
+
+    /// Hot-swap using a `CertResolver`-updated pre-built TLS config so N
+    /// receivers share one parsed `ServerConfig` on rotation.
+    pub fn update_auth_prevalidated(&self, tls_config: Arc<rustls::ServerConfig>, auth: AuthMaterial) {
+        if let Err(error) = self.eureka.update_certificate(&auth.bundle) {
+            tracing::warn!(%error, "failed to update eureka public key on rotation");
+        }
+        self.cast_server.try_update_auth_with_config(tls_config, auth);
     }
 }
 
@@ -142,7 +176,9 @@ pub struct RunningReceiver {
     shutdown: CancellationToken,
     tasks: TaskTracker,
     hub_handle: DeviceHubHandle,
+    resolver: Arc<CertResolver>,
     cast_server: Arc<CastServer>,
+    eureka: Arc<EurekaServer>,
     advertiser: Arc<tokio::sync::Mutex<Advertiser>>,
     /// CastV2 TLS port actually bound.
     pub cast_port: u16,
@@ -161,14 +197,16 @@ impl RunningReceiver {
     #[must_use]
     pub fn rotation_handle(&self) -> RotationHandle {
         RotationHandle {
+            resolver: self.resolver.clone(),
             cast_server: self.cast_server.clone(),
+            eureka: self.eureka.clone(),
         }
     }
 
     /// Cooperatively tear this receiver down: stop advertising, stop app
     /// sessions cleanly, then cancel and await the supervised tasks.
     pub async fn shutdown(self) {
-        self.advertiser.lock().await.stop();
+        self.advertiser.lock().await.stop().await;
         let _ = tokio::time::timeout(Duration::from_secs(5), self.hub_handle.shutdown()).await;
         self.shutdown.cancel();
         self.tasks.close();
@@ -193,10 +231,12 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         reports,
         http,
         data_dir,
+        allow_loopback_proxy,
         volume,
         user_agent,
         cast_device_capabilities,
         capabilities,
+        pipeline,
         player_settings,
         resolver,
         bundle,
@@ -213,10 +253,15 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
     let adv_name = identity.friendly_name.clone();
     let adv_model = identity.device_model.clone();
     let adv_id = identity.device_id.clone();
+    let adv_caps = if capabilities.supports_video() {
+        DEFAULT_VIDEO_CAPS
+    } else {
+        DEFAULT_AUDIO_CAPS
+    };
 
     // TLS configs backed by the shared resolver, so a single rotation updates all.
     let cast_tls = server_config(resolver.clone())?;
-    let eureka_tls = server_config(resolver)?;
+    let eureka_tls = server_config(resolver.clone())?;
 
     // Bind all listeners up front (before spawning tasks). A `0` port binds an
     // OS-assigned port, read back so the advertisement announces the real port.
@@ -258,6 +303,32 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         .map(|addr| addr.port())
         .unwrap_or(eureka_https_port);
 
+    // Start mDNS advertising (offloading synchronous registration to a blocking
+    // thread) before spawning background server/hub tasks so an mDNS failure
+    // cleanly drops the bound listeners with zero orphaned tasks.
+    let advertisement = CastAdvertisement::new(&adv_name, &adv_model, &adv_id, cast_port)
+        .with_capabilities(adv_caps);
+    let instance_name = advertisement.instance().to_string();
+    let txt = txt_pairs(&advertisement);
+    #[cfg(feature = "mdns")]
+    let responder = if advertise_mdns {
+        Some(
+            tokio::task::spawn_blocking(move || vibecast_discovery::MdnsResponder::start(&advertisement))
+                .await??,
+        )
+    } else {
+        let _ = advertisement;
+        None
+    };
+    #[cfg(not(feature = "mdns"))]
+    if advertise_mdns {
+        let _ = advertisement;
+        tracing::debug!(
+            "advertise_mdns is set but the `mdns` feature is not compiled in; \
+             relying on frontend-owned discovery"
+        );
+    }
+
     // Device hub.
     let hub = DeviceHub::new(HubConfig {
         identity,
@@ -270,8 +341,10 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         user_agent,
         cast_device_capabilities,
         capabilities,
+        pipeline,
         player_settings,
-    });
+    })
+    .with_loopback_proxy(allow_loopback_proxy);
     let hub_handle = hub.handle();
 
     let shutdown = CancellationToken::new();
@@ -354,27 +427,6 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         });
     }
 
-    // Advertisement identity is always computed (its instance/TXT are reported
-    // to a frontend that owns discovery). The mDNS responder is only started
-    // when this build compiles the `mdns` feature and was asked to advertise.
-    let advertisement = CastAdvertisement::new(&adv_name, &adv_model, &adv_id, cast_port);
-
-    #[cfg(feature = "mdns")]
-    let responder = if advertise_mdns {
-        Some(vibecast_discovery::MdnsResponder::start(&advertisement)?)
-    } else {
-        None
-    };
-    #[cfg(not(feature = "mdns"))]
-    if advertise_mdns {
-        tracing::debug!(
-            "advertise_mdns is set but the `mdns` feature is not compiled in; \
-             relying on frontend-owned discovery"
-        );
-    }
-
-    let instance_name = advertisement.instance().to_string();
-    let txt = txt_pairs(&advertisement);
     let advertiser = Arc::new(tokio::sync::Mutex::new(Advertiser {
         #[cfg(feature = "mdns")]
         responder,
@@ -384,7 +436,9 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         shutdown,
         tasks,
         hub_handle,
+        resolver,
         cast_server,
+        eureka,
         advertiser,
         cast_port,
         eureka_http_port,

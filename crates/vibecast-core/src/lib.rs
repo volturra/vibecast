@@ -12,6 +12,7 @@
 mod coordinator;
 mod hub;
 mod identity;
+mod pipeline;
 mod proxy;
 mod registry;
 
@@ -20,5 +21,9 @@ mod tests;
 
 pub use hub::{DeviceHub, DeviceHubHandle, HubClosed, HubConfig};
 pub use identity::DeviceIdentity;
+pub use pipeline::{
+    base_mime, infer_container, is_audio_mime, is_video_mime, MediaPipeline, MediaProcessError,
+    MediaProcessor, ProcessingContext, ProfileNegotiator,
+};
 pub use registry::{AppRegistry, RegisteredApp, RegistryError};
 pub use vibecast_player_api::ProxyRegistrar;
