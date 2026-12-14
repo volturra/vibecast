@@ -1,0 +1,96 @@
+# Example configuration for `vibecast-audio-daemon`.
+#
+# Place at `$HOME/.vibecast/config.audio.toml` (or pass `--config <path>`).
+# Discover Sonos, DLNA, and AirPlay speakers on your LAN with:
+#   vibecast-audio-daemon discover
+
+[device]
+model = "Chromecast Audio"
+manufacturer = "Google Inc."
+locale = "en-US"
+country_code = "US"
+# Static pre-signed certificate manifest when `[auth].provider = "manifest"`:
+certs = "certs.json"
+
+[network]
+bind_host = "0.0.0.0"
+player_port = 8010
+http_timeout = 15.0
+cert_rotation_poll = 60.0
+
+[volume]
+level = 0.5
+muted = false
+step_interval = 0.05
+
+# Cast device-authentication identity provider.
+# Default is "manifest" (uses `[device].certs`).
+# To sign challenges using an external donor bridge (e.g. rooted ONN 4K Pro):
+[auth]
+provider = "manifest"
+# provider = "external"
+# url = "http://127.0.0.1:8011"
+# tls_key = "device.key.pem"       # resolved relative to --data-dir
+# token_file = "signer.token"      # resolved relative to --data-dir
+# allow_cert_mismatch = false
+
+# FFmpeg audio processing + bounded LAN HTTP Range relay.
+[processor]
+enabled = true
+ffmpeg_bin = "ffmpeg"
+bind_host = "0.0.0.0"
+# public_host = "192.168.1.10"     # optional explicit LAN IP advertised to speakers
+relay_port = 0                     # 0 = ephemeral OS-assigned port
+max_media_bytes = 67108864         # 64 MiB cap per prepared audio track
+prepare_timeout_secs = 90
+allow_loopback_sources = false
+
+# --- Audio Output Sinks (`[[sinks]]`) ---
+# Remove or set `enabled = false` on sinks you do not want advertised.
+
+[[sinks]]
+type = "sonos"
+id = "sonos-office"
+name = "Office Sonos"
+enabled = false
+model = "Sonos Era 100"
+host = "192.168.1.41"
+
+[[sinks]]
+type = "dlna"
+id = "dlna-living-room"
+name = "Living Room AVR"
+enabled = false
+model = "WiiM Pro"
+description_url = "http://192.168.1.42:49152/description.xml"
+
+[[sinks]]
+type = "airplay"
+id = "airplay-bedroom"
+name = "Bedroom HomePod"
+enabled = false
+host = "192.168.1.50"
+port = 7000
+protocol = "auto"                  # auto | raop | airplay2 | airplay2-compat
+# device_id = "AA:BB:CC:DD:EE:FF"
+# Prefer file-backed secrets (relative paths resolve from `--data-dir`):
+# credentials_file = "homepod.credentials"
+# legacy_secret_file = "homepod.secret"
+# password_file = "homepod.password"
+latency_ms = 600
+persistent_stream = true
+
+[[sinks]]
+type = "mpv"
+id = "mpv-desk"
+name = "Desk Speakers"
+enabled = false
+mpv_bin = "mpv"
+extra_args = ["--audio-device=auto"]
+
+[[sinks]]
+type = "command"
+id = "cmd-custom"
+name = "Custom Command Sink"
+enabled = false
+command = "ffplay -nodisp -autoexit {url}"

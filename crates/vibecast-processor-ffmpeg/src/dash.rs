@@ -1,0 +1,188 @@
+//! Inline DASH MPD audio extraction using `xot` with iterative depth bounds.
+
+use url::Url;
+use vibecast_sdk::PlayerCapabilities;
+use xot::{Node, Xot};
+
+const MAX_XML_DEPTH: usize = 256;
+
+#[derive(Debug, Clone)]
+struct AudioCandidate {
+    is_main: bool,
+    codecs: Option<String>,
+    mime_type: String,
+    bandwidth: u64,
+    url: String,
+}
+
+/// Extract the best direct HTTP(S) audio rendition `(url, mime_type)` from an
+/// inline DASH MPD XML document, matching `capabilities.audio_codecs` when
+/// possible.
+#[must_use]
+pub fn extract_audio_from_inline_mpd(
+    manifest_xml: &str,
+    capabilities: &PlayerCapabilities,
+) -> Option<(String, String)> {
+    let mut xot = Xot::new();
+    let root = xot.parse(manifest_xml).ok()?;
+    let doc_el = xot.document_element(root).ok()?;
+    if !xml_depth_within(&xot, doc_el, MAX_XML_DEPTH) {
+        return None;
+    }
+
+    let mpd_base = direct_base_url(&xot, doc_el, None);
+    let mut candidates = Vec::new();
+
+    for period in child_elements_named(&xot, doc_el, "Period") {
+        let period_base = direct_base_url(&xot, period, mpd_base.as_deref()).or(mpd_base.clone());
+        for adap in child_elements_named(&xot, period, "AdaptationSet") {
+            let adap_content_type = attr_str(&xot, adap, "contentType");
+            let adap_mime = attr_str(&xot, adap, "mimeType");
+            let adap_codecs = attr_str(&xot, adap, "codecs");
+            let is_audio_set = adap_content_type
+                .as_deref()
+                .is_some_and(|ct| ct.eq_ignore_ascii_case("audio"))
+                || adap_mime
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().starts_with("audio/"));
+
+            let is_main = child_elements_named(&xot, adap, "Role")
+                .into_iter()
+                .any(|role| attr_str(&xot, role, "value").as_deref() == Some("main"));
+            let adap_base = direct_base_url(&xot, adap, period_base.as_deref()).or(period_base.clone());
+
+            for rep in child_elements_named(&xot, adap, "Representation") {
+                let rep_mime = attr_str(&xot, rep, "mimeType").or_else(|| adap_mime.clone());
+                let Some(mime_type) = rep_mime else {
+                    continue;
+                };
+                if !is_audio_set && !mime_type.to_ascii_lowercase().starts_with("audio/") {
+                    continue;
+                }
+                if mime_type.to_ascii_lowercase().starts_with("video/") {
+                    continue;
+                }
+                let Some(url) = direct_base_url(&xot, rep, adap_base.as_deref())
+                    .or_else(|| adap_base.clone())
+                else {
+                    continue;
+                };
+                if !is_http_url(&url) {
+                    continue;
+                }
+                let codecs = attr_str(&xot, rep, "codecs").or_else(|| adap_codecs.clone());
+                let bandwidth = attr_str(&xot, rep, "bandwidth")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+
+                candidates.push(AudioCandidate {
+                    is_main,
+                    codecs,
+                    mime_type,
+                    bandwidth,
+                    url,
+                });
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    candidates.sort_by(|a, b| {
+        let a_codec = codec_matches(a.codecs.as_deref(), capabilities);
+        let b_codec = codec_matches(b.codecs.as_deref(), capabilities);
+        b.is_main
+            .cmp(&a.is_main)
+            .then_with(|| b_codec.cmp(&a_codec))
+            .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+    });
+
+    candidates
+        .into_iter()
+        .next()
+        .map(|best| (best.url, vibecast_sdk::base_mime(&best.mime_type).to_string()))
+}
+
+fn codec_matches(codecs: Option<&str>, capabilities: &PlayerCapabilities) -> bool {
+    if capabilities.audio_codecs.is_empty() {
+        return true;
+    }
+    let Some(raw) = codecs else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    for token in &capabilities.audio_codecs {
+        let t = token.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        let matched = match t.as_str() {
+            "aac" => lower.contains("mp4a.40") || lower.contains("aac"),
+            "opus" => lower.contains("opus"),
+            "flac" => lower.contains("flac"),
+            "mp3" => lower.contains("mp3") || lower.contains("mp4a.69") || lower.contains("mp4a.6b"),
+            "vorbis" => lower.contains("vorbis"),
+            "alac" => lower.contains("alac"),
+            "ac3" => lower.contains("ac-3"),
+            "eac3" => lower.contains("ec-3"),
+            other => lower.contains(other),
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_http_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some())
+}
+
+fn xml_depth_within(xot: &Xot, root: Node, max_depth: usize) -> bool {
+    let mut stack = vec![(root, 1usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return false;
+        }
+        for child in xot.children(node) {
+            if xot.element(child).is_some() {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    true
+}
+
+fn child_elements_named(xot: &Xot, parent: Node, local: &str) -> Vec<Node> {
+    xot.children(parent)
+        .filter(|&child| {
+            xot.element(child)
+                .is_some_and(|el| xot.local_name_str(el.name()) == local)
+        })
+        .collect()
+}
+
+fn attr_str(xot: &Xot, node: Node, name: &str) -> Option<String> {
+    xot.attributes(node)
+        .iter()
+        .find(|(k, _)| xot.local_name_str(*k) == name)
+        .map(|(_, v)| v.to_string())
+}
+
+fn direct_base_url(xot: &Xot, parent: Node, inherited: Option<&str>) -> Option<String> {
+    let base_node = child_elements_named(xot, parent, "BaseURL").into_iter().next()?;
+    let raw = xot.text_content_str(base_node)?.trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    if is_http_url(&raw) {
+        return Some(raw);
+    }
+    inherited
+        .and_then(|base| Url::parse(base).ok())
+        .and_then(|base| base.join(&raw).ok())
+        .map(|u| u.to_string())
+}
