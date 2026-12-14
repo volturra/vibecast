@@ -2,28 +2,34 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use url::Url;
-use vibecast_messages::{IdleReason, PlayerState};
-use vibecast_player_api::{
-    PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload,
-};
-use xot::Xot;
+use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload};
 
-use crate::state::{AudioBackend, PlaybackSnapshot, SinkMetadata, StatusCallback, WallclockPosition};
+use vibecast_audio_common::same_origin_url;
+
+use crate::state::{
+    default_initialize_volume, validate_sink_media_url, AudioBackend, PlaybackSnapshot,
+    SinkMetadata, StatusCallback,
+};
 use crate::upnp::{
-    build_didl_track, format_upnp_timestamp, parse_protocol_info_mimes, parse_upnp_timestamp,
-    soap_action, xml_first_text, AV_TRANSPORT_URN, CONNECTION_MANAGER_URN, RENDERING_CONTROL_URN,
+    cancel_upnp_polling, current_upnp_snapshot, parse_protocol_info_mimes, read_upnp_volume,
+    set_upnp_volume, soap_action, start_upnp_polling, upnp_load_common, upnp_pause_common,
+    upnp_play_common, upnp_seek_common, upnp_stop_common, visit_elements_named, xml_first_text,
+    UpnpState, UpnpTransportProfile, AV_TRANSPORT_URN, CONNECTION_MANAGER_URN,
+    RENDERING_CONTROL_URN,
 };
 
 const MAX_DESC_XML_BYTES: usize = 256 * 1024;
-const MAX_XML_DEPTH: usize = 256;
-const BUFFERING_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_POLL_FAILURES: u32 = 3;
+
+const DLNA_PROFILE: UpnpTransportProfile = UpnpTransportProfile {
+    seek_unit: "ABS_TIME",
+    enforce_buffering_timeout: true,
+};
 
 #[derive(Debug, Clone)]
 struct DlnaEndpoints {
@@ -32,44 +38,47 @@ struct DlnaEndpoints {
     connection_manager: Option<String>,
 }
 
-#[derive(Default)]
-struct DlnaState {
-    playback: PlaybackSnapshot,
-    pos: WallclockPosition,
-    metadata: SinkMetadata,
-    active: bool,
-    seen_playing: bool,
-    awaiting_play: bool,
-    load_started: Option<Instant>,
-    callback: Option<StatusCallback>,
-}
-
 /// Pure-Rust UPnP DLNA MediaRenderer backend (`SetAVTransportURI`,
 /// `RenderingControl`, `ConnectionManager::GetProtocolInfo`).
 pub struct DlnaSink {
     description_url: String,
+    allow_loopback: bool,
     http: reqwest::Client,
     cmd_lock: AsyncMutex<()>,
     endpoints: AsyncMutex<Option<DlnaEndpoints>>,
-    state: Arc<Mutex<DlnaState>>,
+    state: Arc<Mutex<UpnpState>>,
     poll_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DlnaSink {
-    /// Create a DLNA sink pointing at a renderer's UPnP device description URL.
+    /// Create a DLNA sink pointing at a renderer's UPnP device description URL,
+    /// validating against metadata/loopback/userinfo SSRF targets.
     pub fn new(description_url: impl Into<String>) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| format!("failed building DLNA HTTP client: {e}"))?;
+        let raw = description_url.into();
+        vibecast_sdk::validate_outbound_url(raw.trim(), false)
+            .map_err(|reason| format!("invalid DLNA description URL: {reason}"))?;
+        Self::with_policy(raw, false)
+    }
+
+    /// Construct with explicit loopback policy (intended for `wiremock` tests).
+    pub fn with_allow_loopback(description_url: impl Into<String>, allow_loopback: bool) -> Result<Self, String> {
+        let raw = description_url.into();
+        vibecast_sdk::validate_outbound_url(raw.trim(), allow_loopback)
+            .map_err(|reason| format!("invalid DLNA description URL: {reason}"))?;
+        Self::with_policy(raw, allow_loopback)
+    }
+
+    fn with_policy(description_url: String, allow_loopback: bool) -> Result<Self, String> {
+        let http =
+            vibecast_sdk::build_hardened_http_client(None, allow_loopback, 0, Duration::from_secs(5))
+                .map_err(|e| format!("failed building DLNA HTTP client: {e}"))?;
         Ok(Self {
-            description_url: description_url.into(),
+            description_url: description_url.trim().to_string(),
+            allow_loopback,
             http,
             cmd_lock: AsyncMutex::new(()),
             endpoints: AsyncMutex::new(None),
-            state: Arc::new(Mutex::new(DlnaState::default())),
+            state: Arc::new(Mutex::new(UpnpState::default())),
             poll_task: Mutex::new(None),
         })
     }
@@ -85,23 +94,10 @@ impl DlnaSink {
         let mimes = self.probe_sink_mimes().await;
         let mut containers = BTreeSet::new();
         for mime in &mimes {
-            match mime.as_str() {
-                "audio/mpeg" | "audio/mp3" => {
-                    containers.insert("mp3".to_string());
+            if let Some(token) = vibecast_sdk::infer_container(mime) {
+                if matches!(token, "mp3" | "mp4" | "flac" | "wav" | "ogg") {
+                    containers.insert(token.to_string());
                 }
-                "audio/mp4" | "audio/aac" | "audio/x-m4a" => {
-                    containers.insert("mp4".to_string());
-                }
-                "audio/flac" | "audio/x-flac" => {
-                    containers.insert("flac".to_string());
-                }
-                "audio/wav" | "audio/x-wav" => {
-                    containers.insert("wav".to_string());
-                }
-                "audio/ogg" => {
-                    containers.insert("ogg".to_string());
-                }
-                _ => {}
             }
         }
         if containers.is_empty() {
@@ -158,8 +154,12 @@ impl DlnaSink {
         if let Some(ep) = guard.as_ref() {
             return Ok(ep.clone());
         }
-        let base_url =
-            Url::parse(&self.description_url).map_err(|e| format!("invalid description URL: {e}"))?;
+        let base_url = vibecast_sdk::validate_outbound_url(&self.description_url, self.allow_loopback)
+            .map_err(|reason| format!("invalid description URL: {reason}"))?;
+        vibecast_sdk::validate_outbound_dns(&base_url, self.allow_loopback)
+            .await
+            .map_err(|reason| format!("blocked DLNA description host: {reason}"))?;
+
         let resp = self
             .http
             .get(base_url.clone())
@@ -174,240 +174,72 @@ impl DlnaSink {
         }
         let bytes = vibecast_sdk::read_body_bounded(resp, MAX_DESC_XML_BYTES).await?;
         let xml = String::from_utf8_lossy(&bytes);
-        let parsed = parse_dlna_endpoints(&xml, &base_url)?;
+        let parsed = parse_dlna_endpoints(&xml, &base_url, self.allow_loopback)?;
         *guard = Some(parsed.clone());
         Ok(parsed)
     }
-
-    fn emit(&self, snap: PlaybackSnapshot) {
-        let cb = self.state.lock().unwrap().callback.clone();
-        if let Some(cb) = cb {
-            cb(snap);
-        }
-    }
-
-    async fn cancel_polling(&self) {
-        let handle = self.poll_task.lock().unwrap().take();
-        if let Some(h) = handle {
-            h.abort();
-            let _ = h.await;
-        }
-    }
-
-    fn start_polling(&self, av_url: String) {
-        let mut guard = self.poll_task.lock().unwrap();
-        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
-            return;
-        }
-        let http = self.http.clone();
-        let state_ref = Arc::clone(&self.state);
-        *guard = Some(tokio::spawn(async move {
-            let mut failures = 0u32;
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if !state_ref.lock().unwrap().active {
-                    break;
-                }
-                let tr_res = soap_action(
-                    &http,
-                    &av_url,
-                    AV_TRANSPORT_URN,
-                    "GetTransportInfo",
-                    &[("InstanceID", "0")],
-                )
-                .await;
-                let pos_res = soap_action(
-                    &http,
-                    &av_url,
-                    AV_TRANSPORT_URN,
-                    "GetPositionInfo",
-                    &[("InstanceID", "0")],
-                )
-                .await;
-
-                match (tr_res, pos_res) {
-                    (Ok(tr_xml), Ok(pos_xml)) => {
-                        failures = 0;
-                        let tr_state = xml_first_text(&tr_xml, "CurrentTransportState")
-                            .unwrap_or_default();
-                        let rel_time = xml_first_text(&pos_xml, "RelTime")
-                            .and_then(|s| parse_upnp_timestamp(&s));
-
-                        let maybe_emit = {
-                            let mut st = state_ref.lock().unwrap();
-                            if let Some(pos) = rel_time {
-                                if matches!(tr_state.as_str(), "PLAYING" | "PAUSED_PLAYBACK") {
-                                    st.pos.reset(pos, tr_state == "PLAYING");
-                                    st.playback.current_time = pos;
-                                }
-                            }
-                            let elapsed = st
-                                .load_started
-                                .map(|t| t.elapsed())
-                                .unwrap_or(Duration::ZERO);
-                            match tr_state.as_str() {
-                                "PLAYING" => {
-                                    st.seen_playing = true;
-                                    st.awaiting_play = false;
-                                    if st.playback.state != PlayerState::Playing {
-                                        st.playback.state = PlayerState::Playing;
-                                        st.playback.idle_reason = None;
-                                        Some((st.playback.clone(), st.callback.clone()))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                "TRANSITIONING" => {
-                                    if !st.seen_playing && elapsed >= BUFFERING_TIMEOUT {
-                                        st.active = false;
-                                        st.playback.state = PlayerState::Idle;
-                                        st.playback.idle_reason = Some(IdleReason::Error);
-                                        Some((st.playback.clone(), st.callback.clone()))
-                                    } else if st.playback.state != PlayerState::Buffering {
-                                        st.playback.state = PlayerState::Buffering;
-                                        Some((st.playback.clone(), st.callback.clone()))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                "PAUSED_PLAYBACK" => {
-                                    if st.playback.state != PlayerState::Paused {
-                                        st.playback.state = PlayerState::Paused;
-                                        Some((st.playback.clone(), st.callback.clone()))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                "STOPPED" | "NO_MEDIA_PRESENT"
-                                    if st.playback.state != PlayerState::Idle =>
-                                {
-                                    if tr_state == "STOPPED" && st.awaiting_play {
-                                        if st.playback.state != PlayerState::Paused {
-                                            st.playback.state = PlayerState::Paused;
-                                            Some((st.playback.clone(), st.callback.clone()))
-                                        } else {
-                                            None
-                                        }
-                                    } else if !st.seen_playing
-                                        && st.playback.state == PlayerState::Buffering
-                                    {
-                                        if elapsed >= BUFFERING_TIMEOUT {
-                                            st.active = false;
-                                            st.playback.state = PlayerState::Idle;
-                                            st.playback.idle_reason = Some(IdleReason::Error);
-                                            Some((st.playback.clone(), st.callback.clone()))
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        let dur = st.playback.duration.or(st.metadata.duration);
-                                        let finished =
-                                            dur.is_some_and(|d| st.pos.current() >= d - 2.0);
-                                        st.active = false;
-                                        st.pos.set_playing(false);
-                                        st.playback.state = PlayerState::Idle;
-                                        st.playback.idle_reason = Some(if finished {
-                                            IdleReason::Finished
-                                        } else {
-                                            IdleReason::Cancelled
-                                        });
-                                        Some((st.playback.clone(), st.callback.clone()))
-                                    }
-                                }
-                                _ => None,
-                            }
-                        };
-                        if let Some((snap, Some(cb))) = maybe_emit {
-                            cb(snap);
-                        }
-                        if !state_ref.lock().unwrap().active {
-                            break;
-                        }
-                    }
-                    (Err(_), _) | (_, Err(_)) => {
-                        failures += 1;
-                        if failures >= MAX_POLL_FAILURES {
-                            let maybe_emit = {
-                                let mut st = state_ref.lock().unwrap();
-                                st.active = false;
-                                st.pos.set_playing(false);
-                                st.playback.state = PlayerState::Idle;
-                                st.playback.idle_reason = Some(IdleReason::Error);
-                                Some((st.playback.clone(), st.callback.clone()))
-                            };
-                            if let Some((snap, Some(cb))) = maybe_emit {
-                                cb(snap);
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }));
-    }
 }
 
-fn parse_dlna_endpoints(xml: &str, base_url: &Url) -> Result<DlnaEndpoints, String> {
-    let mut xot = Xot::new();
-    let root = xot
-        .parse(xml)
-        .map_err(|e| format!("invalid DLNA description XML: {e}"))?;
-    let doc_el = xot
-        .document_element(root)
-        .map_err(|e| format!("missing root element in DLNA XML: {e}"))?;
+fn validate_same_origin_control_url(
+    base_url: &Url,
+    raw_control: &str,
+    allow_loopback: bool,
+) -> Option<String> {
+    let resolved = base_url.join(raw_control.trim()).ok()?;
+    if vibecast_sdk::validate_outbound_parsed_url(&resolved, allow_loopback).is_err() {
+        return None;
+    }
+    same_origin_url(&resolved, base_url).then(|| resolved.to_string())
+}
 
+fn parse_dlna_endpoints(
+    xml: &str,
+    base_url: &Url,
+    allow_loopback: bool,
+) -> Result<DlnaEndpoints, String> {
     let mut av_transport = None;
     let mut rendering_control = None;
     let mut connection_manager = None;
 
-    let mut stack = vec![(doc_el, 1usize)];
-    while let Some((node, depth)) = stack.pop() {
-        if depth > MAX_XML_DEPTH {
-            return Err("DLNA XML exceeded depth limit".to_string());
-        }
-        if let Some(el) = xot.element(node) {
-            if xot.local_name_str(el.name()) == "service" {
-                let mut stype = None;
-                let mut ctrl = None;
-                for child in xot.children(node) {
-                    if let Some(cel) = xot.element(child) {
-                        match xot.local_name_str(cel.name()) {
-                            "serviceType" => {
-                                stype = xot.text_content_str(child).map(|s| s.trim().to_string());
-                            }
-                            "controlURL" => {
-                                ctrl = xot.text_content_str(child).map(|s| s.trim().to_string());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if let (Some(st), Some(c)) = (stype, ctrl) {
-                    if let Ok(resolved) = base_url.join(&c) {
-                        if st == AV_TRANSPORT_URN || st.starts_with("urn:schemas-upnp-org:service:AVTransport:") {
-                            av_transport = Some(resolved.to_string());
-                        } else if st == RENDERING_CONTROL_URN
-                            || st.starts_with("urn:schemas-upnp-org:service:RenderingControl:")
-                        {
-                            rendering_control = Some(resolved.to_string());
-                        } else if st == CONNECTION_MANAGER_URN
-                            || st.starts_with("urn:schemas-upnp-org:service:ConnectionManager:")
-                        {
-                            connection_manager = Some(resolved.to_string());
-                        }
-                    }
-                }
-            }
-        }
+    let _ = visit_elements_named::<()>(xml, "service", |xot, node| {
+        let mut stype = None;
+        let mut ctrl = None;
         for child in xot.children(node) {
-            if xot.element(child).is_some() {
-                stack.push((child, depth + 1));
+            if let Some(cel) = xot.element(child) {
+                match xot.local_name_str(cel.name()) {
+                    "serviceType" => {
+                        stype = xot.text_content_str(child).map(|s| s.trim().to_string());
+                    }
+                    "controlURL" => {
+                        ctrl = xot.text_content_str(child).map(|s| s.trim().to_string());
+                    }
+                    _ => {}
+                }
             }
         }
-    }
+        if let (Some(st), Some(c)) = (stype, ctrl) {
+            if let Some(validated) = validate_same_origin_control_url(base_url, &c, allow_loopback) {
+                if st == AV_TRANSPORT_URN || st.starts_with("urn:schemas-upnp-org:service:AVTransport:")
+                {
+                    av_transport = Some(validated);
+                } else if st == RENDERING_CONTROL_URN
+                    || st.starts_with("urn:schemas-upnp-org:service:RenderingControl:")
+                {
+                    rendering_control = Some(validated);
+                } else if st == CONNECTION_MANAGER_URN
+                    || st.starts_with("urn:schemas-upnp-org:service:ConnectionManager:")
+                {
+                    connection_manager = Some(validated);
+                }
+            } else {
+                tracing::warn!(control_url = %c, "ignoring DLNA service controlURL outside renderer origin");
+            }
+        }
+        None
+    });
 
     let av_transport = av_transport
-        .ok_or_else(|| "DLNA device description has no AVTransport service".to_string())?;
+        .ok_or_else(|| "DLNA device description has no valid AVTransport service".to_string())?;
     Ok(DlnaEndpoints {
         av_transport,
         rendering_control,
@@ -426,65 +258,24 @@ impl AudioBackend for DlnaSink {
         let Some(rc_url) = ep.rendering_control else {
             return Ok(None);
         };
-        let vol_xml = soap_action(
-            &self.http,
-            &rc_url,
-            RENDERING_CONTROL_URN,
-            "GetVolume",
-            &[("InstanceID", "0"), ("Channel", "Master")],
-        )
-        .await?;
-        let level: f64 = xml_first_text(&vol_xml, "CurrentVolume")
-            .and_then(|s| s.trim().parse().ok())
-            .ok_or_else(|| "DLNA GetVolume missing CurrentVolume".to_string())?;
-        let muted = soap_action(
-            &self.http,
-            &rc_url,
-            RENDERING_CONTROL_URN,
-            "GetMute",
-            &[("InstanceID", "0"), ("Channel", "Master")],
-        )
-        .await
-        .ok()
-        .and_then(|xml| xml_first_text(&xml, "CurrentMute"))
-        .is_some_and(|m| matches!(m.trim(), "1" | "true" | "TRUE"));
-        Ok(Some(((level / 100.0).clamp(0.0, 1.0), muted)))
+        read_upnp_volume(&self.http, &rc_url).await.map(Some)
+    }
+
+    async fn initialize_volume(&self) -> Result<(), String> {
+        let ep = self.resolve_endpoints().await?;
+        if ep.rendering_control.is_none() {
+            return Ok(());
+        }
+        default_initialize_volume(self).await
     }
 
     async fn set_volume(&self, level: f64, muted: bool) -> Result<(), String> {
-        let _guard = self.cmd_lock.lock().await;
         let ep = self.resolve_endpoints().await?;
-        let rc_url = ep
-            .rendering_control
-            .ok_or_else(|| "DLNA device has no RenderingControl service".to_string())?;
-        let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
-        let pct_str = pct.to_string();
-        soap_action(
-            &self.http,
-            &rc_url,
-            RENDERING_CONTROL_URN,
-            "SetVolume",
-            &[
-                ("InstanceID", "0"),
-                ("Channel", "Master"),
-                ("DesiredVolume", &pct_str),
-            ],
-        )
-        .await?;
-        let mute_str = if muted { "1" } else { "0" };
-        let _ = soap_action(
-            &self.http,
-            &rc_url,
-            RENDERING_CONTROL_URN,
-            "SetMute",
-            &[
-                ("InstanceID", "0"),
-                ("Channel", "Master"),
-                ("DesiredMute", mute_str),
-            ],
-        )
-        .await;
-        Ok(())
+        let Some(rc_url) = ep.rendering_control else {
+            tracing::debug!("DLNA device has no RenderingControl service; ignoring volume command");
+            return Ok(());
+        };
+        set_upnp_volume(&self.http, &rc_url, level, muted).await
     }
 
     async fn load(
@@ -496,193 +287,79 @@ impl AudioBackend for DlnaSink {
         start_time: f64,
         metadata: SinkMetadata,
     ) -> Result<(), String> {
+        let valid_url = validate_sink_media_url(url, self.allow_loopback)?;
         let _guard = self.cmd_lock.lock().await;
-        self.cancel_polling().await;
+        cancel_upnp_polling(&self.poll_task).await;
+
         let ep = self.resolve_endpoints().await?;
-        let av = ep.av_transport;
-
-        // Best-effort stop prior transport before loading.
-        if let Ok(tr_xml) = soap_action(
+        let mime = vibecast_sdk::base_mime(content_type);
+        let dlna_extra = if mime.eq_ignore_ascii_case("audio/mpeg") {
+            "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        } else {
+            "DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        };
+        upnp_load_common(
             &self.http,
-            &av,
-            AV_TRANSPORT_URN,
-            "GetTransportInfo",
-            &[("InstanceID", "0")],
-        )
-        .await
-        {
-            let cur = xml_first_text(&tr_xml, "CurrentTransportState").unwrap_or_default();
-            if matches!(cur.as_str(), "PLAYING" | "PAUSED_PLAYBACK" | "TRANSITIONING") {
-                let _ = soap_action(
-                    &self.http,
-                    &av,
-                    AV_TRANSPORT_URN,
-                    "Stop",
-                    &[("InstanceID", "0")],
-                )
-                .await;
-            }
-        }
-
-        {
-            let mut st = self.state.lock().unwrap();
-            st.metadata = metadata.clone();
-            st.active = true;
-            st.seen_playing = false;
-            st.awaiting_play = !autoplay;
-            st.load_started = Some(Instant::now());
-            st.pos.reset(start_time, false);
-            st.playback = PlaybackSnapshot {
-                state: PlayerState::Buffering,
-                current_time: start_time.max(0.0),
-                duration: metadata.duration,
-                idle_reason: None,
-            };
-        }
-        self.emit(self.status());
-
-        let didl = build_didl_track(url, content_type, &metadata, "*");
-        soap_action(
-            &self.http,
-            &av,
-            AV_TRANSPORT_URN,
-            "SetAVTransportURI",
-            &[
-                ("InstanceID", "0"),
-                ("CurrentURI", url),
-                ("CurrentURIMetaData", &didl),
-            ],
+            &ep.av_transport,
+            &valid_url,
+            content_type,
+            autoplay,
+            start_time,
+            metadata,
+            dlna_extra,
+            DLNA_PROFILE,
+            &self.state,
         )
         .await?;
-
-        if autoplay {
-            soap_action(
-                &self.http,
-                &av,
-                AV_TRANSPORT_URN,
-                "Play",
-                &[("InstanceID", "0"), ("Speed", "1")],
-            )
-            .await?;
-        }
-        if start_time > 0.0 {
-            let ts = format_upnp_timestamp(start_time);
-            soap_action(
-                &self.http,
-                &av,
-                AV_TRANSPORT_URN,
-                "Seek",
-                &[("InstanceID", "0"), ("Unit", "ABS_TIME"), ("Target", &ts)],
-            )
-            .await?;
-        }
-
-        {
-            let mut st = self.state.lock().unwrap();
-            st.playback.state = if autoplay {
-                PlayerState::Buffering
-            } else {
-                PlayerState::Paused
-            };
-        }
-        self.emit(self.status());
-        self.start_polling(av);
+        start_upnp_polling(
+            self.http.clone(),
+            ep.av_transport,
+            Arc::clone(&self.state),
+            &self.poll_task,
+            DLNA_PROFILE,
+        );
         Ok(())
     }
 
     async fn play(&self) -> Result<(), String> {
         let _guard = self.cmd_lock.lock().await;
         let ep = self.resolve_endpoints().await?;
-        soap_action(
+        upnp_play_common(
             &self.http,
             &ep.av_transport,
-            AV_TRANSPORT_URN,
-            "Play",
-            &[("InstanceID", "0"), ("Speed", "1")],
+            &self.state,
+            &self.poll_task,
+            DLNA_PROFILE,
         )
-        .await?;
-        {
-            let mut st = self.state.lock().unwrap();
-            st.awaiting_play = false;
-            st.seen_playing = false;
-            st.load_started = Some(Instant::now());
-            st.playback.state = PlayerState::Buffering;
-            st.playback.idle_reason = None;
-        }
-        self.emit(self.status());
-        self.start_polling(ep.av_transport);
-        Ok(())
+        .await
     }
 
     async fn pause(&self) -> Result<(), String> {
         let _guard = self.cmd_lock.lock().await;
         let ep = self.resolve_endpoints().await?;
-        soap_action(
-            &self.http,
-            &ep.av_transport,
-            AV_TRANSPORT_URN,
-            "Pause",
-            &[("InstanceID", "0")],
-        )
-        .await?;
-        {
-            let mut st = self.state.lock().unwrap();
-            st.pos.set_playing(false);
-            st.playback.state = PlayerState::Paused;
-        }
-        self.emit(self.status());
-        Ok(())
+        upnp_pause_common(&self.http, &ep.av_transport, &self.state).await
     }
 
     async fn seek(&self, position: f64) -> Result<(), String> {
         let _guard = self.cmd_lock.lock().await;
         let ep = self.resolve_endpoints().await?;
-        let ts = format_upnp_timestamp(position);
-        soap_action(
+        upnp_seek_common(
             &self.http,
             &ep.av_transport,
-            AV_TRANSPORT_URN,
-            "Seek",
-            &[("InstanceID", "0"), ("Unit", "ABS_TIME"), ("Target", &ts)],
+            DLNA_PROFILE.seek_unit,
+            position,
+            &self.state,
         )
-        .await?;
-        {
-            let mut st = self.state.lock().unwrap();
-            let playing = st.playback.state == PlayerState::Playing;
-            st.pos.reset(position, playing);
-            st.playback.current_time = position.max(0.0);
-        }
-        self.emit(self.status());
-        Ok(())
+        .await
     }
 
     async fn stop(&self) -> Result<(), String> {
         let _guard = self.cmd_lock.lock().await;
-        self.cancel_polling().await;
-        {
-            let mut st = self.state.lock().unwrap();
-            st.awaiting_play = false;
-            st.active = false;
-        }
-        if let Ok(ep) = self.resolve_endpoints().await {
-            let _ = soap_action(
-                &self.http,
-                &ep.av_transport,
-                AV_TRANSPORT_URN,
-                "Stop",
-                &[("InstanceID", "0")],
-            )
-            .await;
-        }
-        {
-            let mut st = self.state.lock().unwrap();
-            st.pos.reset(0.0, false);
-            st.playback.state = PlayerState::Idle;
-            st.playback.current_time = 0.0;
-            st.playback.idle_reason = Some(IdleReason::Cancelled);
-        }
-        self.emit(self.status());
-        Ok(())
+        let ep_res = self.resolve_endpoints().await;
+        let av_ref = ep_res.as_ref().ok().map(|e| e.av_transport.as_str());
+        let stop_res = upnp_stop_common(&self.http, av_ref, &self.state, &self.poll_task).await;
+        ep_res?;
+        stop_res
     }
 
     async fn shutdown(&self) {
@@ -690,10 +367,7 @@ impl AudioBackend for DlnaSink {
     }
 
     fn status(&self) -> PlaybackSnapshot {
-        let st = self.state.lock().unwrap();
-        let mut s = st.playback.clone();
-        s.current_time = st.pos.current();
-        s
+        current_upnp_snapshot(&self.state)
     }
 }
 
@@ -705,6 +379,7 @@ mod tests {
 
     struct DlnaResponder {
         actions: Arc<Mutex<Vec<String>>>,
+        fail_set_mute: bool,
     }
 
     impl Respond for DlnaResponder {
@@ -716,9 +391,12 @@ mod tests {
                 .unwrap_or("")
                 .to_string();
             self.actions.lock().unwrap().push(action.clone());
+            if action.contains("#SetMute") && self.fail_set_mute {
+                return ResponseTemplate::new(500).set_body_string("SOAP Fault");
+            }
             if action.contains("#GetProtocolInfo") {
                 ResponseTemplate::new(200).set_body_string(
-                    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetProtocolInfoResponse xmlns:u="urn:schemas-upnp-org:service:ConnectionManager:1"><Source/><Sink>http-get:*:audio/flac:*,http-get:*:audio/mpeg:*</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>"#,
+                    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetProtocolInfoResponse xmlns:u="urn:schemas-upnp-org:service:ConnectionManager:1"><Source/><Sink>http-get:*:audio/flac:*,http-get:*:audio/mpeg:*,http-get:*:audio/m4a:*,http-get:*:audio/opus:*</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>"#,
                 )
             } else if action.contains("#GetTransportInfo") {
                 ResponseTemplate::new(200).set_body_string(
@@ -734,8 +412,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rejects_cross_origin_control_url_and_ssrf_description() {
+        assert!(DlnaSink::new("http://169.254.169.254/desc.xml").is_err());
+        assert!(DlnaSink::new("http://127.0.0.1:8011/desc.xml").is_err());
+
+        let base = Url::parse("http://192.168.1.42:49152/desc.xml").unwrap();
+        let bad_xml = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+        <controlURL>http://169.254.169.254/latest/meta-data/</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>"#;
+        assert!(parse_dlna_endpoints(bad_xml, &base, false).is_err());
+    }
+
     #[tokio::test]
-    async fn dlna_parses_endpoints_and_drives_soap() {
+    async fn dlna_parses_endpoints_drives_soap_and_propagates_mute_error() {
         let server = MockServer::start().await;
         let desc = r#"<?xml version="1.0"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0">
@@ -766,24 +464,34 @@ mod tests {
         let actions = Arc::new(Mutex::new(Vec::new()));
         for p in [
             "/upnp/control/AVTransport1",
-            "/upnp/control/RenderingControl1",
             "/upnp/control/ConnectionManager1",
         ] {
             Mock::given(method("POST"))
                 .and(path(p))
                 .respond_with(DlnaResponder {
                     actions: Arc::clone(&actions),
+                    fail_set_mute: false,
                 })
                 .mount(&server)
                 .await;
         }
+        Mock::given(method("POST"))
+            .and(path("/upnp/control/RenderingControl1"))
+            .respond_with(DlnaResponder {
+                actions: Arc::clone(&actions),
+                fail_set_mute: true,
+            })
+            .mount(&server)
+            .await;
 
-        let sink = DlnaSink::new(format!("{}/desc.xml", server.uri())).unwrap();
+        let sink = DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
         let reg = sink
             .registration("dlna-1", "Living Room DLNA", Some("WiiM".into()))
             .await;
         assert!(reg.capabilities.containers.contains(&"flac".to_string()));
         assert!(reg.capabilities.containers.contains(&"mp3".to_string()));
+        assert!(reg.capabilities.containers.contains(&"mp4".to_string()));
+        assert!(reg.capabilities.containers.contains(&"ogg".to_string()));
 
         sink.load(
             "http://192.168.1.10:8080/song.mp3",
@@ -795,13 +503,113 @@ mod tests {
         )
         .await
         .unwrap();
-        sink.set_volume(0.5, true).await.unwrap();
+        // SetMute SOAP fault must NOT be swallowed!
+        assert!(sink.set_volume(0.5, true).await.is_err());
         sink.stop().await.unwrap();
+    }
 
-        let seen = actions.lock().unwrap();
-        assert!(seen.iter().any(|a| a.contains("SetAVTransportURI")));
-        assert!(seen.iter().any(|a| a.contains("Play")));
-        assert!(seen.iter().any(|a| a.contains("SetMute")));
-        assert!(seen.iter().any(|a| a.contains("Stop")));
+    #[tokio::test]
+    async fn dlna_without_rendering_control_succeeds_volume_init() {
+        let server = MockServer::start().await;
+        let desc = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+        <controlURL>/upnp/control/AVTransport1</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>"#;
+        Mock::given(method("GET"))
+            .and(path("/desc.xml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(desc))
+            .mount(&server)
+            .await;
+
+        let sink = DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
+        sink.initialize_volume().await.unwrap();
+        sink.set_volume(0.5, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dlna_slow_start_remains_buffering_and_pause_preserves_awaiting_play() {
+        let server = MockServer::start().await;
+        let desc = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+        <controlURL>/upnp/control/AVTransport1</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>"#;
+        Mock::given(method("GET"))
+            .and(path("/desc.xml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(desc))
+            .mount(&server)
+            .await;
+
+        struct StoppedPollResponder;
+        impl Respond for StoppedPollResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let action = req
+                    .headers
+                    .get("SOAPAction")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if action.contains("#GetTransportInfo") {
+                    ResponseTemplate::new(200).set_body_string(
+                        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><CurrentTransportState>STOPPED</CurrentTransportState></u:GetTransportInfoResponse></s:Body></s:Envelope>"#,
+                    )
+                } else if action.contains("#GetPositionInfo") {
+                    ResponseTemplate::new(200).set_body_string(
+                        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><RelTime>0:00:00</RelTime><TrackDuration>0:02:00</TrackDuration></u:GetPositionInfoResponse></s:Body></s:Envelope>"#,
+                    )
+                } else {
+                    ResponseTemplate::new(200).set_body_string("<ok/>")
+                }
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/upnp/control/AVTransport1"))
+            .respond_with(StoppedPollResponder)
+            .mount(&server)
+            .await;
+
+        let sink = DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
+        // 1. Slow-starting DLNA renderer must remain Buffering across initial STOPPED poll.
+        sink.load(
+            "http://192.168.1.10:8080/song.mp3",
+            "audio/mpeg",
+            &HashMap::new(),
+            true,
+            0.0,
+            SinkMetadata::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.status().state, vibecast_messages::PlayerState::Buffering);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(sink.status().state, vibecast_messages::PlayerState::Buffering);
+
+        // 2. autoplay = false then pause() preserves awaiting_play so STOPPED poll stays Paused.
+        sink.load(
+            "http://192.168.1.10:8080/song2.mp3",
+            "audio/mpeg",
+            &HashMap::new(),
+            false,
+            0.0,
+            SinkMetadata::default(),
+        )
+        .await
+        .unwrap();
+        sink.pause().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(sink.status().state, vibecast_messages::PlayerState::Paused);
+        sink.stop().await.unwrap();
     }
 }

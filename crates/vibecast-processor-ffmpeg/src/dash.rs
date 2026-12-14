@@ -1,7 +1,7 @@
 //! Inline DASH MPD audio extraction using `xot` with iterative depth bounds.
 
 use url::Url;
-use vibecast_sdk::PlayerCapabilities;
+use vibecast_sdk::{is_audio_mime, is_video_mime, validate_outbound_url, PlayerCapabilities};
 use xot::{Node, Xot};
 
 const MAX_XML_DEPTH: usize = 256;
@@ -16,12 +16,22 @@ struct AudioCandidate {
 }
 
 /// Extract the best direct HTTP(S) audio rendition `(url, mime_type)` from an
-/// inline DASH MPD XML document, matching `capabilities.audio_codecs` when
-/// possible.
+/// inline DASH MPD XML document, validating outbound URLs with `allow_loopback = false`.
 #[must_use]
 pub fn extract_audio_from_inline_mpd(
     manifest_xml: &str,
     capabilities: &PlayerCapabilities,
+) -> Option<(String, String)> {
+    extract_audio_from_inline_mpd_with_policy(manifest_xml, capabilities, false)
+}
+
+/// Extract the best direct HTTP(S) audio rendition `(url, mime_type)` from an
+/// inline DASH MPD XML document using the specified SSRF loopback policy.
+#[must_use]
+pub fn extract_audio_from_inline_mpd_with_policy(
+    manifest_xml: &str,
+    capabilities: &PlayerCapabilities,
+    allow_loopback: bool,
 ) -> Option<(String, String)> {
     let mut xot = Xot::new();
     let root = xot.parse(manifest_xml).ok()?;
@@ -42,9 +52,7 @@ pub fn extract_audio_from_inline_mpd(
             let is_audio_set = adap_content_type
                 .as_deref()
                 .is_some_and(|ct| ct.eq_ignore_ascii_case("audio"))
-                || adap_mime
-                    .as_deref()
-                    .is_some_and(|m| m.to_ascii_lowercase().starts_with("audio/"));
+                || adap_mime.as_deref().is_some_and(is_audio_mime);
 
             let is_main = child_elements_named(&xot, adap, "Role")
                 .into_iter()
@@ -56,18 +64,20 @@ pub fn extract_audio_from_inline_mpd(
                 let Some(mime_type) = rep_mime else {
                     continue;
                 };
-                if !is_audio_set && !mime_type.to_ascii_lowercase().starts_with("audio/") {
+                if !is_audio_set && !is_audio_mime(&mime_type) {
                     continue;
                 }
-                if mime_type.to_ascii_lowercase().starts_with("video/") {
+                if is_video_mime(&mime_type) {
                     continue;
                 }
-                let Some(url) = direct_base_url(&xot, rep, adap_base.as_deref())
-                    .or_else(|| adap_base.clone())
-                else {
+                // Only accept an explicit `<BaseURL>` belonging to `<Representation>` itself
+                // (resolved against any inherited base URL). Never promote a parent
+                // `<MPD>`/`<Period>`/`<AdaptationSet>` directory `<BaseURL>` when `<Representation>`
+                // omits `<BaseURL>` (e.g. `<SegmentTemplate>` manifests).
+                let Some(url) = direct_base_url(&xot, rep, adap_base.as_deref()) else {
                     continue;
                 };
-                if !is_http_url(&url) {
+                if validate_outbound_url(&url, allow_loopback).is_err() {
                     continue;
                 }
                 let codecs = attr_str(&xot, rep, "codecs").or_else(|| adap_codecs.clone());
@@ -185,4 +195,44 @@ fn direct_base_url(xot: &Xot, parent: Node, inherited: Option<&str>) -> Option<S
         .and_then(|base| Url::parse(base).ok())
         .and_then(|base| base.join(&raw).ok())
         .map(|u| u.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_metadata_and_loopback_base_urls_and_segment_template_prefixes() {
+        let mpd_ssrf = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011">
+  <Period>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4">
+      <Representation id="1" bandwidth="128000">
+        <BaseURL>http://169.254.169.254/latest/meta-data/</BaseURL>
+      </Representation>
+      <Representation id="2" bandwidth="64000">
+        <BaseURL>http://127.0.0.1:8011/sign</BaseURL>
+      </Representation>
+      <Representation id="3" bandwidth="64000">
+        <BaseURL>https://user:pass@cdn.example/a.m4a</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        assert!(extract_audio_from_inline_mpd(mpd_ssrf, &PlayerCapabilities::default()).is_none());
+
+        let mpd_dir_prefix = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011">
+  <BaseURL>https://cdn.example/dash/</BaseURL>
+  <Period>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4">
+      <SegmentTemplate media="$RepresentationID$/$Number$.m4s" />
+      <Representation id="140" bandwidth="128000" />
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        assert!(
+            extract_audio_from_inline_mpd(mpd_dir_prefix, &PlayerCapabilities::default()).is_none()
+        );
+    }
 }

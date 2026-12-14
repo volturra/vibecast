@@ -13,8 +13,8 @@ pub mod state;
 pub mod upnp;
 
 pub use airplay::{
-    cliairplay_argv, dacp_identity, ffmpeg_pcm_argv, parse_cliairplay_line, AirPlayOptions,
-    AirPlayProtocol, AirPlaySink, AirPlayTarget,
+    cliairplay_argv, dacp_identity, ffmpeg_pcm_argv_with_headers, parse_cliairplay_line,
+    AirPlayOptions, AirPlayProtocol, AirPlaySink, AirPlayTarget,
 };
 pub use command::{split_argv, CommandSink};
 pub use dacp::{DacpAction, DacpServer};
@@ -26,4 +26,8 @@ pub use discovery::{
 pub use dlna::DlnaSink;
 pub use mpv::MpvSink;
 pub use sonos::SonosSink;
-pub use state::{AudioBackend, PlaybackSnapshot, SinkDriver, SinkMetadata};
+pub use state::{
+    is_trusted_loopback_origin, normalize_ip, sanitize_http_headers, validate_sink_media_url,
+    validate_sink_media_url_with_origins, validate_target_host, AudioBackend, PlaybackSnapshot,
+    SinkDriver, SinkMetadata,
+};

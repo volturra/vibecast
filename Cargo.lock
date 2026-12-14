@@ -3398,6 +3398,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibecast-audio-common"
+version = "0.2.1"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "reqwest",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "vibecast-sdk",
+ "xot",
+]
+
+[[package]]
 name = "vibecast-audio-daemon"
 version = "0.2.1"
 dependencies = [
@@ -3611,16 +3628,14 @@ version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
- "http",
  "reqwest",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tower",
  "tracing",
  "url",
  "uuid",
+ "vibecast-audio-common",
  "vibecast-sdk",
  "xot",
 ]
@@ -3712,21 +3727,19 @@ version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
- "http",
  "mdns-sd",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
  "uuid",
+ "vibecast-audio-common",
  "vibecast-messages",
  "vibecast-player-api",
- "vibecast-processor-ffmpeg",
  "vibecast-sdk",
  "wiremock",
  "xot",

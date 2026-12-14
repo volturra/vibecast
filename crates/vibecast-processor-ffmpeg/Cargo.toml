@@ -9,14 +9,12 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+vibecast-audio-common = { path = "../vibecast-audio-common" }
 vibecast-sdk = { path = "../vibecast-sdk" }
 
 async-trait = { workspace = true }
 axum = { workspace = true }
-http = { workspace = true }
-reqwest = { workspace = true }
 tempfile = "3"
-thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process", "fs", "sync", "time", "net", "io-util"] }
 tokio-util = { workspace = true, features = ["io"] }
 tracing = { workspace = true }
@@ -25,5 +23,5 @@ uuid = { workspace = true }
 xot = { workspace = true }
 
 [dev-dependencies]
+reqwest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-tower = { workspace = true, features = ["util"] }

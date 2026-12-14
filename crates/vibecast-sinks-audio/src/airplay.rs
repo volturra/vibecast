@@ -2,27 +2,32 @@
 //! (parity with `cast_audio_lab/airplay.py`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use regex::Regex;
 use tempfile::TempDir;
-use tokio::fs::OpenOptions;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use vibecast_messages::{IdleReason, PlayerState};
-use vibecast_player_api::{
-    PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload,
+use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload};
+use vibecast_audio_common::{
+    collect_stderr, drain_capped, format_ffmpeg_headers, prepare_square_artwork_with_policy,
+    strip_proxy_env,
 };
-use vibecast_processor_ffmpeg::prepare_square_artwork;
 
 use crate::dacp::{DacpAction, DacpServer};
-use crate::state::{AudioBackend, PlaybackSnapshot, SinkMetadata, StatusCallback, WallclockPosition};
+use crate::state::{
+    AudioBackend, PlaybackSnapshot, SinkMetadata, SinkProxySlot, StatusCallback, WallclockPosition,
+};
+
+static LATENCY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"player latency is (\d{1,5}) ms").unwrap());
 
 const PCM_BYTES_PER_SECOND: f64 = 176_400.0; // 44100 * 2 * 2 (s16le stereo)
 const MAX_LINE_BYTES: usize = 65_536;
@@ -100,24 +105,25 @@ impl std::fmt::Debug for AirPlayTarget {
             .field("has_legacy_secret", &self.legacy_secret.is_some())
             .field("has_password", &self.password.is_some())
             .field("interface", &self.interface)
-            .field("txt_keys", &self.txt.keys().collect::<Vec<_>>())
             .finish()
     }
 }
 
 /// Derive the 16-char uppercase hex DACP DbId for RAOP, or stripped tail for AirPlay 2.
+/// Safe against multi-byte UTF-8 characters.
 #[must_use]
 pub fn dacp_identity(target: &AirPlayTarget) -> String {
     let cleaned: String = target
         .device_id
         .chars()
-        .filter(|&c| c != ':' && c != '-')
+        .filter(|&c| c != ':' && c != '-' && !c.is_control())
         .collect();
     if cleaned.is_empty() {
         return "1A2B3D4EA1B2C3D4".to_string();
     }
-    let tail: String = if cleaned.len() > 16 {
-        cleaned[cleaned.len() - 16..].to_string()
+    let char_count = cleaned.chars().count();
+    let tail: String = if char_count > 16 {
+        cleaned.chars().skip(char_count - 16).collect()
     } else {
         cleaned
     };
@@ -127,6 +133,13 @@ pub fn dacp_identity(target: &AirPlayTarget) -> String {
         }
     }
     tail
+}
+
+fn sanitize_txt_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .collect()
 }
 
 /// Exact `cliairplay` command argv (matching `airplay.py::cliairplay_argv`).
@@ -206,47 +219,70 @@ pub fn cliairplay_argv(
     }
     for key in ["et", "md", "am", "pk", "pw", "cn"] {
         if let Some(val) = target.txt.get(key) {
-            args.push(format!("--{key}"));
-            args.push(val.clone());
+            let clean = val
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>();
+            if !clean.is_empty() {
+                args.push(format!("--{key}"));
+                args.push(clean);
+            }
         }
     }
     if !target.txt.is_empty() {
         let joined = target
             .txt
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .filter_map(|(k, v)| {
+                let ck = sanitize_txt_token(k);
+                let cv = sanitize_txt_token(v);
+                (!ck.is_empty() && !ck.contains('=')).then(|| format!("{ck}={cv}"))
+            })
             .collect::<Vec<_>>()
             .join(" ");
-        args.push("--txt".into());
-        args.push(joined);
+        if !joined.is_empty() {
+            args.push("--txt".into());
+            args.push(joined);
+        }
     }
-    args.push(target.host.clone());
+    // Terminate options cleanly so positional target.host cannot act as a flag.
+    args.push("--".into());
+    args.push(target.host.trim().to_string());
     args
 }
 
-/// Exact `ffmpeg` PCM pipe argv (`s16le`, `44100` Hz, `2` ch).
+/// Exact `ffmpeg` PCM pipe command argv with optional sanitized HTTP headers.
 #[must_use]
-pub fn ffmpeg_pcm_argv(
-    ffmpeg: &str,
+pub fn ffmpeg_pcm_argv_with_headers(
+    executable: &str,
     url: &str,
+    headers: &HashMap<String, String>,
     start_time: f64,
     sample_rate: u32,
     channels: u32,
 ) -> Vec<String> {
     let mut args = vec![
-        ffmpeg.to_string(),
+        executable.to_string(),
         "-hide_banner".into(),
         "-loglevel".into(),
         "warning".into(),
         "-nostdin".into(),
+        "-protocol_whitelist".into(),
+        "http,tcp".into(),
+        "-rw_timeout".into(),
+        "15000000".into(),
     ];
-    if start_time > 0.0 && start_time.is_finite() {
+    if let Some(blob) = format_ffmpeg_headers(headers) {
+        args.push("-headers".into());
+        args.push(blob);
+    }
+    if start_time.is_finite() && start_time > 0.0 {
         args.push("-ss".into());
         args.push(format!("{start_time:.3}"));
     }
     args.extend([
         "-i".into(),
-        url.to_string(),
+        url.into(),
         "-map".into(),
         "0:a:0".into(),
         "-vn".into(),
@@ -307,6 +343,7 @@ struct SharedState {
     metadata: SinkMetadata,
     url: Option<String>,
     content_type: String,
+    headers: HashMap<String, String>,
     track_start: f64,
     autoplay: bool,
     volume: f64,
@@ -314,6 +351,7 @@ struct SharedState {
     route_protocol: AirPlayProtocol,
     start_lead_ms: u64,
     decoded_bytes: u64,
+    pcm_wrote_bytes: u64,
     input_finished: bool,
     decode_failed: bool,
     transport_failed: bool,
@@ -321,6 +359,10 @@ struct SharedState {
     start_pending: bool,
     track_started: bool,
     flushed: bool,
+    native_elapsed: Option<f64>,
+    native_advanced_at: Option<Instant>,
+    input_starved: bool,
+    load_gen: u64,
     callback: Option<StatusCallback>,
 }
 
@@ -331,14 +373,16 @@ impl Default for SharedState {
             pos: WallclockPosition::default(),
             metadata: SinkMetadata::default(),
             url: None,
-            content_type: "audio/mpeg".into(),
+            content_type: "audio/mpeg".to_string(),
+            headers: HashMap::new(),
             track_start: 0.0,
             autoplay: true,
             volume: 0.25,
             muted: false,
             route_protocol: AirPlayProtocol::Auto,
-            start_lead_ms: 2250,
+            start_lead_ms: 0,
             decoded_bytes: 0,
+            pcm_wrote_bytes: 0,
             input_finished: false,
             decode_failed: false,
             transport_failed: false,
@@ -346,6 +390,10 @@ impl Default for SharedState {
             start_pending: false,
             track_started: false,
             flushed: false,
+            native_elapsed: None,
+            native_advanced_at: None,
+            input_starved: false,
+            load_gen: 0,
             callback: None,
         }
     }
@@ -354,9 +402,8 @@ impl Default for SharedState {
 struct PipelineRuntime {
     temp_dir: Option<TempDir>,
     cli: Option<Child>,
-    cli_stdin: Option<ChildStdin>,
-    cmd_pipe: Option<tokio::fs::File>,
     dacp: Option<DacpServer>,
+    dacp_task: Option<JoinHandle<()>>,
     reader_tasks: Vec<JoinHandle<()>>,
     track_task: Option<JoinHandle<()>>,
     progress_task: Option<JoinHandle<()>>,
@@ -370,6 +417,8 @@ pub struct AirPlayOptions {
     pub ffmpeg_bin: String,
     pub latency_ms: u32,
     pub persistent: bool,
+    pub allow_loopback: bool,
+    pub allowed_loopback_origins: Vec<(String, u16)>,
 }
 
 impl Default for AirPlayOptions {
@@ -379,6 +428,8 @@ impl Default for AirPlayOptions {
             ffmpeg_bin: "ffmpeg".into(),
             latency_ms: 600,
             persistent: true,
+            allow_loopback: false,
+            allowed_loopback_origins: Vec::new(),
         }
     }
 }
@@ -387,8 +438,11 @@ impl Default for AirPlayOptions {
 pub struct AirPlaySink {
     target: AirPlayTarget,
     options: AirPlayOptions,
+    proxy: SinkProxySlot,
     op_lock: AsyncMutex<()>,
-    cmd_lock: AsyncMutex<()>,
+    cmd_lock: Arc<AsyncMutex<()>>,
+    cli_stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    cmd_pipe: Arc<AsyncMutex<Option<tokio::fs::File>>>,
     state: Arc<Mutex<SharedState>>,
     rt: Arc<AsyncMutex<PipelineRuntime>>,
     pcm_notify: Arc<Notify>,
@@ -401,15 +455,17 @@ impl AirPlaySink {
         Self {
             options,
             target,
+            proxy: SinkProxySlot::default(),
             op_lock: AsyncMutex::new(()),
-            cmd_lock: AsyncMutex::new(()),
+            cmd_lock: Arc::new(AsyncMutex::new(())),
+            cli_stdin: Arc::new(AsyncMutex::new(None)),
+            cmd_pipe: Arc::new(AsyncMutex::new(None)),
             state: Arc::new(Mutex::new(SharedState::default())),
             rt: Arc::new(AsyncMutex::new(PipelineRuntime {
                 temp_dir: None,
                 cli: None,
-                cli_stdin: None,
-                cmd_pipe: None,
                 dacp: None,
+                dacp_task: None,
                 reader_tasks: Vec::new(),
                 track_task: None,
                 progress_task: None,
@@ -422,12 +478,16 @@ impl AirPlaySink {
 
     /// Recommended [`PlayerRegistration`] payload for an AirPlay speaker.
     #[must_use]
-    pub fn registration(player_id: impl Into<String>, name: impl Into<String>) -> PlayerRegistration {
+    pub fn registration(
+        player_id: impl Into<String>,
+        name: impl Into<String>,
+        model: Option<String>,
+    ) -> PlayerRegistration {
         PlayerRegistration {
             player_id: player_id.into(),
             name: name.into(),
             kind: SinkKindPayload::Audio,
-            model: Some("AirPlay Receiver".into()),
+            model: model.or_else(|| Some("AirPlay Receiver".into())),
             capabilities: PlayerCapabilitiesPayload {
                 platform: Some("airplay".into()),
                 audio_codecs: vec![
@@ -451,91 +511,69 @@ impl AirPlaySink {
     }
 
     async fn send_pipe_cmd(&self, payload: &str) -> Result<(), String> {
-        let _guard = self.cmd_lock.lock().await;
-        let mut rt = self.rt.lock().await;
-        let Some(pipe) = rt.cmd_pipe.as_mut() else {
-            return Err("AirPlay command pipe is closed".into());
-        };
-        let bytes = payload.as_bytes();
-        tokio::time::timeout(FLUSH_TIMEOUT, pipe.write_all(bytes))
-            .await
-            .map_err(|_| "AirPlay command pipe write timed out".to_string())?
-            .map_err(|e| format!("AirPlay command pipe write failed: {e}"))?;
-        let _ = pipe.flush().await;
-        Ok(())
+        send_pipe_cmd_on(&self.cmd_lock, &self.cmd_pipe, payload).await
     }
 
     async fn send_metadata(&self, metadata: &SinkMetadata, pos: f64) -> Result<(), String> {
-        let sanitize = |s: &str| s.replace(['\r', '\n'], " ");
+        let sanitize = |s: &str| s.replace(['\r', '\n', '\0'], " ");
         let mut msg = format!(
             "TITLE={}\nARTIST={}\nALBUM={}\nITEMID=\n",
             sanitize(&metadata.title),
             sanitize(&metadata.artist),
             sanitize(&metadata.album),
         );
-        if let Some(dur) = metadata.duration.filter(|d| d.is_finite()) {
+        if let Some(dur) = metadata.duration.filter(|d| d.is_finite() && *d > 0.0) {
             msg.push_str(&format!("DURATION={:.3}\n", dur.max(0.0)));
         }
-        msg.push_str(&format!("PROGRESS={}\nACTION=SENDMETA\n", pos.max(0.0).floor() as u64));
+        msg.push_str(&format!(
+            "PROGRESS={}\nACTION=SENDMETA\n",
+            pos.max(0.0).floor() as u64
+        ));
         self.send_pipe_cmd(&msg).await
     }
 
-    async fn send_progress(&self) {
-        let (ok, pos, dur) = {
-            let st = self.state.lock().unwrap();
-            let ok = st.audio_ready
-                && matches!(st.playback.state, PlayerState::Playing | PlayerState::Paused);
-            (ok, st.pos.current(), st.metadata.duration.unwrap_or(0.0))
-        };
-        if !ok {
-            return;
-        }
-        let msg = format!(
-            "DURATION={}\nPROGRESS={}\n",
-            dur.max(0.0).floor() as u64,
-            pos.max(0.0).floor() as u64,
-        );
-        let _ = self.send_pipe_cmd(&msg).await;
+    async fn stop_track_only(&self) {
+        stop_track_tasks(&self.rt).await;
+        let mut st = self.state.lock().unwrap();
+        reset_track_state(&mut st);
     }
 
-    async fn stop_track_only(&self) {
-        let (t, a, p) = {
-            let mut rt = self.rt.lock().await;
-            (
-                rt.track_task.take(),
-                rt.artwork_task.take(),
-                rt.progress_task.take(),
-            )
+    async fn abort_failed_load(&self, my_gen: u64) {
+        self.stop_track_only().await;
+        self.proxy.clear_grant();
+        let snap = {
+            let mut st = self.state.lock().unwrap();
+            if st.load_gen != my_gen {
+                return;
+            }
+            st.pos.set_playing(false);
+            st.playback.state = PlayerState::Idle;
+            st.playback.idle_reason = Some(IdleReason::Error);
+            st.playback.clone()
         };
-        for handle in [a, p, t].into_iter().flatten() {
-            handle.abort();
-            let _ = handle.await;
-        }
-        let mut st = self.state.lock().unwrap();
-        st.audio_ready = false;
-        st.start_pending = false;
-        st.track_started = false;
-        st.decoded_bytes = 0;
-        st.input_finished = false;
-        st.decode_failed = false;
+        self.emit(snap);
     }
 
     async fn stop_pipeline(&self) {
         self.stop_track_only().await;
         let _ = self.send_pipe_cmd("ACTION=STOP\n").await;
-        let (cli, stdin, pipe, dacp, readers, temp_dir) = {
+        drop(self.cli_stdin.lock().await.take());
+        drop(self.cmd_pipe.lock().await.take());
+
+        let (cli, dacp, dacp_task, readers, temp_dir) = {
             let mut rt = self.rt.lock().await;
             (
                 rt.cli.take(),
-                rt.cli_stdin.take(),
-                rt.cmd_pipe.take(),
                 rt.dacp.take(),
+                rt.dacp_task.take(),
                 std::mem::take(&mut rt.reader_tasks),
                 rt.temp_dir.take(),
             )
         };
-        drop(stdin);
-        drop(pipe);
+        if let Some(t) = dacp_task {
+            t.abort();
+            let _ = t.await;
+        }
         for h in readers {
             h.abort();
             let _ = h.await;
@@ -547,20 +585,29 @@ impl AirPlaySink {
         if let Some(d) = dacp {
             d.close().await;
         }
-        drop(temp_dir);
+        if let Some(dir) = temp_dir {
+            let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+        }
+        self.proxy.shutdown().await;
     }
 
     async fn start_pipeline(&self) -> Result<(), String> {
         self.stop_pipeline().await;
-        let temp_dir = tempfile::Builder::new()
-            .prefix("vibecast-airplay-")
-            .tempdir()
-            .map_err(|e| format!("failed creating AirPlay temp dir: {e}"))?;
+        let clean_host = vibecast_audio_common::validate_target_host(&self.target.host)?;
+
+        let temp_dir = tokio::task::spawn_blocking(|| {
+            tempfile::Builder::new()
+                .prefix("vibecast-airplay-")
+                .tempdir()
+        })
+        .await
+        .map_err(|e| format!("failed spawning tempdir: {e}"))?
+        .map_err(|e| format!("failed creating AirPlay temp dir: {e}"))?;
         let cmdpipe_path = temp_dir.path().join("commands");
 
-        // Create POSIX named pipe with mode 0600 (no unsafe libc needed).
+        // Create POSIX named pipe with mode 0600 without unsafe libc.
         let mkfifo_status = Command::new("mkfifo")
-            .args(["-m", "600"])
+            .args(["-m", "600", "--"])
             .arg(&cmdpipe_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -572,26 +619,31 @@ impl AirPlaySink {
             return Err("mkfifo failed for AirPlay command pipe".into());
         }
 
-        // Start DACP server best-effort (5s timeout).
-        let state_cb = Arc::clone(&self.state);
-        let dacp = tokio::time::timeout(
+        // Start DACP server best-effort (5s timeout) and wire action dispatcher.
+        let (dacp_tx, mut dacp_rx) = mpsc::unbounded_channel::<DacpAction>();
+        let dacp = match tokio::time::timeout(
             Duration::from_secs(5),
             DacpServer::start(
                 dacp_identity(&self.target),
-                &self.target.host,
+                &clean_host,
                 self.target.port,
-                Arc::new(move |action| handle_dacp_action(&state_cb, action)),
+                Arc::new(move |action| {
+                    let _ = dacp_tx.send(action);
+                }),
             ),
         )
         .await
-        .ok()
-        .and_then(|r| match r {
-            Ok(srv) => Some(srv),
-            Err(err) => {
+        {
+            Ok(Ok(srv)) => Some(srv),
+            Ok(Err(err)) => {
                 tracing::warn!(%err, "starting DACP server failed; continuing without DACP");
                 None
             }
-        });
+            Err(_) => {
+                tracing::warn!("starting DACP server timed out after 5s; continuing without DACP");
+                None
+            }
+        };
 
         let (vol, muted) = {
             let st = self.state.lock().unwrap();
@@ -615,72 +667,69 @@ impl AirPlaySink {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed spawning cliairplay {}: {e}", argv[0]))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(d) = dacp {
+                    d.close().await;
+                }
+                return Err(format!("failed spawning cliairplay {}: {e}", argv[0]));
+            }
+        };
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
         let mut readers = Vec::new();
-        if let Some(stdout) = stdout {
-            let st_ref = Arc::clone(&self.state);
-            let pcm_n = Arc::clone(&self.pcm_notify);
-            let flush_n = Arc::clone(&self.flushed_notify);
-            let persist = self.options.persistent;
-            readers.push(tokio::spawn(async move {
-                read_cliairplay_output(stdout, st_ref, pcm_n, flush_n, persist).await;
-            }));
+        if let Some(out) = stdout {
+            readers.push(spawn_cliairplay_reader(
+                out,
+                Arc::clone(&self.state),
+                Arc::clone(&self.pcm_notify),
+                Arc::clone(&self.flushed_notify),
+                self.options.persistent,
+            ));
         }
-        if let Some(stderr) = stderr {
-            let st_ref = Arc::clone(&self.state);
-            let pcm_n = Arc::clone(&self.pcm_notify);
-            let flush_n = Arc::clone(&self.flushed_notify);
-            let persist = self.options.persistent;
-            readers.push(tokio::spawn(async move {
-                read_cliairplay_output(stderr, st_ref, pcm_n, flush_n, persist).await;
-            }));
+        if let Some(err) = stderr {
+            readers.push(spawn_cliairplay_reader(
+                err,
+                Arc::clone(&self.state),
+                Arc::clone(&self.pcm_notify),
+                Arc::clone(&self.flushed_notify),
+                self.options.persistent,
+            ));
         }
 
-        // Poll opening write end of FIFO (cliairplay opens read end during startup).
-        let open_res = tokio::time::timeout(PIPE_OPEN_TIMEOUT, async {
-            loop {
-                if let Ok(Some(status)) = child.try_wait() {
-                    return Err(format!("cliairplay exited during startup: {status}"));
-                }
-                match OpenOptions::new().write(true).open(&cmdpipe_path).await {
-                    Ok(f) => return Ok(f),
-                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                }
-            }
-        })
-        .await;
-
-        let cmd_pipe = match open_res {
-            Ok(Ok(f)) => f,
-            Ok(Err(e)) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                for h in readers {
-                    h.abort();
-                }
-                if let Some(d) = dacp {
-                    d.close().await;
-                }
-                return Err(e);
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                for h in readers {
-                    h.abort();
-                }
-                if let Some(d) = dacp {
-                    d.close().await;
-                }
-                return Err("cliairplay did not open command FIFO within 5s".into());
+        // Open write end of FIFO cleanly without blocking indefinitely on child hang.
+        let cmd_pipe = match open_cmd_fifo(&cmdpipe_path, &mut child).await {
+            Ok(f) => f,
+            Err(err) => {
+                cleanup_failed_start(child, readers, dacp, Some(temp_dir)).await;
+                return Err(err);
             }
         };
+
+        // Spawn DACP dispatcher task driving real pipe & volume actions.
+        let st_d = Arc::clone(&self.state);
+        let cmd_lock_d = Arc::clone(&self.cmd_lock);
+        let cmd_pipe_d = Arc::clone(&self.cmd_pipe);
+        let pcm_n_d = Arc::clone(&self.pcm_notify);
+        let rt_d = Arc::clone(&self.rt);
+        let persist_d = self.options.persistent;
+        let dacp_task = tokio::spawn(async move {
+            while let Some(action) = dacp_rx.recv().await {
+                dispatch_dacp_action(
+                    action,
+                    &st_d,
+                    &cmd_lock_d,
+                    &cmd_pipe_d,
+                    &pcm_n_d,
+                    &rt_d,
+                    persist_d,
+                )
+                .await;
+            }
+        });
 
         {
             let mut st = self.state.lock().unwrap();
@@ -688,12 +737,13 @@ impl AirPlaySink {
             st.route_protocol = self.target.protocol;
         }
 
+        *self.cli_stdin.lock().await = stdin;
+        *self.cmd_pipe.lock().await = Some(cmd_pipe);
         let mut rt = self.rt.lock().await;
         rt.temp_dir = Some(temp_dir);
         rt.cli = Some(child);
-        rt.cli_stdin = stdin;
-        rt.cmd_pipe = Some(cmd_pipe);
         rt.dacp = dacp;
+        rt.dacp_task = Some(dacp_task);
         rt.reader_tasks = readers;
         Ok(())
     }
@@ -704,32 +754,37 @@ impl AirPlaySink {
             !st.transport_failed && st.playback.idle_reason != Some(IdleReason::Error)
         };
         if can_reuse {
-            let mut has_live = false;
-            {
+            let has_cli = {
                 let mut rt = self.rt.lock().await;
-                if let Some(cli) = rt.cli.as_mut() {
-                    if cli.try_wait().ok().flatten().is_none() && rt.cli_stdin.is_some() {
-                        has_live = true;
-                    }
-                }
-            }
-            if has_live {
+                rt.cli
+                    .as_mut()
+                    .is_some_and(|c| c.try_wait().ok().flatten().is_none())
+            };
+            let has_stdin = self.cli_stdin.lock().await.is_some();
+            if has_cli && has_stdin {
+                let had_wrote = self.state.lock().unwrap().pcm_wrote_bytes > 0;
                 self.stop_track_only().await;
                 self.state.lock().unwrap().flushed = false;
                 if self.send_pipe_cmd("ACTION=FLUSH\n").await.is_ok() {
-                    let flushed_ok = tokio::time::timeout(FLUSH_TIMEOUT, async {
-                        loop {
-                            if self.state.lock().unwrap().flushed {
-                                return Ok(());
+                    let flushed_ok = wait_notified_timeout(
+                        &self.flushed_notify,
+                        FLUSH_TIMEOUT,
+                        || {
+                            let st = self.state.lock().unwrap();
+                            if st.flushed {
+                                Some(Ok(()))
+                            } else if st.transport_failed {
+                                Some(Err("AirPlay transport failed during flush".to_string()))
+                            } else {
+                                None
                             }
-                            if self.state.lock().unwrap().transport_failed {
-                                return Err("AirPlay transport failed during flush".to_string());
-                            }
-                            self.flushed_notify.notified().await;
-                        }
-                    })
+                        },
+                    )
                     .await;
-                    if matches!(flushed_ok, Ok(Ok(()))) {
+                    if flushed_ok.is_ok() {
+                        if had_wrote {
+                            let _ = self.send_pipe_cmd("ACTION=FLUSH\n").await;
+                        }
                         return Ok(());
                     }
                 }
@@ -739,180 +794,524 @@ impl AirPlaySink {
     }
 }
 
-fn handle_dacp_action(state_ref: &Arc<Mutex<SharedState>>, action: DacpAction) {
-    let maybe_emit = {
-        let mut st = state_ref.lock().unwrap();
-        match action {
-            DacpAction::Volume { level, muted } => {
-                st.volume = level.clamp(0.0, 1.0);
-                st.muted = muted;
-                Some((st.playback.clone(), st.callback.clone()))
-            }
-            DacpAction::Control("play") => {
-                st.autoplay = true;
-                st.pos.set_playing(true);
-                st.playback.state = PlayerState::Playing;
-                Some((st.playback.clone(), st.callback.clone()))
-            }
-            DacpAction::Control("pause") => {
-                st.autoplay = false;
-                st.pos.set_playing(false);
-                st.playback.state = PlayerState::Paused;
-                Some((st.playback.clone(), st.callback.clone()))
-            }
-            DacpAction::Control("toggle_play_pause") => {
-                let is_playing = st.playback.state == PlayerState::Playing
-                    || (st.playback.state == PlayerState::Buffering && st.autoplay);
-                if is_playing {
-                    st.autoplay = false;
-                    st.pos.set_playing(false);
-                    st.playback.state = PlayerState::Paused;
-                } else {
-                    st.autoplay = true;
-                    st.pos.set_playing(true);
-                    st.playback.state = PlayerState::Playing;
-                }
-                Some((st.playback.clone(), st.callback.clone()))
-            }
-            DacpAction::Control("stop") => {
-                st.pos.reset(0.0, false);
-                st.playback.state = PlayerState::Idle;
-                st.playback.idle_reason = Some(IdleReason::Cancelled);
-                Some((st.playback.clone(), st.callback.clone()))
-            }
-            _ => None,
-        }
+fn spawn_cliairplay_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    st: Arc<Mutex<SharedState>>,
+    pcm_n: Arc<Notify>,
+    flush_n: Arc<Notify>,
+    persistent: bool,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        read_cliairplay_output(reader, st, pcm_n, flush_n, persistent).await;
+    })
+}
+
+async fn send_pipe_cmd_on(
+    cmd_lock: &AsyncMutex<()>,
+    cmd_pipe: &AsyncMutex<Option<tokio::fs::File>>,
+    payload: &str,
+) -> Result<(), String> {
+    let _guard = cmd_lock.lock().await;
+    let mut guard = cmd_pipe.lock().await;
+    let Some(pipe) = guard.as_mut() else {
+        return Err("AirPlay command pipe is closed".into());
     };
-    if let Some((snap, Some(cb))) = maybe_emit {
+    let bytes = payload.as_bytes();
+    tokio::time::timeout(FLUSH_TIMEOUT, pipe.write_all(bytes))
+        .await
+        .map_err(|_| "AirPlay command pipe write timed out".to_string())?
+        .map_err(|e| format!("AirPlay command pipe write failed: {e}"))?;
+    let _ = tokio::time::timeout(FLUSH_TIMEOUT, pipe.flush()).await;
+    Ok(())
+}
+
+async fn cleanup_failed_start(
+    mut child: Child,
+    readers: Vec<JoinHandle<()>>,
+    dacp: Option<DacpServer>,
+    temp_dir: Option<TempDir>,
+) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    for r in readers {
+        r.abort();
+        let _ = r.await;
+    }
+    if let Some(d) = dacp {
+        d.close().await;
+    }
+    if let Some(dir) = temp_dir {
+        let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+    }
+}
+
+async fn open_cmd_fifo(cmdpipe_path: &Path, child: &mut Child) -> Result<tokio::fs::File, String> {
+    let deadline = Instant::now() + PIPE_OPEN_TIMEOUT;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("cliairplay exited during startup: {status}"));
+        }
+        if let Ok(file) = try_open_fifo_nonblock(cmdpipe_path) {
+            return Ok(file);
+        }
+        if Instant::now() >= deadline {
+            return Err("cliairplay did not open command FIFO within 5s".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn try_open_fifo_nonblock(path: &Path) -> std::io::Result<tokio::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    opts.custom_flags(0o4000);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    opts.custom_flags(0x0080);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    opts.custom_flags(0x4000);
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    opts.custom_flags(0x0004);
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    return Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "non-blocking FIFO open is unsupported on this target",
+    ));
+    let std_file = opts.open(path)?;
+    Ok(tokio::fs::File::from_std(std_file))
+}
+
+async fn wait_notified_timeout<T>(
+    notify: &Notify,
+    dur: Duration,
+    mut check: impl FnMut() -> Option<Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(dur, async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(res) = check() {
+                return res;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .map_err(|_| "timed out waiting for AirPlay readiness".to_string())?
+}
+
+async fn stop_track_tasks(rt: &AsyncMutex<PipelineRuntime>) {
+    let (t, a, p) = {
+        let mut rt_g = rt.lock().await;
+        (
+            rt_g.track_task.take(),
+            rt_g.artwork_task.take(),
+            rt_g.progress_task.take(),
+        )
+    };
+    for h in [a, p, t].into_iter().flatten() {
+        h.abort();
+        let _ = h.await;
+    }
+}
+
+fn reset_track_state(st: &mut SharedState) {
+    st.audio_ready = false;
+    st.start_pending = false;
+    st.track_started = false;
+    st.decoded_bytes = 0;
+    st.pcm_wrote_bytes = 0;
+    st.input_finished = false;
+    st.decode_failed = false;
+    st.native_elapsed = None;
+    st.native_advanced_at = None;
+    st.input_starved = false;
+}
+
+fn apply_play_pause_state(state_ref: &Arc<Mutex<SharedState>>, playing: bool) {
+    let emit = {
+        let mut st = state_ref.lock().unwrap();
+        if st.playback.state == PlayerState::Idle {
+            return;
+        }
+        st.autoplay = playing;
+        st.pos.set_playing(playing);
+        st.playback.state = if playing {
+            PlayerState::Playing
+        } else {
+            PlayerState::Paused
+        };
+        (st.playback.clone(), st.callback.clone())
+    };
+    if let (snap, Some(cb)) = emit {
         cb(snap);
     }
 }
 
+async fn dispatch_dacp_action(
+    action: DacpAction,
+    state_ref: &Arc<Mutex<SharedState>>,
+    cmd_lock: &AsyncMutex<()>,
+    cmd_pipe: &AsyncMutex<Option<tokio::fs::File>>,
+    pcm_notify: &Arc<Notify>,
+    rt: &AsyncMutex<PipelineRuntime>,
+    persistent: bool,
+) {
+    match action {
+        DacpAction::Volume { level, muted } => {
+            let mut st = state_ref.lock().unwrap();
+            st.volume = level.clamp(0.0, 1.0);
+            st.muted = muted;
+        }
+        DacpAction::Control("volumeup") | DacpAction::Control("volumedown") => {
+            let pct = {
+                let mut st = state_ref.lock().unwrap();
+                let delta = if matches!(action, DacpAction::Control("volumeup")) {
+                    0.05
+                } else {
+                    -0.05
+                };
+                st.volume = (st.volume + delta).clamp(0.0, 1.0);
+                st.muted = false;
+                (st.volume * 100.0).round() as u32
+            };
+            let _ = send_pipe_cmd_on(cmd_lock, cmd_pipe, &format!("VOLUME={pct}\n")).await;
+        }
+        DacpAction::Control("mutetoggle") => {
+            let pct = {
+                let mut st = state_ref.lock().unwrap();
+                st.muted = !st.muted;
+                if st.muted {
+                    0
+                } else {
+                    (st.volume * 100.0).round() as u32
+                }
+            };
+            let _ = send_pipe_cmd_on(cmd_lock, cmd_pipe, &format!("VOLUME={pct}\n")).await;
+        }
+        DacpAction::Control("play") => {
+            if state_ref.lock().unwrap().playback.state == PlayerState::Idle {
+                return;
+            }
+            if send_pipe_cmd_on(cmd_lock, cmd_pipe, "ACTION=PLAY\n")
+                .await
+                .is_ok()
+            {
+                apply_play_pause_state(state_ref, true);
+            }
+        }
+        DacpAction::Control("pause") => {
+            if state_ref.lock().unwrap().playback.state == PlayerState::Idle {
+                return;
+            }
+            if send_pipe_cmd_on(cmd_lock, cmd_pipe, "ACTION=PAUSE\n")
+                .await
+                .is_ok()
+            {
+                apply_play_pause_state(state_ref, false);
+            }
+        }
+        DacpAction::Control("toggle_play_pause") => {
+            let currently_playing = {
+                let st = state_ref.lock().unwrap();
+                if st.playback.state == PlayerState::Idle {
+                    return;
+                }
+                st.playback.state == PlayerState::Playing
+                    || (st.playback.state == PlayerState::Buffering && st.autoplay)
+            };
+            let cmd = if currently_playing {
+                "ACTION=PAUSE\n"
+            } else {
+                "ACTION=PLAY\n"
+            };
+            if send_pipe_cmd_on(cmd_lock, cmd_pipe, cmd).await.is_ok() {
+                apply_play_pause_state(state_ref, !currently_playing);
+            }
+        }
+        DacpAction::Control("stop") => {
+            {
+                let mut st = state_ref.lock().unwrap();
+                st.load_gen = st.load_gen.wrapping_add(1);
+                reset_track_state(&mut st);
+                st.pos.reset(0.0, false);
+                st.playback.state = PlayerState::Idle;
+                st.playback.current_time = 0.0;
+                st.playback.idle_reason = Some(IdleReason::Cancelled);
+            }
+            pcm_notify.notify_waiters();
+            stop_track_tasks(rt).await;
+            let cmd = if persistent {
+                "ACTION=FLUSH\n"
+            } else {
+                "ACTION=STOP\n"
+            };
+            let _ = send_pipe_cmd_on(cmd_lock, cmd_pipe, cmd).await;
+            let emit = {
+                let st = state_ref.lock().unwrap();
+                (st.playback.clone(), st.callback.clone())
+            };
+            if let (snap, Some(cb)) = emit {
+                cb(snap);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn read_cliairplay_output<R: tokio::io::AsyncRead + Unpin>(
-    reader: R,
+    mut reader: R,
     state_ref: Arc<Mutex<SharedState>>,
     pcm_notify: Arc<Notify>,
     flushed_notify: Arc<Notify>,
     persistent: bool,
 ) {
-    let latency_re = Regex::new(r"player latency is (\d{1,5}) ms").unwrap();
-    let mut buf = BufReader::new(reader);
+    let mut chunk = [0u8; 4096];
     let mut raw = Vec::new();
+    let mut discarding_oversize = false;
+
     loop {
-        raw.clear();
-        let Ok(n) = buf.read_until(b'\n', &mut raw).await else {
+        let Ok(n) = reader.read(&mut chunk).await else {
             break;
         };
         if n == 0 {
             break;
         }
-        if raw.len() > MAX_LINE_BYTES {
-            continue;
+        for &byte in &chunk[..n] {
+            if byte == b'\n' {
+                if !discarding_oversize && !raw.is_empty() {
+                    let line = String::from_utf8_lossy(&raw);
+                    process_cliairplay_line(
+                        &line,
+                        &state_ref,
+                        &pcm_notify,
+                        &flushed_notify,
+                        persistent,
+                    );
+                }
+                raw.clear();
+                discarding_oversize = false;
+            } else if !discarding_oversize {
+                if raw.len() >= MAX_LINE_BYTES {
+                    raw.clear();
+                    discarding_oversize = true;
+                } else {
+                    raw.push(byte);
+                }
+            }
         }
-        let line = String::from_utf8_lossy(&raw);
-        if let Some(ev) = parse_cliairplay_line(&line) {
-            let mut emit: Option<(PlaybackSnapshot, Option<StatusCallback>)> = None;
-            {
-                let mut st = state_ref.lock().unwrap();
-                match (ev.kind.as_str(), ev.name.as_str()) {
-                    ("status", "route") => {
-                        if let Some(proto) = ev.values.get("protocol") {
-                            st.route_protocol = match proto.as_str() {
-                                "raop" => AirPlayProtocol::Raop,
-                                "airplay2" => AirPlayProtocol::AirPlay2,
-                                "airplay2-compat" => AirPlayProtocol::AirPlay2Compat,
-                                _ => AirPlayProtocol::Auto,
-                            };
-                        }
-                    }
-                    ("status", "error") => {
-                        st.transport_failed = true;
-                        st.pos.set_playing(false);
-                        st.playback.state = PlayerState::Idle;
-                        st.playback.idle_reason = Some(IdleReason::Error);
-                        emit = Some((st.playback.clone(), st.callback.clone()));
-                        pcm_notify.notify_waiters();
-                        flushed_notify.notify_waiters();
-                    }
-                    ("status", "flushed") => {
-                        st.flushed = true;
-                        flushed_notify.notify_waiters();
-                    }
-                    ("status", "audio") => {
-                        st.audio_ready = true;
-                        pcm_notify.notify_waiters();
-                    }
-                    ("status", "started") if st.start_pending => {
-                        st.start_pending = false;
-                        st.track_started = true;
-                        st.playback.state = if st.autoplay {
-                            PlayerState::Playing
-                        } else {
-                            PlayerState::Paused
+    }
+
+    // Wake any waiter blocked in `load()` if cliairplay exits unexpectedly.
+    {
+        let mut st = state_ref.lock().unwrap();
+        st.transport_failed = true;
+    }
+    pcm_notify.notify_waiters();
+    flushed_notify.notify_waiters();
+}
+
+fn process_cliairplay_line(
+    line: &str,
+    state_ref: &Arc<Mutex<SharedState>>,
+    pcm_notify: &Arc<Notify>,
+    flushed_notify: &Arc<Notify>,
+    persistent: bool,
+) {
+    if let Some(ev) = parse_cliairplay_line(line) {
+        let mut emit: Option<(PlaybackSnapshot, Option<StatusCallback>)> = None;
+        {
+            let mut st = state_ref.lock().unwrap();
+            match (ev.kind.as_str(), ev.name.as_str()) {
+                ("status", "route") => {
+                    if let Some(proto) = ev.values.get("protocol") {
+                        st.route_protocol = match proto.as_str() {
+                            "raop" => AirPlayProtocol::Raop,
+                            "airplay2" => AirPlayProtocol::AirPlay2,
+                            "airplay2-compat" => AirPlayProtocol::AirPlay2Compat,
+                            _ => AirPlayProtocol::Auto,
                         };
-                        let auto = st.autoplay;
-                        st.pos.set_playing(auto);
-                        emit = Some((st.playback.clone(), st.callback.clone()));
                     }
-                    ("status", "playing") => {
-                        if let Some(elapsed) = ev
-                            .values
-                            .get("elapsed_ms")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .map(|ms| ms / 1000.0)
-                            .filter(|s| s.is_finite() && *s >= 0.0)
+                }
+                ("status", "error") => {
+                    st.transport_failed = true;
+                    st.pos.set_playing(false);
+                    st.playback.state = PlayerState::Idle;
+                    st.playback.idle_reason = Some(IdleReason::Error);
+                    emit = Some((st.playback.clone(), st.callback.clone()));
+                    pcm_notify.notify_waiters();
+                    flushed_notify.notify_waiters();
+                }
+                ("status", "flushed") => {
+                    st.flushed = true;
+                    flushed_notify.notify_waiters();
+                }
+                ("status", "audio") => {
+                    st.audio_ready = true;
+                    pcm_notify.notify_waiters();
+                }
+                ("status", "started") if st.start_pending => {
+                    st.start_pending = false;
+                    st.track_started = true;
+                    let auto = st.autoplay;
+                    st.playback.state = if auto {
+                        PlayerState::Playing
+                    } else {
+                        PlayerState::Paused
+                    };
+                    st.pos.set_playing(auto);
+                    emit = Some((st.playback.clone(), st.callback.clone()));
+                }
+                ("status", "playing") => {
+                    if let Some(elapsed) = ev
+                        .values
+                        .get("elapsed_ms")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .map(|ms| ms / 1000.0)
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                    {
+                        let decoded_s = st.decoded_bytes as f64 / PCM_BYTES_PER_SECOND;
+                        if persistent
+                            && st.track_started
+                            && st.input_finished
+                            && st.autoplay
+                            && matches!(
+                                st.playback.state,
+                                PlayerState::Playing | PlayerState::Buffering
+                            )
+                            && elapsed >= decoded_s
                         {
-                            let decoded_s = st.decoded_bytes as f64 / PCM_BYTES_PER_SECOND;
-                            if persistent
-                                && st.track_started
-                                && st.input_finished
-                                && st.autoplay
-                                && matches!(
-                                    st.playback.state,
-                                    PlayerState::Playing | PlayerState::Buffering
-                                )
-                                && elapsed >= decoded_s
-                            {
-                                let end_pos = st.track_start + decoded_s;
-                                st.pos.reset(end_pos, false);
-                                st.playback.current_time = end_pos;
-                                st.playback.state = PlayerState::Idle;
-                                st.playback.idle_reason = Some(IdleReason::Finished);
-                                emit = Some((st.playback.clone(), st.callback.clone()));
-                            }
-                        }
-                    }
-                    ("status", "eof") if !persistent && st.input_finished => {
-                        if matches!(
-                            st.playback.state,
-                            PlayerState::Playing | PlayerState::Paused | PlayerState::Buffering
-                        ) {
-                            let decoded_s = st.decoded_bytes as f64 / PCM_BYTES_PER_SECOND;
                             let end_pos = st.track_start + decoded_s;
                             st.pos.reset(end_pos, false);
                             st.playback.current_time = end_pos;
                             st.playback.state = PlayerState::Idle;
                             st.playback.idle_reason = Some(IdleReason::Finished);
                             emit = Some((st.playback.clone(), st.callback.clone()));
+                        } else if observe_native_progress(&mut st, elapsed, decoded_s) {
+                            emit = Some((st.playback.clone(), st.callback.clone()));
                         }
                     }
-                    _ => {}
                 }
-            }
-            if let Some((snap, Some(cb))) = emit {
-                cb(snap);
-            }
-        } else if let Some(caps) = latency_re.captures(&line) {
-            if let Some(ms) = caps.get(1).and_then(|m| m.as_str().parse::<u64>().ok()) {
-                if (100..=10_000).contains(&ms) {
-                    self_set_lead(&state_ref, ms);
+                ("status", "eof") if !persistent && st.input_finished => {
+                    if matches!(
+                        st.playback.state,
+                        PlayerState::Playing | PlayerState::Paused | PlayerState::Buffering
+                    ) {
+                        let decoded_s = st.decoded_bytes as f64 / PCM_BYTES_PER_SECOND;
+                        let end_pos = st.track_start + decoded_s;
+                        st.pos.reset(end_pos, false);
+                        st.playback.current_time = end_pos;
+                        st.playback.state = PlayerState::Idle;
+                        st.playback.idle_reason = Some(IdleReason::Finished);
+                        emit = Some((st.playback.clone(), st.callback.clone()));
+                    }
                 }
+                _ => {}
+            }
+        }
+        if let Some((snap, Some(cb))) = emit {
+            cb(snap);
+        }
+    } else if let Some(caps) = LATENCY_RE.captures(line) {
+        if let Some(ms) = caps.get(1).and_then(|m| m.as_str().parse::<u64>().ok()) {
+            if (100..=10_000).contains(&ms) {
+                set_lead_ms(state_ref, ms);
             }
         }
     }
 }
 
-fn self_set_lead(state_ref: &Arc<Mutex<SharedState>>, ms: u64) {
+fn observe_native_progress(st: &mut SharedState, elapsed: f64, decoded_s: f64) -> bool {
+    if !st.track_started
+        || !st.autoplay
+        || !matches!(
+            st.playback.state,
+            PlayerState::Playing | PlayerState::Buffering
+        )
+        || elapsed > decoded_s + 0.05
+    {
+        st.native_elapsed = None;
+        st.native_advanced_at = None;
+        st.input_starved = false;
+        return false;
+    }
+
+    let now = Instant::now();
+    match st.native_elapsed {
+        None => {
+            st.native_elapsed = Some(elapsed);
+            st.native_advanced_at = Some(now);
+            false
+        }
+        Some(prev) if (elapsed - prev).abs() > 1e-6 => {
+            st.native_elapsed = Some(elapsed);
+            st.native_advanced_at = Some(now);
+            if st.input_starved && elapsed > prev {
+                st.input_starved = false;
+                let next_pos = (st.track_start + elapsed.min(decoded_s)).max(st.pos.current());
+                st.pos.reset(next_pos, true);
+                st.playback.current_time = next_pos;
+                st.playback.state = PlayerState::Playing;
+                return true;
+            }
+            false
+        }
+        Some(_) => {
+            let runway = (decoded_s - elapsed).max(0.0);
+            if !st.input_finished
+                && !st.input_starved
+                && st.playback.state == PlayerState::Playing
+                && st
+                    .native_advanced_at
+                    .is_some_and(|at| at.elapsed().as_secs_f64() >= runway + 2.0)
+            {
+                st.input_starved = true;
+                let starved_pos = st.track_start + decoded_s;
+                st.pos.reset(starved_pos, false);
+                st.playback.current_time = starved_pos;
+                st.playback.state = PlayerState::Buffering;
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn set_lead_ms(state_ref: &Arc<Mutex<SharedState>>, ms: u64) {
     state_ref.lock().unwrap().start_lead_ms = ms;
 }
 
@@ -923,7 +1322,7 @@ impl AudioBackend for AirPlaySink {
     }
 
     async fn set_volume(&self, level: f64, muted: bool) -> Result<(), String> {
-        let clamped = level.clamp(0.0, 1.0);
+        let clamped = crate::state::clamp_volume(level);
         {
             let mut st = self.state.lock().unwrap();
             st.volume = clamped;
@@ -934,7 +1333,7 @@ impl AudioBackend for AirPlaySink {
         } else {
             (clamped * 100.0).round() as u32
         };
-        if self.rt.lock().await.cmd_pipe.is_some() {
+        if self.cmd_pipe.lock().await.is_some() {
             self.send_pipe_cmd(&format!("VOLUME={pct}\n")).await?;
         }
         Ok(())
@@ -944,28 +1343,47 @@ impl AudioBackend for AirPlaySink {
         &self,
         url: &str,
         content_type: &str,
-        _headers: &HashMap<String, String>,
+        headers: &HashMap<String, String>,
         autoplay: bool,
         start_time: f64,
         metadata: SinkMetadata,
     ) -> Result<(), String> {
-        let _guard = self.op_lock.lock().await;
-        self.prepare_transport().await?;
+        let (resolved_url, effective_headers) = self
+            .proxy
+            .prepare_url(
+                url,
+                headers,
+                self.options.allow_loopback,
+                &self.options.allowed_loopback_origins,
+            )
+            .await?;
 
-        let clamped_start = start_time.max(0.0);
-        {
+        let _guard = self.op_lock.lock().await;
+        if let Err(err) = self.prepare_transport().await {
+            self.proxy.clear_grant();
+            return Err(err);
+        }
+
+        let clamped_start = crate::state::clamp_non_negative(start_time);
+        let my_gen = {
             let mut st = self.state.lock().unwrap();
-            st.url = Some(url.to_string());
+            st.load_gen = st.load_gen.wrapping_add(1);
+            st.url = Some(url.trim().to_string());
             st.content_type = content_type.to_string();
+            st.headers = headers.clone();
             st.track_start = clamped_start;
             st.autoplay = autoplay;
             st.metadata = metadata.clone();
             st.decoded_bytes = 0;
+            st.pcm_wrote_bytes = 0;
             st.input_finished = false;
             st.decode_failed = false;
             st.audio_ready = false;
             st.start_pending = true;
             st.track_started = false;
+            st.native_elapsed = None;
+            st.native_advanced_at = None;
+            st.input_starved = false;
             st.pos.reset(clamped_start, false);
             st.playback = PlaybackSnapshot {
                 state: PlayerState::Buffering,
@@ -973,27 +1391,43 @@ impl AudioBackend for AirPlaySink {
                 duration: metadata.duration,
                 idle_reason: None,
             };
-        }
+            st.load_gen
+        };
         self.emit(self.status());
 
         let _ = self.send_metadata(&metadata, clamped_start).await;
 
-        let ffmpeg_args = ffmpeg_pcm_argv(&self.options.ffmpeg_bin, url, clamped_start, 44100, 2);
+        let ffmpeg_args = ffmpeg_pcm_argv_with_headers(
+            &self.options.ffmpeg_bin,
+            &resolved_url,
+            &effective_headers,
+            clamped_start,
+            44100,
+            2,
+        );
         let mut cmd = Command::new(&ffmpeg_args[0]);
+        strip_proxy_env(&mut cmd);
         cmd.args(&ffmpeg_args[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut decoder = cmd
-            .spawn()
-            .map_err(|e| format!("failed spawning ffmpeg PCM decoder: {e}"))?;
-        let mut dec_stdout = decoder
-            .stdout
-            .take()
-            .ok_or_else(|| "ffmpeg stdout missing".to_string())?;
+        let mut decoder = match cmd.spawn() {
+            Ok(d) => d,
+            Err(e) => {
+                self.abort_failed_load(my_gen).await;
+                return Err(format!("failed spawning ffmpeg PCM decoder: {e}"));
+            }
+        };
+        let Some(mut dec_stdout) = decoder.stdout.take() else {
+            let _ = decoder.kill().await;
+            let _ = decoder.wait().await;
+            self.abort_failed_load(my_gen).await;
+            return Err("ffmpeg stdout missing".to_string());
+        };
+        let dec_stderr_task = decoder.stderr.take().map(|se| tokio::spawn(drain_capped(se, 8192)));
 
-        let rt_ref = Arc::clone(&self.rt);
+        let stdin_ref = Arc::clone(&self.cli_stdin);
         let st_ref = Arc::clone(&self.state);
         let pcm_n = Arc::clone(&self.pcm_notify);
         let persistent = self.options.persistent;
@@ -1005,8 +1439,8 @@ impl AudioBackend for AirPlaySink {
                     Ok(0) => break,
                     Ok(n) => {
                         let write_res = {
-                            let mut rt = rt_ref.lock().await;
-                            match rt.cli_stdin.as_mut() {
+                            let mut sin_guard = stdin_ref.lock().await;
+                            match sin_guard.as_mut() {
                                 Some(sin) => sin.write_all(&buf[..n]).await,
                                 None => break,
                             }
@@ -1014,34 +1448,40 @@ impl AudioBackend for AirPlaySink {
                         if write_res.is_err() {
                             break;
                         }
-                        st_ref.lock().unwrap().decoded_bytes += n as u64;
+                        let mut st = st_ref.lock().unwrap();
+                        st.decoded_bytes += n as u64;
+                        st.pcm_wrote_bytes += n as u64;
                     }
                     Err(_) => break,
                 }
             }
             let status = decoder.wait().await;
-            let (decoded_s, expected, cb) = {
+            let stderr_tail = collect_stderr(dec_stderr_task).await;
+            let cb = {
                 let mut st = st_ref.lock().unwrap();
-                let decoded_s = st.decoded_bytes as f64 / PCM_BYTES_PER_SECOND;
-                let exp = st.metadata.duration.unwrap_or(0.0) - st.track_start;
-                let truncated = exp.is_finite() && exp > 3.0 && decoded_s < exp - 3.0;
-                if status.is_err() || status.is_ok_and(|s| !s.success()) || truncated || st.decoded_bytes == 0 {
+                let failed_status = status.is_err() || status.is_ok_and(|s| !s.success());
+                // Only treat empty PCM at start_time == 0.0 as decode failure; clean seek >= duration
+                // finishes legitimately.
+                let empty_at_start = st.decoded_bytes == 0 && st.track_start <= 0.0;
+                if failed_status || empty_at_start {
+                    if !stderr_tail.is_empty() {
+                        tracing::warn!(stderr = %stderr_tail, "ffmpeg AirPlay PCM decoder failed");
+                    }
                     st.decode_failed = true;
+                    st.pos.set_playing(false);
                     st.playback.state = PlayerState::Idle;
                     st.playback.idle_reason = Some(IdleReason::Error);
                     pcm_n.notify_waiters();
-                    (decoded_s, exp, Some((st.playback.clone(), st.callback.clone())))
+                    Some((st.playback.clone(), st.callback.clone()))
                 } else {
                     st.input_finished = true;
                     pcm_n.notify_waiters();
-                    (decoded_s, exp, None)
+                    None
                 }
             };
-            let _ = (decoded_s, expected);
             if let Some((snap, Some(cb))) = cb {
                 cb(snap);
             } else if persistent {
-                // Feed quiet silence tail until elapsed_ms overtakes decoded audio.
                 let silence = vec![0u8; 4096];
                 loop {
                     let keep = {
@@ -1056,8 +1496,8 @@ impl AudioBackend for AirPlaySink {
                         break;
                     }
                     let wrote = {
-                        let mut rt = rt_ref.lock().await;
-                        match rt.cli_stdin.as_mut() {
+                        let mut sin_guard = stdin_ref.lock().await;
+                        match sin_guard.as_mut() {
                             Some(sin) => sin.write_all(&silence).await.is_ok(),
                             None => false,
                         }
@@ -1068,36 +1508,66 @@ impl AudioBackend for AirPlaySink {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             } else {
-                let mut rt = rt_ref.lock().await;
-                drop(rt.cli_stdin.take());
+                drop(stdin_ref.lock().await.take());
             }
         });
         self.rt.lock().await.track_task = Some(pump_handle);
 
-        // Wait up to 30s for `[STATUS] audio`.
-        let ready = tokio::time::timeout(AUDIO_READY_TIMEOUT, async {
-            loop {
-                {
-                    let st = self.state.lock().unwrap();
-                    if st.audio_ready {
-                        return Ok(());
-                    }
-                    if st.transport_failed || st.decode_failed {
-                        return Err("AirPlay stream failed before audio became ready".to_string());
-                    }
-                }
-                self.pcm_notify.notified().await;
+        // Wait up to 30s for `[STATUS] audio`, exiting promptly on failure, seek-past-EOF,
+        // or a DACP stop (`load_gen` change).
+        let ready = wait_notified_timeout(&self.pcm_notify, AUDIO_READY_TIMEOUT, || {
+            let st = self.state.lock().unwrap();
+            if st.load_gen != my_gen {
+                Some(Err("AirPlay track stopped before readiness".to_string()))
+            } else if st.decode_failed {
+                Some(Err("ffmpeg PCM decode failed".to_string()))
+            } else if st.transport_failed {
+                Some(Err("AirPlay stream failed before audio became ready".to_string()))
+            } else if st.audio_ready {
+                Some(Ok(true))
+            } else if st.input_finished && st.decoded_bytes == 0 {
+                Some(Ok(false))
+            } else {
+                None
             }
         })
         .await;
-        match ready {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err("timed out waiting for AirPlay audio readiness".into()),
+
+        let audio_ready = match ready {
+            Ok(v) => v,
+            Err(err) => {
+                self.abort_failed_load(my_gen).await;
+                return Err(err);
+            }
+        };
+
+        if !audio_ready {
+            self.stop_track_only().await;
+            self.proxy.clear_grant();
+            let emit = {
+                let mut st = self.state.lock().unwrap();
+                if st.load_gen == my_gen {
+                    st.pos.reset(clamped_start, false);
+                    st.playback.state = PlayerState::Idle;
+                    st.playback.idle_reason = Some(IdleReason::Finished);
+                    Some(st.playback.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = emit {
+                self.emit(snap);
+            }
+            return Ok(());
         }
 
         let start_ms = {
             let st = self.state.lock().unwrap();
+            if st.load_gen != my_gen {
+                drop(st);
+                self.proxy.clear_grant();
+                return Err("AirPlay track stopped before start".to_string());
+            }
             if st.route_protocol == AirPlayProtocol::Raop {
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1108,29 +1578,66 @@ impl AudioBackend for AirPlaySink {
                 0
             }
         };
-        self.send_pipe_cmd(&format!("START_UNIX_MS={start_ms}\nACTION=START\n"))
-            .await?;
+        let mut start_cmd = format!("START_UNIX_MS={start_ms}\nACTION=START\n");
+        if !autoplay {
+            start_cmd.push_str("ACTION=PAUSE\n");
+        }
+        if let Err(err) = self.send_pipe_cmd(&start_cmd).await {
+            self.abort_failed_load(my_gen).await;
+            return Err(err);
+        }
 
-        // Best-effort cover artwork delivery (never fails track start).
+        // Spawn periodic progress updates for AirPlay displays.
+        let prog_st = Arc::clone(&self.state);
+        let prog_lock = Arc::clone(&self.cmd_lock);
+        let prog_pipe = Arc::clone(&self.cmd_pipe);
+        let progress_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let (ok, pos, dur) = {
+                    let st = prog_st.lock().unwrap();
+                    let ok = st.audio_ready
+                        && matches!(st.playback.state, PlayerState::Playing | PlayerState::Paused);
+                    (ok, st.pos.current(), st.metadata.duration.unwrap_or(0.0))
+                };
+                if !ok {
+                    continue;
+                }
+                let msg = format!(
+                    "DURATION={}\nPROGRESS={}\n",
+                    dur.max(0.0).floor() as u64,
+                    pos.max(0.0).floor() as u64,
+                );
+                let _ = send_pipe_cmd_on(&prog_lock, &prog_pipe, &msg).await;
+            }
+        });
+        self.rt.lock().await.progress_task = Some(progress_handle);
+
+        // Best-effort cover artwork delivery (never fails track start, uses shared cmd_pipe lock).
         if !metadata.artwork_url.is_empty() {
             let art_url = metadata.artwork_url.clone();
             let ffmpeg = self.options.ffmpeg_bin.clone();
+            let allow_loopback = self.options.allow_loopback;
             let cover_path = {
                 let rt = self.rt.lock().await;
                 rt.temp_dir.as_ref().map(|d| d.path().join("cover.jpg"))
             };
             if let Some(cover_path) = cover_path {
-                let st_for_art = Arc::clone(&self.state);
-                let _ = st_for_art;
-                let rt_for_art = Arc::clone(&self.rt);
+                let cmd_lock = Arc::clone(&self.cmd_lock);
+                let cmd_pipe = Arc::clone(&self.cmd_pipe);
                 let art_handle = tokio::spawn(async move {
-                    if let Ok(true) = prepare_square_artwork(&art_url, &cover_path, &ffmpeg).await {
+                    if let Ok(true) = prepare_square_artwork_with_policy(
+                        &art_url,
+                        &cover_path,
+                        &ffmpeg,
+                        allow_loopback,
+                    )
+                    .await
+                    {
                         let line = format!("ARTWORK={}\n", cover_path.to_string_lossy());
-                        let mut rt = rt_for_art.lock().await;
-                        if let Some(pipe) = rt.cmd_pipe.as_mut() {
-                            let _ = pipe.write_all(line.as_bytes()).await;
-                            let _ = pipe.flush().await;
-                        }
+                        let _ = send_pipe_cmd_on(&cmd_lock, &cmd_pipe, &line).await;
                     }
                 });
                 self.rt.lock().await.artwork_task = Some(art_handle);
@@ -1142,46 +1649,52 @@ impl AudioBackend for AirPlaySink {
 
     async fn play(&self) -> Result<(), String> {
         let _guard = self.op_lock.lock().await;
-        self.send_pipe_cmd("ACTION=PLAY\n").await?;
-        {
-            let mut st = self.state.lock().unwrap();
-            st.autoplay = true;
-            st.pos.set_playing(true);
-            st.playback.state = PlayerState::Playing;
+        if self.state.lock().unwrap().playback.state == PlayerState::Idle {
+            return Ok(());
         }
-        self.emit(self.status());
-        self.send_progress().await;
+        self.send_pipe_cmd("ACTION=PLAY\n").await?;
+        apply_play_pause_state(&self.state, true);
         Ok(())
     }
 
     async fn pause(&self) -> Result<(), String> {
         let _guard = self.op_lock.lock().await;
-        self.send_pipe_cmd("ACTION=PAUSE\n").await?;
-        {
-            let mut st = self.state.lock().unwrap();
-            st.autoplay = false;
-            st.pos.set_playing(false);
-            st.playback.state = PlayerState::Paused;
+        if self.state.lock().unwrap().playback.state == PlayerState::Idle {
+            return Ok(());
         }
-        self.emit(self.status());
-        self.send_progress().await;
+        self.send_pipe_cmd("ACTION=PAUSE\n").await?;
+        apply_play_pause_state(&self.state, false);
         Ok(())
     }
 
     async fn seek(&self, position: f64) -> Result<(), String> {
-        let (url, ct, meta, autoplay) = {
+        let (url, ct, headers, meta, autoplay) = {
             let st = self.state.lock().unwrap();
+            if st.playback.state == PlayerState::Idle {
+                return Ok(());
+            }
             let Some(url) = st.url.clone() else {
                 return Ok(());
             };
-            (url, st.content_type.clone(), st.metadata.clone(), st.autoplay)
+            (
+                url,
+                st.content_type.clone(),
+                st.headers.clone(),
+                st.metadata.clone(),
+                st.autoplay,
+            )
         };
-        self.load(&url, &ct, &HashMap::new(), autoplay, position.max(0.0), meta)
-            .await
+        let pos = crate::state::clamp_non_negative(position);
+        self.load(&url, &ct, &headers, autoplay, pos, meta).await
     }
 
     async fn stop(&self) -> Result<(), String> {
         let _guard = self.op_lock.lock().await;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.load_gen = st.load_gen.wrapping_add(1);
+        }
+        self.proxy.clear_grant();
         self.stop_track_only().await;
         if self.options.persistent {
             let _ = self.send_pipe_cmd("ACTION=FLUSH\n").await;
@@ -1190,6 +1703,8 @@ impl AudioBackend for AirPlaySink {
         }
         {
             let mut st = self.state.lock().unwrap();
+            st.url = None;
+            st.headers.clear();
             st.pos.reset(0.0, false);
             st.playback.state = PlayerState::Idle;
             st.playback.current_time = 0.0;
@@ -1212,17 +1727,12 @@ impl AudioBackend for AirPlaySink {
     }
 }
 
-/// Normalize paths cleanly in tests too (`PathBuf` imported).
-pub fn _temp_cover_path(dir: &Path) -> PathBuf {
-    dir.join("cover.jpg")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn dacp_identity_matches_python_rules() {
+    fn dacp_identity_matches_python_rules_and_utf8_safe() {
         let raop = AirPlayTarget {
             protocol: AirPlayProtocol::Raop,
             device_id: "aa:bb:cc:dd:ee:ff".into(),
@@ -1236,6 +1746,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(dacp_identity(&ap2), "aabbccddeeff");
+
+        // Regression test: multi-byte UTF-8 > 16 bytes must not panic.
+        let utf8 = AirPlayTarget {
+            protocol: AirPlayProtocol::Auto,
+            device_id: "🔊Küche-speaker-123456".into(),
+            ..Default::default()
+        };
+        assert_eq!(dacp_identity(&utf8).chars().count(), 16);
     }
 
     #[test]
@@ -1243,6 +1761,7 @@ mod tests {
         let mut txt = BTreeMap::new();
         txt.insert("am".into(), "AppleTV6,2".into());
         txt.insert("et".into(), "0,1".into());
+        txt.insert("fn".into(), "Living Room\nEvil".into());
         let target = AirPlayTarget {
             host: "192.168.1.25".into(),
             port: 7000,
@@ -1265,16 +1784,24 @@ mod tests {
         );
         assert!(argv.windows(2).any(|w| w == ["--et", "0,1"]));
         assert!(argv.windows(2).any(|w| w == ["--am", "AppleTV6,2"]));
-        assert!(argv.windows(2).any(|w| w == ["--txt", "am=AppleTV6,2 et=0,1"]));
-        assert_eq!(argv.last().unwrap(), "192.168.1.25");
+        assert!(argv
+            .windows(2)
+            .any(|w| w == ["--txt", "am=AppleTV6,2 et=0,1 fn=Living_RoomEvil"]));
+        let len = argv.len();
+        assert_eq!(&argv[len - 2..], &["--", "192.168.1.25"]);
 
-        let ff = ffmpeg_pcm_argv("ffmpeg", "http://x/a.mp3", 12.5, 44100, 2);
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Referer".into(), "https://cdn.example/".into());
+        let ff = ffmpeg_pcm_argv_with_headers("ffmpeg", "http://x/a.mp3", &hdrs, 12.5, 44100, 2);
         assert!(ff.windows(2).any(|w| w == ["-ss", "12.500"]));
-        assert!(ff.windows(2).any(|w| w == ["pcm_s16le", "-f"]));
+        assert!(ff.windows(2).any(|w| w == ["-protocol_whitelist", "http,tcp"]));
+        let wl_pos = ff.iter().position(|a| a == "-protocol_whitelist").unwrap();
+        assert!(!ff[wl_pos + 1].contains("https") && !ff[wl_pos + 1].contains("file"));
+        assert!(ff.windows(2).any(|w| w == ["-headers", "Referer: https://cdn.example/\r\n"]));
     }
 
     #[test]
-    fn parses_cliairplay_status_and_event_lines() {
+    fn parses_cliairplay_status_and_event_lines_and_native_progress() {
         let st = parse_cliairplay_line("[STATUS] playing elapsed_ms=12340 route=airplay2").unwrap();
         assert_eq!(st.kind, "status");
         assert_eq!(st.name, "playing");
@@ -1284,5 +1811,53 @@ mod tests {
         assert_eq!(ev.kind, "event");
         assert_eq!(ev.name, "remote");
         assert_eq!(ev.values.get("command").unwrap(), "pause");
+
+        let state = Arc::new(Mutex::new(SharedState {
+            start_pending: true,
+            autoplay: false,
+            ..SharedState::default()
+        }));
+        let pcm_n = Arc::new(Notify::new());
+        let flush_n = Arc::new(Notify::new());
+        process_cliairplay_line("[STATUS] started", &state, &pcm_n, &flush_n, true);
+        assert_eq!(state.lock().unwrap().playback.state, PlayerState::Paused);
+        process_cliairplay_line(
+            "player latency is 450 ms",
+            &state,
+            &pcm_n,
+            &flush_n,
+            true,
+        );
+        assert_eq!(state.lock().unwrap().playback.state, PlayerState::Paused);
+    }
+
+    #[tokio::test]
+    async fn airplay_sink_rejects_untrusted_loopback_and_allows_trusted_origin() {
+        let mut opts = AirPlayOptions::default();
+        opts.ffmpeg_bin = "nonexistent-ffmpeg-bin".into();
+        opts.allowed_loopback_origins = vec![("127.0.0.1".into(), 8010)];
+        // Arbitrary loopback service (:8011) is rejected before touching transport.
+        let sink = AirPlaySink::new(AirPlayTarget::default(), opts);
+        let blocked = sink
+            .load(
+                "http://127.0.0.1:8011/cert",
+                "audio/mpeg",
+                &HashMap::new(),
+                true,
+                0.0,
+                SinkMetadata::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            blocked.contains("not permitted")
+                || blocked.contains("loopback")
+                || blocked.contains("restricted"),
+            "unexpected error: {blocked}"
+        );
+        assert!(crate::state::is_trusted_loopback_origin(
+            "http://127.0.0.1:8010/manifest/1.mpd",
+            &[("127.0.0.1".into(), 8010)],
+        ));
     }
 }

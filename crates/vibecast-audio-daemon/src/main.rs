@@ -9,6 +9,7 @@
 
 mod config;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
 use vibecast_platform::{AuthProviderKind, PlatformInputs, RunningReceiver, SinkHandle};
 use vibecast_player_api::Player;
@@ -171,9 +173,18 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+#[must_use]
+fn clamp_discovery_timeout(raw: f64) -> Duration {
+    let secs = if raw.is_finite() {
+        raw.clamp(0.5, 30.0)
+    } else {
+        4.0
+    };
+    Duration::from_secs_f64(secs)
+}
+
 async fn run_discover(disc: &DiscoverArgs) -> anyhow::Result<()> {
-    let secs = disc.timeout.clamp(0.5, 30.0);
-    let duration = Duration::from_secs_f64(secs);
+    let duration = clamp_discovery_timeout(disc.timeout);
 
     let sonos = match disc.kind {
         DiscoverKind::All | DiscoverKind::Sonos => Some(discover_sonos(duration)),
@@ -253,14 +264,15 @@ async fn run_discover(disc: &DiscoverArgs) -> anyhow::Result<()> {
 
 async fn run_daemon(args: &Args) -> anyhow::Result<()> {
     let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
-    std::fs::create_dir_all(&data_dir)
+    tokio::fs::create_dir_all(&data_dir)
+        .await
         .with_context(|| format!("creating data dir {}", data_dir.display()))?;
 
-    let mut cfg = AudioDaemonConfig::load(args.config.as_deref(), &data_dir)?;
+    let mut cfg = AudioDaemonConfig::load_async(args.config.as_deref(), &data_dir).await?;
     apply_cli_overrides(args, &mut cfg)?;
     cfg.validate()?;
 
-    let mut platform_cfg = cfg.to_platform_config();
+    let platform_cfg = cfg.to_platform_config();
     let certs_raw = args
         .certs
         .as_deref()
@@ -281,8 +293,6 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
         media_processors.push(Arc::clone(proc) as Arc<dyn MediaProcessor>);
     }
 
-    // `Config::load` isn't used inside `vibecast_platform::run`; it receives our typed `Config`.
-    let _ = &mut platform_cfg;
     let inputs = PlatformInputs {
         data_dir: data_dir.clone(),
         certs_path,
@@ -296,26 +306,51 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
         .await
         .context("starting vibecast platform receiver")?;
 
+    // Share the routed LAN IP discovered by vibecast-platform with MediaRelayServer
+    // when `[processor].bind_host` was wildcarded and `[processor].public_host` unset.
+    if let Some(ref proc) = processor {
+        let local = receiver.local_ip.trim();
+        if !local.is_empty()
+            && local != "0.0.0.0"
+            && local != "::"
+            && !vibecast_sdk::is_loopback_host_str(local)
+        {
+            proc.relay().set_public_host_if_auto(local.to_string());
+        }
+    }
+
+    let mut trusted_origins: Vec<(String, u16)> = vec![
+        ("127.0.0.1".into(), receiver.player_port),
+        ("::1".into(), receiver.player_port),
+        ("localhost".into(), receiver.player_port),
+    ];
+    if !receiver.local_ip.trim().is_empty()
+        && receiver.local_ip != "0.0.0.0"
+        && receiver.local_ip != "::"
+    {
+        trusted_origins.push((receiver.local_ip.clone(), receiver.player_port));
+    }
+    if let Some(ref proc) = processor {
+        let (relay_host, relay_port) = proc.relay().public_origin();
+        trusted_origins.push((relay_host, relay_port));
+        trusted_origins.push(("127.0.0.1".into(), relay_port));
+        trusted_origins.push(("::1".into(), relay_port));
+        trusted_origins.push(("localhost".into(), relay_port));
+    }
+
     let mut registered = Vec::new();
     for entry in &cfg.sinks {
         if !entry.enabled() {
             tracing::info!(sink_id = %entry.id(), "skipping disabled sink");
             continue;
         }
-        match register_configured_sink(&receiver, entry, &data_dir).await {
+        match register_configured_sink(&receiver, entry, &data_dir, &trusted_origins).await {
             Ok(reg) => {
                 tracing::info!(sink_id = %reg.id, name = %entry.name(), "registered audio sink");
                 registered.push(reg);
             }
             Err(err) => {
-                for r in registered.drain(..) {
-                    r.handle.unregister().await;
-                    r.driver.shutdown_driver().await;
-                }
-                receiver.shutdown().await;
-                if let Some(proc) = processor {
-                    proc.shutdown().await;
-                }
+                teardown_daemon(registered, receiver, processor).await;
                 return Err(err);
             }
         }
@@ -336,22 +371,34 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
 
     wait_for_shutdown_signal().await?;
     tracing::info!("shutdown signal received; tearing down sinks");
+    teardown_daemon(registered, receiver, processor).await;
+    Ok(())
+}
 
+async fn teardown_daemon(
+    registered: Vec<RegisteredSink>,
+    receiver: RunningReceiver,
+    processor: Option<Arc<FfmpegAudioProcessor>>,
+) {
+    let mut set = JoinSet::new();
     for r in registered {
-        r.handle.unregister().await;
-        r.driver.shutdown_driver().await;
+        set.spawn(async move {
+            r.handle.unregister().await;
+            r.driver.shutdown_driver().await;
+        });
     }
+    while set.join_next().await.is_some() {}
     receiver.shutdown().await;
     if let Some(proc) = processor {
         proc.shutdown().await;
     }
-    Ok(())
 }
 
 async fn register_configured_sink(
     receiver: &RunningReceiver,
     entry: &SinkEntry,
     data_dir: &Path,
+    trusted_origins: &[(String, u16)],
 ) -> anyhow::Result<RegisteredSink> {
     match entry {
         SinkEntry::Mpv {
@@ -362,11 +409,12 @@ async fn register_configured_sink(
             extra_args,
             ..
         } => {
-            let mut reg = MpvSink::registration(id, name);
-            if let Some(m) = model {
-                reg.model = Some(m.clone());
-            }
-            let backend = Arc::new(MpvSink::new(mpv_bin).with_extra_args(extra_args.clone()));
+            let reg = MpvSink::registration(id, name, model.clone());
+            let backend = Arc::new(
+                MpvSink::new(mpv_bin)
+                    .with_extra_args(extra_args.clone())
+                    .with_allowed_loopback_origins(trusted_origins.to_vec()),
+            );
             spawn_and_register(receiver, id, reg, backend).await
         }
         SinkEntry::Command {
@@ -376,13 +424,11 @@ async fn register_configured_sink(
             command,
             ..
         } => {
-            let mut reg = CommandSink::registration(id, name);
-            if let Some(m) = model {
-                reg.model = Some(m.clone());
-            }
+            let reg = CommandSink::registration(id, name, model.clone());
             let backend = Arc::new(
                 CommandSink::new(command)
-                    .map_err(|e| anyhow::anyhow!("command sink {id:?}: {e}"))?,
+                    .map_err(|e| anyhow::anyhow!("command sink {id:?}: {e}"))?
+                    .with_allowed_loopback_origins(trusted_origins.to_vec()),
             );
             spawn_and_register(receiver, id, reg, backend).await
         }
@@ -434,46 +480,37 @@ async fn register_configured_sink(
             persistent_stream,
             ..
         } => {
-            let resolved_creds = resolve_secret(
+            let resolved = resolve_secret_fields(
                 id,
-                "credentials",
-                credentials.as_deref(),
-                credentials_file.as_deref(),
                 data_dir,
-            )
-            .await?;
-            let resolved_legacy = resolve_secret(
-                id,
-                "legacy_secret",
-                legacy_secret.as_deref(),
-                legacy_secret_file.as_deref(),
-                data_dir,
-            )
-            .await?;
-            let resolved_pw = resolve_secret(
-                id,
-                "password",
-                password.as_deref(),
-                password_file.as_deref(),
-                data_dir,
+                [
+                    ("credentials", credentials.as_deref(), credentials_file.as_deref()),
+                    (
+                        "legacy_secret",
+                        legacy_secret.as_deref(),
+                        legacy_secret_file.as_deref(),
+                    ),
+                    ("password", password.as_deref(), password_file.as_deref()),
+                ],
             )
             .await?;
 
             let target = AirPlayTarget {
-                host: host.clone(),
+                host: host.trim().to_string(),
                 port: *port,
                 protocol: *protocol,
                 device_id: device_id.clone().unwrap_or_else(|| id.clone()),
                 name: name.clone(),
-                credentials: resolved_creds,
-                legacy_secret: resolved_legacy,
-                password: resolved_pw,
+                credentials: resolved[0].clone(),
+                legacy_secret: resolved[1].clone(),
+                password: resolved[2].clone(),
                 interface: interface.clone(),
                 ..AirPlayTarget::default()
             };
             let mut options = AirPlayOptions {
                 cliairplay_bin: cliairplay_bin.clone(),
                 ffmpeg_bin: ffmpeg_bin.clone(),
+                allowed_loopback_origins: trusted_origins.to_vec(),
                 ..AirPlayOptions::default()
             };
             if let Some(ms) = latency_ms {
@@ -483,13 +520,22 @@ async fn register_configured_sink(
                 options.persistent = *persist;
             }
             let backend = Arc::new(AirPlaySink::new(target, options));
-            let mut reg = AirPlaySink::registration(id, name);
-            if let Some(m) = model {
-                reg.model = Some(m.clone());
-            }
+            let reg = AirPlaySink::registration(id, name, model.clone());
             spawn_and_register(receiver, id, reg, backend).await
         }
     }
+}
+
+async fn resolve_secret_fields<const N: usize>(
+    id: &str,
+    data_dir: &Path,
+    items: [(&str, Option<&str>, Option<&str>); N],
+) -> anyhow::Result<[Option<String>; N]> {
+    let mut out = std::array::from_fn(|_| None);
+    for (idx, (field, inline, file)) in items.into_iter().enumerate() {
+        out[idx] = resolve_secret(id, field, inline, file, data_dir).await?;
+    }
+    Ok(out)
 }
 
 async fn spawn_and_register<B: AudioBackend + 'static>(
@@ -572,7 +618,37 @@ fn apply_cli_overrides(args: &Args, cfg: &mut AudioDaemonConfig) -> anyhow::Resu
     Ok(())
 }
 
-/// Format discovered devices as copy-pasteable `[[sinks]]` TOML entries.
+fn next_unique_id(prefix: &str, name: &str, fallback: &str, used: &mut HashSet<String>) -> String {
+    let slug = slugify(name);
+    let base = if slug.is_empty() {
+        fallback.to_string()
+    } else {
+        format!("{prefix}-{slug}")
+    };
+    if used.insert(base.clone()) {
+        return base;
+    }
+    for n in 2usize.. {
+        let candidate = format!("{base}-{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn push_sink_header(out: &mut String, kind: &str, id: &str, name: &str, model: Option<&str>) {
+    out.push_str("[[sinks]]\n");
+    out.push_str(&format!("type = {}\n", toml_quote(kind)));
+    out.push_str(&format!("id = {}\n", toml_quote(id)));
+    out.push_str(&format!("name = {}\n", toml_quote(name)));
+    if let Some(m) = model {
+        out.push_str(&format!("model = {}\n", toml_quote(m)));
+    }
+}
+
+/// Format discovered devices as copy-pasteable `[[sinks]]` TOML entries with
+/// guaranteed-unique `id`s.
 #[must_use]
 pub fn render_discovery_toml(
     sonos: &[DiscoveredSonosDevice],
@@ -580,36 +656,27 @@ pub fn render_discovery_toml(
     airplay: &[DiscoveredAirPlayDevice],
 ) -> String {
     let mut out = String::new();
+    let mut used = HashSet::new();
     for dev in sonos {
-        let slug = slugify(&dev.name);
-        let id = if slug.is_empty() {
-            "sonos-speaker".to_string()
-        } else {
-            format!("sonos-{slug}")
-        };
-        out.push_str("[[sinks]]\n");
-        out.push_str("type = \"sonos\"\n");
-        out.push_str(&format!("id = {}\n", toml_quote(&id)));
-        out.push_str(&format!("name = {}\n", toml_quote(&dev.name)));
-        if let Some(ref model) = dev.model_name {
-            out.push_str(&format!("model = {}\n", toml_quote(model)));
-        }
+        let id = next_unique_id("sonos", &dev.name, "sonos-speaker", &mut used);
+        push_sink_header(
+            &mut out,
+            "sonos",
+            &id,
+            &dev.name,
+            dev.model_name.as_deref(),
+        );
         out.push_str(&format!("host = {}\n\n", toml_quote(&dev.host)));
     }
     for dev in dlna {
-        let slug = slugify(&dev.name);
-        let id = if slug.is_empty() {
-            "dlna-renderer".to_string()
-        } else {
-            format!("dlna-{slug}")
-        };
-        out.push_str("[[sinks]]\n");
-        out.push_str("type = \"dlna\"\n");
-        out.push_str(&format!("id = {}\n", toml_quote(&id)));
-        out.push_str(&format!("name = {}\n", toml_quote(&dev.name)));
-        if let Some(ref model) = dev.model_name {
-            out.push_str(&format!("model = {}\n", toml_quote(model)));
-        }
+        let id = next_unique_id("dlna", &dev.name, "dlna-renderer", &mut used);
+        push_sink_header(
+            &mut out,
+            "dlna",
+            &id,
+            &dev.name,
+            dev.model_name.as_deref(),
+        );
         out.push_str(&format!(
             "description_url = {}\n\n",
             toml_quote(&dev.description_url)
@@ -617,16 +684,8 @@ pub fn render_discovery_toml(
     }
     for dev in airplay {
         if let Ok(target) = dev.to_target() {
-            let slug = slugify(&dev.name);
-            let id = if slug.is_empty() {
-                "airplay-speaker".to_string()
-            } else {
-                format!("airplay-{slug}")
-            };
-            out.push_str("[[sinks]]\n");
-            out.push_str("type = \"airplay\"\n");
-            out.push_str(&format!("id = {}\n", toml_quote(&id)));
-            out.push_str(&format!("name = {}\n", toml_quote(&dev.name)));
+            let id = next_unique_id("airplay", &dev.name, "airplay-speaker", &mut used);
+            push_sink_header(&mut out, "airplay", &id, &dev.name, None);
             out.push_str(&format!("host = {}\n", toml_quote(&target.host)));
             out.push_str(&format!("port = {}\n", target.port));
             out.push_str(&format!(
@@ -658,7 +717,9 @@ fn slugify(raw: &str) -> String {
 }
 
 fn toml_quote(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+    serde_json::to_string(s)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('\x7f', "\\u007f")
 }
 
 fn init_tracing(log_level: Option<&str>) {
@@ -682,14 +743,30 @@ mod tests {
     use vibecast_sinks_audio::AirPlayService;
 
     #[test]
-    fn renders_valid_toml_for_discovered_devices() {
-        let sonos = vec![DiscoveredSonosDevice {
-            host: "192.168.1.41".into(),
-            name: "Office".into(),
-            room_name: Some("Office".into()),
-            model_name: Some("Sonos Era 100".into()),
-            udn: "uuid:RINCON_1".into(),
-        }];
+    fn renders_valid_unique_toml_for_discovered_devices_and_clamps_nan_timeout() {
+        assert_eq!(clamp_discovery_timeout(f64::NAN), Duration::from_secs(4));
+        assert_eq!(
+            clamp_discovery_timeout(f64::INFINITY),
+            Duration::from_secs(4)
+        );
+        assert_eq!(clamp_discovery_timeout(0.1), Duration::from_millis(500));
+
+        let sonos = vec![
+            DiscoveredSonosDevice {
+                host: "192.168.1.41".into(),
+                name: "Office".into(),
+                room_name: Some("Office".into()),
+                model_name: Some("Sonos Era 100".into()),
+                udn: "uuid:RINCON_1".into(),
+            },
+            DiscoveredSonosDevice {
+                host: "192.168.1.43".into(),
+                name: "Office".into(),
+                room_name: Some("Office".into()),
+                model_name: Some("Sonos Move".into()),
+                udn: "uuid:RINCON_2".into(),
+            },
+        ];
         let dlna = vec![DiscoveredDlnaDevice {
             device_id: "uuid:DLNA_1".into(),
             name: "Living Room AVR".into(),
@@ -712,8 +789,11 @@ mod tests {
         }];
 
         let rendered = render_discovery_toml(&sonos, &dlna, &airplay);
-        let parsed: AudioDaemonConfig = toml::from_str(&rendered).expect("rendered TOML parses cleanly");
-        assert_eq!(parsed.sinks.len(), 3);
+        let parsed: AudioDaemonConfig =
+            toml::from_str(&rendered).expect("rendered TOML parses cleanly");
+        assert_eq!(parsed.sinks.len(), 4);
+        assert_eq!(parsed.sinks[0].id(), "sonos-office");
+        assert_eq!(parsed.sinks[1].id(), "sonos-office-2");
         parsed.validate().unwrap();
     }
 }

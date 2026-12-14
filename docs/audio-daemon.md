@@ -8,11 +8,12 @@ Each enabled `[[sinks]]` entry is advertised as an independent Google Cast recei
 
 | Crate | Responsibility |
 | --- | --- |
-| `vibecast-processor-ffmpeg` | Implements `vibecast_sdk::MediaProcessor` (`FfmpegAudioProcessor`). Extracts highest-bitrate `<BaseURL>` audio streams from YouTube inline DASH manifests, remuxes (`-c:a copy`) or transcodes (`libmp3lame` 192 kbps CBR) incompatible / HTTPS / loopback / header-authenticated streams into bounded temporary files, serves `GET`/`HEAD` HTTP `Range` (`200`/`206`/`416`) requests from a LAN-reachable relay (`MediaRelayServer`), prepares square cover artwork (`prepare_square_artwork`), and cancels active `ffmpeg` jobs cleanly on session stop. |
+| `vibecast-audio-common` | Shared loopback SSRF-safe reverse proxy (`SsrfSafeProxy`), validated redirect-aware HTTP helpers (`send_validated_request`, `validate_target_host`), `GuardedListener`/`GuardedStream`, subprocess proxy-env hygiene, and square cover artwork preparation. |
+| `vibecast-processor-ffmpeg` | Implements `vibecast_sdk::MediaProcessor` (`FfmpegAudioProcessor`). Extracts highest-bitrate `<BaseURL>` audio streams from YouTube inline DASH manifests, remuxes (`-c:a copy`) or transcodes (`libmp3lame` 192 kbps CBR) incompatible / HTTPS / loopback / header-authenticated streams into bounded temporary files, serves `GET`/`HEAD` HTTP `Range` (`200`/`206`/`416`) requests from a LAN-reachable relay (`MediaRelayServer`), and cancels active `ffmpeg` jobs cleanly on session stop. |
 | `vibecast-sinks-audio` | Pure-Rust audio backends (`SonosSink`, `DlnaSink`, `MpvSink`, `CommandSink`), AirPlay backend (`AirPlaySink` driving `cliairplay` + `ffmpeg` s16le PCM pipe + `DacpServer`), async `SinkDriver` actor (`vibecast_player_api::Player`), and LAN speaker discovery (`discover_sonos`, `discover_dlna`, `discover_airplay`). |
 | `vibecast-audio-daemon` | Host binary assembling `vibecast_platform::run`, `FfmpegAudioProcessor`, configured `[[sinks]]`, signal handling (`SIGINT`/`SIGTERM`), and the `discover` CLI subcommand. |
 
-All three crates enforce `#![forbid(unsafe_code)]`.
+All four crates enforce `#![forbid(unsafe_code)]`.
 
 ## Quick Start
 
@@ -48,9 +49,9 @@ AirPlay virtual bridges (`am=aircast` / `am=airupnp` or `*-aircast` hostnames) a
 
 ## Audio Processing & LAN HTTP Relay (`[processor]`)
 
-Cast apps often resolve streams that hardware speakers cannot fetch directly (inline YouTube `data:application/dash+xml` manifests, `webm`/Opus streams on older Sonos/DLNA firmware, expiring signed HTTPS URLs, or custom `User-Agent`/`Referer` headers).
+Cast apps often resolve streams that hardware speakers cannot fetch directly (inline YouTube `StreamSource::InlineManifest` DASH manifests, `webm`/Opus streams on older Sonos/DLNA firmware, expiring signed HTTPS URLs, or custom `User-Agent`/`Referer` headers).
 
-When `[processor].enabled = true`, `FfmpegAudioProcessor::prepare`:
+When `[processor].enabled = true`, `FfmpegAudioProcessor::process`:
 
 1. Extracts direct audio streams from inline DASH manifests when present.
 2. Checks whether the sink's `PlayerCapabilities` + URL scheme allow direct playback.
@@ -61,7 +62,7 @@ When `[processor].enabled = true`, `FfmpegAudioProcessor::prepare`:
 
 - **`sonos`**: Pure-Rust UPnP `AVTransport:1` / `RenderingControl:1` client targeting `http://{host}:1400`, with DIDL-Lite metadata and safe volume initialization.
 - **`dlna`**: Pure-Rust UPnP MediaRenderer client reading `description_url`, probing `ConnectionManager::GetProtocolInfo` capabilities, and driving `AVTransport` / `RenderingControl`.
-- **`airplay`**: Wraps `cliairplay` + `ffmpeg` PCM feeder (`s16le`, `44100 Hz`, stereo) + authenticated loopback/LAN `DacpServer` (`_dacp._tcp.local.`), supporting `--cmdpipe` flush/pause (`persistent_stream = true`, `latency_ms`) and best-effort square cover artwork delivery. Secrets can be loaded from `credentials_file`, `legacy_secret_file`, or `password_file`.
+- **`airplay`**: Wraps `cliairplay` + `ffmpeg` PCM feeder (`s16le`, `44100 Hz`, stereo) + authenticated loopback/LAN `DacpServer` (`_dacp._tcp.local.`), supporting `--cmdpipe` flush/pause (`persistent_stream = true`, `latency_ms`) and best-effort square cover artwork delivery. Secrets can be loaded from `credentials_file`, `legacy_secret_file`, or `password_file`. Note: `cliairplay` only accepts secrets via CLI arguments (`--auth`, `--secret`, `--password`), so on multi-user Linux hosts mount `/proc` with `hidepid=2` if local secret confidentiality is required.
 - **`mpv`**: Manages a persistent `--idle=yes` `mpv` instance via Unix domain JSON IPC (`loadfile`, `paused-for-cache`, seek clamping, and race-free track replacement).
 - **`command`**: Spawns a direct argv subprocess (`exec`-style, no shell) replacing `{url}` and `{start_time}`, with `SIGSTOP`/`SIGCONT` pause/resume.
 

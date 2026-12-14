@@ -2,13 +2,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::header::{ACCEPT_RANGES, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use axum::http::header::{
+    ACCEPT_RANGES, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -21,30 +23,16 @@ use tokio::task::JoinHandle;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+pub use vibecast_audio_common::{local_address_for, normalize_ip, GuardedListener};
+
 const RELAY_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_FILES_PER_SESSION: usize = 2;
-
-/// Determine the local IP address routed toward `target_host` using a
-/// connectionless UDP socket probe (no packets are transmitted).
-pub fn local_address_for(target_host: &str) -> std::io::Result<IpAddr> {
-    if let Ok(ip) = target_host.trim().parse::<IpAddr>() {
-        if ip.is_loopback() {
-            return Ok(if ip.is_ipv6() {
-                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-            } else {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            });
-        }
-    }
-    let bind_addr: SocketAddr = if target_host.contains(':') {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
-    };
-    let sock = UdpSocket::bind(bind_addr)?;
-    sock.connect((target_host, 9))?;
-    Ok(sock.local_addr()?.ip())
-}
+const DEFAULT_MAX_TOTAL_FILES: usize = 32;
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_MAX_HTTP_CONNS: usize = 32;
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const RELAY_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 struct RelayEntry {
@@ -58,17 +46,22 @@ struct RelayEntry {
 struct RelayStore {
     entries: HashMap<String, RelayEntry>,
     session_order: HashMap<String, VecDeque<String>>,
+    global_order: VecDeque<String>,
+    total_bytes: u64,
 }
 
 /// Bounded temporary-file HTTP server serving prepared audio files over LAN
 /// with `Range` (`206`), `HEAD`, and DLNA/Sonos transfer headers.
 pub struct MediaRelayServer {
-    _temp_dir: Arc<TempDir>,
+    temp_dir: Mutex<Option<TempDir>>,
     temp_root: PathBuf,
     bind_host: String,
-    public_host: String,
+    auto_detected_host: bool,
+    public_host: std::sync::RwLock<String>,
     port: u16,
     max_files_per_session: usize,
+    max_total_files: usize,
+    max_total_bytes: u64,
     store: Arc<RwLock<RelayStore>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -76,9 +69,14 @@ pub struct MediaRelayServer {
 
 impl std::fmt::Debug for MediaRelayServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let host = self
+            .public_host
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         f.debug_struct("MediaRelayServer")
             .field("bind_host", &self.bind_host)
-            .field("public_host", &self.public_host)
+            .field("public_host", &host)
             .field("port", &self.port)
             .finish()
     }
@@ -86,9 +84,6 @@ impl std::fmt::Debug for MediaRelayServer {
 
 impl MediaRelayServer {
     /// Bind and spawn a relay server listening on `(bind_host, port)`.
-    ///
-    /// If `public_host` is `None` and `bind_host` is a wildcard address
-    /// (`0.0.0.0` or `::`), the host's default LAN IP is resolved once at startup.
     pub async fn start(
         bind_host: impl Into<String>,
         port: u16,
@@ -97,21 +92,31 @@ impl MediaRelayServer {
         let bind_host = bind_host.into();
         let listener = TcpListener::bind((bind_host.as_str(), port)).await?;
         let bound_port = listener.local_addr()?.port();
-        let public_host = match public_host {
-            Some(host) if !host.trim().is_empty() => host.trim().to_string(),
+        let (auto_detected_host, resolved_host) = match public_host {
+            Some(host) if !host.trim().is_empty() => (false, host.trim().to_string()),
             _ if bind_host == "0.0.0.0" || bind_host == "::" || bind_host.is_empty() => {
-                local_address_for("8.8.8.8")
+                let detected = local_address_for("8.8.8.8")
+                    .or_else(|_| local_address_for("192.0.2.1"))
+                    .or_else(|_| local_address_for("2001:db8::1"))
                     .map(|ip| ip.to_string())
-                    .unwrap_or_else(|_| "127.0.0.1".to_string())
+                    .unwrap_or_else(|_| {
+                        tracing::warn!(
+                            "unable to determine routed LAN IP for MediaRelayServer; falling back to 127.0.0.1"
+                        );
+                        "127.0.0.1".to_string()
+                    });
+                (true, detected)
             }
-            _ => bind_host.clone(),
+            _ => (false, bind_host.clone()),
         };
 
-        let temp_dir = Arc::new(
+        let temp_dir = tokio::task::spawn_blocking(|| {
             tempfile::Builder::new()
                 .prefix("vibecast-audio-relay-")
-                .tempdir()?,
-        );
+                .tempdir()
+        })
+        .await
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))??;
         let temp_root = temp_dir.path().to_path_buf();
         let store = Arc::new(RwLock::new(RelayStore::default()));
         let app_store = Arc::clone(&store);
@@ -119,9 +124,17 @@ impl MediaRelayServer {
             .route("/media/{token}", get(serve_media).head(head_media))
             .with_state(app_store);
 
+        let guarded = GuardedListener::new(
+            listener,
+            DEFAULT_MAX_HTTP_CONNS,
+            RELAY_IDLE_TIMEOUT,
+            RELAY_HEADER_TIMEOUT,
+            None,
+            None,
+        );
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let server = axum::serve(listener, router).with_graceful_shutdown(async {
+            let server = axum::serve(guarded, router).with_graceful_shutdown(async {
                 let _ = shutdown_rx.await;
             });
             if let Err(error) = server.await {
@@ -130,16 +143,45 @@ impl MediaRelayServer {
         });
 
         Ok(Self {
-            _temp_dir: temp_dir,
+            temp_dir: Mutex::new(Some(temp_dir)),
             temp_root,
             bind_host,
-            public_host,
+            auto_detected_host,
+            public_host: std::sync::RwLock::new(resolved_host),
             port: bound_port,
             max_files_per_session: DEFAULT_MAX_FILES_PER_SESSION,
+            max_total_files: DEFAULT_MAX_TOTAL_FILES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             store,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             task: Mutex::new(Some(task)),
         })
+    }
+
+    /// Update the advertised `public_host` only when `bind_host` was wildcarded
+    /// and `[processor].public_host` was not explicitly configured.
+    pub fn set_public_host_if_auto(&self, host: impl Into<String>) {
+        if !self.auto_detected_host {
+            return;
+        }
+        let h = host.into();
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut guard) = self.public_host.write() {
+                *guard = trimmed.to_string();
+            }
+        }
+    }
+
+    /// Return current advertised `(host, port)` pair.
+    #[must_use]
+    pub fn public_origin(&self) -> (String, u16) {
+        let host = self
+            .public_host
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "127.0.0.1".to_string());
+        (host, self.port)
     }
 
     /// Directory where the processor writes prepared temporary media files.
@@ -157,11 +199,8 @@ impl MediaRelayServer {
     /// Base HTTP URL (`http://<public_host>:<port>`).
     #[must_use]
     pub fn base_url(&self) -> String {
-        format!(
-            "http://{}:{}",
-            vibecast_sdk::format_url_host(&self.public_host),
-            self.port
-        )
+        let (host, port) = self.public_origin();
+        format!("http://{}:{}", vibecast_sdk::format_url_host(&host), port)
     }
 
     /// Generate a fresh opaque file path inside the relay's temp directory.
@@ -178,7 +217,6 @@ impl MediaRelayServer {
     }
 
     /// Register a prepared file for `session_id`, returning its HTTP URL.
-    /// Evicts older files past `max_files_per_session` for that session.
     pub async fn register_file(
         &self,
         session_id: &str,
@@ -191,6 +229,7 @@ impl MediaRelayServer {
         let mut evicted_paths = Vec::new();
         {
             let mut guard = self.store.write().await;
+            guard.total_bytes = guard.total_bytes.saturating_add(size);
             guard.entries.insert(
                 token.clone(),
                 RelayEntry {
@@ -200,6 +239,8 @@ impl MediaRelayServer {
                     converted,
                 },
             );
+            guard.global_order.push_back(token.clone());
+
             let mut expired_tokens = Vec::new();
             {
                 let queue = guard
@@ -215,6 +256,24 @@ impl MediaRelayServer {
             }
             for old_token in expired_tokens {
                 if let Some(old) = guard.entries.remove(&old_token) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(old.size);
+                    evicted_paths.push(old.path);
+                }
+            }
+
+            while (guard.entries.len() > self.max_total_files
+                || guard.total_bytes > self.max_total_bytes)
+                && !guard.global_order.is_empty()
+            {
+                let Some(oldest) = guard.global_order.pop_front() else {
+                    break;
+                };
+                if oldest == token {
+                    guard.global_order.push_back(oldest);
+                    break;
+                }
+                if let Some(old) = guard.entries.remove(&oldest) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(old.size);
                     evicted_paths.push(old.path);
                 }
             }
@@ -233,6 +292,7 @@ impl MediaRelayServer {
             if let Some(tokens) = guard.session_order.remove(session_id) {
                 for token in tokens {
                     if let Some(entry) = guard.entries.remove(&token) {
+                        guard.total_bytes = guard.total_bytes.saturating_sub(entry.size);
                         evicted_paths.push(entry.path);
                     }
                 }
@@ -250,15 +310,20 @@ impl MediaRelayServer {
         }
         let task = self.task.lock().unwrap().take();
         if let Some(task) = task {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
         }
         let paths: Vec<PathBuf> = {
             let mut guard = self.store.write().await;
             guard.session_order.clear();
+            guard.global_order.clear();
+            guard.total_bytes = 0;
             guard.entries.drain().map(|(_, e)| e.path).collect()
         };
         for path in paths {
             let _ = tokio::fs::remove_file(path).await;
+        }
+        if let Some(dir) = self.temp_dir.lock().unwrap().take() {
+            let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
         }
     }
 }
@@ -315,9 +380,14 @@ async fn serve_common(
     };
 
     let body = if is_head {
-        Body::empty()
+        match tokio::time::timeout(RELAY_OPEN_TIMEOUT, tokio::fs::try_exists(&entry.path)).await {
+            Ok(Ok(true)) => Body::empty(),
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        }
     } else {
-        let Ok(mut file) = tokio::fs::File::open(&entry.path).await else {
+        let Ok(Ok(mut file)) =
+            tokio::time::timeout(RELAY_OPEN_TIMEOUT, tokio::fs::File::open(&entry.path)).await
+        else {
             return StatusCode::NOT_FOUND.into_response();
         };
         if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
@@ -359,12 +429,20 @@ fn dlna_features(mime: &str, converted: bool) -> String {
     format!("{pn}DLNA.ORG_OP=01;DLNA.ORG_CI={ci};DLNA.ORG_FLAGS=01700000000000000000000000000000")
 }
 
-/// Parse single byte range `bytes=START-END`, `bytes=START-`, or `bytes=-SUFFIX`.
+/// Parse single byte range `bytes=START-END`, `bytes=START-`, or `bytes=-SUFFIX`
+/// (`bytes=` matched safely across UTF-8 boundaries and case-insensitively).
 fn parse_byte_range(raw: &str, total: u64) -> Result<(u64, u64), ()> {
     if total == 0 {
         return Err(());
     }
-    let spec = raw.trim().strip_prefix("bytes=").ok_or(())?;
+    let trimmed = raw.trim();
+    let Some(prefix) = trimmed.get(..6) else {
+        return Err(());
+    };
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return Err(());
+    }
+    let spec = trimmed.get(6..).ok_or(())?;
     if spec.contains(',') {
         return Err(());
     }
@@ -393,4 +471,17 @@ fn parse_byte_range(raw: &str, total: u64) -> Result<(u64, u64), ()> {
         parsed_end.min(total - 1)
     };
     Ok((start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_bracketed_ipv6_and_utf8_range_safety() {
+        let ip = local_address_for("[::1]").unwrap();
+        assert_eq!(ip, std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        assert_eq!(parse_byte_range("BYTES=0-3", 10), Ok((0, 3)));
+        assert!(parse_byte_range("⚡=0-3", 10).is_err());
+    }
 }

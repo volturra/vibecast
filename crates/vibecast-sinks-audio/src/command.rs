@@ -9,12 +9,13 @@ use async_trait::async_trait;
 use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
+use vibecast_audio_common::strip_proxy_env;
 use vibecast_messages::{IdleReason, PlayerState};
-use vibecast_player_api::{
-    PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload,
-};
+use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload};
 
-use crate::state::{AudioBackend, PlaybackSnapshot, SinkMetadata, StatusCallback, WallclockPosition};
+use crate::state::{
+    AudioBackend, PlaybackSnapshot, SinkMetadata, SinkProxySlot, StatusCallback, WallclockPosition,
+};
 
 /// Split a shell-like command template into argv tokens without invoking a shell,
 /// handling single/double quotes and backslash escapes.
@@ -90,18 +91,32 @@ struct CommandInner {
     pos: WallclockPosition,
     current_url: Option<String>,
     current_content_type: String,
+    current_headers: HashMap<String, String>,
     current_metadata: SinkMetadata,
     pid: Option<u32>,
     generation: u64,
     callback: Option<StatusCallback>,
 }
 
+struct WatcherAbortGuard(Option<JoinHandle<()>>);
+
+impl Drop for WatcherAbortGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
 /// Subprocess audio backend spawning a command template containing `{url}` (and
 /// optionally `{start_time}`). Matches `cast_audio_lab/backend.py::CommandAudioBackend`:
-/// pause/resume via `SIGSTOP`/`SIGCONT`, no shell execution, and refusing volume
-/// initialization because free-form subprocesses cannot verify volume safety.
+/// pause/resume via `SIGSTOP`/`SIGCONT`, no shell execution, and fixed-volume
+/// (`supports_volume() == false`).
 pub struct CommandSink {
     template: Vec<String>,
+    allow_loopback: bool,
+    allowed_loopback_origins: Vec<(String, u16)>,
+    proxy: SinkProxySlot,
     op_lock: AsyncMutex<()>,
     inner: Arc<Mutex<CommandInner>>,
     watcher: Mutex<Option<JoinHandle<()>>>,
@@ -117,22 +132,43 @@ impl CommandSink {
         }
         Ok(Self {
             template,
+            allow_loopback: false,
+            allowed_loopback_origins: Vec::new(),
+            proxy: SinkProxySlot::default(),
             op_lock: AsyncMutex::new(()),
             inner: Arc::new(Mutex::new(CommandInner::default())),
             watcher: Mutex::new(None),
         })
     }
 
+    /// Control whether `load()` permits loopback media URLs (disabled by default).
+    #[must_use]
+    pub fn with_allow_loopback(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
+        self
+    }
+
+    /// Permit explicit trusted loopback proxy/relay origins (e.g. PlayerBridge).
+    #[must_use]
+    pub fn with_allowed_loopback_origins(mut self, origins: Vec<(String, u16)>) -> Self {
+        self.allowed_loopback_origins = origins;
+        self
+    }
+
     /// Recommended [`PlayerRegistration`] payload for a generic command sink.
     #[must_use]
-    pub fn registration(player_id: impl Into<String>, name: impl Into<String>) -> PlayerRegistration {
+    pub fn registration(
+        player_id: impl Into<String>,
+        name: impl Into<String>,
+        model: Option<String>,
+    ) -> PlayerRegistration {
         PlayerRegistration {
             player_id: player_id.into(),
             name: name.into(),
             kind: SinkKindPayload::Audio,
-            model: Some("Command Audio".into()),
+            model: model.or_else(|| Some("Command Audio".into())),
             capabilities: PlayerCapabilitiesPayload {
-                platform: Some("linux".into()),
+                platform: Some("command".into()),
                 audio_codecs: vec![
                     "opus".into(),
                     "aac".into(),
@@ -145,47 +181,63 @@ impl CommandSink {
         }
     }
 
-    async fn send_posix_signal(pid: u32, signal_flag: &str) -> Result<(), String> {
-        let status = Command::new("kill")
-            .args([signal_flag, &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map_err(|err| format!("failed to invoke kill {signal_flag}: {err}"))?;
-        if !status.success() {
-            return Err(format!("kill {signal_flag} failed for pid {pid}"));
-        }
-        Ok(())
-    }
-
-    async fn terminate_locked(&self) {
-        let prev_watcher = self.watcher.lock().unwrap().take();
-        let pid = self.inner.lock().unwrap().pid.take();
-        if let Some(pid) = pid {
-            let _ = Self::send_posix_signal(pid, "-CONT").await;
-            let _ = Self::send_posix_signal(pid, "-TERM").await;
-        }
-        if let Some(mut watcher) = prev_watcher {
-            if tokio::time::timeout(Duration::from_secs(2), &mut watcher)
-                .await
-                .is_err()
-            {
-                if let Some(pid) = pid {
-                    let _ = Self::send_posix_signal(pid, "-KILL").await;
-                }
-                watcher.abort();
-                let _ = watcher.await;
-            }
-        }
-    }
-
     fn emit(&self, snap: PlaybackSnapshot) {
         let cb = self.inner.lock().unwrap().callback.clone();
         if let Some(cb) = cb {
             cb(snap);
         }
+    }
+
+    async fn send_posix_signal(pid: u32, sig: &str) -> Result<(), String> {
+        let status = Command::new("kill")
+            .args([sig, &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map_err(|err| format!("failed spawning kill {sig} {pid}: {err}"))?;
+        if !status.success() {
+            return Err(format!("kill {sig} {pid} failed"));
+        }
+        Ok(())
+    }
+
+    async fn terminate_locked(&self) {
+        let mut watcher_guard = WatcherAbortGuard(self.watcher.lock().unwrap().take());
+        let pid = self.inner.lock().unwrap().pid;
+        if let Some(pid) = pid {
+            let _ = Self::send_posix_signal(pid, "-CONT").await;
+            let _ = Self::send_posix_signal(pid, "-TERM").await;
+            for _ in 0..20 {
+                if !Self::pid_exists(pid).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if Self::pid_exists(pid).await {
+                let _ = Self::send_posix_signal(pid, "-KILL").await;
+            }
+            let mut inner = self.inner.lock().unwrap();
+            if inner.pid == Some(pid) {
+                inner.pid = None;
+            }
+        }
+        if let Some(watcher) = watcher_guard.0.take() {
+            watcher.abort();
+            let _ = watcher.await;
+        }
+    }
+
+    async fn pid_exists(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
     }
 }
 
@@ -195,8 +247,8 @@ impl AudioBackend for CommandSink {
         self.inner.lock().unwrap().callback = Some(cb);
     }
 
-    async fn initialize_volume(&self) -> Result<(), String> {
-        Err("command output cannot initialize volume; use the mpv backend".to_string())
+    fn supports_volume(&self) -> bool {
+        false
     }
 
     async fn set_volume(&self, _level: f64, _muted: bool) -> Result<(), String> {
@@ -207,51 +259,67 @@ impl AudioBackend for CommandSink {
         &self,
         url: &str,
         content_type: &str,
-        _headers: &HashMap<String, String>,
+        headers: &HashMap<String, String>,
         autoplay: bool,
         start_time: f64,
         metadata: SinkMetadata,
     ) -> Result<(), String> {
+        let (valid_url, _) = self
+            .proxy
+            .prepare_url(url, headers, self.allow_loopback, &self.allowed_loopback_origins)
+            .await?;
         let _guard = self.op_lock.lock().await;
+        // Advance generation before terminating the old child so its SIGTERM watcher exit
+        // cannot emit a stale Idle(Error) snapshot into SinkDriver.
+        let gen_id = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.generation
+        };
         self.terminate_locked().await;
 
-        let start_str = format!("{:.3}", start_time.max(0.0));
+        let clamped_start = crate::state::clamp_non_negative(start_time);
+        let start_str = format!("{clamped_start:.3}");
         let argv: Vec<String> = self
             .template
             .iter()
-            .map(|item| {
-                item.replace("{start_time}", &start_str)
-                    .replace("{url}", url)
+            .map(|tok| {
+                tok.replace("{url}", &valid_url)
+                    .replace("{start_time}", &start_str)
             })
             .collect();
 
         let mut cmd = Command::new(&argv[0]);
+        strip_proxy_env(&mut cmd);
         cmd.args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| format!("failed spawning command sink {}: {err}", argv[0]))?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                self.proxy.clear_grant();
+                return Err(format!("failed spawning command sink {}: {err}", argv[0]));
+            }
+        };
         let pid = child.id();
 
-        let gen_id = {
+        {
             let mut inner = self.inner.lock().unwrap();
-            inner.generation = inner.generation.wrapping_add(1);
             inner.pid = pid;
-            inner.current_url = Some(url.to_string());
+            inner.current_url = Some(url.trim().to_string());
             inner.current_content_type = content_type.to_string();
+            inner.current_headers = headers.clone();
             inner.current_metadata = metadata.clone();
-            inner.pos.reset(start_time, true);
+            inner.pos.reset(clamped_start, true);
             inner.state = PlaybackSnapshot {
                 state: PlayerState::Playing,
-                current_time: start_time.max(0.0),
+                current_time: clamped_start,
                 duration: metadata.duration,
                 idle_reason: None,
             };
-            inner.generation
-        };
+        }
 
         let inner_ref = Arc::clone(&self.inner);
         let watcher = tokio::spawn(async move {
@@ -299,7 +367,23 @@ impl AudioBackend for CommandSink {
 
         if !autoplay {
             if let Some(pid) = pid {
-                Self::send_posix_signal(pid, "-STOP").await?;
+                if let Err(err) = Self::send_posix_signal(pid, "-STOP").await {
+                    {
+                        let mut inner = self.inner.lock().unwrap();
+                        inner.generation = inner.generation.wrapping_add(1);
+                    }
+                    self.terminate_locked().await;
+                    self.proxy.clear_grant();
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.pos.reset(0.0, false);
+                    inner.state = PlaybackSnapshot {
+                        state: PlayerState::Idle,
+                        current_time: 0.0,
+                        duration: inner.current_metadata.duration,
+                        idle_reason: Some(IdleReason::Error),
+                    };
+                    return Err(err);
+                }
                 let mut inner = self.inner.lock().unwrap();
                 inner.pos.set_playing(false);
                 inner.state.state = PlayerState::Paused;
@@ -345,31 +429,39 @@ impl AudioBackend for CommandSink {
     }
 
     async fn seek(&self, position: f64) -> Result<(), String> {
-        if !self.template.iter().any(|arg| arg.contains("{start_time}")) {
-            return Err("command backend requires {start_time} placeholder for seeking".to_string());
-        }
-        let (url, ct, meta, playing) = {
+        let (url, ct, hdrs, meta, autoplay) = {
             let inner = self.inner.lock().unwrap();
-            let Some(url) = inner.current_url.clone() else {
+            if inner.state.state == PlayerState::Idle {
+                return Ok(());
+            }
+            let Some(u) = inner.current_url.clone() else {
                 return Ok(());
             };
+            let autoplay = inner.state.state == PlayerState::Playing;
             (
-                url,
+                u,
                 inner.current_content_type.clone(),
+                inner.current_headers.clone(),
                 inner.current_metadata.clone(),
-                inner.state.state == PlayerState::Playing,
+                autoplay,
             )
         };
-        self.load(&url, &ct, &HashMap::new(), playing, position.max(0.0), meta)
-            .await
+        let pos = crate::state::clamp_non_negative(position);
+        self.load(&url, &ct, &hdrs, autoplay, pos, meta).await
     }
 
     async fn stop(&self) -> Result<(), String> {
         let _guard = self.op_lock.lock().await;
+        self.proxy.clear_grant();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.generation = inner.generation.wrapping_add(1);
+        }
         self.terminate_locked().await;
         let snap = {
             let mut inner = self.inner.lock().unwrap();
-            inner.generation = inner.generation.wrapping_add(1);
+            inner.current_url = None;
+            inner.current_headers.clear();
             inner.pos.reset(0.0, false);
             inner.state = PlaybackSnapshot {
                 state: PlayerState::Idle,
@@ -385,6 +477,7 @@ impl AudioBackend for CommandSink {
 
     async fn shutdown(&self) {
         let _ = self.stop().await;
+        self.proxy.shutdown().await;
     }
 
     fn status(&self) -> PlaybackSnapshot {
@@ -411,9 +504,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn command_sink_runs_and_reports_finish() {
-        let sink = CommandSink::new("true {url} {start_time}").unwrap();
-        assert!(sink.initialize_volume().await.is_err());
+    async fn command_sink_runs_validates_urls_and_reports_fixed_volume() {
+        let sink = CommandSink::new("true {url} {start_time}")
+            .unwrap()
+            .with_allow_loopback(true);
+        assert!(!sink.supports_volume());
+        sink.initialize_volume().await.unwrap();
+
+        // Rejects dangerous schemes and option injection.
+        assert!(sink
+            .load(
+                "file:///etc/passwd",
+                "audio/mpeg",
+                &HashMap::new(),
+                true,
+                0.0,
+                SinkMetadata::default()
+            )
+            .await
+            .is_err());
+        assert!(sink
+            .load(
+                "-evil",
+                "audio/mpeg",
+                &HashMap::new(),
+                true,
+                0.0,
+                SinkMetadata::default()
+            )
+            .await
+            .is_err());
+
         sink.load(
             "http://127.0.0.1:9999/test.mp3",
             "audio/mpeg",
@@ -427,5 +548,80 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         let snap = sink.status();
         assert_eq!(snap.state, PlayerState::Idle);
+
+        // With allow_loopback=false, arbitrary loopback (:8011) is rejected while trusted origin
+        // (:8010) passes validation cleanly.
+        let scoped = CommandSink::new("true {url} {start_time}")
+            .unwrap()
+            .with_allowed_loopback_origins(vec![("127.0.0.1".into(), 8010)]);
+        assert!(scoped
+            .load(
+                "http://127.0.0.1:8011/cert",
+                "audio/mpeg",
+                &HashMap::new(),
+                true,
+                0.0,
+                SinkMetadata::default(),
+            )
+            .await
+            .is_err());
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Authorization".into(), "Bearer tok".into());
+        scoped
+            .load(
+                "http://127.0.0.1:8010/manifest/1.mpd",
+                "application/dash+xml",
+                &hdrs,
+                true,
+                0.0,
+                SinkMetadata::default(),
+            )
+            .await
+            .unwrap();
+        // Seeking after loading a trusted origin with allow_loopback=false must preserve
+        // canonical URL + headers and re-prepare cleanly instead of re-validating proxy loopback URL.
+        scoped.seek(12.5).await.unwrap();
+        let inner = scoped.inner.lock().unwrap();
+        assert_eq!(
+            inner.current_url.as_deref(),
+            Some("http://127.0.0.1:8010/manifest/1.mpd")
+        );
+        assert_eq!(inner.current_headers, hdrs);
+    }
+
+    #[tokio::test]
+    async fn command_sink_seek_does_not_emit_stale_idle_error() {
+        let sink = CommandSink::new("env X={url} sleep 5")
+            .unwrap()
+            .with_allow_loopback(true);
+        let events = Arc::new(Mutex::new(Vec::<PlaybackSnapshot>::new()));
+        let events_cb = Arc::clone(&events);
+        sink.set_status_callback(Arc::new(move |snap| {
+            events_cb.lock().unwrap().push(snap);
+        }))
+        .await;
+
+        sink.load(
+            "http://127.0.0.1:9999/long.mp3",
+            "audio/mpeg",
+            &HashMap::new(),
+            true,
+            0.0,
+            SinkMetadata::default(),
+        )
+        .await
+        .unwrap();
+
+        sink.seek(10.0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sink.stop().await.unwrap();
+
+        let snaps = events.lock().unwrap();
+        assert!(
+            !snaps
+                .iter()
+                .any(|s| s.state == PlayerState::Idle && s.idle_reason == Some(IdleReason::Error)),
+            "terminating superseded child during seek must never emit Idle(Error): {snaps:?}"
+        );
     }
 }

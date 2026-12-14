@@ -2,9 +2,9 @@
 //! `_dacp._tcp.local.` advertisement for AirPlay receivers (parity with `dacp.py`).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -16,7 +16,10 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
-use vibecast_processor_ffmpeg::local_address_for;
+use vibecast_audio_common::{
+    constant_time_eq, local_address_for, normalize_ip, parse_ip_ignoring_zone,
+    strip_host_brackets, GuardedListener,
+};
 
 /// Incoming DACP callbacks forwarded into `AirPlaySink`.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,8 +30,19 @@ pub enum DacpAction {
 
 pub type DacpCallback = Arc<dyn Fn(DacpAction) + Send + Sync>;
 
+#[derive(Clone, Copy)]
+struct DacpPeerAddr(SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, GuardedListener>>
+    for DacpPeerAddr
+{
+    fn connect_info(target: axum::serve::IncomingStream<'_, GuardedListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
+
 struct DacpState {
-    peer: IpAddr,
+    peers: Vec<IpAddr>,
     active_remote: String,
     callback: DacpCallback,
 }
@@ -36,7 +50,6 @@ struct DacpState {
 /// Ephemeral DACP HTTP server + mDNS advertisement paired with a single
 /// `cliairplay` instance via `--dacp` and `--activeremote`.
 pub struct DacpServer {
-    dacp_id: String,
     active_remote: String,
     mdns_fullname: String,
     mdns: Mutex<Option<ServiceDaemon>>,
@@ -47,9 +60,26 @@ pub struct DacpServer {
 impl std::fmt::Debug for DacpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DacpServer")
-            .field("dacp_id", &self.dacp_id)
             .field("mdns_fullname", &self.mdns_fullname)
             .finish()
+    }
+}
+
+impl Drop for DacpServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.abort();
+        }
+        if let Some(daemon) = self.mdns.lock().unwrap().take() {
+            let fullname = self.mdns_fullname.clone();
+            std::thread::spawn(move || {
+                let _ = daemon.unregister(&fullname);
+                let _ = daemon.shutdown();
+            });
+        }
     }
 }
 
@@ -63,19 +93,25 @@ impl DacpServer {
         callback: DacpCallback,
     ) -> Result<Self, String> {
         let dacp_id = dacp_id.into();
-        let peer_addr = resolve_peer_ip(target_host, target_port).await?;
-        let local_ip = local_address_for(target_host)
-            .unwrap_or_else(|_| match peer_addr {
-                IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-            });
+        let peer_ips = resolve_peer_ips(target_host, target_port).await?;
+        let trimmed_target = target_host.trim();
+        let peer_fallback = peer_ips[0].to_string();
+        let local_ip = (if parse_ip_ignoring_zone(trimmed_target).is_some() {
+            local_address_for(trimmed_target)
+        } else {
+            local_address_for(&peer_fallback)
+        })
+        .unwrap_or_else(|_| match peer_ips[0] {
+            IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        });
 
         // Non-zero CSPRNG 32-bit decimal token.
         let raw_rand = (Uuid::new_v4().as_u128() as u32).max(1);
         let active_remote = raw_rand.to_string();
 
         let state = Arc::new(DacpState {
-            peer: peer_addr,
+            peers: peer_ips.clone(),
             active_remote: active_remote.clone(),
             callback,
         });
@@ -92,7 +128,14 @@ impl DacpServer {
             .port();
 
         let instance = format!("iTunes_Ctrl_{dacp_id}");
-        let host_label = format!("cast-dacp-{}.local.", dacp_id.to_ascii_lowercase());
+        let host_label = format!(
+            "cast-dacp-{}.local.",
+            dacp_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect::<String>()
+                .to_ascii_lowercase()
+        );
         let txt = [
             ("txtvers", "1"),
             ("Ver", "131075"),
@@ -110,16 +153,30 @@ impl DacpServer {
         .map_err(|e| format!("failed building DACP mDNS ServiceInfo: {e}"))?;
         let fullname = info.get_fullname().to_string();
 
-        let mdns = ServiceDaemon::new().map_err(|e| format!("failed starting mDNS daemon: {e}"))?;
-        if let Err(err) = mdns.register(info) {
-            let _ = mdns.shutdown();
-            return Err(format!("DACP mDNS advertisement failed: {err}"));
-        }
+        let mdns = tokio::task::spawn_blocking(move || -> Result<ServiceDaemon, String> {
+            let mdns =
+                ServiceDaemon::new().map_err(|e| format!("failed starting mDNS daemon: {e}"))?;
+            if let Err(err) = mdns.register(info) {
+                let _ = mdns.shutdown();
+                return Err(format!("DACP mDNS advertisement failed: {err}"));
+            }
+            Ok(mdns)
+        })
+        .await
+        .map_err(|e| format!("DACP mDNS setup task failed: {e}"))??;
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let guarded = GuardedListener::new(
+            listener,
+            16,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            Some(Duration::from_secs(30)),
+            Some(peer_ips),
+        );
         let task = tokio::spawn(async move {
-            let svc = router.into_make_service_with_connect_info::<SocketAddr>();
-            let server = axum::serve(listener, svc).with_graceful_shutdown(async {
+            let svc = router.into_make_service_with_connect_info::<DacpPeerAddr>();
+            let server = axum::serve(guarded, svc).with_graceful_shutdown(async {
                 let _ = shutdown_rx.await;
             });
             if let Err(err) = server.await {
@@ -128,7 +185,6 @@ impl DacpServer {
         });
 
         Ok(Self {
-            dacp_id,
             active_remote,
             mdns_fullname: fullname,
             mdns: Mutex::new(Some(mdns)),
@@ -143,12 +199,6 @@ impl DacpServer {
         &self.active_remote
     }
 
-    /// Advertised DACP database id (`DbId`).
-    #[must_use]
-    pub fn dacp_id(&self) -> &str {
-        &self.dacp_id
-    }
-
     /// Shut down mDNS advertisement and HTTP server cleanly.
     pub async fn close(&self) {
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
@@ -156,7 +206,7 @@ impl DacpServer {
         }
         let task = self.task.lock().unwrap().take();
         if let Some(t) = task {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
         }
         let mdns = self.mdns.lock().unwrap().take();
         let fullname = self.mdns_fullname.clone();
@@ -170,46 +220,30 @@ impl DacpServer {
     }
 }
 
-async fn resolve_peer_ip(host: &str, port: u16) -> Result<IpAddr, String> {
-    if let Ok(ip) = host.trim().parse::<IpAddr>() {
-        return Ok(normalize_ip(ip));
+async fn resolve_peer_ips(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+    if let Some(ip) = parse_ip_ignoring_zone(host) {
+        return Ok(vec![normalize_ip(ip)]);
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let bare = strip_host_brackets(host);
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
         .await
         .map_err(|e| format!("failed resolving AirPlay peer {host}: {e}"))?
         .collect();
-    addrs
-        .into_iter()
-        .next()
-        .map(|s| normalize_ip(s.ip()))
-        .ok_or_else(|| format!("AirPlay peer {host} resolved to no addresses"))
-}
-
-fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-        v4 => v4,
+    let ips: Vec<IpAddr> = addrs.into_iter().map(|s| normalize_ip(s.ip())).collect();
+    if ips.is_empty() {
+        return Err(format!("AirPlay peer {host} resolved to no addresses"));
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
+    Ok(ips)
 }
 
 async fn handle_dacp(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(DacpPeerAddr(addr)): ConnectInfo<DacpPeerAddr>,
     Path(command): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     State(state): State<Arc<DacpState>>,
 ) -> impl IntoResponse {
-    if normalize_ip(addr.ip()) != state.peer {
+    if !state.peers.contains(&normalize_ip(addr.ip())) {
         return StatusCode::FORBIDDEN;
     }
     let provided = headers
@@ -286,17 +320,15 @@ mod tests {
             }),
         )
         .await;
-        // In sandboxed environments mDNS multicast may fail; test HTTP handler directly too.
         if let Ok(srv) = server {
             let token = srv.active_remote().to_string();
             assert!(!token.is_empty());
             srv.close().await;
         }
 
-        // Direct unit test of handler logic via router + ConnectInfo mock.
         let rec2 = Arc::clone(&received);
         let st = Arc::new(DacpState {
-            peer: "127.0.0.1".parse().unwrap(),
+            peers: vec!["127.0.0.1".parse().unwrap()],
             active_remote: "424242".into(),
             callback: Arc::new(move |action| {
                 rec2.lock().unwrap().push(action);
@@ -304,13 +336,22 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let peer_ips = st.peers.clone();
         let app = Router::new()
             .route("/ctrl-int/1/{command}", get(handle_dacp))
             .with_state(st);
+        let guarded = GuardedListener::new(
+            listener,
+            16,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            Some(Duration::from_secs(30)),
+            Some(peer_ips),
+        );
         let h = tokio::spawn(async move {
             let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
+                guarded,
+                app.into_make_service_with_connect_info::<DacpPeerAddr>(),
             )
             .await;
         });

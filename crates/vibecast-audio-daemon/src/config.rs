@@ -10,7 +10,7 @@ use vibecast_platform::{
     AuthConfig, CastConfig, Config, DeviceConfig, NetworkConfig, VolumeConfig,
 };
 use vibecast_processor_ffmpeg::FfmpegProcessorConfig;
-use vibecast_sinks_audio::AirPlayProtocol;
+use vibecast_sinks_audio::{split_argv, validate_target_host, AirPlayProtocol};
 
 fn default_true() -> bool {
     true
@@ -103,7 +103,9 @@ impl ProcessorConfig {
 }
 
 /// One `[[sinks]]` entry selecting a concrete audio backend.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// Secrets (`credentials`, `legacy_secret`, `password`) are redacted in `Debug`.
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SinkEntry {
     /// Local or networked `mpv` JSON-IPC player.
@@ -174,6 +176,62 @@ pub enum SinkEntry {
     },
 }
 
+impl std::fmt::Debug for SinkEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mpv { id, name, enabled, .. } => f
+                .debug_struct("SinkEntry::Mpv")
+                .field("id", id)
+                .field("name", name)
+                .field("enabled", enabled)
+                .finish(),
+            Self::Command { id, name, enabled, .. } => f
+                .debug_struct("SinkEntry::Command")
+                .field("id", id)
+                .field("name", name)
+                .field("enabled", enabled)
+                .finish(),
+            Self::Sonos { id, name, enabled, host, .. } => f
+                .debug_struct("SinkEntry::Sonos")
+                .field("id", id)
+                .field("name", name)
+                .field("enabled", enabled)
+                .field("host", host)
+                .finish(),
+            Self::Dlna { id, name, enabled, description_url, .. } => f
+                .debug_struct("SinkEntry::Dlna")
+                .field("id", id)
+                .field("name", name)
+                .field("enabled", enabled)
+                .field("description_url", description_url)
+                .finish(),
+            Self::Airplay {
+                id,
+                name,
+                enabled,
+                host,
+                port,
+                protocol,
+                credentials,
+                legacy_secret,
+                password,
+                ..
+            } => f
+                .debug_struct("SinkEntry::Airplay")
+                .field("id", id)
+                .field("name", name)
+                .field("enabled", enabled)
+                .field("host", host)
+                .field("port", port)
+                .field("protocol", protocol)
+                .field("has_credentials", &credentials.is_some())
+                .field("has_legacy_secret", &legacy_secret.is_some())
+                .field("has_password", &password.is_some())
+                .finish(),
+        }
+    }
+}
+
 impl SinkEntry {
     #[must_use]
     pub fn id(&self) -> &str {
@@ -198,6 +256,17 @@ impl SinkEntry {
     }
 
     #[must_use]
+    pub fn model(&self) -> Option<&str> {
+        match self {
+            Self::Mpv { model, .. }
+            | Self::Command { model, .. }
+            | Self::Sonos { model, .. }
+            | Self::Dlna { model, .. }
+            | Self::Airplay { model, .. } => model.as_deref(),
+        }
+    }
+
+    #[must_use]
     pub fn enabled(&self) -> bool {
         match self {
             Self::Mpv { enabled, .. }
@@ -211,7 +280,8 @@ impl SinkEntry {
 
 /// Top-level TOML configuration for `vibecast-audio-daemon`.
 ///
-/// Extends [`vibecast_platform::Config`] with `[processor]` and `[[sinks]]`.
+/// Reuses [`vibecast_platform`] section structs with `deny_unknown_fields`
+/// preserved alongside `[processor]` and `[[sinks]]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioDaemonConfig {
@@ -226,34 +296,41 @@ pub struct AudioDaemonConfig {
 
 impl AudioDaemonConfig {
     /// Load explicit `--config <path>` (fails if missing), or probe
-    /// `{data_dir}/config.audio.toml` then `{data_dir}/config.toml` (falling
-    /// back to defaults when neither exists).
-    pub fn load(explicit_path: Option<&Path>, data_dir: &Path) -> anyhow::Result<Self> {
-        let path: Option<PathBuf> = match explicit_path {
+    /// `{data_dir}/config.audio.toml` then `{data_dir}/config.toml` asynchronously,
+    /// propagating permission/I/O errors instead of falling back silently.
+    pub async fn load_async(explicit_path: Option<&Path>, data_dir: &Path) -> anyhow::Result<Self> {
+        let (path, raw) = match explicit_path {
             Some(p) => {
-                if !p.exists() {
-                    bail!("config file not found: {}", p.display());
-                }
-                Some(p.to_path_buf())
+                let contents = tokio::fs::read_to_string(p)
+                    .await
+                    .with_context(|| format!("reading config {}", p.display()))?;
+                (p.to_path_buf(), contents)
             }
             None => {
-                let audio_toml = data_dir.join("config.audio.toml");
-                let base_toml = data_dir.join("config.toml");
-                if audio_toml.exists() {
-                    Some(audio_toml)
-                } else if base_toml.exists() {
-                    Some(base_toml)
-                } else {
-                    None
+                let mut loaded: Option<(PathBuf, String)> = None;
+                for candidate in [
+                    data_dir.join("config.audio.toml"),
+                    data_dir.join("config.toml"),
+                ] {
+                    match tokio::fs::read_to_string(&candidate).await {
+                        Ok(contents) => {
+                            loaded = Some((candidate, contents));
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!("reading config {}", candidate.display())
+                            });
+                        }
+                    }
                 }
+                let Some(found) = loaded else {
+                    return Ok(Self::default());
+                };
+                found
             }
         };
-
-        let Some(path) = path else {
-            return Ok(Self::default());
-        };
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading config {}", path.display()))?;
         toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))
     }
 
@@ -269,40 +346,51 @@ impl AudioDaemonConfig {
         }
     }
 
-    /// Validate sink IDs, target fields, and secret options before startup.
+    /// Validate sink IDs, metadata bounds, and active (`enabled = true`) target fields.
     pub fn validate(&self) -> anyhow::Result<()> {
         let mut seen_ids = HashSet::new();
         for sink in &self.sinks {
             let id = sink.id().trim();
             let name = sink.name().trim();
-            if id.is_empty() || has_control_chars(id) {
-                bail!("invalid sink id {:?}: must be non-empty without control characters", sink.id());
+            if id.is_empty() || id.len() > 128 || has_control_chars(id) {
+                bail!(
+                    "invalid sink id {:?}: must be 1..=128 bytes without control characters",
+                    sink.id()
+                );
             }
-            if name.is_empty() || has_control_chars(name) {
+            if name.is_empty() || name.len() > 200 || has_control_chars(name) {
                 bail!("invalid sink name for id {id:?}");
+            }
+            if let Some(m) = sink.model() {
+                if m.trim().len() > 200 || has_control_chars(m) {
+                    bail!("invalid sink model for id {id:?}");
+                }
             }
             if !seen_ids.insert(id.to_string()) {
                 bail!("duplicate sink id: {id:?}");
             }
+            if !sink.enabled() {
+                continue;
+            }
+
             match sink {
                 SinkEntry::Command { command, .. } => {
-                    if !command.contains("{url}") {
+                    let tokens = split_argv(command)
+                        .map_err(|e| anyhow::anyhow!("command sink {id:?}: {e}"))?;
+                    if !tokens.iter().any(|t| t.contains("{url}")) {
                         bail!("command sink {id:?} must include a {{url}} placeholder");
                     }
                 }
                 SinkEntry::Sonos { host, .. } => {
-                    let h = host.trim();
-                    if h.is_empty() || h.chars().any(char::is_whitespace) {
-                        bail!("sonos sink {id:?} has invalid host {host:?}");
-                    }
+                    validate_target_host(host)
+                        .map_err(|e| anyhow::anyhow!("sonos sink {id:?}: {e}"))?;
                 }
                 SinkEntry::Dlna {
                     description_url, ..
                 } => {
-                    let u = description_url.trim();
-                    if !(u.starts_with("http://") || u.starts_with("https://")) {
-                        bail!("dlna sink {id:?} description_url must be http(s): {description_url:?}");
-                    }
+                    vibecast_sdk::validate_outbound_url(description_url.trim(), false).map_err(
+                        |e| anyhow::anyhow!("dlna sink {id:?} invalid description_url: {e}"),
+                    )?;
                 }
                 SinkEntry::Airplay {
                     host,
@@ -315,34 +403,31 @@ impl AudioDaemonConfig {
                     password_file,
                     ..
                 } => {
-                    let h = host.trim();
-                    if h.is_empty() || h.chars().any(char::is_whitespace) {
-                        bail!("airplay sink {id:?} has invalid host {host:?}");
-                    }
+                    validate_target_host(host)
+                        .map_err(|e| anyhow::anyhow!("airplay sink {id:?}: {e}"))?;
                     if *port == 0 {
                         bail!("airplay sink {id:?} port must be >= 1");
                     }
-                    check_secret_pair(id, "credentials", credentials.as_deref(), credentials_file.as_deref())?;
-                    check_secret_pair(id, "legacy_secret", legacy_secret.as_deref(), legacy_secret_file.as_deref())?;
-                    check_secret_pair(id, "password", password.as_deref(), password_file.as_deref())?;
+                    for (field, inline, file) in [
+                        ("credentials", credentials.as_deref(), credentials_file.as_deref()),
+                        (
+                            "legacy_secret",
+                            legacy_secret.as_deref(),
+                            legacy_secret_file.as_deref(),
+                        ),
+                        ("password", password.as_deref(), password_file.as_deref()),
+                    ] {
+                        if inline.is_some_and(|s| !s.is_empty()) && file.is_some_and(|s| !s.is_empty())
+                        {
+                            bail!("airplay sink {id:?}: specify only one of `{field}` or `{field}_file`");
+                        }
+                    }
                 }
                 SinkEntry::Mpv { .. } => {}
             }
         }
         Ok(())
     }
-}
-
-fn check_secret_pair(
-    sink_id: &str,
-    field: &str,
-    inline_val: Option<&str>,
-    file_val: Option<&str>,
-) -> anyhow::Result<()> {
-    if inline_val.is_some_and(|s| !s.is_empty()) && file_val.is_some_and(|s| !s.is_empty()) {
-        bail!("airplay sink {sink_id:?}: specify only one of `{field}` or `{field}_file`");
-    }
-    Ok(())
 }
 
 fn has_control_chars(s: &str) -> bool {
@@ -386,7 +471,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_sink_variants_and_processor_and_auth() {
+    fn parses_all_sink_variants_and_redacts_secrets_in_debug() {
         let raw = r#"
 [device]
 model = "Cast Audio Lab"
@@ -433,22 +518,32 @@ name = "HomePod"
 host = "192.168.1.50"
 port = 7000
 protocol = "airplay2"
-credentials_file = "homepod.creds"
+credentials = "super-secret-hap-key"
 latency_ms = 600
 persistent_stream = true
+
+# Disabled template placeholder is allowed without failing validation
+[[sinks]]
+type = "sonos"
+id = "sonos-placeholder"
+name = "Placeholder"
+enabled = false
+host = ""
 "#;
         let cfg: AudioDaemonConfig = toml::from_str(raw).unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.sinks.len(), 5);
+        assert_eq!(cfg.sinks.len(), 6);
         assert_eq!(cfg.processor.relay_port, 8099);
         assert_eq!(
             cfg.auth.provider,
             vibecast_platform::AuthProviderKind::External
         );
+        let debug_str = format!("{:?}", cfg.sinks[4]);
+        assert!(!debug_str.contains("super-secret-hap-key"));
     }
 
     #[test]
-    fn rejects_duplicate_sink_ids_and_conflicting_secrets() {
+    fn rejects_duplicate_ids_ssrf_and_conflicting_secrets() {
         let dup = r#"
 [[sinks]]
 type = "sonos"
@@ -464,6 +559,18 @@ host = "192.168.1.11"
 "#;
         let cfg: AudioDaemonConfig = toml::from_str(dup).unwrap();
         assert!(cfg.validate().is_err());
+
+        let bad_dlna = r#"
+[[sinks]]
+type = "dlna"
+id = "dlna-bad"
+name = "Bad"
+description_url = "http://169.254.169.254/desc.xml"
+"#;
+        assert!(toml::from_str::<AudioDaemonConfig>(bad_dlna)
+            .unwrap()
+            .validate()
+            .is_err());
 
         let conflict = r#"
 [[sinks]]

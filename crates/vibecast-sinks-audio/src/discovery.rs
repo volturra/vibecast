@@ -10,11 +10,12 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
-use tokio::time::{sleep, timeout_at, Instant};
+use tokio::time::{timeout_at, Instant};
 use url::Url;
-use xot::{Node, Xot};
 
 use crate::airplay::{AirPlayProtocol, AirPlayTarget};
+use crate::state::normalize_ip;
+use crate::upnp::{direct_child_text, visit_elements_named};
 
 pub const RAOP_SERVICE: &str = "_raop._tcp.local.";
 pub const AIRPLAY_SERVICE: &str = "_airplay._tcp.local.";
@@ -24,7 +25,6 @@ pub const SONOS_SEARCH_TARGET: &str = "urn:schemas-upnp-org:device:ZonePlayer:1"
 const SSDP_MULTICAST_V4: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
 const MAX_SSDP_LOCATIONS: usize = 32;
 const MAX_DESC_BYTES: usize = 256 * 1024;
-const MAX_XML_DEPTH: usize = 128;
 
 /// Individual mDNS advertisement (`_raop._tcp` or `_airplay._tcp`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,8 +223,18 @@ pub fn merge_services(services: Vec<AirPlayService>) -> Vec<DiscoveredAirPlayDev
     result
 }
 
-/// Browse `_raop._tcp.local.` and `_airplay._tcp.local.` via mDNS.
+/// Browse `_raop._tcp.local.` and `_airplay._tcp.local.` via mDNS on a blocking
+/// thread so synchronous `mdns-sd` operations never block Tokio workers.
 pub async fn discover_airplay(
+    timeout: Duration,
+    include_virtual: bool,
+) -> Result<Vec<DiscoveredAirPlayDevice>, String> {
+    tokio::task::spawn_blocking(move || discover_airplay_blocking(timeout, include_virtual))
+        .await
+        .map_err(|e| format!("AirPlay mDNS discovery task failed: {e}"))?
+}
+
+fn discover_airplay_blocking(
     timeout: Duration,
     include_virtual: bool,
 ) -> Result<Vec<DiscoveredAirPlayDevice>, String> {
@@ -237,10 +247,10 @@ pub async fn discover_airplay(
         .map_err(|e| format!("failed browsing {AIRPLAY_SERVICE}: {e}"))?;
 
     let mut found: HashMap<(String, String), AirPlayService> = HashMap::new();
-    let deadline = Instant::now() + timeout.max(Duration::from_millis(200));
+    let deadline = std::time::Instant::now() + timeout.max(Duration::from_millis(200));
 
     loop {
-        if Instant::now() >= deadline {
+        if std::time::Instant::now() >= deadline {
             break;
         }
         let mut progressed = false;
@@ -253,11 +263,11 @@ pub async fn discover_airplay(
             handle_mdns_event(AIRPLAY_SERVICE, event, &mut found);
         }
         if !progressed {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            sleep(remaining.min(Duration::from_millis(50))).await;
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
         }
     }
 
@@ -284,19 +294,16 @@ fn handle_mdns_event(
             let fullname = info.get_fullname().to_string();
             let host = info.get_hostname().trim_end_matches('.').to_string();
             let port = info.get_port();
+            if port == 0 {
+                return;
+            }
 
-            // Prefer IPv4 address if present, otherwise first IPv6 address.
             let address = info
                 .get_addresses_v4()
                 .into_iter()
-                .next()
                 .map(IpAddr::V4)
-                .or_else(|| {
-                    info.get_addresses()
-                        .iter()
-                        .next()
-                        .map(|scoped| scoped.to_ip_addr())
-                })
+                .chain(info.get_addresses().iter().map(|scoped| scoped.to_ip_addr()))
+                .find(|ip| !vibecast_sdk::is_restricted_ip(*ip, false))
                 .map(|ip| ip.to_string());
             let Some(address) = address else {
                 return;
@@ -326,43 +333,16 @@ fn handle_mdns_event(
     }
 }
 
-/// Discover DLNA MediaRenderers via SSDP multicast + bounded XML description fetch.
-pub async fn discover_dlna(timeout: Duration) -> Result<Vec<DiscoveredDlnaDevice>, String> {
-    let hits = ssdp_search(DLNA_SEARCH_TARGET, timeout).await?;
-    let locs: BTreeSet<String> = hits.into_iter().map(|(loc, _)| loc).collect();
-    let http = build_discovery_http_client()?;
-    let sem = Arc::new(Semaphore::new(4));
-
-    let mut tasks = Vec::with_capacity(locs.len());
-    for location in locs {
-        let http = http.clone();
-        let sem = Arc::clone(&sem);
-        tasks.push(tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await.ok()?;
-            let xml = fetch_bounded_text(&http, &location).await?;
-            parse_dlna_renderer(&xml, &location)
-        }));
-    }
-
-    let mut unique: HashMap<String, DiscoveredDlnaDevice> = HashMap::new();
-    for handle in tasks {
-        if let Ok(Some(dev)) = handle.await {
-            unique.entry(dev.device_id.clone()).or_insert(dev);
-        }
-    }
-
-    let mut list: Vec<DiscoveredDlnaDevice> = unique.into_values().collect();
-    list.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-    });
-    Ok(list)
-}
-
-/// Discover Sonos ZonePlayers via SSDP multicast + bounded XML description fetch.
-pub async fn discover_sonos(timeout: Duration) -> Result<Vec<DiscoveredSonosDevice>, String> {
-    let hits = ssdp_search(SONOS_SEARCH_TARGET, timeout).await?;
+async fn discover_ssdp_common<T>(
+    search_target: &str,
+    timeout: Duration,
+    parse_fn: impl Fn(&str, &str, IpAddr) -> Option<(String, T)> + Send + Sync + 'static,
+    name_fn: impl Fn(&T) -> &str,
+) -> Result<Vec<T>, String>
+where
+    T: Send + 'static,
+{
+    let hits = ssdp_search(search_target, timeout).await?;
     let mut by_loc: BTreeMap<String, IpAddr> = BTreeMap::new();
     for (loc, sender_ip) in hits {
         by_loc.entry(loc).or_insert(sender_ip);
@@ -370,37 +350,65 @@ pub async fn discover_sonos(timeout: Duration) -> Result<Vec<DiscoveredSonosDevi
 
     let http = build_discovery_http_client()?;
     let sem = Arc::new(Semaphore::new(4));
+    let parser = Arc::new(parse_fn);
 
     let mut tasks = Vec::with_capacity(by_loc.len());
     for (location, sender_ip) in by_loc {
         let http = http.clone();
         let sem = Arc::clone(&sem);
+        let parser = Arc::clone(&parser);
         tasks.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok()?;
             let xml = fetch_bounded_text(&http, &location).await?;
-            parse_sonos_zone_player(&xml, &sender_ip.to_string())
+            parser(&xml, &location, sender_ip)
         }));
     }
 
-    let mut unique: HashMap<String, DiscoveredSonosDevice> = HashMap::new();
+    let mut unique: HashMap<String, T> = HashMap::new();
     for handle in tasks {
-        if let Ok(Some(dev)) = handle.await {
-            let key = if dev.udn.is_empty() {
-                dev.host.clone()
-            } else {
-                dev.udn.clone()
-            };
+        if let Ok(Some((key, dev))) = handle.await {
             unique.entry(key).or_insert(dev);
         }
     }
 
-    let mut list: Vec<DiscoveredSonosDevice> = unique.into_values().collect();
+    let mut list: Vec<T> = unique.into_values().collect();
     list.sort_by(|a, b| {
-        a.name
+        name_fn(a)
             .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
+            .cmp(&name_fn(b).to_ascii_lowercase())
     });
     Ok(list)
+}
+
+/// Discover DLNA MediaRenderers via SSDP multicast + bounded XML description fetch.
+pub async fn discover_dlna(timeout: Duration) -> Result<Vec<DiscoveredDlnaDevice>, String> {
+    discover_ssdp_common(
+        DLNA_SEARCH_TARGET,
+        timeout,
+        |xml, loc, _| parse_dlna_renderer(xml, loc).map(|d| (d.device_id.clone(), d)),
+        |d| &d.name,
+    )
+    .await
+}
+
+/// Discover Sonos ZonePlayers via SSDP multicast + bounded XML description fetch.
+pub async fn discover_sonos(timeout: Duration) -> Result<Vec<DiscoveredSonosDevice>, String> {
+    discover_ssdp_common(
+        SONOS_SEARCH_TARGET,
+        timeout,
+        |xml, _, sender_ip| {
+            parse_sonos_zone_player(xml, &sender_ip.to_string()).map(|d| {
+                let key = if d.udn.is_empty() {
+                    d.host.clone()
+                } else {
+                    d.udn.clone()
+                };
+                (key, d)
+            })
+        },
+        |d| &d.name,
+    )
+    .await
 }
 
 fn build_discovery_http_client() -> Result<reqwest::Client, String> {
@@ -413,18 +421,14 @@ fn build_discovery_http_client() -> Result<reqwest::Client, String> {
 }
 
 async fn fetch_bounded_text(http: &reqwest::Client, location: &str) -> Option<String> {
-    let mut resp = http.get(location).send().await.ok()?;
+    let resp = http.get(location).send().await.ok()?;
     if resp.status() != reqwest::StatusCode::OK {
         return None;
     }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if buf.len().saturating_add(chunk.len()) > MAX_DESC_BYTES {
-            return None;
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    String::from_utf8(buf).ok()
+    let bytes = vibecast_sdk::read_body_bounded(resp, MAX_DESC_BYTES)
+        .await
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Strict SSRF gate matching `dlna_discovery.py::description_location`.
@@ -445,21 +449,18 @@ pub fn validate_description_location(location: &str, sender: IpAddr) -> Option<S
     Some(trimmed.to_string())
 }
 
-fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map_or(IpAddr::V6(v6), IpAddr::V4),
-        other => other,
-    }
-}
-
 fn is_local_lan_ip(ip: IpAddr) -> bool {
     if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
         return false;
     }
     match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V4(v4) => {
+            // Explicitly block cloud metadata link-local host 169.254.169.254 even inside 169.254/16.
+            if v4 == Ipv4Addr::new(169, 254, 169, 254) {
+                return false;
+            }
+            v4.is_private() || v4.is_link_local()
+        }
         IpAddr::V6(v6) => {
             let seg0 = v6.segments()[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
@@ -484,7 +485,6 @@ async fn ssdp_search(
     sock.send_to(probe.as_bytes(), SSDP_MULTICAST_V4)
         .await
         .map_err(|e| format!("failed sending SSDP M-SEARCH: {e}"))?;
-    // Second probe improves UDP reliability over Wi-Fi without flooding.
     let _ = sock.send_to(probe.as_bytes(), SSDP_MULTICAST_V4).await;
 
     let deadline = Instant::now() + duration.max(Duration::from_millis(300));
@@ -538,120 +538,73 @@ fn parse_ssdp_location(packet: &str) -> Option<String> {
 /// Parse a UPnP device description XML document for `MediaRenderer` devices.
 #[must_use]
 pub fn parse_dlna_renderer(xml: &str, location: &str) -> Option<DiscoveredDlnaDevice> {
-    let mut xot = Xot::new();
-    let root = xot.parse(xml).ok()?;
-    let doc_el = xot.document_element(root).ok()?;
-
-    let mut stack = vec![(doc_el, 1usize)];
-    while let Some((node, depth)) = stack.pop() {
-        if depth > MAX_XML_DEPTH {
+    visit_elements_named(xml, "device", |xot, node| {
+        let kind = direct_child_text(xot, node, "deviceType").unwrap_or_default();
+        if !kind.starts_with("urn:schemas-upnp-org:device:MediaRenderer:") {
             return None;
         }
-        if let Some(el) = xot.element(node) {
-            if xot.local_name_str(el.name()) == "device" {
-                let kind = direct_child_text(&xot, node, "deviceType").unwrap_or_default();
-                if kind.starts_with("urn:schemas-upnp-org:device:MediaRenderer:") {
-                    let friendly = direct_child_text(&xot, node, "friendlyName")
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "DLNA renderer".to_string());
-                    let truncated_name: String = friendly.trim().chars().take(80).collect();
-                    let udn = direct_child_text(&xot, node, "UDN")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let device_id = udn.unwrap_or_else(|| location.to_string());
-                    let model_name = direct_child_text(&xot, node, "modelName")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let manufacturer = direct_child_text(&xot, node, "manufacturer")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    return Some(DiscoveredDlnaDevice {
-                        device_id,
-                        name: truncated_name,
-                        description_url: location.to_string(),
-                        model_name,
-                        manufacturer,
-                    });
-                }
-            }
-        }
-        let children: Vec<Node> = xot.children(node).collect();
-        for child in children.into_iter().rev() {
-            if xot.element(child).is_some() {
-                stack.push((child, depth + 1));
-            }
-        }
-    }
-    None
+        let friendly = direct_child_text(xot, node, "friendlyName")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "DLNA renderer".to_string());
+        let truncated_name: String = friendly.trim().chars().take(80).collect();
+        let udn = direct_child_text(xot, node, "UDN")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let device_id = udn.unwrap_or_else(|| location.to_string());
+        let model_name = direct_child_text(xot, node, "modelName")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let manufacturer = direct_child_text(xot, node, "manufacturer")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Some(DiscoveredDlnaDevice {
+            device_id,
+            name: truncated_name,
+            description_url: location.to_string(),
+            model_name,
+            manufacturer,
+        })
+    })
 }
 
 /// Parse a Sonos UPnP device description XML document for `ZonePlayer` speakers.
 #[must_use]
 pub fn parse_sonos_zone_player(xml: &str, host: &str) -> Option<DiscoveredSonosDevice> {
-    let mut xot = Xot::new();
-    let root = xot.parse(xml).ok()?;
-    let doc_el = xot.document_element(root).ok()?;
-
-    let mut stack = vec![(doc_el, 1usize)];
-    while let Some((node, depth)) = stack.pop() {
-        if depth > MAX_XML_DEPTH {
+    visit_elements_named(xml, "device", |xot, node| {
+        let kind = direct_child_text(xot, node, "deviceType").unwrap_or_default();
+        let manufacturer = direct_child_text(xot, node, "manufacturer").unwrap_or_default();
+        if !(kind.starts_with("urn:schemas-upnp-org:device:ZonePlayer:")
+            || manufacturer.to_ascii_lowercase().contains("sonos"))
+        {
             return None;
         }
-        if let Some(el) = xot.element(node) {
-            if xot.local_name_str(el.name()) == "device" {
-                let kind = direct_child_text(&xot, node, "deviceType").unwrap_or_default();
-                let manufacturer = direct_child_text(&xot, node, "manufacturer").unwrap_or_default();
-                if kind.starts_with("urn:schemas-upnp-org:device:ZonePlayer:")
-                    || manufacturer.to_ascii_lowercase().contains("sonos")
-                {
-                    let room_name = direct_child_text(&xot, node, "roomName")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let friendly = direct_child_text(&xot, node, "friendlyName")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let name = room_name
-                        .clone()
-                        .or(friendly)
-                        .unwrap_or_else(|| format!("Sonos ({host})"))
-                        .chars()
-                        .take(80)
-                        .collect();
-                    let model_name = direct_child_text(&xot, node, "modelName")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let udn = direct_child_text(&xot, node, "UDN")
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default();
-                    return Some(DiscoveredSonosDevice {
-                        host: host.to_string(),
-                        name,
-                        room_name,
-                        model_name,
-                        udn,
-                    });
-                }
-            }
-        }
-        let children: Vec<Node> = xot.children(node).collect();
-        for child in children.into_iter().rev() {
-            if xot.element(child).is_some() {
-                stack.push((child, depth + 1));
-            }
-        }
-    }
-    None
-}
-
-fn direct_child_text(xot: &Xot, parent: Node, local_name: &str) -> Option<String> {
-    for child in xot.children(parent) {
-        if let Some(el) = xot.element(child) {
-            if xot.local_name_str(el.name()) == local_name {
-                return Some(xot.text_content_str(child).unwrap_or("").to_string());
-            }
-        }
-    }
-    None
+        let room_name = direct_child_text(xot, node, "roomName")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let friendly = direct_child_text(xot, node, "friendlyName")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let name = room_name
+            .clone()
+            .or(friendly)
+            .unwrap_or_else(|| format!("Sonos ({host})"))
+            .chars()
+            .take(80)
+            .collect();
+        let model_name = direct_child_text(xot, node, "modelName")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let udn = direct_child_text(xot, node, "UDN")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        Some(DiscoveredSonosDevice {
+            host: host.to_string(),
+            name,
+            room_name,
+            model_name,
+            udn,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -723,18 +676,23 @@ mod tests {
     }
 
     #[test]
-    fn validates_ssdp_location_strictly() {
+    fn validates_ssdp_location_strictly_including_metadata_block() {
         let sender: IpAddr = "192.168.1.25".parse().unwrap();
         assert_eq!(
             validate_description_location("http://192.168.1.25:49152/desc.xml", sender).as_deref(),
             Some("http://192.168.1.25:49152/desc.xml")
         );
-        // Rejects mismatched IP
         assert_eq!(
             validate_description_location("http://192.168.1.26:49152/desc.xml", sender),
             None
         );
-        // Rejects loopback, userinfo, non-http, and public IPs
+        assert_eq!(
+            validate_description_location(
+                "http://169.254.169.254/latest/meta-data/",
+                "169.254.169.254".parse().unwrap()
+            ),
+            None
+        );
         assert_eq!(
             validate_description_location(
                 "http://127.0.0.1:49152/desc.xml",
