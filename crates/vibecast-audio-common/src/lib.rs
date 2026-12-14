@@ -9,7 +9,8 @@ pub mod process;
 pub mod proxy;
 
 pub use artwork::{
-    embedded_bar_inset, prepare_square_artwork, prepare_square_artwork_with_policy,
+    embedded_bar_inset, prepare_square_artwork, prepare_square_artwork_checked,
+    prepare_square_artwork_with_policy, ArtworkPrepOutcome,
 };
 pub use http::{
     apply_headers, format_ffmpeg_headers, origin_key, sanitize_http_headers,

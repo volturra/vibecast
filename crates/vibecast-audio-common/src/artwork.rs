@@ -18,6 +18,15 @@ const FALLBACK_ENCODE_TIMEOUT: Duration = Duration::from_secs(5);
 const DARK_LUMA_THRESHOLD: u8 = 12;
 const BAR_SAMPLE_SIDE: usize = 64;
 
+/// Outcome of [`prepare_square_artwork_checked`] distinguishing SSRF/redirect/scheme
+/// rejections (fail closed) from transient HTTP/decode failures (eligible to fail open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtworkPrepOutcome {
+    Normalized,
+    Skipped,
+    Rejected,
+}
+
 /// Fetch an HTTP(S) image using an SSRF-hardened HTTP client (`SsrfSafeResolver`,
 /// no redirects, bounded size), center-crop to `<= 512x512` square via offline
 /// `ffmpeg` (`-protocol_whitelist file`), optionally strip symmetric dark
@@ -38,26 +47,52 @@ pub async fn prepare_square_artwork_with_policy(
     ffmpeg: &str,
     allow_loopback: bool,
 ) -> Result<bool, std::io::Error> {
-    if vibecast_sdk::validate_outbound_url(source, allow_loopback).is_err() {
-        return Ok(false);
+    Ok(matches!(
+        prepare_square_artwork_checked(source, output, ffmpeg, allow_loopback).await?,
+        ArtworkPrepOutcome::Normalized
+    ))
+}
+
+/// Checked variant of [`prepare_square_artwork_with_policy`] that distinguishes
+/// SSRF/scheme/redirect rejections ([`ArtworkPrepOutcome::Rejected`]) from
+/// transient fetch/decode failures ([`ArtworkPrepOutcome::Skipped`]).
+pub async fn prepare_square_artwork_checked(
+    source: &str,
+    output: &Path,
+    ffmpeg: &str,
+    allow_loopback: bool,
+) -> Result<ArtworkPrepOutcome, std::io::Error> {
+    let Ok(parsed) = vibecast_sdk::validate_outbound_url(source, allow_loopback) else {
+        return Ok(ArtworkPrepOutcome::Rejected);
+    };
+    if vibecast_sdk::validate_outbound_dns(&parsed, allow_loopback)
+        .await
+        .is_err()
+    {
+        return Ok(ArtworkPrepOutcome::Rejected);
     }
 
     let Ok(client) =
         vibecast_sdk::build_hardened_http_client(None, allow_loopback, 0, ARTWORK_FETCH_TIMEOUT)
     else {
-        return Ok(false);
+        return Ok(ArtworkPrepOutcome::Skipped);
     };
-    let Ok(resp) = client.get(source).send().await else {
-        return Ok(false);
+    let resp = match client.get(source).send().await {
+        Ok(r) => r,
+        Err(err) if err.is_redirect() => return Ok(ArtworkPrepOutcome::Rejected),
+        Err(_) => return Ok(ArtworkPrepOutcome::Skipped),
     };
+    if resp.status().is_redirection() {
+        return Ok(ArtworkPrepOutcome::Rejected);
+    }
     if !resp.status().is_success() {
-        return Ok(false);
+        return Ok(ArtworkPrepOutcome::Skipped);
     }
     let Ok(raw_bytes) = vibecast_sdk::read_body_bounded(resp, WORKING_IMAGE_MAX_BYTES).await else {
-        return Ok(false);
+        return Ok(ArtworkPrepOutcome::Skipped);
     };
     if raw_bytes.is_empty() {
-        return Ok(false);
+        return Ok(ArtworkPrepOutcome::Skipped);
     }
 
     let parent = output
@@ -73,9 +108,13 @@ pub async fn prepare_square_artwork_with_policy(
     .await
     .map_err(std::io::Error::other)??;
 
-    let res = run_artwork_pipeline(temp_dir.path(), &raw_bytes, output, ffmpeg).await;
+    let ok = run_artwork_pipeline(temp_dir.path(), &raw_bytes, output, ffmpeg).await?;
     let _ = tokio::task::spawn_blocking(move || drop(temp_dir)).await;
-    res
+    Ok(if ok {
+        ArtworkPrepOutcome::Normalized
+    } else {
+        ArtworkPrepOutcome::Skipped
+    })
 }
 
 async fn run_artwork_pipeline(

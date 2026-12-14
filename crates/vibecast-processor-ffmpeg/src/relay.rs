@@ -26,7 +26,7 @@ use uuid::Uuid;
 pub use vibecast_audio_common::{local_address_for, normalize_ip, GuardedListener};
 
 const RELAY_CHUNK_BYTES: usize = 64 * 1024;
-const DEFAULT_MAX_FILES_PER_SESSION: usize = 2;
+const DEFAULT_MAX_FILES_PER_SESSION: usize = 4;
 const DEFAULT_MAX_TOTAL_FILES: usize = 32;
 const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_MAX_HTTP_CONNS: usize = 32;
@@ -225,15 +225,26 @@ impl MediaRelayServer {
         size: u64,
         converted: bool,
     ) -> String {
+        struct UnregisteredPathGuard(Option<PathBuf>);
+        impl Drop for UnregisteredPathGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+
         let token = Uuid::new_v4().simple().to_string();
+        let mut path_guard = UnregisteredPathGuard(Some(path));
         let mut evicted_paths = Vec::new();
         {
             let mut guard = self.store.write().await;
+            let owned_path = path_guard.0.take().expect("path present");
             guard.total_bytes = guard.total_bytes.saturating_add(size);
             guard.entries.insert(
                 token.clone(),
                 RelayEntry {
-                    path,
+                    path: owned_path,
                     mime_type,
                     size,
                     converted,

@@ -198,6 +198,30 @@ impl MpvSink {
         }
     }
 
+    fn mpv_command_args(&self, vol: f64, socket_arg: &str) -> Vec<String> {
+        let clamped_vol = crate::state::clamp_volume(vol);
+        let mut args: Vec<String> = self
+            .extra_args
+            .iter()
+            .filter(|a| a.as_str() != "--")
+            .cloned()
+            .collect();
+        args.extend([
+            "--idle=yes".to_string(),
+            "--no-video".to_string(),
+            "--audio-display=no".to_string(),
+            "--ytdl=no".to_string(),
+            "--load-unsafe-playlists=no".to_string(),
+            "--autoload-files=no".to_string(),
+            r#"--demuxer-lavf-o=protocol_whitelist="http,tcp,crypto""#.to_string(),
+            r#"--stream-lavf-o=protocol_whitelist="http,tcp""#.to_string(),
+            "--no-terminal".to_string(),
+            format!("--volume={}", clamped_vol * 100.0),
+            socket_arg.to_string(),
+        ]);
+        args
+    }
+
     async fn ensure_started(&self) -> Result<(), String> {
         {
             let mut rt = self.runtime.lock().await;
@@ -237,19 +261,7 @@ impl MpvSink {
 
         let mut cmd = Command::new(&self.mpv_bin);
         strip_proxy_env(&mut cmd);
-        cmd.args([
-            "--idle=yes",
-            "--no-video",
-            "--audio-display=no",
-            "--ytdl=no",
-            "--access-references=no",
-            "--no-terminal",
-            &format!("--volume={}", vol * 100.0),
-        ]);
-        if !self.extra_args.is_empty() {
-            cmd.args(&self.extra_args);
-        }
-        cmd.arg(&socket_arg)
+        cmd.args(self.mpv_command_args(vol, &socket_arg))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1235,5 +1247,47 @@ mod tests {
         let snap2 = sink.status();
         assert_eq!(snap2.state, PlayerState::Idle);
         assert_eq!(snap2.idle_reason, Some(IdleReason::Error));
+    }
+
+    #[test]
+    fn mpv_command_args_allows_hls_dash_and_hardens_lavf_protocols() {
+        let sink = MpvSink::new("mpv").with_extra_args(vec![
+            "--ao=null".into(),
+            "--demuxer-lavf-o=reconnect=1".into(),
+            "--".into(),
+        ]);
+        let args = sink.mpv_command_args(0.5, "--input-ipc-server=/tmp/sock");
+        assert!(!args.iter().any(|a| a.contains("access-references=no")));
+        assert!(!args.iter().any(|a| a.starts_with("--playlist-exts")));
+        assert!(!args.iter().any(|a| a == "--"));
+        assert!(args.iter().any(|a| a == "--ao=null"));
+        assert!(args.iter().any(|a| a == "--load-unsafe-playlists=no"));
+        assert!(args.iter().any(|a| a == "--autoload-files=no"));
+        assert!(args.iter().any(|a| a == "--volume=50"));
+        assert_eq!(args.last().map(String::as_str), Some("--input-ipc-server=/tmp/sock"));
+
+        // Hardening options must come AFTER extra_args so operator flags cannot drop protocol_whitelist.
+        let extra_idx = args.iter().position(|a| a == "--demuxer-lavf-o=reconnect=1").unwrap();
+        let wl_idx = args
+            .iter()
+            .position(|a| a == r#"--demuxer-lavf-o=protocol_whitelist="http,tcp,crypto""#)
+            .unwrap();
+        let swl_idx = args
+            .iter()
+            .position(|a| a == r#"--stream-lavf-o=protocol_whitelist="http,tcp""#)
+            .unwrap();
+        assert!(wl_idx > extra_idx && swl_idx > extra_idx);
+
+        // Even when allow_loopback=true, SinkProxySlot wraps streams through SsrfSafeProxy so hardening holds.
+        let lb_args = MpvSink::new("mpv")
+            .with_allow_loopback(true)
+            .mpv_command_args(2.0, "--input-ipc-server=/tmp/sock");
+        assert!(lb_args.iter().any(|a| a == "--volume=100"));
+        assert!(lb_args
+            .iter()
+            .any(|a| a == r#"--demuxer-lavf-o=protocol_whitelist="http,tcp,crypto""#));
+        assert!(lb_args
+            .iter()
+            .any(|a| a == r#"--stream-lavf-o=protocol_whitelist="http,tcp""#));
     }
 }
