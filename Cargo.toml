@@ -26,6 +26,10 @@ members = [
     "crates/vibecast-ffi",
     "crates/vibecast-primitives-ffi",
     "crates/uniffi-bindgen",
+    "crates/vibecast-audio-common",
+    "crates/vibecast-processor-ffmpeg",
+    "crates/vibecast-sinks-audio",
+    "crates/vibecast-audio-daemon",
 ]
 
 [workspace.package]

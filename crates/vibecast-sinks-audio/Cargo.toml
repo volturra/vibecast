@@ -1,0 +1,33 @@
+[package]
+name = "vibecast-sinks-audio"
+description = "Audio output sinks for vibecast (Sonos UPnP, DLNA DMR, AirPlay cliairplay/DACP, mpv IPC, command) and LAN discovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+vibecast-audio-common = { path = "../vibecast-audio-common" }
+vibecast-messages = { path = "../vibecast-messages" }
+vibecast-player-api = { path = "../vibecast-player-api" }
+vibecast-sdk = { path = "../vibecast-sdk" }
+
+async-trait = { workspace = true }
+axum = { workspace = true }
+mdns-sd = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["process", "fs", "net", "io-util", "sync", "time", "macros"] }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+xot = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+wiremock = "0.6"

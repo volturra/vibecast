@@ -1,0 +1,26 @@
+[package]
+name = "vibecast-audio-common"
+description = "Shared SSRF-hardened proxy, networking, HTTP, process, and artwork helpers for vibecast audio plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+vibecast-sdk = { path = "../vibecast-sdk" }
+
+axum = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["process", "fs", "sync", "time", "net", "io-util"] }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+xot = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros"] }

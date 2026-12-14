@@ -1,0 +1,353 @@
+//! Direct Sonos UPnP SOAP audio sink (parity with `cast_audio_lab/sonos.py`).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload};
+
+use crate::state::{
+    validate_sink_media_url, validate_target_host, AudioBackend, PlaybackSnapshot, SinkMetadata,
+    StatusCallback,
+};
+use crate::upnp::{
+    cancel_upnp_polling, current_upnp_snapshot, read_upnp_volume, set_upnp_volume,
+    start_upnp_polling, upnp_load_common, upnp_pause_common, upnp_play_common, upnp_seek_common,
+    upnp_stop_common, UpnpState, UpnpTransportProfile,
+};
+
+const SONOS_PROFILE: UpnpTransportProfile = UpnpTransportProfile {
+    seek_unit: "REL_TIME",
+    enforce_buffering_timeout: false,
+};
+
+/// Direct Sonos UPnP audio backend speaking `AVTransport:1` and
+/// `RenderingControl:1` on `http://{host}:1400`.
+pub struct SonosSink {
+    base_url: String,
+    allow_loopback: bool,
+    http: reqwest::Client,
+    cmd_lock: AsyncMutex<()>,
+    state: Arc<Mutex<UpnpState>>,
+    poll_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SonosSink {
+    /// Connect to a Sonos speaker by hostname/IP on port `1400`, validating
+    /// against authority/URL injection and SSRF targets.
+    pub fn new(host: &str) -> Result<Self, String> {
+        let trimmed = validate_target_host(host)?;
+        let formatted_host = vibecast_sdk::format_url_host(&trimmed);
+        let base_url = format!("http://{formatted_host}:1400");
+        Self::with_base_url_and_policy(base_url, false)
+    }
+
+    /// Construct targeting an explicit base URL (primarily for tests / mocks).
+    pub fn with_base_url(base_url: impl Into<String>) -> Result<Self, String> {
+        Self::with_base_url_and_policy(base_url, true)
+    }
+
+    fn with_base_url_and_policy(
+        base_url: impl Into<String>,
+        allow_loopback: bool,
+    ) -> Result<Self, String> {
+        let http = vibecast_sdk::build_hardened_http_client(
+            None,
+            allow_loopback,
+            0,
+            Duration::from_secs(5),
+        )
+        .map_err(|e| format!("failed building Sonos HTTP client: {e}"))?;
+        Ok(Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            allow_loopback,
+            http,
+            cmd_lock: AsyncMutex::new(()),
+            state: Arc::new(Mutex::new(UpnpState::default())),
+            poll_task: Mutex::new(None),
+        })
+    }
+
+    /// Recommended [`PlayerRegistration`] payload for a Sonos audio speaker.
+    #[must_use]
+    pub fn registration(
+        player_id: impl Into<String>,
+        name: impl Into<String>,
+        model: Option<String>,
+    ) -> PlayerRegistration {
+        PlayerRegistration {
+            player_id: player_id.into(),
+            name: name.into(),
+            kind: SinkKindPayload::Audio,
+            model: model.or_else(|| Some("Sonos Speaker".into())),
+            capabilities: PlayerCapabilitiesPayload {
+                platform: Some("sonos".into()),
+                audio_codecs: vec![
+                    "flac".into(),
+                    "mp3".into(),
+                    "aac".into(),
+                    "alac".into(),
+                    "wav".into(),
+                ],
+                containers: vec![
+                    "flac".into(),
+                    "mp3".into(),
+                    "mp4".into(),
+                    "wav".into(),
+                ],
+                ..PlayerCapabilitiesPayload::default()
+            },
+        }
+    }
+
+    fn av_url(&self) -> String {
+        format!("{}/MediaRenderer/AVTransport/Control", self.base_url)
+    }
+
+    fn rc_url(&self) -> String {
+        format!("{}/MediaRenderer/RenderingControl/Control", self.base_url)
+    }
+}
+
+#[async_trait]
+impl AudioBackend for SonosSink {
+    async fn set_status_callback(&self, cb: StatusCallback) {
+        self.state.lock().unwrap().callback = Some(cb);
+    }
+
+    async fn read_volume(&self) -> Result<Option<(f64, bool)>, String> {
+        read_upnp_volume(&self.http, &self.rc_url()).await.map(Some)
+    }
+
+    async fn set_volume(&self, level: f64, muted: bool) -> Result<(), String> {
+        set_upnp_volume(&self.http, &self.rc_url(), level, muted).await
+    }
+
+    async fn load(
+        &self,
+        url: &str,
+        content_type: &str,
+        _headers: &HashMap<String, String>,
+        autoplay: bool,
+        start_time: f64,
+        metadata: SinkMetadata,
+    ) -> Result<(), String> {
+        let valid_url = validate_sink_media_url(url, self.allow_loopback)?;
+        let _guard = self.cmd_lock.lock().await;
+        cancel_upnp_polling(&self.poll_task).await;
+
+        let proto_extra = if content_type.eq_ignore_ascii_case("audio/mpeg") {
+            "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        } else {
+            "*"
+        };
+        let av = self.av_url();
+        upnp_load_common(
+            &self.http,
+            &av,
+            &valid_url,
+            content_type,
+            autoplay,
+            start_time,
+            metadata,
+            proto_extra,
+            SONOS_PROFILE,
+            &self.state,
+        )
+        .await?;
+        start_upnp_polling(
+            self.http.clone(),
+            av,
+            Arc::clone(&self.state),
+            &self.poll_task,
+            SONOS_PROFILE,
+        );
+        Ok(())
+    }
+
+    async fn play(&self) -> Result<(), String> {
+        let _guard = self.cmd_lock.lock().await;
+        upnp_play_common(
+            &self.http,
+            &self.av_url(),
+            &self.state,
+            &self.poll_task,
+            SONOS_PROFILE,
+        )
+        .await
+    }
+
+    async fn pause(&self) -> Result<(), String> {
+        let _guard = self.cmd_lock.lock().await;
+        upnp_pause_common(&self.http, &self.av_url(), &self.state).await
+    }
+
+    async fn seek(&self, position: f64) -> Result<(), String> {
+        let _guard = self.cmd_lock.lock().await;
+        upnp_seek_common(&self.http, &self.av_url(), SONOS_PROFILE.seek_unit, position, &self.state)
+            .await
+    }
+
+    async fn stop(&self) -> Result<(), String> {
+        let _guard = self.cmd_lock.lock().await;
+        upnp_stop_common(&self.http, Some(&self.av_url()), &self.state, &self.poll_task).await
+    }
+
+    async fn shutdown(&self) {
+        let _ = self.stop().await;
+    }
+
+    fn status(&self) -> PlaybackSnapshot {
+        current_upnp_snapshot(&self.state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vibecast_messages::{IdleReason, PlayerState};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct SonosResponder {
+        actions: Arc<Mutex<Vec<(String, String)>>>,
+        transport_state: Arc<Mutex<String>>,
+        rel_time: Arc<Mutex<String>>,
+    }
+
+    impl Respond for SonosResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let action = req
+                .headers
+                .get("SOAPAction")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = String::from_utf8_lossy(&req.body).to_string();
+            self.actions.lock().unwrap().push((action.clone(), body));
+            if action.contains("#GetVolume") {
+                ResponseTemplate::new(200).set_body_string(
+                    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetVolumeResponse xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1"><CurrentVolume>35</CurrentVolume></u:GetVolumeResponse></s:Body></s:Envelope>"#,
+                )
+            } else if action.contains("#GetMute") {
+                ResponseTemplate::new(200).set_body_string(
+                    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetMuteResponse xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1"><CurrentMute>0</CurrentMute></u:GetMuteResponse></s:Body></s:Envelope>"#,
+                )
+            } else if action.contains("#GetTransportInfo") {
+                let ts = self.transport_state.lock().unwrap().clone();
+                ResponseTemplate::new(200).set_body_string(format!(
+                    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><CurrentTransportState>{ts}</CurrentTransportState></u:GetTransportInfoResponse></s:Body></s:Envelope>"#
+                ))
+            } else if action.contains("#GetPositionInfo") {
+                let rt = self.rel_time.lock().unwrap().clone();
+                ResponseTemplate::new(200).set_body_string(format!(
+                    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><RelTime>{rt}</RelTime><TrackDuration>0:03:00</TrackDuration></u:GetPositionInfoResponse></s:Body></s:Envelope>"#
+                ))
+            } else {
+                ResponseTemplate::new(200).set_body_string("<ok/>")
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_and_ssrf_sonos_hosts() {
+        assert!(SonosSink::new("evil.com@attacker.com").is_err());
+        assert!(SonosSink::new("192.168.1.5:8080/path").is_err());
+        assert!(SonosSink::new("169.254.169.254").is_err());
+        assert!(SonosSink::new("127.0.0.1").is_err());
+        assert!(SonosSink::new("192.168.1.40").is_ok());
+        assert!(SonosSink::new("fd00::1").is_err());
+    }
+
+    #[tokio::test]
+    async fn sonos_soap_lifecycle_natural_finish_and_autoplay_false() {
+        let server = MockServer::start().await;
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let transport_state = Arc::new(Mutex::new("PLAYING".to_string()));
+        let rel_time = Arc::new(Mutex::new("0:02:59".to_string()));
+        for p in [
+            "/MediaRenderer/AVTransport/Control",
+            "/MediaRenderer/RenderingControl/Control",
+        ] {
+            Mock::given(method("POST"))
+                .and(path(p))
+                .respond_with(SonosResponder {
+                    actions: Arc::clone(&recorded),
+                    transport_state: Arc::clone(&transport_state),
+                    rel_time: Arc::clone(&rel_time),
+                })
+                .mount(&server)
+                .await;
+        }
+
+        let sink = SonosSink::with_base_url(server.uri()).unwrap();
+        let finished_seen = Arc::new(AtomicBool::new(false));
+        let f_ref = Arc::clone(&finished_seen);
+        sink.set_status_callback(Arc::new(move |snap| {
+            if snap.state == PlayerState::Idle && snap.idle_reason == Some(IdleReason::Finished) {
+                f_ref.store(true, Ordering::SeqCst);
+            }
+        }))
+        .await;
+
+        sink.load(
+            "http://192.168.1.10:8080/track.flac",
+            "audio/flac",
+            &HashMap::new(),
+            true,
+            179.0,
+            SinkMetadata {
+                title: "Track One".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                artwork_url: String::new(),
+                duration: Some(180.0),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Simulate track reaching end and Sonos resetting RelTime to 0:00:00 with STOPPED.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        *transport_state.lock().unwrap() = "STOPPED".to_string();
+        *rel_time.lock().unwrap() = "0:00:00".to_string();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(finished_seen.load(Ordering::SeqCst));
+
+        // Verify autoplay = false stays Paused across polls (does not abort after 1s).
+        sink.load(
+            "http://192.168.1.10:8080/track2.flac",
+            "audio/flac",
+            &HashMap::new(),
+            false,
+            0.0,
+            SinkMetadata {
+                duration: Some(180.0),
+                ..SinkMetadata::default()
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(sink.status().state, PlayerState::Paused);
+
+        sink.set_volume(0.4, false).await.unwrap();
+        sink.stop().await.unwrap();
+
+        let calls: Vec<String> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(a, _)| a.clone())
+            .collect();
+        assert!(calls.iter().any(|a| a.contains("SetAVTransportURI")));
+        assert!(calls.iter().any(|a| a.contains("Seek")));
+        assert!(calls.iter().any(|a| a.contains("Play")));
+        assert!(calls.iter().any(|a| a.contains("SetVolume")));
+        assert!(calls.iter().any(|a| a.contains("Stop")));
+    }
+}

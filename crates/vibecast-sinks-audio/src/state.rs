@@ -1,0 +1,1470 @@
+//! Shared sink state machine, worker driver, URL/header validation, and volume policy.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
+use tokio::task::JoinHandle;
+use vibecast_audio_common::{is_trusted_origin, ProxyGrantGuard, SsrfSafeProxy};
+pub use vibecast_audio_common::{normalize_ip, sanitize_http_headers, validate_target_host};
+use vibecast_messages::{IdleReason, PlayerState};
+use vibecast_player_api::{PlaybackMediaPayload, Player, PlayerCommand, PlayerReport};
+
+/// Check whether `raw_url` targets an explicitly allowed local origin (e.g.
+/// `PlayerBridge` `/manifest` proxy or `MediaRelayServer`).
+#[must_use]
+pub fn is_trusted_loopback_origin(
+    raw_url: &str,
+    allowed_loopback_origins: &[(String, u16)],
+) -> bool {
+    is_trusted_origin(raw_url, allowed_loopback_origins)
+}
+
+/// Validate a playback media URL before handing it to an external player/sink,
+/// optionally permitting specific trusted local proxy/relay origins while keeping
+/// other loopback services blocked when `allow_loopback == false`.
+pub fn validate_sink_media_url_with_origins(
+    url: &str,
+    allow_loopback: bool,
+    allowed_loopback_origins: &[(String, u16)],
+) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("stream URL is empty".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("stream URL contains control characters".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("stream URL must not start with '-'".to_string());
+    }
+    if !allow_loopback && is_trusted_loopback_origin(trimmed, allowed_loopback_origins) {
+        let parsed = url::Url::parse(trimmed).map_err(|_| "invalid media URL".to_string())?;
+        return Ok(parsed.into());
+    }
+    let parsed = vibecast_sdk::validate_outbound_url(trimmed, allow_loopback)
+        .map_err(|reason| reason.to_string())?;
+    Ok(parsed.into())
+}
+
+/// Clamp normalized volume into `[0.0, 1.0]`, falling back to `0.25` when non-finite.
+#[must_use]
+pub(crate) fn clamp_volume(level: f64) -> f64 {
+    if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.25
+    }
+}
+
+/// Clamp playback timestamp/position to finite non-negative seconds (`>= 0.0`).
+#[must_use]
+pub(crate) fn clamp_non_negative(val: f64) -> f64 {
+    if val.is_finite() {
+        val.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Validate a playback media URL before handing it to an external player/sink.
+pub fn validate_sink_media_url(url: &str, allow_loopback: bool) -> Result<String, String> {
+    validate_sink_media_url_with_origins(url, allow_loopback, &[])
+}
+
+/// Shared lazy [`SsrfSafeProxy`] + single active grant holder for local
+/// child-process audio backends (`MpvSink`, `CommandSink`, `AirPlaySink`).
+#[derive(Default)]
+pub struct SinkProxySlot {
+    proxy: AsyncMutex<Option<Arc<SsrfSafeProxy>>>,
+    active_grant: Mutex<Option<ProxyGrantGuard>>,
+}
+
+impl SinkProxySlot {
+    /// Drop the currently active proxy grant (invoked on stop/failed load).
+    pub fn clear_grant(&self) {
+        let _ = self.active_grant.lock().unwrap().take();
+    }
+
+    /// Shut down the proxy server cleanly (dropping any active grant first).
+    pub async fn shutdown(&self) {
+        self.clear_grant();
+        if let Some(proxy) = self.proxy.lock().await.take() {
+            proxy.shutdown().await;
+        }
+    }
+
+    /// Validate `url` and, when `!allow_loopback`, bind it behind the loopback
+    /// `SsrfSafeProxy` so child players cannot perform unpinned DNS lookups,
+    /// follow unvalidated redirects, or resolve SSRF playlists.
+    pub async fn prepare_url(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        allow_loopback: bool,
+        allowed_loopback_origins: &[(String, u16)],
+    ) -> Result<(String, HashMap<String, String>), String> {
+        let valid_url =
+            validate_sink_media_url_with_origins(url, allow_loopback, allowed_loopback_origins)?;
+        if !is_trusted_loopback_origin(&valid_url, allowed_loopback_origins) {
+            let parsed =
+                url::Url::parse(&valid_url).map_err(|_| "invalid media URL".to_string())?;
+            vibecast_sdk::validate_outbound_dns(&parsed, allow_loopback)
+                .await
+                .map_err(|reason| reason.to_string())?;
+        }
+        if allow_loopback {
+            return Ok((valid_url, headers.clone()));
+        }
+        let proxy = {
+            let mut guard = self.proxy.lock().await;
+            if let Some(ref existing) = *guard {
+                Arc::clone(existing)
+            } else {
+                let started = SsrfSafeProxy::start()
+                    .await
+                    .map_err(|e| format!("failed starting local SSRF-safe proxy: {e}"))?;
+                *guard = Some(Arc::clone(&started));
+                started
+            }
+        };
+        let (grant_guard, proxy_url) = proxy
+            .register_guarded(&valid_url, headers, None, false, allowed_loopback_origins)
+            .await;
+        *self.active_grant.lock().unwrap() = Some(grant_guard);
+        Ok((proxy_url, HashMap::new()))
+    }
+}
+
+/// Protocol-neutral metadata forwarded to concrete audio backends on `Load`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SinkMetadata {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub artwork_url: String,
+    pub duration: Option<f64>,
+}
+
+impl SinkMetadata {
+    /// Extract display metadata from a bridge [`PlaybackMediaPayload`].
+    #[must_use]
+    pub fn from_payload(media: &PlaybackMediaPayload) -> Self {
+        let title = media.title.clone().unwrap_or_default();
+        let artist = media
+            .custom_data
+            .get("artist")
+            .and_then(|v| v.as_str())
+            .or_else(|| media.subtitle.as_deref())
+            .unwrap_or("")
+            .to_string();
+        let album = media
+            .custom_data
+            .get("albumName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let artwork_url = media
+            .images
+            .first()
+            .map(|img| img.url.clone())
+            .unwrap_or_default();
+        let duration = media.duration.filter(|d| d.is_finite() && *d > 0.0);
+        Self {
+            title,
+            artist,
+            album,
+            artwork_url,
+            duration,
+        }
+    }
+}
+
+/// Snapshot reported asynchronously back into [`SinkDriver`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybackSnapshot {
+    pub state: PlayerState,
+    pub current_time: f64,
+    pub duration: Option<f64>,
+    pub idle_reason: Option<IdleReason>,
+}
+
+impl Default for PlaybackSnapshot {
+    fn default() -> Self {
+        Self {
+            state: PlayerState::Idle,
+            current_time: 0.0,
+            duration: None,
+            idle_reason: None,
+        }
+    }
+}
+
+/// Callback sink passed to backends so hardware/decoder transitions emit
+/// immediately into `vibecast-core::DeviceHub`.
+pub type StatusCallback = Arc<dyn Fn(PlaybackSnapshot) + Send + Sync>;
+
+/// Abstract async audio output backend wrapped by [`SinkDriver`].
+#[async_trait]
+pub trait AudioBackend: Send + Sync {
+    /// Install an immediate status-change callback (invoked off the backend hot path).
+    async fn set_status_callback(&self, cb: StatusCallback);
+
+    /// Whether this backend manages Cast volume (`CommandSink` returns `false`).
+    fn supports_volume(&self) -> bool {
+        true
+    }
+
+    /// Read live output `(level, muted)`, or `Ok(None)` if unreadable.
+    async fn read_volume(&self) -> Result<Option<(f64, bool)>, String> {
+        Ok(None)
+    }
+
+    /// Write output volume `level` (`0.0..=1.0`) and `muted` state.
+    async fn set_volume(&self, level: f64, muted: bool) -> Result<(), String>;
+
+    /// Initialize safe session volume before starting playback (matching
+    /// `cast_audio_lab/backend.py::NullAudioBackend.initialize_volume`).
+    async fn initialize_volume(&self) -> Result<(), String> {
+        default_initialize_volume(self).await
+    }
+
+    /// Load and optionally start playing `url`.
+    async fn load(
+        &self,
+        url: &str,
+        content_type: &str,
+        headers: &HashMap<String, String>,
+        autoplay: bool,
+        start_time: f64,
+        metadata: SinkMetadata,
+    ) -> Result<(), String>;
+
+    /// Resume playback.
+    async fn play(&self) -> Result<(), String>;
+
+    /// Pause playback.
+    async fn pause(&self) -> Result<(), String>;
+
+    /// Seek to `position` seconds.
+    async fn seek(&self, position: f64) -> Result<(), String>;
+
+    /// Stop active track playback cleanly.
+    async fn stop(&self) -> Result<(), String>;
+
+    /// Tear down all background tasks and external processes permanently.
+    async fn shutdown(&self);
+
+    /// Return the backend's current playback state snapshot.
+    fn status(&self) -> PlaybackSnapshot;
+}
+
+/// Shared default volume initialization helper (`read_volume` with 10s
+/// timeout and `0.25` unmuted fallback when invalid/muted).
+pub async fn default_initialize_volume<B: AudioBackend + ?Sized>(backend: &B) -> Result<(), String> {
+    if !backend.supports_volume() {
+        return Ok(());
+    }
+    let current = tokio::time::timeout(Duration::from_secs(10), backend.read_volume())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten();
+    let valid = current
+        .is_some_and(|(level, muted)| level.is_finite() && level > 0.0 && level <= 1.0 && !muted);
+    if !valid {
+        backend.set_volume(0.25, false).await?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct DriverSession {
+    active_session_id: Option<String>,
+    volume_session_id: Option<String>,
+    explicit_volume: Option<(f64, bool)>,
+    preparing_load: bool,
+    load_gen: u64,
+    load_notify: Arc<Notify>,
+}
+
+/// Bridges [`AudioBackend`] implementations to `vibecast`'s non-blocking
+/// [`Player`] command sink + [`PlayerReport`] feedback channel.
+pub struct SinkDriver<B: AudioBackend + 'static> {
+    backend: Arc<B>,
+    cmd_tx: mpsc::Sender<PlayerCommand>,
+    session: Arc<Mutex<DriverSession>>,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl<B: AudioBackend + 'static> std::fmt::Debug for SinkDriver<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SinkDriver").finish()
+    }
+}
+
+async fn abort_and_join(task: &mut Option<JoinHandle<()>>) {
+    if let Some(t) = task.take() {
+        t.abort();
+        let _ = t.await;
+    }
+}
+
+impl<B: AudioBackend + 'static> SinkDriver<B> {
+    /// Start a worker loop and 1s periodic status reporter for `backend`.
+    pub async fn start(backend: Arc<B>, reports: mpsc::Sender<PlayerReport>) -> Self {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<PlayerCommand>(32);
+        let (cb_tx, mut cb_rx) = mpsc::unbounded_channel::<PlaybackSnapshot>();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let session = Arc::new(Mutex::new(DriverSession::default()));
+
+        backend
+            .set_status_callback(Arc::new(move |snap| {
+                let _ = cb_tx.send(snap);
+            }))
+            .await;
+
+        let worker_backend = Arc::clone(&backend);
+        let worker_reports = reports;
+        let worker_session = Arc::clone(&session);
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.tick().await;
+            let mut load_task: Option<JoinHandle<()>> = None;
+            let mut ctrl_task: Option<JoinHandle<()>> = None;
+            let mut vol_task: Option<JoinHandle<()>> = None;
+            let mut cb_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => {
+                        break;
+                    }
+                    cmd = cmd_rx.recv() => {
+                        let Some(command) = cmd else {
+                            break;
+                        };
+                        handle_command(
+                            &worker_backend,
+                            &worker_reports,
+                            &worker_session,
+                            &mut load_task,
+                            &mut ctrl_task,
+                            &mut vol_task,
+                            command,
+                        ).await;
+                    }
+                    cb = cb_rx.recv(), if cb_open => {
+                        let Some(snap) = cb else {
+                            cb_open = false;
+                            continue;
+                        };
+                        let emit_session = {
+                            let mut guard = worker_session.lock().unwrap();
+                            if guard.preparing_load {
+                                None
+                            } else if let Some(session_id) = guard.active_session_id.clone() {
+                                if snap.state == PlayerState::Idle {
+                                    guard.active_session_id = None;
+                                }
+                                Some(session_id)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(session_id) = emit_session {
+                            send_state_report(&worker_reports, session_id, snap).await;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let (session_id, preparing) = {
+                            let guard = worker_session.lock().unwrap();
+                            (guard.active_session_id.clone(), guard.preparing_load)
+                        };
+                        if !preparing {
+                            if let Some(session_id) = session_id {
+                                let snap = worker_backend.status();
+                                if snap.state != PlayerState::Idle {
+                                    send_state_report(&worker_reports, session_id, snap).await;
+                                } else {
+                                    let should_emit = {
+                                        let mut guard = worker_session.lock().unwrap();
+                                        if guard.active_session_id.as_deref() == Some(&session_id)
+                                            && !guard.preparing_load
+                                        {
+                                            guard.active_session_id = None;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if should_emit {
+                                        send_state_report(
+                                            &worker_reports,
+                                            session_id,
+                                            PlaybackSnapshot {
+                                                state: PlayerState::Idle,
+                                                ..snap
+                                            },
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            abort_and_join(&mut ctrl_task).await;
+            abort_and_join(&mut load_task).await;
+            abort_and_join(&mut vol_task).await;
+        });
+
+        Self {
+            backend,
+            cmd_tx,
+            session,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            worker: Mutex::new(Some(handle)),
+        }
+    }
+
+    /// Borrow the underlying backend.
+    #[must_use]
+    pub fn backend(&self) -> &Arc<B> {
+        &self.backend
+    }
+
+    /// Stop the worker and all in-flight tasks cleanly, then shut down the backend.
+    pub async fn shutdown(&self) {
+        {
+            let mut guard = self.session.lock().unwrap();
+            guard.load_gen = guard.load_gen.wrapping_add(1);
+            guard.active_session_id = None;
+            guard.preparing_load = false;
+            guard.explicit_volume = None;
+        }
+        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let worker = self.worker.lock().unwrap().take();
+        if let Some(mut handle) = worker {
+            if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        self.backend.shutdown().await;
+    }
+}
+
+#[async_trait]
+impl<B: AudioBackend + 'static> Player for SinkDriver<B> {
+    async fn send(&self, command: PlayerCommand) {
+        if self.cmd_tx.send(command).await.is_err() {
+            tracing::debug!("audio sink worker closed; dropping command");
+        }
+    }
+}
+
+async fn fail_load_task<B: AudioBackend + 'static>(
+    backend: &Arc<B>,
+    reports: &mpsc::Sender<PlayerReport>,
+    session: &Arc<Mutex<DriverSession>>,
+    session_id: &str,
+    my_gen: u64,
+    code: &str,
+    err: &str,
+) {
+    let (should_emit, notify) = {
+        let mut guard = session.lock().unwrap();
+        if guard.load_gen == my_gen {
+            guard.active_session_id = None;
+            guard.preparing_load = false;
+            (true, Some(Arc::clone(&guard.load_notify)))
+        } else {
+            (false, None)
+        }
+    };
+    if let Some(n) = notify {
+        n.notify_waiters();
+    }
+    if should_emit {
+        let _ = backend.stop().await;
+        emit_error(reports, session_id, code, err).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_command<B: AudioBackend + 'static>(
+    backend: &Arc<B>,
+    reports: &mpsc::Sender<PlayerReport>,
+    session: &Arc<Mutex<DriverSession>>,
+    load_task: &mut Option<JoinHandle<()>>,
+    ctrl_task: &mut Option<JoinHandle<()>>,
+    vol_task: &mut Option<JoinHandle<()>>,
+    command: PlayerCommand,
+) {
+    match command {
+        PlayerCommand::Load { session_id, media } => {
+            abort_and_join(ctrl_task).await;
+            abort_and_join(load_task).await;
+            let invalid_msg = match media.streams.first() {
+                None => Some("load missing playable stream"),
+                Some(s) if s.url.trim().is_empty() => Some("stream URL is empty"),
+                Some(_) => None,
+            };
+            if let Some(msg) = invalid_msg {
+                let notify = {
+                    let mut guard = session.lock().unwrap();
+                    guard.load_gen = guard.load_gen.wrapping_add(1);
+                    guard.active_session_id = None;
+                    guard.preparing_load = false;
+                    Arc::clone(&guard.load_notify)
+                };
+                notify.notify_waiters();
+                let _ = backend.stop().await;
+                emit_error(reports, &session_id, "LOAD_ERROR", msg).await;
+                return;
+            }
+            let stream = media.streams.first().cloned().unwrap();
+            let metadata = SinkMetadata::from_payload(&media);
+            let start_time = clamp_non_negative(media.start_time);
+            let (my_gen, need_vol_init) = {
+                let mut guard = session.lock().unwrap();
+                guard.load_gen = guard.load_gen.wrapping_add(1);
+                if guard.volume_session_id.as_deref() != Some(&session_id) {
+                    guard.explicit_volume = None;
+                    abort_and_join_nonblocking(vol_task);
+                }
+                guard.active_session_id = Some(session_id.clone());
+                guard.preparing_load = true;
+                let need_vol = backend.supports_volume()
+                    && guard.volume_session_id.as_deref() != Some(&session_id);
+                if !backend.supports_volume() {
+                    guard.volume_session_id = Some(session_id.clone());
+                }
+                (guard.load_gen, need_vol)
+            };
+
+            let _ = reports
+                .send(PlayerReport::State {
+                    session_id: session_id.clone(),
+                    player_state: PlayerState::Buffering,
+                    current_time: start_time,
+                    duration: metadata.duration,
+                    idle_reason: None,
+                })
+                .await;
+
+            let b_ref = Arc::clone(backend);
+            let r_ref = reports.clone();
+            let s_ref = Arc::clone(session);
+            let autoplay = media.autoplay;
+            *load_task = Some(tokio::spawn(async move {
+                if need_vol_init {
+                    if let Err(err) = b_ref.initialize_volume().await {
+                        tracing::warn!(%err, session_id = %session_id, "volume initialization failed");
+                        fail_load_task(
+                            &b_ref,
+                            &r_ref,
+                            &s_ref,
+                            &session_id,
+                            my_gen,
+                            "VOLUME_INIT_FAILED",
+                            &err,
+                        )
+                        .await;
+                        return;
+                    }
+                    let explicit = {
+                        let mut guard = s_ref.lock().unwrap();
+                        if guard.load_gen == my_gen {
+                            guard.volume_session_id = Some(session_id.clone());
+                            guard.explicit_volume
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((lvl, muted)) = explicit {
+                        let _ = b_ref.set_volume(lvl, muted).await;
+                    }
+                }
+
+                if s_ref.lock().unwrap().load_gen != my_gen {
+                    return;
+                }
+
+                if let Err(err) = b_ref
+                    .load(
+                        &stream.url,
+                        &stream.content_type,
+                        &stream.headers,
+                        autoplay,
+                        start_time,
+                        metadata,
+                    )
+                    .await
+                {
+                    tracing::warn!(%err, session_id = %session_id, "audio backend load failed");
+                    fail_load_task(
+                        &b_ref,
+                        &r_ref,
+                        &s_ref,
+                        &session_id,
+                        my_gen,
+                        "PLAYBACK_COMMAND_FAILED",
+                        &err,
+                    )
+                    .await;
+                    return;
+                }
+
+                let (still_current, notify) = {
+                    let mut guard = s_ref.lock().unwrap();
+                    if guard.load_gen == my_gen
+                        && guard.active_session_id.as_deref() == Some(&session_id)
+                    {
+                        guard.preparing_load = false;
+                        (true, Some(Arc::clone(&guard.load_notify)))
+                    } else {
+                        (false, None)
+                    }
+                };
+                if let Some(n) = notify {
+                    n.notify_waiters();
+                }
+                if still_current {
+                    report_backend_status(&b_ref, &r_ref, &session_id, &s_ref).await;
+                }
+            }));
+        }
+        PlayerCommand::Play { session_id } => {
+            let Some(cmd_gen) = current_session_load_gen(session, &session_id) else {
+                return;
+            };
+            abort_and_join(ctrl_task).await;
+            let b_ref = Arc::clone(backend);
+            let r_ref = reports.clone();
+            let s_ref = Arc::clone(session);
+            *ctrl_task = Some(tokio::spawn(async move {
+                if !await_load_ready(&s_ref, &session_id, cmd_gen).await {
+                    return;
+                }
+                if let Err(err) = b_ref.play().await {
+                    handle_ctrl_command_error(&b_ref, &r_ref, &session_id, &s_ref, &err).await;
+                } else {
+                    report_backend_status(&b_ref, &r_ref, &session_id, &s_ref).await;
+                }
+            }));
+        }
+        PlayerCommand::Pause { session_id } => {
+            let Some(cmd_gen) = current_session_load_gen(session, &session_id) else {
+                return;
+            };
+            abort_and_join(ctrl_task).await;
+            let b_ref = Arc::clone(backend);
+            let r_ref = reports.clone();
+            let s_ref = Arc::clone(session);
+            *ctrl_task = Some(tokio::spawn(async move {
+                if !await_load_ready(&s_ref, &session_id, cmd_gen).await {
+                    return;
+                }
+                if let Err(err) = b_ref.pause().await {
+                    handle_ctrl_command_error(&b_ref, &r_ref, &session_id, &s_ref, &err).await;
+                } else {
+                    report_backend_status(&b_ref, &r_ref, &session_id, &s_ref).await;
+                }
+            }));
+        }
+        PlayerCommand::Seek {
+            session_id,
+            position,
+        } => {
+            let Some(cmd_gen) = current_session_load_gen(session, &session_id) else {
+                return;
+            };
+            let pos = clamp_non_negative(position);
+            abort_and_join(ctrl_task).await;
+            let b_ref = Arc::clone(backend);
+            let r_ref = reports.clone();
+            let s_ref = Arc::clone(session);
+            *ctrl_task = Some(tokio::spawn(async move {
+                if !await_load_ready(&s_ref, &session_id, cmd_gen).await {
+                    return;
+                }
+                if let Err(err) = b_ref.seek(pos).await {
+                    handle_ctrl_command_error(&b_ref, &r_ref, &session_id, &s_ref, &err).await;
+                } else {
+                    report_backend_status(&b_ref, &r_ref, &session_id, &s_ref).await;
+                }
+            }));
+        }
+        PlayerCommand::Stop { session_id } => {
+            let (matches_session, notify) = {
+                let mut guard = session.lock().unwrap();
+                if guard.active_session_id.as_deref() == Some(&session_id) {
+                    guard.load_gen = guard.load_gen.wrapping_add(1);
+                    guard.active_session_id = None;
+                    guard.preparing_load = false;
+                    guard.explicit_volume = None;
+                    if guard.volume_session_id.as_deref() == Some(&session_id) {
+                        guard.volume_session_id = None;
+                    }
+                    (true, Some(Arc::clone(&guard.load_notify)))
+                } else {
+                    (false, None)
+                }
+            };
+            if let Some(n) = notify {
+                n.notify_waiters();
+            }
+            if !matches_session {
+                return;
+            }
+            abort_and_join(ctrl_task).await;
+            abort_and_join(load_task).await;
+            if let Err(err) = backend.stop().await {
+                tracing::warn!(%err, session_id = %session_id, "backend stop reported error");
+            }
+            let snap = backend.status();
+            send_state_report(
+                reports,
+                session_id,
+                PlaybackSnapshot {
+                    state: PlayerState::Idle,
+                    idle_reason: Some(IdleReason::Cancelled),
+                    ..snap
+                },
+            )
+            .await;
+        }
+        PlayerCommand::Volume {
+            session_id,
+            level,
+            muted,
+        } => {
+            if !backend.supports_volume() {
+                tracing::debug!(session_id = %session_id, "ignoring volume command on fixed-volume backend");
+                session.lock().unwrap().volume_session_id = Some(session_id);
+                return;
+            }
+            let clamped = clamp_volume(level);
+            {
+                let mut guard = session.lock().unwrap();
+                guard.explicit_volume = Some((clamped, muted));
+                guard.volume_session_id = Some(session_id.clone());
+            }
+            abort_and_join(vol_task).await;
+            let b_ref = Arc::clone(backend);
+            let r_ref = reports.clone();
+            let s_ref = Arc::clone(session);
+            *vol_task = Some(tokio::spawn(async move {
+                if let Err(err) = b_ref.set_volume(clamped, muted).await {
+                    if s_ref.lock().unwrap().active_session_id.as_deref() == Some(&session_id) {
+                        emit_error(&r_ref, &session_id, "VOLUME_FAILED", &err).await;
+                    }
+                }
+            }));
+        }
+    }
+}
+
+fn abort_and_join_nonblocking(task: &mut Option<JoinHandle<()>>) {
+    if let Some(t) = task.take() {
+        t.abort();
+    }
+}
+
+async fn send_state_report(
+    reports: &mpsc::Sender<PlayerReport>,
+    session_id: String,
+    snap: PlaybackSnapshot,
+) {
+    let _ = reports
+        .send(PlayerReport::State {
+            session_id,
+            player_state: snap.state,
+            current_time: snap.current_time.max(0.0),
+            duration: snap.duration,
+            idle_reason: snap.idle_reason,
+        })
+        .await;
+}
+
+fn current_session_load_gen(
+    session: &Arc<Mutex<DriverSession>>,
+    session_id: &str,
+) -> Option<u64> {
+    let guard = session.lock().unwrap();
+    (guard.active_session_id.as_deref() == Some(session_id)).then_some(guard.load_gen)
+}
+
+async fn await_load_ready(
+    session: &Arc<Mutex<DriverSession>>,
+    session_id: &str,
+    cmd_gen: u64,
+) -> bool {
+    loop {
+        let notify = {
+            let guard = session.lock().unwrap();
+            if guard.active_session_id.as_deref() != Some(session_id) || guard.load_gen != cmd_gen
+            {
+                return false;
+            }
+            if !guard.preparing_load {
+                return true;
+            }
+            Arc::clone(&guard.load_notify)
+        };
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let guard = session.lock().unwrap();
+            if guard.active_session_id.as_deref() != Some(session_id) || guard.load_gen != cmd_gen
+            {
+                return false;
+            }
+            if !guard.preparing_load {
+                return true;
+            }
+        }
+        notified.await;
+    }
+}
+
+async fn handle_ctrl_command_error<B: AudioBackend>(
+    backend: &Arc<B>,
+    reports: &mpsc::Sender<PlayerReport>,
+    session_id: &str,
+    session: &Arc<Mutex<DriverSession>>,
+    err: &str,
+) {
+    let still_current = {
+        let mut guard = session.lock().unwrap();
+        if guard.active_session_id.as_deref() == Some(session_id) && !guard.preparing_load {
+            guard.active_session_id = None;
+            true
+        } else {
+            false
+        }
+    };
+    if !still_current {
+        return;
+    }
+    let _ = backend.stop().await;
+    emit_error(reports, session_id, "PLAYBACK_COMMAND_FAILED", err).await;
+}
+
+async fn report_backend_status<B: AudioBackend>(
+    backend: &Arc<B>,
+    reports: &mpsc::Sender<PlayerReport>,
+    session_id: &str,
+    session: &Arc<Mutex<DriverSession>>,
+) {
+    let still_active = {
+        let guard = session.lock().unwrap();
+        !(guard.active_session_id.as_deref() != Some(session_id) || guard.preparing_load)
+    };
+    if !still_active {
+        return;
+    }
+    let snap = backend.status();
+    if snap.state == PlayerState::Idle {
+        let mut guard = session.lock().unwrap();
+        if guard.active_session_id.as_deref() == Some(session_id) && !guard.preparing_load {
+            guard.active_session_id = None;
+        }
+    }
+    send_state_report(reports, session_id.to_string(), snap).await;
+}
+
+async fn emit_error(reports: &mpsc::Sender<PlayerReport>, session_id: &str, code: &str, msg: &str) {
+    let _ = reports
+        .send(PlayerReport::Error {
+            session_id: session_id.to_string(),
+            code: code.to_string(),
+            message: msg.to_string(),
+        })
+        .await;
+}
+
+/// Monotonic position helper used by backends without native decoder time polling.
+#[derive(Debug, Clone)]
+pub struct WallclockPosition {
+    anchor: f64,
+    changed_at: Instant,
+    playing: bool,
+}
+
+impl Default for WallclockPosition {
+    fn default() -> Self {
+        Self {
+            anchor: 0.0,
+            changed_at: Instant::now(),
+            playing: false,
+        }
+    }
+}
+
+impl WallclockPosition {
+    pub fn reset(&mut self, pos: f64, playing: bool) {
+        self.anchor = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+        self.changed_at = Instant::now();
+        self.playing = playing;
+    }
+
+    pub fn set_playing(&mut self, playing: bool) {
+        let cur = self.current();
+        self.reset(cur, playing);
+    }
+
+    #[must_use]
+    pub fn current(&self) -> f64 {
+        if self.playing {
+            self.anchor + self.changed_at.elapsed().as_secs_f64()
+        } else {
+            self.anchor
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibecast_player_api::PlaybackStreamPayload;
+
+    struct DummyBackend {
+        supports_vol: bool,
+        load_delay: Duration,
+        state: Mutex<PlaybackSnapshot>,
+        cb: Mutex<Option<StatusCallback>>,
+    }
+
+    impl DummyBackend {
+        fn new(supports_vol: bool, load_delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                supports_vol,
+                load_delay,
+                state: Mutex::new(PlaybackSnapshot::default()),
+                cb: Mutex::new(None),
+            })
+        }
+
+        fn push_cb(&self, snap: PlaybackSnapshot) {
+            *self.state.lock().unwrap() = snap.clone();
+            if let Some(cb) = self.cb.lock().unwrap().clone() {
+                cb(snap);
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AudioBackend for DummyBackend {
+        async fn set_status_callback(&self, cb: StatusCallback) {
+            *self.cb.lock().unwrap() = Some(cb);
+        }
+
+        fn supports_volume(&self) -> bool {
+            self.supports_vol
+        }
+
+        async fn set_volume(&self, _level: f64, _muted: bool) -> Result<(), String> {
+            Err("no volume".into())
+        }
+
+        async fn load(
+            &self,
+            url: &str,
+            _ct: &str,
+            _h: &HashMap<String, String>,
+            _autoplay: bool,
+            start_time: f64,
+            metadata: SinkMetadata,
+        ) -> Result<(), String> {
+            validate_sink_media_url(url, true)?;
+            if !self.load_delay.is_zero() {
+                tokio::time::sleep(self.load_delay).await;
+            }
+            *self.state.lock().unwrap() = PlaybackSnapshot {
+                state: PlayerState::Playing,
+                current_time: start_time,
+                duration: metadata.duration,
+                idle_reason: None,
+            };
+            Ok(())
+        }
+
+        async fn play(&self) -> Result<(), String> {
+            self.state.lock().unwrap().state = PlayerState::Playing;
+            Ok(())
+        }
+
+        async fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn seek(&self, _position: f64) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<(), String> {
+            *self.state.lock().unwrap() = PlaybackSnapshot {
+                state: PlayerState::Idle,
+                current_time: 0.0,
+                duration: None,
+                idle_reason: Some(IdleReason::Cancelled),
+            };
+            Ok(())
+        }
+
+        async fn shutdown(&self) {}
+
+        fn status(&self) -> PlaybackSnapshot {
+            self.state.lock().unwrap().clone()
+        }
+    }
+
+    fn make_media(url: &str) -> PlaybackMediaPayload {
+        PlaybackMediaPayload {
+            title: None,
+            subtitle: None,
+            images: Vec::new(),
+            duration: Some(120.0),
+            stream_type: vibecast_messages::StreamType::Buffered,
+            start_time: 0.0,
+            autoplay: true,
+            custom_data: serde_json::Value::Object(serde_json::Map::new()),
+            streams: vec![PlaybackStreamPayload {
+                url: url.into(),
+                content_type: "audio/mpeg".into(),
+                drm: None,
+                headers: HashMap::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn trusted_loopback_origins_permit_bridge_proxy_and_block_arbitrary_localhost_ports() {
+        let allowed = vec![("127.0.0.1".to_string(), 8010u16)];
+        assert!(validate_sink_media_url_with_origins(
+            "http://127.0.0.1:8010/manifest/s1/m0.mpd",
+            false,
+            &allowed
+        )
+        .is_ok());
+        assert!(validate_sink_media_url_with_origins(
+            "http://127.0.0.1:8011/sign",
+            false,
+            &allowed
+        )
+        .is_err());
+        assert!(validate_sink_media_url_with_origins(
+            "http://169.254.169.254/latest/meta-data/",
+            false,
+            &allowed
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn driver_handles_fixed_volume_slow_load_abort_and_post_idle_guard() {
+        let backend = DummyBackend::new(false, Duration::from_secs(5));
+        let (tx, mut rx) = mpsc::channel(32);
+        let driver = SinkDriver::start(Arc::clone(&backend), tx).await;
+
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s1".into(),
+                media: make_media("http://192.168.1.50/a.mp3"),
+            })
+            .await;
+        let r1 = rx.recv().await.unwrap();
+        assert!(matches!(
+            r1,
+            PlayerReport::State {
+                player_state: PlayerState::Buffering,
+                ..
+            }
+        ));
+        backend.push_cb(PlaybackSnapshot {
+            state: PlayerState::Idle,
+            current_time: 0.0,
+            duration: None,
+            idle_reason: Some(IdleReason::Finished),
+        });
+        driver
+            .send(PlayerCommand::Stop {
+                session_id: "s1".into(),
+            })
+            .await;
+        let r2 = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("Stop must not block on 5s slow load")
+            .unwrap();
+        assert!(matches!(
+            r2,
+            PlayerReport::State {
+                session_id,
+                player_state: PlayerState::Idle,
+                idle_reason: Some(IdleReason::Cancelled),
+                ..
+            } if session_id == "s1"
+        ));
+
+        let fast = DummyBackend::new(false, Duration::ZERO);
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let driver2 = SinkDriver::start(Arc::clone(&fast), tx2).await;
+        driver2
+            .send(PlayerCommand::Load {
+                session_id: "s2".into(),
+                media: make_media("http://192.168.1.50/b.mp3"),
+            })
+            .await;
+        driver2
+            .send(PlayerCommand::Volume {
+                session_id: "s2".into(),
+                level: 0.8,
+                muted: false,
+            })
+            .await;
+        let mut saw_playing = false;
+        for _ in 0..4 {
+            if let Ok(Some(rep)) = tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await
+            {
+                match rep {
+                    PlayerReport::Error { code, .. } => panic!("unexpected error: {code}"),
+                    PlayerReport::State {
+                        player_state: PlayerState::Playing,
+                        ..
+                    } => {
+                        saw_playing = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_playing);
+
+        fast.push_cb(PlaybackSnapshot {
+            state: PlayerState::Idle,
+            current_time: 120.0,
+            duration: Some(120.0),
+            idle_reason: Some(IdleReason::Finished),
+        });
+        let r_fin = rx2.recv().await.unwrap();
+        assert!(matches!(
+            r_fin,
+            PlayerReport::State {
+                player_state: PlayerState::Idle,
+                idle_reason: Some(IdleReason::Finished),
+                ..
+            }
+        ));
+        driver2
+            .send(PlayerCommand::Play {
+                session_id: "s2".into(),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fast.status().state, PlayerState::Idle);
+
+        driver.shutdown().await;
+        driver2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_and_shutdown_do_not_block_on_pause_during_slow_load() {
+        struct ContendedBackend {
+            op_lock: AsyncMutex<()>,
+            state: Mutex<PlaybackSnapshot>,
+            last_vol: Mutex<Option<(f64, bool)>>,
+        }
+
+        #[async_trait]
+        impl AudioBackend for ContendedBackend {
+            async fn set_status_callback(&self, _cb: StatusCallback) {}
+            async fn set_volume(&self, level: f64, muted: bool) -> Result<(), String> {
+                *self.last_vol.lock().unwrap() = Some((level, muted));
+                Ok(())
+            }
+            async fn load(
+                &self,
+                _url: &str,
+                _ct: &str,
+                _h: &HashMap<String, String>,
+                _autoplay: bool,
+                _start_time: f64,
+                _metadata: SinkMetadata,
+            ) -> Result<(), String> {
+                let _g = self.op_lock.lock().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(())
+            }
+            async fn play(&self) -> Result<(), String> {
+                let _g = self.op_lock.lock().await;
+                Ok(())
+            }
+            async fn pause(&self) -> Result<(), String> {
+                // Deliberately contends on `op_lock` held by `load`!
+                let _g = self.op_lock.lock().await;
+                Ok(())
+            }
+            async fn seek(&self, _position: f64) -> Result<(), String> {
+                let _g = self.op_lock.lock().await;
+                Ok(())
+            }
+            async fn stop(&self) -> Result<(), String> {
+                *self.state.lock().unwrap() = PlaybackSnapshot {
+                    state: PlayerState::Idle,
+                    current_time: 0.0,
+                    duration: None,
+                    idle_reason: Some(IdleReason::Cancelled),
+                };
+                Ok(())
+            }
+            async fn shutdown(&self) {}
+            fn status(&self) -> PlaybackSnapshot {
+                self.state.lock().unwrap().clone()
+            }
+        }
+
+        let backend = Arc::new(ContendedBackend {
+            op_lock: AsyncMutex::new(()),
+            state: Mutex::new(PlaybackSnapshot::default()),
+            last_vol: Mutex::new(None),
+        });
+        let (tx, mut rx) = mpsc::channel(32);
+        let driver = SinkDriver::start(Arc::clone(&backend), tx).await;
+
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s-race".into(),
+                media: make_media("http://192.168.1.50/a.mp3"),
+            })
+            .await;
+        let _ = rx.recv().await.unwrap();
+        // Give load_task a moment to enter `load()` holding `op_lock`.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        driver
+            .send(PlayerCommand::Pause {
+                session_id: "s-race".into(),
+            })
+            .await;
+        driver
+            .send(PlayerCommand::Volume {
+                session_id: "s-race".into(),
+                level: 0.77,
+                muted: false,
+            })
+            .await;
+        driver
+            .send(PlayerCommand::Stop {
+                session_id: "s-race".into(),
+            })
+            .await;
+        let rep = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("Stop after contended Pause during slow Load must return promptly")
+            .unwrap();
+        assert!(matches!(
+            rep,
+            PlayerReport::State {
+                player_state: PlayerState::Idle,
+                idle_reason: Some(IdleReason::Cancelled),
+                ..
+            }
+        ));
+        tokio::time::timeout(Duration::from_millis(500), driver.shutdown())
+            .await
+            .expect("shutdown must abort in-flight load cleanly");
+    }
+
+    #[tokio::test]
+    async fn ctrl_command_error_stops_playing_backend_and_terminates_session() {
+        struct FailingCtrlBackend {
+            state: Mutex<PlaybackSnapshot>,
+            stops: Mutex<u32>,
+        }
+
+        #[async_trait]
+        impl AudioBackend for FailingCtrlBackend {
+            async fn set_status_callback(&self, _cb: StatusCallback) {}
+            async fn set_volume(&self, _level: f64, _muted: bool) -> Result<(), String> {
+                Ok(())
+            }
+            async fn load(
+                &self,
+                _url: &str,
+                _ct: &str,
+                _h: &HashMap<String, String>,
+                _autoplay: bool,
+                _start_time: f64,
+                _metadata: SinkMetadata,
+            ) -> Result<(), String> {
+                *self.state.lock().unwrap() = PlaybackSnapshot {
+                    state: PlayerState::Playing,
+                    current_time: 1.0,
+                    duration: Some(60.0),
+                    idle_reason: None,
+                };
+                Ok(())
+            }
+            async fn play(&self) -> Result<(), String> {
+                Err("play failed".into())
+            }
+            async fn pause(&self) -> Result<(), String> {
+                Err("pause failed while playing".into())
+            }
+            async fn seek(&self, _position: f64) -> Result<(), String> {
+                Err("seek failed while playing".into())
+            }
+            async fn stop(&self) -> Result<(), String> {
+                *self.stops.lock().unwrap() += 1;
+                *self.state.lock().unwrap() = PlaybackSnapshot {
+                    state: PlayerState::Idle,
+                    current_time: 0.0,
+                    duration: None,
+                    idle_reason: Some(IdleReason::Cancelled),
+                };
+                Ok(())
+            }
+            async fn shutdown(&self) {}
+            fn status(&self) -> PlaybackSnapshot {
+                self.state.lock().unwrap().clone()
+            }
+        }
+
+        let backend = Arc::new(FailingCtrlBackend {
+            state: Mutex::new(PlaybackSnapshot::default()),
+            stops: Mutex::new(0),
+        });
+        let (tx, mut rx) = mpsc::channel(32);
+        let driver = SinkDriver::start(Arc::clone(&backend), tx).await;
+
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s-ctrl-err".into(),
+                media: make_media("http://192.168.1.50/a.mp3"),
+            })
+            .await;
+        // Consume initial Buffering and Playing status reports.
+        let _ = rx.recv().await.unwrap();
+        let _ = rx.recv().await.unwrap();
+
+        driver
+            .send(PlayerCommand::Pause {
+                session_id: "s-ctrl-err".into(),
+            })
+            .await;
+
+        let mut saw_error = false;
+        for _ in 0..4 {
+            let rep = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let PlayerReport::Error { code, .. } = rep {
+                if code == "PLAYBACK_COMMAND_FAILED" {
+                    saw_error = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_error);
+        assert_eq!(*backend.stops.lock().unwrap(), 1);
+        assert_eq!(backend.status().state, PlayerState::Idle);
+        driver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ctrl_command_queued_during_failing_load_never_invokes_backend() {
+        struct DelayedFailLoadBackend {
+            state: Mutex<PlaybackSnapshot>,
+            ctrl_calls: Mutex<u32>,
+        }
+
+        #[async_trait]
+        impl AudioBackend for DelayedFailLoadBackend {
+            async fn set_status_callback(&self, _cb: StatusCallback) {}
+            async fn set_volume(&self, _level: f64, _muted: bool) -> Result<(), String> {
+                Ok(())
+            }
+            async fn load(
+                &self,
+                _url: &str,
+                _ct: &str,
+                _h: &HashMap<String, String>,
+                _autoplay: bool,
+                _start_time: f64,
+                _metadata: SinkMetadata,
+            ) -> Result<(), String> {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Err("boom".into())
+            }
+            async fn play(&self) -> Result<(), String> {
+                *self.ctrl_calls.lock().unwrap() += 1;
+                Ok(())
+            }
+            async fn pause(&self) -> Result<(), String> {
+                *self.ctrl_calls.lock().unwrap() += 1;
+                Ok(())
+            }
+            async fn seek(&self, _position: f64) -> Result<(), String> {
+                *self.ctrl_calls.lock().unwrap() += 1;
+                Ok(())
+            }
+            async fn stop(&self) -> Result<(), String> {
+                *self.state.lock().unwrap() = PlaybackSnapshot {
+                    state: PlayerState::Idle,
+                    current_time: 0.0,
+                    duration: None,
+                    idle_reason: Some(IdleReason::Cancelled),
+                };
+                Ok(())
+            }
+            async fn shutdown(&self) {}
+            fn status(&self) -> PlaybackSnapshot {
+                self.state.lock().unwrap().clone()
+            }
+        }
+
+        let backend = Arc::new(DelayedFailLoadBackend {
+            state: Mutex::new(PlaybackSnapshot::default()),
+            ctrl_calls: Mutex::new(0),
+        });
+        let (tx, mut rx) = mpsc::channel(32);
+        let driver = SinkDriver::start(Arc::clone(&backend), tx).await;
+
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s-race-fail".into(),
+                media: make_media("http://192.168.1.50/a.mp3"),
+            })
+            .await;
+        let _ = rx.recv().await.unwrap();
+        driver
+            .send(PlayerCommand::Seek {
+                session_id: "s-race-fail".into(),
+                position: 15.0,
+            })
+            .await;
+
+        let err_rep = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(err_rep, PlayerReport::Error { .. }));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(*backend.ctrl_calls.lock().unwrap(), 0);
+        driver.shutdown().await;
+    }
+}

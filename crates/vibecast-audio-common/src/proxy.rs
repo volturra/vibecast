@@ -1,0 +1,1507 @@
+//! Loopback SSRF-safe reverse proxy so external decoders (`ffmpeg`, `mpv`,
+//! subprocess commands) never resolve DNS directly, follow unvalidated HTTP
+//! redirects, or fetch restricted playlist/manifest sub-resources.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{
+    ACCEPT_RANGES, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::Router;
+use bytes::Bytes;
+use futures_util::stream;
+use tokio::net::TcpListener;
+use tokio::sync::{oneshot, RwLock};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::http::{origin_key, sanitize_http_headers, send_validated_request, ProbeMode};
+use crate::net::{constant_time_eq, is_trusted_origin, is_trusted_parsed_origin, GuardedListener};
+
+type OriginKey = (String, Option<String>, Option<u16>);
+
+const MAX_GRANTS: usize = 64;
+const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
+const SNIFF_WINDOW_BYTES: usize = 4096;
+const MAX_PROXY_CONNS: usize = 32;
+const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+const MANIFEST_PREFIXES: &[&[u8]] = &[
+    b"#extm3u",
+    b"#ext",
+    b"# mpv edl",
+    b"<?xml",
+    b"<!--",
+    b"<!doctype",
+    b"<mpd",
+    b"<asx",
+    b"<playlist",
+    b"<smil",
+    b"[playlist]",
+    b"ffconcat",
+    b"http://",
+    b"https://",
+    b"tcp://",
+    b"file://",
+    b"concat:",
+    b"data:",
+    b"subfile:",
+];
+
+const EMBEDDED_MANIFEST_SIGS: &[&[u8]] = &[
+    b"#extm3u",
+    b"# mpv edl",
+    b"ffconcat",
+    b"<mpd",
+    b"<asx",
+    b"<playlist",
+    b"<smil",
+];
+
+#[derive(Debug, Clone)]
+struct StreamGrant {
+    initial_origin: Option<OriginKey>,
+    headers: HashMap<String, String>,
+    segment_query: Option<String>,
+    allow_loopback: bool,
+    scoped_origins: Vec<(String, u16)>,
+    via_trusted_manifest: bool,
+    authorized_segment_origins: Arc<std::sync::RwLock<HashSet<OriginKey>>>,
+}
+
+struct GrantStore {
+    grants: HashMap<String, StreamGrant>,
+    order: VecDeque<String>,
+}
+
+struct ProxyState {
+    port: u16,
+    token: String,
+    store: RwLock<GrantStore>,
+}
+
+/// RAII guard unregistering a single grant on drop.
+pub struct ProxyGrantGuard {
+    proxy: Option<Arc<SsrfSafeProxy>>,
+    stream_id: String,
+}
+
+impl Drop for ProxyGrantGuard {
+    fn drop(&mut self) {
+        if let Some(proxy) = self.proxy.take() {
+            let id = std::mem::take(&mut self.stream_id);
+            proxy.unregister_stream(&id);
+        }
+    }
+}
+
+/// Loopback HTTP reverse proxy enforcing `SsrfSafeResolver`, per-hop redirect
+/// validation, same-origin header scoping, and playlist/manifest URL rewriting.
+pub struct SsrfSafeProxy {
+    state: Arc<ProxyState>,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for SsrfSafeProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsrfSafeProxy")
+            .field("port", &self.state.port)
+            .finish()
+    }
+}
+
+impl Drop for SsrfSafeProxy {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(t) = self.task.lock().unwrap().take() {
+            t.abort();
+        }
+    }
+}
+
+impl SsrfSafeProxy {
+    /// Bind and spawn the loopback proxy on `127.0.0.1:0`.
+    pub async fn start() -> std::io::Result<Arc<Self>> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let token = Uuid::new_v4().simple().to_string();
+
+        let state = Arc::new(ProxyState {
+            port,
+            token,
+            store: RwLock::new(GrantStore {
+                grants: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        });
+
+        let app = Router::new()
+            .route("/p/{token}/{stream_id}", any(handle_proxy))
+            .with_state(Arc::clone(&state));
+
+        let guarded = GuardedListener::new(
+            listener,
+            MAX_PROXY_CONNS,
+            PROXY_IDLE_TIMEOUT,
+            PROXY_HEADER_TIMEOUT,
+            None,
+            Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        );
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let server = axum::serve(guarded, app).with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            });
+            if let Err(err) = server.await {
+                tracing::debug!(%err, "SsrfSafeProxy HTTP server exited");
+            }
+        });
+
+        Ok(Arc::new(Self {
+            state,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            task: Mutex::new(Some(task)),
+        }))
+    }
+
+    /// TCP port on `127.0.0.1`.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.state.port
+    }
+
+    /// Register a playback grant for `url`, returning `(stream_id, proxy_url)`.
+    ///
+    /// When `allow_loopback` is `false`, `trusted_origins` are scoped strictly
+    /// when `url` itself matches `trusted_origins`; external streams get zero
+    /// loopback access.
+    pub async fn register_stream(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        segment_query: Option<String>,
+        allow_loopback: bool,
+        trusted_origins: &[(String, u16)],
+    ) -> (String, String) {
+        let stream_id = Uuid::new_v4().simple().to_string();
+        let initial_origin = url::Url::parse(url.trim()).ok().map(|u| origin_key(&u));
+        let clean_headers: HashMap<String, String> = sanitize_http_headers(headers).into_iter().collect();
+        let is_trusted = !allow_loopback && is_trusted_origin(url, trusted_origins);
+        let scoped_origins = if is_trusted {
+            trusted_origins.to_vec()
+        } else {
+            Vec::new()
+        };
+        let grant = StreamGrant {
+            initial_origin,
+            headers: clean_headers,
+            segment_query: segment_query.filter(|s| !s.trim().is_empty()),
+            allow_loopback,
+            scoped_origins,
+            via_trusted_manifest: is_trusted,
+            authorized_segment_origins: Arc::new(std::sync::RwLock::new(HashSet::new())),
+        };
+
+        {
+            let mut st = self.state.store.write().await;
+            while st.order.len() >= MAX_GRANTS {
+                if let Some(evict) = st.order.pop_front() {
+                    st.grants.remove(&evict);
+                }
+            }
+            st.order.push_back(stream_id.clone());
+            st.grants.insert(stream_id.clone(), grant);
+        }
+
+        let proxy_url = format_proxy_url(self.state.port, &self.state.token, &stream_id, url);
+        (stream_id, proxy_url)
+    }
+
+    /// Wrap [`register_stream`] in an RAII [`ProxyGrantGuard`].
+    pub async fn register_guarded(
+        self: &Arc<Self>,
+        url: &str,
+        headers: &HashMap<String, String>,
+        segment_query: Option<String>,
+        allow_loopback: bool,
+        trusted_origins: &[(String, u16)],
+    ) -> (ProxyGrantGuard, String) {
+        let (stream_id, proxy_url) = self
+            .register_stream(url, headers, segment_query, allow_loopback, trusted_origins)
+            .await;
+        (
+            ProxyGrantGuard {
+                proxy: Some(Arc::clone(self)),
+                stream_id,
+            },
+            proxy_url,
+        )
+    }
+
+    /// Remove a stream grant once playback ends (non-blocking best effort).
+    pub fn unregister_stream(&self, stream_id: &str) {
+        if stream_id.is_empty() {
+            return;
+        }
+        if let Ok(mut st) = self.state.store.try_write() {
+            st.grants.remove(stream_id);
+            st.order.retain(|id| id != stream_id);
+        } else {
+            let st_ref = Arc::clone(&self.state);
+            let id = stream_id.to_string();
+            tokio::spawn(async move {
+                let mut st = st_ref.store.write().await;
+                st.grants.remove(&id);
+                st.order.retain(|x| x != &id);
+            });
+        }
+    }
+
+    /// Gracefully shut down the proxy HTTP server.
+    pub async fn shutdown(&self) {
+        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let task = self.task.lock().unwrap().take();
+        if let Some(t) = task {
+            let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+        }
+    }
+}
+
+fn format_proxy_url(port: u16, token: &str, stream_id: &str, target: &str) -> String {
+    let encoded = encode_preserving_dash_vars(target);
+    format!("http://127.0.0.1:{port}/p/{token}/{stream_id}?u={encoded}")
+}
+
+/// Percent-encode a target URL for query parameter `u`, leaving DASH template
+/// tokens (`$Number$`, `$Number%04d$`, `$RepresentationID$`, `$Time$`, `$Bandwidth$`)
+/// unescaped so `ffmpeg` substitutes them before requesting `127.0.0.1`.
+fn encode_preserving_dash_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 24);
+    let mut rest = raw;
+    while let Some(start) = rest.find('$') {
+        let prefix = &rest[..start];
+        out.extend(url::form_urlencoded::byte_serialize(prefix.as_bytes()));
+        let after_start = &rest[start + 1..];
+        if let Some(end_rel) = after_start.find('$') {
+            let inner = &after_start[..end_rel];
+            if is_dash_template_token(inner) {
+                out.push('$');
+                out.push_str(inner);
+                out.push('$');
+                rest = &after_start[end_rel + 1..];
+                continue;
+            }
+        }
+        out.push_str("%24");
+        rest = after_start;
+    }
+    out.extend(url::form_urlencoded::byte_serialize(rest.as_bytes()));
+    out
+}
+
+fn is_dash_template_token(inner: &str) -> bool {
+    inner.is_empty()
+        || matches!(
+            inner.split('%').next().unwrap_or(""),
+            "RepresentationID" | "Number" | "Time" | "Bandwidth" | "SubNumber"
+        )
+}
+
+async fn handle_proxy(
+    method: Method,
+    Path((token, stream_id)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+    req_headers: HeaderMap,
+    State(state): State<Arc<ProxyState>>,
+) -> Response {
+    if !constant_time_eq(token.as_bytes(), state.token.as_bytes()) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
+    }
+    let Some(target) = query.get("u").cloned() else {
+        return (StatusCode::BAD_REQUEST, "missing target URL").into_response();
+    };
+
+    let grant = {
+        let st = state.store.read().await;
+        st.grants.get(&stream_id).cloned()
+    };
+    let Some(grant) = grant else {
+        return (StatusCode::FORBIDDEN, "unknown proxy stream grant").into_response();
+    };
+
+    if let Err(err) = validate_target_for_grant(&target, &grant) {
+        return (StatusCode::FORBIDDEN, err).into_response();
+    }
+
+    let send_headers = match url::Url::parse(target.trim()) {
+        Ok(u) => {
+            let ok = origin_key(&u);
+            let allowed_for_headers = Some(ok.clone()) == grant.initial_origin
+                || grant
+                    .authorized_segment_origins
+                    .read()
+                    .unwrap()
+                    .contains(&ok);
+            if allowed_for_headers {
+                grant.headers.clone()
+            } else {
+                HashMap::new()
+            }
+        }
+        _ => HashMap::new(),
+    };
+    let range_hdr = req_headers.get(RANGE).and_then(|v| v.to_str().ok());
+    let head_only = method == Method::HEAD;
+
+    let validated = match send_validated_request(
+        &target,
+        &send_headers,
+        grant.allow_loopback,
+        &grant.scoped_origins,
+        PROXY_READ_TIMEOUT,
+        ProbeMode::StreamGet { allow_non_2xx: true },
+        range_hdr,
+        head_only,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
+    };
+
+    let status = validated.response.status();
+    let content_type = validated
+        .response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let content_range = validated.response.headers().get(CONTENT_RANGE).cloned();
+    let content_length = validated.response.headers().get(CONTENT_LENGTH).cloned();
+    let accept_ranges = validated.response.headers().get(ACCEPT_RANGES).cloned();
+
+    if head_only || !status.is_success() {
+        let mut resp = if head_only {
+            Response::new(Body::empty())
+        } else {
+            let err_bytes = vibecast_sdk::read_body_bounded(validated.response, 16 * 1024)
+                .await
+                .unwrap_or_default();
+            Response::new(Body::from(err_bytes))
+        };
+        *resp.status_mut() = status;
+        copy_safe_headers(&mut resp, &content_type, content_length, content_range, accept_ranges);
+        return resp;
+    }
+
+    let final_url = validated.final_url.clone();
+    let trusted_manifest_source = grant.via_trusted_manifest
+        && (Some(origin_key(&final_url)) == grant.initial_origin
+            || is_trusted_parsed_origin(&final_url, &grant.scoped_origins));
+    let mut upstream = validated.response;
+
+    // Buffer a bounded sniff window while the prefix could match BOM/whitespace,
+    // an ID3v2 container tag, or a manifest/playlist header.
+    let mut sniff_buf: Vec<u8> = Vec::new();
+    let mut hit_eof = false;
+    let hint_manifest = manifest_header_or_ext(&content_type, &final_url);
+    let mut deferred_id3_check_at: Option<usize> = None;
+
+    while !hit_eof {
+        match upstream.chunk().await {
+            Ok(Some(c)) => {
+                if sniff_buf.len().saturating_add(c.len()) > MAX_PLAYLIST_BYTES {
+                    if hint_manifest || starts_like_manifest(&sniff_buf) {
+                        return (StatusCode::PAYLOAD_TOO_LARGE, "manifest exceeds 2 MiB limit")
+                            .into_response();
+                    }
+                    sniff_buf.extend_from_slice(&c);
+                    if let Some(id3_end) = id3v2_tag_len(&sniff_buf) {
+                        if sniff_buf.len() < id3_end.saturating_add(SNIFF_WINDOW_BYTES) {
+                            deferred_id3_check_at = Some(id3_end);
+                        }
+                    }
+                    break;
+                }
+                sniff_buf.extend_from_slice(&c);
+                if hint_manifest || starts_like_manifest(&sniff_buf) {
+                    break;
+                }
+                if let Some(id3_end) = id3v2_tag_len(&sniff_buf) {
+                    if id3_end.saturating_add(SNIFF_WINDOW_BYTES) > MAX_PLAYLIST_BYTES {
+                        deferred_id3_check_at = Some(id3_end);
+                        break;
+                    }
+                    if sniff_buf.len() < id3_end {
+                        continue;
+                    }
+                    let tail = &sniff_buf[id3_end..];
+                    if is_disallowed_post_id3(tail) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            "disallowed manifest after ID3v2 header",
+                        )
+                            .into_response();
+                    }
+                    if tail.len() >= SNIFF_WINDOW_BYTES {
+                        break;
+                    }
+                    if !could_be_manifest_prefix(tail) && !looks_text_like(tail) {
+                        break;
+                    }
+                    continue;
+                }
+                if sniff_buf.len() >= SNIFF_WINDOW_BYTES {
+                    if strip_bom_and_ws(&sniff_buf).is_empty() {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            "excessive leading whitespace before media header",
+                        )
+                            .into_response();
+                    }
+                    break;
+                }
+                if !could_be_manifest_prefix(&sniff_buf)
+                    && !could_be_id3v2_prefix(&sniff_buf)
+                    && !looks_text_like(&sniff_buf)
+                {
+                    break;
+                }
+            }
+            Ok(None) => {
+                hit_eof = true;
+                break;
+            }
+            Err(err) => {
+                return (StatusCode::BAD_GATEWAY, format!("upstream read: {err}")).into_response();
+            }
+        }
+    }
+
+    if deferred_id3_check_at.is_none() {
+        if let Some(id3_end) = id3v2_tag_len(&sniff_buf) {
+            if id3_end <= sniff_buf.len() && is_disallowed_post_id3(&sniff_buf[id3_end..]) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "disallowed manifest after ID3v2 header",
+                )
+                    .into_response();
+            }
+        } else if !hint_manifest
+            && !starts_like_manifest(&sniff_buf)
+            && contains_embedded_manifest_sig(&sniff_buf)
+        {
+            return (StatusCode::FORBIDDEN, "disguised manifest payload is forbidden")
+                .into_response();
+        }
+    }
+
+    let is_manifest = hint_manifest || starts_like_manifest(&sniff_buf);
+
+    if is_manifest {
+        if sniff_buf.len() > MAX_PLAYLIST_BYTES {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "manifest exceeds 2 MiB limit").into_response();
+        }
+        while !hit_eof {
+            match upstream.chunk().await {
+                Ok(Some(c)) => {
+                    if sniff_buf.len().saturating_add(c.len()) > MAX_PLAYLIST_BYTES {
+                        return (StatusCode::PAYLOAD_TOO_LARGE, "manifest exceeds 2 MiB limit")
+                            .into_response();
+                    }
+                    sniff_buf.extend_from_slice(&c);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    return (StatusCode::BAD_GATEWAY, format!("manifest read: {err}"))
+                        .into_response();
+                }
+            }
+        }
+        let Ok(text) = std::str::from_utf8(&sniff_buf) else {
+            return (StatusCode::BAD_GATEWAY, "non-UTF-8 manifest").into_response();
+        };
+        let rewritten = match rewrite_manifest(
+            text,
+            &content_type,
+            &final_url,
+            &state,
+            &stream_id,
+            &grant,
+            trusted_manifest_source,
+        ) {
+            Ok(s) => s,
+            Err(err) => return (StatusCode::FORBIDDEN, err).into_response(),
+        };
+        let bytes = Bytes::from(rewritten);
+        let len_hdr = HeaderValue::from_str(&bytes.len().to_string()).ok();
+        let mut resp = Response::new(Body::from(bytes));
+        *resp.status_mut() = StatusCode::OK;
+        copy_safe_headers(&mut resp, &content_type, len_hdr, None, None);
+        return resp;
+    }
+
+    // Stream buffered prefix + remaining opaque binary audio chunks without RAM buffering.
+    // If a huge (> 2 MiB) ID3v2 tag is present, inspect the post-ID3v2 window in flight before
+    // yielding byte `id3_end` so manifest smuggling cannot bypass bounded sniffing.
+    let first_chunk = (!sniff_buf.is_empty()).then(|| Bytes::from(sniff_buf));
+    let up_opt = (!hit_eof).then_some(upstream);
+    let stream_state = BinaryStreamState {
+        first: first_chunk,
+        up: up_opt,
+        pos: 0,
+        inspect_at: deferred_id3_check_at,
+        post_id3_buf: Vec::new(),
+    };
+    let body_stream = stream::unfold(stream_state, |mut st| async move {
+        let mut raw = if let Some(chunk) = st.first.take() {
+            chunk
+        } else {
+            let mut up = st.up.take()?;
+            match up.chunk().await {
+                Ok(Some(chunk)) => {
+                    st.up = Some(up);
+                    chunk
+                }
+                Ok(None) => return None,
+                Err(err) => {
+                    return Some((
+                        Err(std::io::Error::other(format!("upstream stream error: {err}"))),
+                        st,
+                    ));
+                }
+            }
+        };
+
+        let Some(inspect_at) = st.inspect_at else {
+            st.pos = st.pos.saturating_add(raw.len());
+            return Some((Ok::<Bytes, std::io::Error>(raw), st));
+        };
+
+        let end_pos = st.pos.saturating_add(raw.len());
+        if end_pos <= inspect_at {
+            st.pos = end_pos;
+            return Some((Ok(raw), st));
+        }
+
+        let split_idx = inspect_at.saturating_sub(st.pos);
+        let head = if split_idx > 0 {
+            Some(raw.split_to(split_idx))
+        } else {
+            None
+        };
+        st.pos = inspect_at;
+        st.post_id3_buf.extend_from_slice(&raw);
+
+        while st.post_id3_buf.len() < SNIFF_WINDOW_BYTES
+            && !starts_like_manifest(&st.post_id3_buf)
+            && !contains_embedded_manifest_sig(&st.post_id3_buf)
+            && (could_be_manifest_prefix(&st.post_id3_buf) || looks_text_like(&st.post_id3_buf))
+        {
+            let Some(mut up) = st.up.take() else {
+                break;
+            };
+            match up.chunk().await {
+                Ok(Some(next)) => {
+                    st.up = Some(up);
+                    st.post_id3_buf.extend_from_slice(&next);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    st.post_id3_buf.clear();
+                    return Some((
+                        Err(std::io::Error::other(format!("upstream stream error: {err}"))),
+                        st,
+                    ));
+                }
+            }
+        }
+
+        if is_disallowed_post_id3(&st.post_id3_buf) {
+            st.up = None;
+            st.post_id3_buf.clear();
+            return Some((
+                Err(std::io::Error::other("disallowed manifest after ID3v2 header")),
+                st,
+            ));
+        }
+
+        st.inspect_at = None;
+        let tail = Bytes::from(std::mem::take(&mut st.post_id3_buf));
+        st.pos = st.pos.saturating_add(tail.len());
+        match head {
+            Some(h) if !h.is_empty() => {
+                st.first = (!tail.is_empty()).then_some(tail);
+                Some((Ok(h), st))
+            }
+            _ => Some((Ok(tail), st)),
+        }
+    });
+
+    let mut resp = Response::new(Body::from_stream(body_stream));
+    *resp.status_mut() = status;
+    copy_safe_headers(
+        &mut resp,
+        &content_type,
+        content_length,
+        content_range,
+        accept_ranges,
+    );
+    resp
+}
+
+struct BinaryStreamState {
+    first: Option<Bytes>,
+    up: Option<reqwest::Response>,
+    pos: usize,
+    inspect_at: Option<usize>,
+    post_id3_buf: Vec<u8>,
+}
+
+fn id3v2_tag_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 10 || &bytes[..3] != b"ID3" {
+        return None;
+    }
+    if bytes[3] == 0xFF || bytes[4] == 0xFF {
+        return None;
+    }
+    if (bytes[6] | bytes[7] | bytes[8] | bytes[9]) & 0x80 != 0 {
+        return None;
+    }
+    let size = ((bytes[6] as usize) << 21)
+        | ((bytes[7] as usize) << 14)
+        | ((bytes[8] as usize) << 7)
+        | (bytes[9] as usize);
+    let footer = if bytes[5] & 0x10 != 0 { 10 } else { 0 };
+    10usize.checked_add(size)?.checked_add(footer)
+}
+
+fn could_be_id3v2_prefix(bytes: &[u8]) -> bool {
+    if bytes.len() < 3 {
+        return b"ID3".starts_with(bytes);
+    }
+    bytes.len() < 10 && bytes.starts_with(b"ID3")
+}
+
+fn contains_embedded_manifest_sig(bytes: &[u8]) -> bool {
+    let check_len = bytes.len().min(SNIFF_WINDOW_BYTES);
+    let lower: Vec<u8> = bytes[..check_len]
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    EMBEDDED_MANIFEST_SIGS
+        .iter()
+        .any(|sig| lower.windows(sig.len()).any(|w| w == *sig))
+}
+
+fn looks_text_like(bytes: &[u8]) -> bool {
+    !bytes
+        .iter()
+        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n' | 0x0C)))
+}
+
+fn is_disallowed_post_id3(tail: &[u8]) -> bool {
+    starts_like_manifest(tail)
+        || contains_embedded_manifest_sig(tail)
+        || (tail.len() >= SNIFF_WINDOW_BYTES && strip_bom_and_ws(tail).is_empty())
+}
+
+fn copy_safe_headers(
+    resp: &mut Response,
+    content_type: &str,
+    content_length: Option<HeaderValue>,
+    content_range: Option<HeaderValue>,
+    accept_ranges: Option<HeaderValue>,
+) {
+    let hdrs = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(content_type) {
+        hdrs.insert(CONTENT_TYPE, v);
+    }
+    if let Some(v) = content_length {
+        hdrs.insert(CONTENT_LENGTH, v);
+    }
+    if let Some(v) = content_range {
+        hdrs.insert(CONTENT_RANGE, v);
+    }
+    if let Some(v) = accept_ranges {
+        hdrs.insert(ACCEPT_RANGES, v);
+    }
+    hdrs.insert(CONNECTION, HeaderValue::from_static("close"));
+}
+
+fn validate_target_for_grant(target: &str, grant: &StreamGrant) -> Result<(), String> {
+    if !grant.allow_loopback && is_trusted_origin(target, &grant.scoped_origins) {
+        return Ok(());
+    }
+    vibecast_sdk::validate_outbound_url(target.trim(), grant.allow_loopback)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn manifest_header_or_ext(content_type: &str, final_url: &url::Url) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("mpegurl")
+        || ct.contains("dash+xml")
+        || ct.contains("scpls")
+        || ct.contains("xspf")
+        || ct.contains("x-ms-wax")
+        || ct.contains("x-ms-wvx")
+        || ct.contains("text/plain")
+        || ct.contains("text/xml")
+        || ct.contains("application/xml")
+    {
+        return true;
+    }
+    let path = final_url.path().to_ascii_lowercase();
+    path.ends_with(".m3u8")
+        || path.ends_with(".m3u")
+        || path.ends_with(".mpd")
+        || path.ends_with(".pls")
+        || path.ends_with(".xspf")
+}
+
+/// Strip leading UTF-8 BOM (`EF BB BF`) sequences and ASCII whitespace from raw bytes.
+fn strip_bom_and_ws(mut bytes: &[u8]) -> &[u8] {
+    loop {
+        while let Some((&b, rest)) = bytes.split_first() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C) {
+                bytes = rest;
+            } else {
+                break;
+            }
+        }
+        if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn could_be_manifest_prefix(bytes: &[u8]) -> bool {
+    let body = strip_bom_and_ws(bytes);
+    if body.is_empty() || body == [0xEF] || body == [0xEF, 0xBB] {
+        // Still only BOM (possibly split across chunks) / whitespace so far: could be padded manifest.
+        return bytes.len() < SNIFF_WINDOW_BYTES;
+    }
+    let check_len = body.len().min(32);
+    let lower: Vec<u8> = body[..check_len]
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    MANIFEST_PREFIXES
+        .iter()
+        .any(|pat| pat.starts_with(&lower) || lower.starts_with(pat))
+}
+
+fn starts_like_manifest(bytes: &[u8]) -> bool {
+    let body = strip_bom_and_ws(bytes);
+    if body.is_empty() {
+        return false;
+    }
+    let check_len = body.len().min(32);
+    let lower: Vec<u8> = body[..check_len]
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    MANIFEST_PREFIXES.iter().any(|pat| lower.starts_with(pat))
+}
+
+fn rewrite_sub_url(
+    raw_ref: &str,
+    base_url: &url::Url,
+    state: &ProxyState,
+    stream_id: &str,
+    grant: &StreamGrant,
+    trusted_manifest_source: bool,
+) -> Result<String, String> {
+    let candidate = raw_ref.trim();
+    if candidate.is_empty() {
+        return Err("empty sub-resource URI in manifest".into());
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if lower.starts_with("file:")
+        || lower.starts_with("tcp:")
+        || lower.starts_with("tls:")
+        || lower.starts_with("crypto:")
+        || lower.starts_with("concat:")
+        || lower.starts_with("data:")
+        || lower.starts_with("subfile:")
+    {
+        return Err(format!("disallowed manifest URI scheme: {candidate}"));
+    }
+    let mut joined = base_url
+        .join(candidate)
+        .map_err(|e| format!("invalid manifest URI {candidate:?}: {e}"))?;
+    if let Some(ref extra_q) = grant.segment_query {
+        let extra = extra_q.trim().trim_start_matches('?').trim_start_matches('&');
+        if !extra.is_empty() {
+            let merged = match joined.query() {
+                Some(q) if !q.is_empty() => format!("{q}&{extra}"),
+                _ => extra.to_string(),
+            };
+            joined.set_query(Some(&merged));
+        }
+    }
+    let abs = joined.to_string();
+    validate_target_for_grant(&abs, grant)?;
+    if trusted_manifest_source {
+        let mut set = grant.authorized_segment_origins.write().unwrap();
+        if set.len() < 64 {
+            set.insert(origin_key(&joined));
+        }
+    }
+    Ok(format_proxy_url(state.port, &state.token, stream_id, &abs))
+}
+
+fn rewrite_manifest(
+    text: &str,
+    content_type: &str,
+    base_url: &url::Url,
+    state: &ProxyState,
+    stream_id: &str,
+    grant: &StreamGrant,
+    trusted_manifest_source: bool,
+) -> Result<String, String> {
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim_start();
+    let lower_head: String = trimmed
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower_head.contains("ffconcat") || lower_head.contains("# mpv edl") {
+        return Err("ffconcat/EDL manifests are forbidden".into());
+    }
+    if lower_head.starts_with("<?xml")
+        || lower_head.starts_with("<!--")
+        || lower_head.starts_with("<!doctype")
+        || lower_head.starts_with("<mpd")
+        || lower_head.starts_with("<asx")
+        || lower_head.starts_with("<playlist")
+        || lower_head.starts_with("<smil")
+        || content_type.to_ascii_lowercase().contains("dash+xml")
+        || content_type.to_ascii_lowercase().contains("xspf")
+        || content_type.to_ascii_lowercase().contains("xml")
+    {
+        return rewrite_dash_xml(
+            trimmed,
+            base_url,
+            state,
+            stream_id,
+            grant,
+            trusted_manifest_source,
+        );
+    }
+    if lower_head.starts_with("[playlist]") || content_type.to_ascii_lowercase().contains("scpls") {
+        return rewrite_pls(
+            trimmed,
+            base_url,
+            state,
+            stream_id,
+            grant,
+            trusted_manifest_source,
+        );
+    }
+    rewrite_m3u_lines(
+        trimmed,
+        base_url,
+        state,
+        stream_id,
+        grant,
+        trusted_manifest_source,
+    )
+}
+
+fn rewrite_m3u_lines(
+    text: &str,
+    base_url: &url::Url,
+    state: &ProxyState,
+    stream_id: &str,
+    grant: &StreamGrant,
+    trusted_manifest_source: bool,
+) -> Result<String, String> {
+    let normalized = text.replace('\r', "\n");
+    let mut out = Vec::new();
+    for line in normalized.lines() {
+        let t = line.trim_start_matches('\u{FEFF}').trim();
+        if t.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let lower_line = t.to_ascii_lowercase();
+        if lower_line.starts_with("ffconcat") || lower_line.starts_with("# mpv edl") {
+            return Err("ffconcat/EDL directive is forbidden".into());
+        }
+        if t.starts_with('#') {
+            out.push(rewrite_hls_uri_attrs(
+                t,
+                base_url,
+                state,
+                stream_id,
+                grant,
+                trusted_manifest_source,
+            )?);
+        } else {
+            out.push(rewrite_sub_url(
+                t,
+                base_url,
+                state,
+                stream_id,
+                grant,
+                trusted_manifest_source,
+            )?);
+        }
+    }
+    Ok(out.join("\n"))
+}
+
+fn rewrite_hls_uri_attrs(
+    line: &str,
+    base_url: &url::Url,
+    state: &ProxyState,
+    stream_id: &str,
+    grant: &StreamGrant,
+    trusted_manifest_source: bool,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(line.len());
+    let mut idx = 0;
+    let lower = line.to_ascii_lowercase();
+    while idx < line.len() {
+        let Some(rel) = lower[idx..].find("uri=") else {
+            out.push_str(&line[idx..]);
+            break;
+        };
+        let match_pos = idx + rel;
+        // Require delimiter before `uri=` so attributes like `security=...` aren't split.
+        let boundary_ok = match_pos == 0
+            || matches!(
+                line.as_bytes()[match_pos - 1],
+                b':' | b',' | b' ' | b'\t'
+            );
+        if !boundary_ok {
+            out.push_str(&line[idx..match_pos + 4]);
+            idx = match_pos + 4;
+            continue;
+        }
+        out.push_str(&line[idx..match_pos + 4]);
+        let after = &line[match_pos + 4..];
+        let Some(after_q) = after.strip_prefix('"') else {
+            return Err("unquoted or single-quoted URI attribute in HLS manifest".into());
+        };
+        let Some(end_q) = after_q.find('"') else {
+            return Err("unterminated URI attribute in HLS manifest".into());
+        };
+        let raw_uri = &after_q[..end_q];
+        let proxied = rewrite_sub_url(
+            raw_uri,
+            base_url,
+            state,
+            stream_id,
+            grant,
+            trusted_manifest_source,
+        )?;
+        out.push('"');
+        out.push_str(&proxied);
+        out.push('"');
+        idx = match_pos + 4 + 1 + end_q + 1;
+    }
+    Ok(out)
+}
+
+fn rewrite_pls(
+    text: &str,
+    base_url: &url::Url,
+    state: &ProxyState,
+    stream_id: &str,
+    grant: &StreamGrant,
+    trusted_manifest_source: bool,
+) -> Result<String, String> {
+    let normalized = text.replace('\r', "\n");
+    let mut out = Vec::new();
+    for line in normalized.lines() {
+        let t = line.trim_start_matches('\u{FEFF}').trim();
+        if let Some((k, v)) = t.split_once('=') {
+            if k.trim().to_ascii_lowercase().starts_with("file") {
+                let proxied =
+                    rewrite_sub_url(v, base_url, state, stream_id, grant, trusted_manifest_source)?;
+                out.push(format!("{k}={proxied}"));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    Ok(out.join("\n"))
+}
+
+fn rewrite_dash_xml(
+    xml: &str,
+    base_url: &url::Url,
+    state: &ProxyState,
+    stream_id: &str,
+    grant: &StreamGrant,
+    trusted_manifest_source: bool,
+) -> Result<String, String> {
+    let mut xot = xot::Xot::new();
+    let root = xot
+        .parse(xml)
+        .map_err(|e| format!("invalid DASH XML: {e}"))?;
+
+    // Reject non-MPD XML playlists (such as XSPF `<playlist>` / ASX `<asx>` / `<smil>`) fail-closed
+    // so unrecognized element/attribute URIs cannot bypass proxy rewriting.
+    let doc_el = xot
+        .document_element(root)
+        .map_err(|e| format!("missing XML root element: {e}"))?;
+    let root_name = xot.local_name_str(
+        xot.element(doc_el)
+            .ok_or_else(|| "missing root XML element".to_string())?
+            .name(),
+    );
+    if !root_name.eq_ignore_ascii_case("MPD") {
+        return Err(format!("unsupported XML playlist root element <{root_name}>"));
+    }
+
+    let mut stack: Vec<(xot::Node, url::Url)> = vec![(doc_el, base_url.clone())];
+    while let Some((node, parent_base)) = stack.pop() {
+        let mut effective_base = parent_base.clone();
+        let children: Vec<xot::Node> = xot.children(node).collect();
+
+        for &child in &children {
+            if let Some(el) = xot.element(child) {
+                if xot.local_name_str(el.name()).eq_ignore_ascii_case("BaseURL") {
+                    let raw = collect_element_text(&xot, child);
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(joined) = parent_base.join(trimmed) {
+                            effective_base = joined;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        for child in children {
+            if let Some(el) = xot.element(child) {
+                let child_base = if xot.local_name_str(el.name()).eq_ignore_ascii_case("BaseURL") {
+                    parent_base.clone()
+                } else {
+                    effective_base.clone()
+                };
+                stack.push((child, child_base));
+            }
+        }
+
+        if let Some(el) = xot.element(node) {
+            let name = xot.local_name_str(el.name());
+            if name.eq_ignore_ascii_case("BaseURL") || name.eq_ignore_ascii_case("Location") {
+                let raw = collect_element_text(&xot, node);
+                if !raw.trim().is_empty() {
+                    let proxied = rewrite_sub_url(
+                        &raw,
+                        &parent_base,
+                        state,
+                        stream_id,
+                        grant,
+                        trusted_manifest_source,
+                    )?;
+                    replace_element_text(&mut xot, node, &proxied);
+                }
+            }
+        }
+
+        let attr_updates: Vec<(xot::NameId, String)> = xot
+            .attributes(node)
+            .iter()
+            .filter_map(|(name_id, raw_val)| {
+                let lname = xot.local_name_str(name_id);
+                if matches!(
+                    lname.to_ascii_lowercase().as_str(),
+                    "initialization" | "media" | "sourceurl" | "href"
+                ) && !raw_val.trim().is_empty()
+                {
+                    Some((name_id, raw_val.to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (key, raw_val) in attr_updates {
+            let proxied = rewrite_sub_url(
+                &raw_val,
+                &effective_base,
+                state,
+                stream_id,
+                grant,
+                trusted_manifest_source,
+            )?;
+            xot.attributes_mut(node).insert(key, proxied);
+        }
+    }
+
+    xot.to_string(root)
+        .map_err(|e| format!("serializing rewritten DASH XML: {e}"))
+}
+
+fn collect_element_text(xot: &xot::Xot, node: xot::Node) -> String {
+    let mut out = String::new();
+    for child in xot.children(node) {
+        if let Some(t) = xot.text_str(child) {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+fn replace_element_text(xot: &mut xot::Xot, node: xot::Node, new_text: &str) {
+    let children: Vec<_> = xot.children(node).collect();
+    for c in children {
+        if xot.text(c).is_some() {
+            let _ = xot.remove(c);
+        }
+    }
+    let txt = xot.new_text(new_text);
+    let _ = xot.append(node, txt);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn proxy_blocks_ssrf_redirects_rewrites_playlists_and_preserves_segment_query() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path_line = req.lines().next().unwrap_or("");
+                    if path_line.contains("/split-bom-evil") {
+                        // Send 1-byte chunked BOM + whitespace > 64B + HLS playlist under audio/mpeg!
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let pad = " ".repeat(80);
+                        let mut p2 = Vec::from([0xEF, 0xBB, 0xBF]);
+                        p2.extend_from_slice(pad.as_bytes());
+                        for part in [
+                            &p2[..2],
+                            &p2[2..],
+                            b"#",
+                            b"EXTM3U\n#EXT-X-KEY:METHOD=AES-128,uri=\"tcp://127.0.0.1:8011\"\n",
+                        ] {
+                            let c = format!("{:x}\r\n", part.len());
+                            let _ = sock.write_all(c.as_bytes()).await;
+                            let _ = sock.write_all(part).await;
+                            let _ = sock.write_all(b"\r\n").await;
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                        return;
+                    }
+                    if path_line.contains("/chunk-split-mpd") {
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        for part in [
+                            &b"X<m"[..],
+                            &b"pd xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><BaseURL>http://169.254.169.254/</BaseURL></mpd>"[..],
+                        ] {
+                            let c = format!("{:x}\r\n", part.len());
+                            let _ = sock.write_all(c.as_bytes()).await;
+                            let _ = sock.write_all(part).await;
+                            let _ = sock.write_all(b"\r\n").await;
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                        return;
+                    }
+                    if path_line.contains("/near-2mb-id3-split") {
+                        // ID3v2 tag ending at 2_097_150 bytes (< MAX_PLAYLIST_BYTES, within SNIFF_WINDOW)
+                        // followed by chunk-split b"<m" + b"pd...".
+                        let tag_payload_len: usize = 2_097_140;
+                        let mut id3 = vec![
+                            b'I',
+                            b'D',
+                            b'3',
+                            0x03,
+                            0x00,
+                            0x00,
+                            ((tag_payload_len >> 21) & 0x7f) as u8,
+                            ((tag_payload_len >> 14) & 0x7f) as u8,
+                            ((tag_payload_len >> 7) & 0x7f) as u8,
+                            (tag_payload_len & 0x7f) as u8,
+                        ];
+                        id3.resize(10 + tag_payload_len, 0x00);
+                        id3.extend_from_slice(b"<m");
+                        let tail2 = b"pd xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><BaseURL>http://169.254.169.254/</BaseURL></mpd>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            id3.len() + tail2.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&id3).await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let _ = sock.write_all(tail2).await;
+                        return;
+                    }
+                    let resp = if path_line.contains("/id3-evil") {
+                        let payload = b"#EXTM3U\nhttp://169.254.169.254/latest/meta-data/\n";
+                        let mut id3 = vec![b'I', b'D', b'3', 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                        id3.extend_from_slice(payload);
+                        let resp_head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            id3.len()
+                        );
+                        let _ = sock.write_all(resp_head.as_bytes()).await;
+                        let _ = sock.write_all(&id3).await;
+                        return;
+                    } else if path_line.contains("/ws-pad-mpd") {
+                        let body = format!(
+                            "{}<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><BaseURL>http://169.254.169.254/</BaseURL></MPD>",
+                            " ".repeat(4500)
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path_line.contains("/comment-mpd") {
+                        let body = "<!-- innocently padded comment --><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><BaseURL>http://169.254.169.254/</BaseURL></MPD>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path_line.contains("/edl-evil") {
+                        let body = "# mpv EDL v0\nhttp://169.254.169.254/secret\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path_line.contains("/dash/manifest.mpd") {
+                        let body = "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period><AdaptationSet><Representation><BaseURL>audio/</BaseURL><SegmentTemplate media=\"$Number$.m4s\" initialization=\"init.mp4\"/></Representation></AdaptationSet></Period></MPD>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path_line.contains("/redir") {
+                        "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if path_line.contains("/evil-xspf") {
+                        let body = "<?xml version=\"1.0\"?><playlist version=\"1\"><trackList><track><location>http://169.254.169.254/secret</location></track></trackList></playlist>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path_line.contains("/evil-playlist") {
+                        let body = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"tcp://127.0.0.1:8011\"\n/seg1.aac\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path_line.contains("/good.m3u8") {
+                        let body = "#EXTM3U\n/seg1.ts\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if path_line.contains("/seg1.ts") {
+                        if req.to_ascii_lowercase().contains("x-stream-auth: secret-tok") {
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_string()
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/aac\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDATA".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy = SsrfSafeProxy::start().await.unwrap();
+        let client = reqwest::Client::new();
+
+        // 1. Untrusted grant (allow_loopback=false) targeting loopback fails closed.
+        let (_g1, blocked_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/evil-playlist", up_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &[],
+            )
+            .await;
+        assert_eq!(client.get(&blocked_url).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // 2. Trusted-origin grant blocks redirects, disguised split-chunk/BOM playlists, and XSPF XML.
+        let trusted = vec![("127.0.0.1".to_string(), up_addr.port())];
+        let (_g2, redir_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/redir", up_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &trusted,
+            )
+            .await;
+        assert_eq!(client.get(&redir_url).send().await.unwrap().status(), StatusCode::BAD_GATEWAY);
+
+        let (_g3, evil_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/evil-playlist", up_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &trusted,
+            )
+            .await;
+        assert_eq!(client.get(&evil_url).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        let (_g3b, split_bom_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/split-bom-evil", up_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &trusted,
+            )
+            .await;
+        assert_eq!(
+            client.get(&split_bom_url).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let (_g3c, evil_xspf_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/evil-xspf", up_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &trusted,
+            )
+            .await;
+        assert_eq!(
+            client.get(&evil_xspf_url).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        for evil_path in [
+            "/id3-evil",
+            "/ws-pad-mpd",
+            "/comment-mpd",
+            "/edl-evil",
+            "/chunk-split-mpd",
+        ] {
+            let (_g_ev, ev_url) = proxy
+                .register_guarded(
+                    &format!("http://127.0.0.1:{}{}", up_addr.port(), evil_path),
+                    &HashMap::new(),
+                    None,
+                    false,
+                    &trusted,
+                )
+                .await;
+            assert_eq!(
+                client.get(&ev_url).send().await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "disguised payload at {evil_path} must be blocked"
+            );
+        }
+
+        // Near-2MiB ID3v2 with split post-ID3 tail must abort stream before delivering `<mpd` bytes.
+        let (_g_id3, near_id3_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/near-2mb-id3-split", up_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &trusted,
+            )
+            .await;
+        let id3_resp = client.get(&near_id3_url).send().await.unwrap();
+        let id3_body_res = id3_resp.bytes().await;
+        assert!(
+            id3_body_res.is_err()
+                || !String::from_utf8_lossy(id3_body_res.as_ref().unwrap()).contains("169.254.169.254"),
+            "post-ID3v2 split MPD must be aborted before reaching client"
+        );
+
+        // Relative <BaseURL> must not double paths (audio/audio/).
+        let (_g_dash, dash_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/dash/manifest.mpd", up_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &trusted,
+            )
+            .await;
+        let dash_res = client.get(&dash_url).send().await.unwrap();
+        assert_eq!(dash_res.status(), StatusCode::OK);
+        let dash_xml = dash_res.text().await.unwrap();
+        assert!(
+            !dash_xml.contains("audio%2Faudio") && !dash_xml.contains("audio/audio"),
+            "relative BaseURL must not double path: {dash_xml}"
+        );
+        assert!(
+            dash_xml.contains("audio%2F$Number$.m4s") || dash_xml.contains("audio/$Number$.m4s"),
+            "SegmentTemplate media must resolve under BaseURL: {dash_xml}"
+        );
+
+        // 3. Trusted manifest authorizes custom stream headers for its segment URLs & preserves segment_query.
+        let mut hdrs = HashMap::new();
+        hdrs.insert("X-Stream-Auth".into(), "secret-tok".into());
+        let (_g4, good_m3u8) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/good.m3u8", up_addr.port()),
+                &hdrs,
+                Some("tok=abc".into()),
+                false,
+                &trusted,
+            )
+            .await;
+        let res4 = client.get(&good_m3u8).send().await.unwrap();
+        assert_eq!(res4.status(), StatusCode::OK);
+        let text4 = res4.text().await.unwrap();
+        assert!(text4.contains(&format!("http://127.0.0.1:{}/p/", proxy.port())));
+        assert!(text4.contains("tok%3Dabc") || text4.contains("tok=abc"));
+        let seg_line = text4.lines().find(|l| l.starts_with("http://")).unwrap();
+        let seg_res = client.get(seg_line).send().await.unwrap();
+        assert_eq!(seg_res.status(), StatusCode::OK);
+        assert_eq!(seg_res.text().await.unwrap(), "OK");
+
+        proxy.shutdown().await;
+        server.abort();
+    }
+}

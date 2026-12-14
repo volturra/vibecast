@@ -3398,6 +3398,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibecast-audio-common"
+version = "0.2.1"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "reqwest",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "vibecast-sdk",
+ "xot",
+]
+
+[[package]]
+name = "vibecast-audio-daemon"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+ "vibecast-platform",
+ "vibecast-player-api",
+ "vibecast-processor-ffmpeg",
+ "vibecast-sdk",
+ "vibecast-sinks-audio",
+]
+
+[[package]]
 name = "vibecast-bridge"
 version = "0.2.1"
 dependencies = [
@@ -3585,6 +3623,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibecast-processor-ffmpeg"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "axum",
+ "reqwest",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "vibecast-audio-common",
+ "vibecast-sdk",
+ "xot",
+]
+
+[[package]]
 name = "vibecast-proto"
 version = "0.2.1"
 dependencies = [
@@ -3663,6 +3719,30 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "vibecast-sinks-audio"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "axum",
+ "mdns-sd",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "vibecast-audio-common",
+ "vibecast-messages",
+ "vibecast-player-api",
+ "vibecast-sdk",
+ "wiremock",
+ "xot",
 ]
 
 [[package]]
