@@ -1,0 +1,19 @@
+[package]
+name = "vibecast-apps-default-media"
+description = "Google Default Media Receiver (CC1AD845) Cast application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+vibecast-sdk = { path = "../vibecast-sdk" }
+
+async-trait = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

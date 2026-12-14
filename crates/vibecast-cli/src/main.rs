@@ -110,7 +110,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         advertise_mdns: true,
         // Desktop derives the reported LAN IP from the routed interface.
         local_ip: None,
-        auth_provider: None,
+        ..PlatformInputs::default()
     };
 
     let receiver = vibecast_platform::run(config, inputs, None)

@@ -1167,6 +1167,7 @@ mod tests {
             frame_rates: vec![24, 30, 60],
             subtitle_formats: vec!["ttml".to_string()],
             hdcp_level: Some("2.2".to_string()),
+            ..PlayerCapabilities::default()
         }
     }
 

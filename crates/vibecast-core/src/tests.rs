@@ -24,7 +24,10 @@ use vibecast_settings::{
     MemorySettingsPersistence, PlayerSettings, SettingsCatalog, SettingsService,
 };
 
-use crate::{AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubConfig, ProxyRegistrar};
+use crate::{
+    AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubConfig, MediaPipeline,
+    MediaProcessError, MediaProcessor, ProcessingContext, ProxyRegistrar,
+};
 
 // -- fakes -----------------------------------------------------------------
 
@@ -284,6 +287,7 @@ async fn setup_with_player_settings(player_settings: PlayerSettings) -> Harness 
         user_agent: String::new(),
         cast_device_capabilities: String::new(),
         capabilities: PlayerCapabilities::default(),
+        pipeline: MediaPipeline::with_default_processors(),
         player_settings,
     });
     let hub_handle = hub.handle();
@@ -833,4 +837,176 @@ async fn platform_set_volume_broadcasts_receiver_status() {
     assert_eq!(reply["status"]["volume"]["level"], 0.5);
     // muted was omitted, so it stays at its prior value.
     assert_eq!(reply["status"]["volume"]["muted"], false);
+}
+
+#[derive(Debug)]
+struct TestRewriteProcessor;
+
+#[async_trait]
+impl MediaProcessor for TestRewriteProcessor {
+    fn name(&self) -> &'static str {
+        "test-rewrite"
+    }
+
+    async fn process(
+        &self,
+        _ctx: &ProcessingContext,
+        mut media: vibecast_sdk::PlaybackMedia,
+    ) -> Result<vibecast_sdk::PlaybackMedia, MediaProcessError> {
+        media.streams[0].source =
+            vibecast_sdk::StreamSource::Url("https://cdn.example/transcoded.mp3".into());
+        media.streams[0].content_type = "audio/mpeg".into();
+        Ok(media)
+    }
+}
+
+#[derive(Debug)]
+struct TestRejectProcessor;
+
+#[async_trait]
+impl MediaProcessor for TestRejectProcessor {
+    fn name(&self) -> &'static str {
+        "test-reject"
+    }
+
+    async fn process(
+        &self,
+        _ctx: &ProcessingContext,
+        _media: vibecast_sdk::PlaybackMedia,
+    ) -> Result<vibecast_sdk::PlaybackMedia, MediaProcessError> {
+        Err(MediaProcessError::IncompatibleMedia("unsupported sink".into()))
+    }
+}
+
+#[tokio::test]
+async fn hub_runs_media_pipeline_before_player_load_and_maps_errors() {
+    let catalog = SettingsCatalog::new(vec![fake_manifest().settings]).unwrap();
+    let service = SettingsService::new(catalog, Arc::new(MemorySettingsPersistence::default()))
+        .await
+        .unwrap();
+    let player_settings = service.player("player-pipe").unwrap();
+
+    let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+    let (events_tx, mut events_rx) = mpsc::channel::<ServerEvent>(32);
+    tokio::spawn(run_connection(
+        server_end,
+        1,
+        Arc::from("peer"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+    let player = Arc::new(FakePlayer::default());
+    let proxy = Arc::new(FakeProxy::default());
+    let hub = DeviceHub::new(HubConfig {
+        identity: DeviceIdentity::new("Speaker".into(), "Cast Audio".into(), "dev-p".into()),
+        registry: AppRegistry::new(vec![Arc::new(FakeApp {
+            launched_setting: Arc::new(Mutex::new(None)),
+        })])
+        .unwrap(),
+        player: player.clone(),
+        proxy,
+        http: reqwest::Client::new(),
+        data_dir: std::env::temp_dir().join("vibecast-core-pipeline-test"),
+        volume: attenuation_volume(),
+        user_agent: String::new(),
+        cast_device_capabilities: String::new(),
+        capabilities: PlayerCapabilities::default(),
+        pipeline: MediaPipeline::with_default_processors()
+            .with_processor(Arc::new(TestRewriteProcessor)),
+        player_settings,
+    });
+    let hub_handle = hub.handle();
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            if hub_handle.send_server_event(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(hub.run());
+
+    let mut client = Framed::new(client_end, CastCodec);
+    send(&mut client, ns::CONNECTION, "receiver-0", r#"{"type":"CONNECT"}"#).await;
+    send(&mut client, ns::RECEIVER, "receiver-0", r#"{"type":"LAUNCH","appId":"APP1","requestId":1}"#).await;
+    let launched = next_json(&mut client).await;
+    let transport_id = launched["status"]["applications"][0]["transportId"].as_str().unwrap().to_string();
+    send(&mut client, ns::CONNECTION, &transport_id, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(&mut client).await;
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport_id,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"ok","contentType":"video/mp4"}}"#,
+    )
+    .await;
+    let _loading = next_json(&mut client).await;
+    let buffering = next_json(&mut client).await;
+    assert_eq!(buffering["status"][0]["media"]["mediaCategory"], "AUDIO");
+    let cmds = player.commands();
+    match cmds.last().unwrap() {
+        PlayerCommand::Load { media, .. } => {
+            assert_eq!(media.streams[0].url, "https://cdn.example/transcoded.mp3");
+            assert_eq!(media.streams[0].content_type, "audio/mpeg");
+        }
+        other => panic!("expected Load, got {other:?}"),
+    }
+
+    // Pipeline error maps cleanly to LOAD_FAILED.
+    let catalog2 = SettingsCatalog::new(vec![fake_manifest().settings]).unwrap();
+    let service2 = SettingsService::new(catalog2, Arc::new(MemorySettingsPersistence::default()))
+        .await
+        .unwrap();
+    let (server_end2, client_end2) = tokio::io::duplex(64 * 1024);
+    let (events_tx2, mut events_rx2) = mpsc::channel::<ServerEvent>(32);
+    tokio::spawn(run_connection(
+        server_end2,
+        2,
+        Arc::from("peer"),
+        Arc::new(dummy_auth()),
+        events_tx2,
+    ));
+    let hub2 = DeviceHub::new(HubConfig {
+        identity: DeviceIdentity::new("Speaker".into(), "Cast Audio".into(), "dev-p2".into()),
+        registry: AppRegistry::new(vec![Arc::new(FakeApp {
+            launched_setting: Arc::new(Mutex::new(None)),
+        })])
+        .unwrap(),
+        player: Arc::new(FakePlayer::default()),
+        proxy: Arc::new(FakeProxy::default()),
+        http: reqwest::Client::new(),
+        data_dir: std::env::temp_dir().join("vibecast-core-pipeline-test2"),
+        volume: attenuation_volume(),
+        user_agent: String::new(),
+        cast_device_capabilities: String::new(),
+        capabilities: PlayerCapabilities::default(),
+        pipeline: MediaPipeline::new(vec![Arc::new(TestRejectProcessor)]),
+        player_settings: service2.player("player-pipe2").unwrap(),
+    });
+    let hub_handle2 = hub2.handle();
+    tokio::spawn(async move {
+        while let Some(event) = events_rx2.recv().await {
+            if hub_handle2.send_server_event(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(hub2.run());
+
+    let mut client2 = Framed::new(client_end2, CastCodec);
+    send(&mut client2, ns::CONNECTION, "receiver-0", r#"{"type":"CONNECT"}"#).await;
+    send(&mut client2, ns::RECEIVER, "receiver-0", r#"{"type":"LAUNCH","appId":"APP1","requestId":1}"#).await;
+    let launched2 = next_json(&mut client2).await;
+    let t2 = launched2["status"]["applications"][0]["transportId"].as_str().unwrap().to_string();
+    send(&mut client2, ns::CONNECTION, &t2, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(&mut client2).await;
+    send(
+        &mut client2,
+        ns::MEDIA,
+        &t2,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"ok","contentType":"video/mp4"}}"#,
+    )
+    .await;
+    let _loading2 = next_json(&mut client2).await;
+    let err_msg = next_json(&mut client2).await;
+    assert_eq!(err_msg["type"], "LOAD_FAILED");
 }

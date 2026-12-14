@@ -25,8 +25,13 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use vibecast_cast::{AuthMaterial, CastServer, DeviceAuthSigner, ServerEvent};
-use vibecast_core::{AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubConfig};
-use vibecast_discovery::{CastAdvertisement, DiscoveryError, EurekaIdentity, EurekaServer};
+use vibecast_core::{
+    AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubConfig, MediaPipeline,
+};
+use vibecast_discovery::{
+    CastAdvertisement, DiscoveryError, EurekaIdentity, EurekaServer, DEFAULT_AUDIO_CAPS,
+    DEFAULT_VIDEO_CAPS,
+};
 use vibecast_messages::Volume;
 use vibecast_player_api::{Player, PlayerReport, ProxyRegistrar};
 use vibecast_sdk::PlayerCapabilities;
@@ -59,6 +64,8 @@ pub struct ReceiverParams {
     pub cast_device_capabilities: String,
     /// Capabilities of the player bound to this receiver.
     pub capabilities: PlayerCapabilities,
+    /// Media processing pipeline run before player load.
+    pub pipeline: MediaPipeline,
     /// Live settings scoped to the player bound to this receiver.
     pub player_settings: PlayerSettings,
     /// Shared TLS cert resolver (rotation updates this once for all receivers).
@@ -197,6 +204,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         user_agent,
         cast_device_capabilities,
         capabilities,
+        pipeline,
         player_settings,
         resolver,
         bundle,
@@ -213,6 +221,11 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
     let adv_name = identity.friendly_name.clone();
     let adv_model = identity.device_model.clone();
     let adv_id = identity.device_id.clone();
+    let adv_caps = if capabilities.supports_video() {
+        DEFAULT_VIDEO_CAPS
+    } else {
+        DEFAULT_AUDIO_CAPS
+    };
 
     // TLS configs backed by the shared resolver, so a single rotation updates all.
     let cast_tls = server_config(resolver.clone())?;
@@ -270,6 +283,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         user_agent,
         cast_device_capabilities,
         capabilities,
+        pipeline,
         player_settings,
     });
     let hub_handle = hub.handle();
@@ -357,7 +371,8 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
     // Advertisement identity is always computed (its instance/TXT are reported
     // to a frontend that owns discovery). The mDNS responder is only started
     // when this build compiles the `mdns` feature and was asked to advertise.
-    let advertisement = CastAdvertisement::new(&adv_name, &adv_model, &adv_id, cast_port);
+    let advertisement = CastAdvertisement::new(&adv_name, &adv_model, &adv_id, cast_port)
+        .with_capabilities(adv_caps);
 
     #[cfg(feature = "mdns")]
     let responder = if advertise_mdns {

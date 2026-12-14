@@ -37,6 +37,7 @@ use vibecast_settings::PlayerSettings;
 
 use crate::coordinator::{loading_media_info, media_info, Coordinator};
 use crate::identity::DeviceIdentity;
+use crate::pipeline::{MediaPipeline, ProcessingContext};
 use crate::proxy::{collect_routes, rewrite_streams, to_payload, SessionProxy};
 use crate::registry::AppRegistry;
 use vibecast_player_api::ProxyRegistrar;
@@ -291,6 +292,8 @@ pub struct HubConfig {
     pub cast_device_capabilities: String,
     /// Capabilities of the player bound to this receiver.
     pub capabilities: PlayerCapabilities,
+    /// Media processing / profile-negotiation pipeline run before playback.
+    pub pipeline: MediaPipeline,
     /// Live settings scoped to the player bound to this receiver.
     pub player_settings: PlayerSettings,
 }
@@ -307,6 +310,7 @@ pub struct DeviceHub {
     user_agent: String,
     cast_device_capabilities: String,
     capabilities: PlayerCapabilities,
+    pipeline: MediaPipeline,
     player_settings: PlayerSettings,
     connections: HashMap<u64, ConnectionHandle>,
     /// `(connection, sender)` -> transport id.
@@ -334,6 +338,7 @@ impl DeviceHub {
             user_agent: config.user_agent,
             cast_device_capabilities: config.cast_device_capabilities,
             capabilities: config.capabilities,
+            pipeline: config.pipeline,
             player_settings: config.player_settings,
             connections: HashMap::new(),
             subscriptions: HashMap::new(),
@@ -1013,8 +1018,10 @@ impl DeviceHub {
             return;
         }
 
-        self.start_resolved_media(&session_id, request_id, media)
-            .await;
+        if let Err(failure) = self.start_resolved_media(&session_id, request_id, media).await {
+            self.fail_load(&session_id, connection_id, &sender_id, request_id, &failure)
+                .await;
+        }
     }
 
     async fn on_app_playback(&mut self, event: AppPlaybackEvent) {
@@ -1035,7 +1042,14 @@ impl DeviceHub {
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.coordinator.media_session_id += 1;
                 }
-                self.start_resolved_media(&session_id, 0, media).await;
+                if let Err(error) = self.start_resolved_media(&session_id, 0, media).await {
+                    tracing::warn!(%session_id, reason = %error.reason(), "app playback rejected by pipeline");
+                    if let Some(session) = self.sessions.get_mut(&session_id) {
+                        session.coordinator.set_idle(Some(IdleReason::Error));
+                        session.coordinator.clear_media();
+                    }
+                    self.unregister_proxies(&session_id);
+                }
             }
             AppPlaybackCommand::Play => self.play(&session_id, 0).await,
             AppPlaybackCommand::Pause => self.pause(&session_id, 0).await,
@@ -1049,8 +1063,19 @@ impl DeviceHub {
         session_id: &str,
         request_id: i64,
         mut media: PlaybackMedia,
-    ) {
+    ) -> Result<(), MediaResolveError> {
         media.session_id = session_id.to_string();
+        let app_id = self
+            .sessions
+            .get(session_id)
+            .map(|session| session.app_id.clone())
+            .unwrap_or_default();
+        let proc_ctx = ProcessingContext {
+            session_id: session_id.to_string(),
+            app_id,
+            capabilities: self.capabilities.clone(),
+        };
+        media = self.pipeline.run(&proc_ctx, media).await?;
         let media_session_id = self
             .sessions
             .get(session_id)
@@ -1080,7 +1105,7 @@ impl DeviceHub {
                 let buffering = coordinator.status_response(request_id);
                 (loading, buffering)
             }
-            None => return,
+            None => return Ok(()),
         };
         self.broadcast(session_id, ns::MEDIA, &loading).await;
         self.broadcast(session_id, ns::MEDIA, &buffering).await;
@@ -1092,6 +1117,7 @@ impl DeviceHub {
             })
             .await;
         self.notify_app(session_id).await;
+        Ok(())
     }
 
     fn attach_proxies(

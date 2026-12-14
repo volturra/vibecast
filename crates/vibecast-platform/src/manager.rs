@@ -18,20 +18,20 @@ use tokio_util::sync::CancellationToken;
 
 use vibecast_bridge::{PlayerBridge, PlayerEvent, PlayerRegistration};
 use vibecast_cast::AuthMaterial;
-use vibecast_core::{AppRegistry, DeviceIdentity};
+use vibecast_core::{AppRegistry, DeviceIdentity, MediaPipeline};
 use vibecast_discovery::{DeviceCapabilities, EurekaIdentity};
 use vibecast_messages::Volume;
-use vibecast_player_api::{Player, PlayerCapabilitiesPayload, PlayerReport};
+use vibecast_player_api::{Player, PlayerCapabilitiesPayload, PlayerReport, SinkKindPayload};
 use vibecast_receiver::{
     spawn as spawn_receiver, ReceiverParams, RunningReceiver as ReceiverInstance,
 };
 use vibecast_sdk::{
-    DrmCapability, DrmSecurityLevel, DrmSystem, Platform, PlayerCapabilities, Resolution,
+    DrmCapability, DrmSecurityLevel, DrmSystem, Platform, PlayerCapabilities, Resolution, SinkKind,
 };
 use vibecast_security::CertResolver;
 use vibecast_settings::PlayerSettings;
 
-use crate::IdentityProvider;
+use crate::{CastDeviceCapabilities, IdentityProvider};
 
 /// Facts about a player's receiver, reported to a frontend that owns discovery
 /// (e.g. Android `NsdManager`) so it can advertise the service per player.
@@ -79,7 +79,8 @@ pub(crate) struct ManagerConfig {
     pub model: String,
     pub volume: Volume,
     pub user_agent: String,
-    pub cast_device_capabilities: String,
+    pub cast_device_capabilities: CastDeviceCapabilities,
+    pub pipeline: MediaPipeline,
     pub resolver: Arc<CertResolver>,
     pub identity_provider: Arc<dyn IdentityProvider>,
     pub crl: Option<Vec<u8>>,
@@ -175,14 +176,19 @@ impl PlayerManager {
 
         let device_id = player_device_id(&self.config.installation_id, &player_id);
         let friendly_name = format!("{} [vibecast]", registration.name);
-        let eureka_identity = self.eureka_identity(&friendly_name, &device_id);
+        let capabilities = player_capabilities(registration.kind, registration.capabilities);
+        let supports_video = capabilities.supports_video();
+        let model = registration
+            .model
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| self.config.model.clone());
+        let eureka_identity = self.eureka_identity(&friendly_name, &model, &device_id, supports_video);
+        let mut header_caps = self.config.cast_device_capabilities.clone();
+        header_caps.display_supported = supports_video;
+        let cast_device_capabilities = header_caps.header_value();
 
         let params = ReceiverParams {
-            identity: DeviceIdentity::new(
-                friendly_name.clone(),
-                self.config.model.clone(),
-                device_id,
-            ),
+            identity: DeviceIdentity::new(friendly_name.clone(), model, device_id),
             eureka_identity,
             registry: self.config.registry.clone(),
             player,
@@ -192,8 +198,9 @@ impl PlayerManager {
             data_dir: self.config.data_dir.clone(),
             volume: self.config.volume.clone(),
             user_agent: self.config.user_agent.clone(),
-            cast_device_capabilities: self.config.cast_device_capabilities.clone(),
-            capabilities: player_capabilities(registration.capabilities),
+            cast_device_capabilities,
+            capabilities,
+            pipeline: self.config.pipeline.clone(),
             player_settings: settings,
             resolver: self.config.resolver.clone(),
             bundle: self.bundle.clone(),
@@ -219,6 +226,7 @@ impl PlayerManager {
             player_id = %player_id,
             name = %friendly_name,
             cast_port = receiver.cast_port,
+            eureka_http_port = receiver.eureka_http_port,
             instance = %receiver.instance_name,
             "started receiver for player"
         );
@@ -284,10 +292,16 @@ impl PlayerManager {
         tracing::info!("rotated active certificate (TLS + device-auth)");
     }
 
-    fn eureka_identity(&self, friendly_name: &str, device_id: &str) -> EurekaIdentity {
+    fn eureka_identity(
+        &self,
+        friendly_name: &str,
+        model: &str,
+        device_id: &str,
+        supports_video: bool,
+    ) -> EurekaIdentity {
         let mut identity = EurekaIdentity::new(
             friendly_name.to_string(),
-            self.config.model.clone(),
+            model.to_string(),
             device_id.to_string(),
             self.config.local_ip.clone(),
         );
@@ -296,14 +310,37 @@ impl PlayerManager {
         identity.country_code = self.config.eureka.country_code.clone();
         identity.build_version = self.config.eureka.build_version.clone();
         identity.build_revision = self.config.eureka.build_revision.clone();
-        identity.capabilities = Some(self.config.eureka.capabilities.clone());
+        let mut eureka_caps = self.config.eureka.capabilities.clone();
+        eureka_caps.display_supported = supports_video;
+        identity.capabilities = Some(eureka_caps);
         identity
     }
 }
 
-fn player_capabilities(payload: PlayerCapabilitiesPayload) -> PlayerCapabilities {
+fn player_capabilities(
+    kind: SinkKindPayload,
+    payload: PlayerCapabilitiesPayload,
+) -> PlayerCapabilities {
     let default = PlayerCapabilities::default();
+    let sink_kind = match kind {
+        SinkKindPayload::Video => SinkKind::Video,
+        SinkKindPayload::Audio => SinkKind::Audio,
+    };
+    let (video_codecs, max_resolution, hdr_formats, frame_rates) = match sink_kind {
+        SinkKind::Audio => (Vec::new(), Resolution::new(0, 0), Vec::new(), Vec::new()),
+        SinkKind::Video => (
+            non_empty_or(payload.video_codecs, default.video_codecs),
+            payload
+                .max_resolution
+                .map_or(default.max_resolution, |resolution| {
+                    Resolution::new(resolution.width, resolution.height)
+                }),
+            payload.hdr_formats,
+            non_empty_or(payload.frame_rates, default.frame_rates),
+        ),
+    };
     PlayerCapabilities {
+        sink_kind,
         platform: payload.platform.map_or(default.platform, parse_platform),
         drm: payload
             .drm
@@ -325,15 +362,12 @@ fn player_capabilities(payload: PlayerCapabilitiesPayload) -> PlayerCapabilities
                 Some(DrmCapability::new(system, security_level))
             })
             .collect(),
-        video_codecs: non_empty_or(payload.video_codecs, default.video_codecs),
+        video_codecs,
         audio_codecs: non_empty_or(payload.audio_codecs, default.audio_codecs),
-        max_resolution: payload
-            .max_resolution
-            .map_or(default.max_resolution, |resolution| {
-                Resolution::new(resolution.width, resolution.height)
-            }),
-        hdr_formats: payload.hdr_formats,
-        frame_rates: non_empty_or(payload.frame_rates, default.frame_rates),
+        containers: payload.containers,
+        max_resolution,
+        hdr_formats,
+        frame_rates,
         subtitle_formats: payload.subtitle_formats,
         hdcp_level: payload.hdcp_level,
     }
@@ -391,25 +425,30 @@ mod tests {
 
     #[test]
     fn capability_payload_uses_bridge_mapping_and_fallbacks() {
-        let capabilities = player_capabilities(PlayerCapabilitiesPayload {
-            platform: Some("android".to_owned()),
-            drm: vec![
-                DrmCapabilityPayload {
-                    system: "com.widevine.alpha".to_owned(),
-                    security_level: Some("L1".to_owned()),
-                },
-                DrmCapabilityPayload {
-                    system: "unknown".to_owned(),
-                    security_level: None,
-                },
-            ],
-            max_resolution: Some(ResolutionPayload {
-                width: 3840,
-                height: 2160,
-            }),
-            ..PlayerCapabilitiesPayload::default()
-        });
+        let capabilities = player_capabilities(
+            SinkKindPayload::Video,
+            PlayerCapabilitiesPayload {
+                platform: Some("android".to_owned()),
+                drm: vec![
+                    DrmCapabilityPayload {
+                        system: "com.widevine.alpha".to_owned(),
+                        security_level: Some("L1".to_owned()),
+                    },
+                    DrmCapabilityPayload {
+                        system: "unknown".to_owned(),
+                        security_level: None,
+                    },
+                ],
+                max_resolution: Some(ResolutionPayload {
+                    width: 3840,
+                    height: 2160,
+                }),
+                ..PlayerCapabilitiesPayload::default()
+            },
+        );
 
+        assert_eq!(capabilities.sink_kind, SinkKind::Video);
+        assert!(capabilities.supports_video());
         assert_eq!(capabilities.platform, Platform::Android);
         assert_eq!(capabilities.drm.len(), 1);
         assert_eq!(
@@ -420,5 +459,23 @@ mod tests {
         assert_eq!(capabilities.audio_codecs, ["aac"]);
         assert_eq!(capabilities.max_resolution, Resolution::new(3840, 2160));
         assert_eq!(capabilities.frame_rates, [24, 25, 30, 50, 60]);
+    }
+
+    #[test]
+    fn audio_sink_keeps_video_codecs_empty_and_disables_video_flag() {
+        let audio = player_capabilities(
+            SinkKindPayload::Audio,
+            PlayerCapabilitiesPayload {
+                audio_codecs: vec!["flac".into(), "mp3".into()],
+                containers: vec!["flac".into(), "mp3".into()],
+                ..PlayerCapabilitiesPayload::default()
+            },
+        );
+        assert_eq!(audio.sink_kind, SinkKind::Audio);
+        assert!(audio.is_audio_only());
+        assert!(!audio.supports_video());
+        assert!(audio.video_codecs.is_empty());
+        assert_eq!(audio.audio_codecs, ["flac", "mp3"]);
+        assert_eq!(audio.containers, ["flac", "mp3"]);
     }
 }

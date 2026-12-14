@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,15 +35,17 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use vibecast_apps_dazn::Dazn;
+use vibecast_apps_default_media::DefaultMedia;
 use vibecast_apps_primevideo::PrimeVideo;
 use vibecast_apps_svtplay::SvtPlay;
 use vibecast_apps_tv4play::Tv4Play;
 use vibecast_apps_viaplay::Viaplay;
 use vibecast_apps_youtube::YouTube;
-use vibecast_bridge::PlayerBridge;
+use vibecast_bridge::{PlayerBridge, PlayerEvent, PlayerRegistration};
 use vibecast_core::{AppRegistry, RegistryError};
 use vibecast_discovery::DiscoveryError;
 use vibecast_messages::Volume;
+use vibecast_player_api::{Player, PlayerReport};
 use vibecast_receiver::ReceiverError;
 use vibecast_sdk::AppProvider;
 use vibecast_security::{CertResolver, CertificateStore, SecurityError};
@@ -61,6 +64,9 @@ pub use config::{
     DeviceConfig, NetworkConfig, VolumeConfig,
 };
 pub use manager::{PlayerObserver, PlayerStarted};
+pub use vibecast_core::{
+    MediaPipeline, MediaProcessError, MediaProcessor, ProcessingContext, ProfileNegotiator,
+};
 
 const INSTALLATION_ID_FILE: &str = "installation_id";
 const SETTINGS_FILE: &str = "settings.json";
@@ -72,7 +78,7 @@ const CRL_URL: &str = "https://clients3.google.com/cast/chromecast/device/crl";
 /// Platform-supplied inputs that the shared compose logic cannot derive on its
 /// own: where state lives, which certificate manifest to load, and whether each
 /// per-player receiver advertises over mDNS from Rust.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PlatformInputs {
     /// Directory holding receiver state (hub scratch, app data).
     pub data_dir: PathBuf,
@@ -91,6 +97,38 @@ pub struct PlatformInputs {
     pub local_ip: Option<String>,
     /// Optional explicit identity/device-auth provider overriding `config.auth`.
     pub auth_provider: Option<Arc<dyn IdentityProvider>>,
+    /// Additional source (`AppProvider`) plugins beyond the compiled-in set.
+    pub extra_apps: Vec<Arc<dyn AppProvider>>,
+    /// Additional [`MediaProcessor`] stages appended after built-in stages.
+    pub media_processors: Vec<Arc<dyn MediaProcessor>>,
+}
+
+impl std::fmt::Debug for PlatformInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformInputs")
+            .field("data_dir", &self.data_dir)
+            .field("certs_path", &self.certs_path)
+            .field("advertise_mdns", &self.advertise_mdns)
+            .field("local_ip", &self.local_ip)
+            .field("has_auth_provider", &self.auth_provider.is_some())
+            .field("extra_apps", &self.extra_apps.len())
+            .field("media_processors", &self.media_processors.len())
+            .finish()
+    }
+}
+
+impl Default for PlatformInputs {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::new(),
+            certs_path: PathBuf::new(),
+            advertise_mdns: false,
+            local_ip: None,
+            auth_provider: None,
+            extra_apps: Vec::new(),
+            media_processors: Vec::new(),
+        }
+    }
 }
 
 /// Errors assembling or starting the receiver.
@@ -178,31 +216,87 @@ impl From<ReceiverError> for PlatformError {
 /// A running vibecast server: the shared player bridge plus the per-player
 /// orchestrator. No Cast device exists until a player registers; each registered
 /// player gets its own receiver (see the per-player orchestrator, `PlayerManager`).
+#[derive(Clone)]
+/// Handle to a running vibecast server.
 pub struct RunningReceiver {
     shutdown: CancellationToken,
-    manager: tokio::task::JoinHandle<()>,
+    manager: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     bridge: Arc<PlayerBridge>,
+    events_tx: mpsc::Sender<PlayerEvent>,
+    settings: SettingsService,
+    next_inproc_epoch: Arc<AtomicU64>,
     /// Player-bridge port actually serving (players connect here to register).
     pub player_port: u16,
     /// Best-effort LAN IP the receiver reports to senders.
     pub local_ip: String,
 }
 
+/// Registration guard for an in-process sink registered via
+/// [`RunningReceiver::register_sink`].
+pub struct SinkHandle {
+    player_id: String,
+    epoch: u64,
+    events_tx: mpsc::Sender<PlayerEvent>,
+}
+
+impl SinkHandle {
+    /// Unregister this in-process sink and tear down its Cast receiver.
+    pub async fn unregister(self) {
+        let _ = self
+            .events_tx
+            .send(PlayerEvent::Disconnected {
+                player_id: self.player_id,
+                epoch: self.epoch,
+            })
+            .await;
+    }
+}
+
 impl RunningReceiver {
+    /// Register an in-process [`Player`] sink directly without opening a
+    /// WebSocket connection to `/player`.
+    pub async fn register_sink(
+        &self,
+        registration: PlayerRegistration,
+        player: Arc<dyn Player>,
+        reports: mpsc::Receiver<PlayerReport>,
+    ) -> Result<SinkHandle, PlatformError> {
+        let player_id = registration.player_id.clone();
+        let settings = self.settings.player(&player_id)?;
+        let epoch = self.next_inproc_epoch.fetch_add(1, Ordering::Relaxed);
+        self.events_tx
+            .send(PlayerEvent::Registered {
+                registration: Box::new(registration),
+                player,
+                reports,
+                settings,
+                epoch,
+            })
+            .await
+            .map_err(|_| PlatformError::BridgeStart(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "receiver orchestrator stopped",
+            )))?;
+        Ok(SinkHandle {
+            player_id,
+            epoch,
+            events_tx: self.events_tx.clone(),
+        })
+    }
+
     /// Cooperatively tear everything down: cancel the orchestrator (which stops
     /// every per-player receiver), then stop the shared bridge.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(self) {
         self.shutdown.cancel();
-        // The manager drains and shuts down every per-player receiver on cancel.
-        // Await by reference so a timeout doesn't just detach the task: if it
-        // overruns, abort it so orphaned per-player receivers can't keep running
-        // on the (long-lived, FFI) runtime after `shutdown()` returns.
-        if tokio::time::timeout(Duration::from_secs(15), &mut self.manager)
-            .await
-            .is_err()
-        {
-            tracing::warn!("orchestrator did not stop within 15s; aborting it");
-            self.manager.abort();
+        let manager = self.manager.lock().await.take();
+        if let Some(mut handle) = manager {
+            if tokio::time::timeout(Duration::from_secs(15), &mut handle)
+                .await
+                .is_err()
+            {
+                tracing::warn!("orchestrator did not stop within 15s; aborting it");
+                handle.abort();
+            }
         }
         // Bound: the bridge's graceful shutdown awaits in-flight connections, and
         // a long-lived `/player` WebSocket would otherwise never drain.
@@ -226,6 +320,8 @@ pub async fn run(
         advertise_mdns,
         local_ip,
         auth_provider,
+        extra_apps,
+        media_processors,
     } = inputs;
 
     let model = config.device.model.clone();
@@ -283,7 +379,9 @@ pub async fn run(
     let resolver = CertResolver::new(&bundle)?;
 
     // --- apps ---
-    let registry = AppRegistry::new(build_app_providers())?;
+    let mut app_providers = build_app_providers();
+    app_providers.extend(extra_apps);
+    let registry = AppRegistry::new(app_providers)?;
     tracing::info!(
         apps = ?registry
             .all()
@@ -321,11 +419,16 @@ pub async fn run(
     let bridge = Arc::new(PlayerBridge::new(
         bind_host.clone(),
         config.network.player_port,
-        events_tx,
-        settings,
+        events_tx.clone(),
+        settings.clone(),
     ));
     bridge.start().await.map_err(PlatformError::BridgeStart)?;
     let player_port = bridge.serving_port().unwrap_or(config.network.player_port);
+
+    let mut pipeline = MediaPipeline::with_default_processors();
+    for processor in media_processors {
+        pipeline = pipeline.with_processor(processor);
+    }
 
     // --- per-player orchestrator ---
     let manager_config = ManagerConfig {
@@ -337,7 +440,8 @@ pub async fn run(
         model,
         volume: initial_volume(&config),
         user_agent: config.cast.user_agent.clone(),
-        cast_device_capabilities: config.cast.device_capabilities.header_value(),
+        cast_device_capabilities: config.cast.device_capabilities,
+        pipeline,
         resolver,
         identity_provider,
         crl,
@@ -361,8 +465,11 @@ pub async fn run(
 
     Ok(RunningReceiver {
         shutdown,
-        manager: manager_task,
+        manager: Arc::new(tokio::sync::Mutex::new(Some(manager_task))),
         bridge,
+        events_tx,
+        settings,
+        next_inproc_epoch: Arc::new(AtomicU64::new(1 << 62)),
         player_port,
         local_ip,
     })
@@ -476,6 +583,7 @@ fn build_app_providers() -> Vec<Arc<dyn AppProvider>> {
         Arc::new(PrimeVideo::new()),
         Arc::new(YouTube::new()),
         Arc::new(Dazn::new()),
+        Arc::new(DefaultMedia::new()),
     ]
 }
 
@@ -774,6 +882,7 @@ mod tests {
         assert!(keys.contains(&"primevideo"));
         assert!(keys.contains(&"youtube"));
         assert!(keys.contains(&"dazn"));
+        assert!(keys.contains(&"default_media"));
     }
 
     #[tokio::test]

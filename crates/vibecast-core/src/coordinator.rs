@@ -178,11 +178,18 @@ pub(crate) fn media_info(media: &PlaybackMedia) -> MediaInfo {
         })
         .unwrap_or_default();
     let is_live = media.stream_type == StreamType::Live;
+    let content_type = primary
+        .map(|stream| stream.content_type.clone())
+        .unwrap_or_default();
+    let media_category = if content_type.trim_start().to_ascii_lowercase().starts_with("audio/")
+    {
+        MediaCategory::Audio
+    } else {
+        MediaCategory::Video
+    };
     MediaInfo {
         content_id,
-        content_type: primary
-            .map(|stream| stream.content_type.clone())
-            .unwrap_or_default(),
+        content_type,
         stream_type: media.stream_type,
         metadata,
         duration: media.duration,
@@ -190,7 +197,7 @@ pub(crate) fn media_info(media: &PlaybackMedia) -> MediaInfo {
         content_url: primary
             .and_then(|stream| stream.source.as_url())
             .map(str::to_string),
-        media_category: Some(MediaCategory::Video),
+        media_category: Some(media_category),
         start_absolute_time: None,
         is_live_media: if is_live { Some(true) } else { None },
     }

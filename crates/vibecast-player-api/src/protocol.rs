@@ -224,12 +224,27 @@ impl PlayerReport {
     }
 }
 
+/// High-level output sink class declared during `/player` registration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SinkKindPayload {
+    /// Video + audio sink (default).
+    #[default]
+    Video,
+    /// Audio-only speaker sink.
+    Audio,
+}
+
 /// Player identity and capabilities supplied by the mandatory registration frame.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerRegistration {
     pub player_id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: SinkKindPayload,
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub capabilities: PlayerCapabilitiesPayload,
 }
@@ -242,6 +257,7 @@ pub struct PlayerCapabilitiesPayload {
     pub drm: Vec<DrmCapabilityPayload>,
     pub video_codecs: Vec<String>,
     pub audio_codecs: Vec<String>,
+    pub containers: Vec<String>,
     pub max_resolution: Option<ResolutionPayload>,
     pub hdr_formats: Vec<String>,
     pub frame_rates: Vec<u32>,
@@ -530,7 +546,30 @@ mod tests {
             panic!("expected registration");
         };
         assert_eq!(player.player_id, "p1");
+        assert_eq!(player.kind, SinkKindPayload::Video);
+        assert_eq!(player.model, None);
         assert_eq!(player.capabilities.video_codecs, ["h264"]);
+
+        let audio_msg: ClientMessage = serde_json::from_value(json!({
+            "type": "register",
+            "player": {
+                "playerId": "a1",
+                "name": "Kitchen",
+                "kind": "audio",
+                "model": "Cast Audio",
+                "capabilities": {
+                    "audioCodecs": ["aac", "mp3"],
+                    "containers": ["mp4", "mp3"]
+                }
+            }
+        }))
+        .unwrap();
+        let ClientMessage::Register { player: audio } = audio_msg else {
+            panic!("expected audio registration");
+        };
+        assert_eq!(audio.kind, SinkKindPayload::Audio);
+        assert_eq!(audio.model.as_deref(), Some("Cast Audio"));
+        assert_eq!(audio.capabilities.containers, ["mp4", "mp3"]);
     }
 
     #[test]
