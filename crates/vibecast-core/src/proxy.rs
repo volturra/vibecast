@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use http::{HeaderMap, HeaderName, HeaderValue};
@@ -25,9 +26,16 @@ use vibecast_player_api::{
     ManifestProxyResponse, PlaybackMediaPayload, PlaybackStreamPayload, ProxyResult, RouteId,
 };
 use vibecast_sdk::{
-    AppContext, AppSession, DrmSystem, LicenseForwarder, LicenseRequest, LicenseResponse,
+    base_mime, build_hardened_http_client, read_body_bounded, validate_outbound_url, AppContext,
+    AppSession, DrmSystem, LicenseForwarder, LicenseRequest, LicenseResponse,
     LicenseRoute as SdkLicenseRoute, PlaybackMedia, PlaybackStream, StreamSource,
 };
+
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LICENSE_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_PROXY_REDIRECTS: usize = 5;
+const MAX_HLS_CHILDREN: usize = 4096;
+const PROXY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A resolved DRM license target.
 pub(crate) struct LicenseRoute {
@@ -44,6 +52,12 @@ pub(crate) enum ManifestSource {
     Inline(Vec<u8>),
 }
 
+#[derive(Default)]
+pub(crate) struct ChildRegistry {
+    list: Vec<String>,
+    index_by_uri: HashMap<String, usize>,
+}
+
 /// A resolved manifest target.
 pub(crate) struct ManifestRoute {
     pub kind: ManifestKind,
@@ -55,7 +69,7 @@ pub(crate) struct ManifestRoute {
     pub request_headers: HeaderMap,
     /// Upstream URLs of the HLS child playlists this route has rewritten to
     /// `?child={index}` (only when `segment_query` is set).
-    pub children: Mutex<Vec<String>>,
+    pub children: Mutex<ChildRegistry>,
 }
 
 impl ManifestRoute {
@@ -76,16 +90,65 @@ impl ManifestRoute {
         append_segment_query(&body, self.kind, query)
     }
 
-    /// The index of child playlist `uri`, registering it on first sight.
+    /// The index of child playlist `uri`, registering it on first sight ($O(1)$).
+    /// Returns `usize::MAX` if the child playlist registry is full.
     fn child(&self, uri: &str) -> usize {
         let mut children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
-        children
-            .iter()
-            .position(|child| child == uri)
-            .unwrap_or_else(|| {
-                children.push(uri.to_string());
-                children.len() - 1
-            })
+        if let Some(&idx) = children.index_by_uri.get(uri) {
+            return idx;
+        }
+        if children.list.len() >= MAX_HLS_CHILDREN {
+            return usize::MAX;
+        }
+        let idx = children.list.len();
+        let owned = uri.to_string();
+        children.list.push(owned.clone());
+        children.index_by_uri.insert(owned, idx);
+        idx
+    }
+}
+
+pub(crate) fn build_proxy_http_client(
+    user_agent: Option<&str>,
+    allow_loopback: bool,
+) -> Option<reqwest::Client> {
+    match build_hardened_http_client(
+        user_agent,
+        allow_loopback,
+        MAX_PROXY_REDIRECTS,
+        PROXY_REQUEST_TIMEOUT,
+    ) {
+        Ok(client) => Some(client),
+        Err(error) => {
+            tracing::error!(%error, "failed to construct hardened session proxy HTTP client; proxy requests will fail closed");
+            None
+        }
+    }
+}
+
+fn resolve_manifest_content_type(raw: Option<&str>, route: &ManifestRoute) -> String {
+    if let Some(raw) = raw {
+        return sanitize_manifest_content_type(raw);
+    }
+    if route.content_type.is_empty() {
+        default_manifest_content_type(route.kind).to_string()
+    } else {
+        sanitize_manifest_content_type(&route.content_type)
+    }
+}
+
+fn sanitize_manifest_content_type(raw: &str) -> String {
+    let base = base_mime(raw).to_ascii_lowercase();
+    match base.as_str() {
+        "application/dash+xml"
+        | "application/vnd.apple.mpegurl"
+        | "application/x-mpegurl"
+        | "audio/mpegurl"
+        | "audio/x-mpegurl"
+        | "video/mp2t"
+        | "application/octet-stream"
+        | "text/plain" => raw.to_string(),
+        _ => "application/octet-stream".to_string(),
     }
 }
 
@@ -93,23 +156,65 @@ impl ManifestRoute {
 pub(crate) struct SessionProxy {
     app: Arc<dyn AppSession>,
     ctx: AppContext,
+    outbound_http: Option<reqwest::Client>,
+    allow_loopback: bool,
     license_routes: HashMap<RouteId, LicenseRoute>,
     manifest_routes: HashMap<RouteId, ManifestRoute>,
 }
 
 impl SessionProxy {
+    #[cfg(test)]
     pub(crate) fn new(
         app: Arc<dyn AppSession>,
         ctx: AppContext,
         manifest_routes: HashMap<RouteId, ManifestRoute>,
         license_routes: HashMap<RouteId, LicenseRoute>,
     ) -> Self {
+        let outbound_http = build_proxy_http_client(Some(&ctx.receiver.user_agent), false);
+        Self::with_client(
+            app,
+            ctx,
+            outbound_http,
+            false,
+            manifest_routes,
+            license_routes,
+        )
+    }
+
+    pub(crate) fn with_client(
+        app: Arc<dyn AppSession>,
+        ctx: AppContext,
+        outbound_http: Option<reqwest::Client>,
+        allow_loopback: bool,
+        manifest_routes: HashMap<RouteId, ManifestRoute>,
+        license_routes: HashMap<RouteId, LicenseRoute>,
+    ) -> Self {
         Self {
             app,
             ctx,
+            outbound_http,
+            allow_loopback,
             license_routes,
             manifest_routes,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        app: Arc<dyn AppSession>,
+        ctx: AppContext,
+        manifest_routes: HashMap<RouteId, ManifestRoute>,
+        license_routes: HashMap<RouteId, LicenseRoute>,
+    ) -> Self {
+        let outbound_http = build_proxy_http_client(Some(&ctx.receiver.user_agent), true);
+        Self::with_client(
+            app,
+            ctx,
+            outbound_http,
+            true,
+            manifest_routes,
+            license_routes,
+        )
     }
 }
 
@@ -128,6 +233,13 @@ impl LicenseHandler for SessionProxy {
 
         let req_bytes = request.body.len();
         let upstream_url = route.upstream_url.clone();
+        if let Err(reason) = validate_outbound_url(&upstream_url, self.allow_loopback) {
+            tracing::warn!(reason, route = %upstream_url, "blocked restricted license target");
+            return Ok(error_license(502, "license target is not permitted"));
+        }
+        let Some(http) = self.outbound_http.clone() else {
+            return Ok(error_license(502, "hardened HTTP client unavailable"));
+        };
         let system = route.system;
         let sdk_request = LicenseRequest {
             session_id: request.session_id.clone(),
@@ -143,7 +255,8 @@ impl LicenseHandler for SessionProxy {
             headers: route.headers.clone(),
         };
         let forwarder = DefaultLicenseForwarder {
-            http: self.ctx.http.clone(),
+            http,
+            allow_loopback: self.allow_loopback,
         };
         tracing::info!(
             session_id = %request.session_id,
@@ -204,7 +317,7 @@ impl ManifestHandler for SessionProxy {
                     .children
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                match children.get(index) {
+                match children.list.get(index) {
                     Some(url) => Some(url.clone()),
                     None => return Ok(error_manifest(404, "unknown child playlist")),
                 }
@@ -217,11 +330,7 @@ impl ManifestHandler for SessionProxy {
         let upstream_url = match (&child_url, &route.source) {
             (Some(url), _) => url,
             (None, ManifestSource::Inline(body)) => {
-                let content_type = if route.content_type.is_empty() {
-                    default_manifest_content_type(route.kind).to_string()
-                } else {
-                    route.content_type.clone()
-                };
+                let content_type = resolve_manifest_content_type(None, route);
                 return Ok(ManifestProxyResponse {
                     body: if is_head {
                         Vec::new()
@@ -240,13 +349,20 @@ impl ManifestHandler for SessionProxy {
         for (name, value) in &route.request_headers {
             headers.insert(name.clone(), value.clone());
         }
+        if let Err(reason) = validate_outbound_url(upstream_url, self.allow_loopback) {
+            tracing::warn!(reason, route = %upstream_url, "blocked restricted manifest target");
+            return Ok(error_manifest(502, "manifest target is not permitted"));
+        }
+        let Some(http) = self.outbound_http.as_ref() else {
+            return Ok(error_manifest(502, "hardened HTTP client unavailable"));
+        };
         let method = if is_head {
             reqwest::Method::HEAD
         } else {
             reqwest::Method::GET
         };
 
-        let builder = self.ctx.http.request(method, upstream_url).headers(headers);
+        let builder = http.request(method, upstream_url).headers(headers);
         let response = match builder.send().await {
             Ok(response) => response,
             Err(error) => {
@@ -256,18 +372,11 @@ impl ManifestHandler for SessionProxy {
         };
 
         let status = response.status().as_u16();
-        let mut content_type = response
+        let upstream_ct = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if route.content_type.is_empty() {
-                    default_manifest_content_type(route.kind).to_string()
-                } else {
-                    route.content_type.clone()
-                }
-            });
+            .and_then(|value| value.to_str().ok());
+        let mut content_type = resolve_manifest_content_type(upstream_ct, route);
         let response_headers = filter_upstream_response_headers(response.headers());
 
         if is_head {
@@ -279,10 +388,10 @@ impl ManifestHandler for SessionProxy {
             });
         }
 
-        let mut body = match response.bytes().await {
-            Ok(bytes) => bytes.to_vec(),
-            Err(error) => {
-                tracing::warn!(%error, "manifest body read failed");
+        let mut body = match read_body_bounded(response, MAX_MANIFEST_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                tracing::warn!(route = %upstream_url, reason, "manifest response read rejected");
                 return Ok(error_manifest(502, "manifest request failed"));
             }
         };
@@ -290,7 +399,7 @@ impl ManifestHandler for SessionProxy {
             let (normalized, resolved_content_type) =
                 normalize_manifest_bytes(&body, upstream_url, Some(&content_type));
             body = route.tokenize(normalized, &route_file);
-            content_type = resolved_content_type;
+            content_type = sanitize_manifest_content_type(&resolved_content_type);
         }
 
         Ok(ManifestProxyResponse {
@@ -305,6 +414,7 @@ impl ManifestHandler for SessionProxy {
 /// The default license behavior: merge headers and POST to the upstream URL.
 struct DefaultLicenseForwarder {
     http: reqwest::Client,
+    allow_loopback: bool,
 }
 
 impl DefaultLicenseForwarder {
@@ -312,7 +422,9 @@ impl DefaultLicenseForwarder {
         &self,
         request: &LicenseRequest,
         route: &SdkLicenseRoute,
-    ) -> Result<LicenseResponse, reqwest::Error> {
+    ) -> Result<LicenseResponse, String> {
+        validate_outbound_url(&route.upstream_url, self.allow_loopback)
+            .map_err(str::to_string)?;
         // Route headers take precedence; add non-hop-by-hop request headers that
         // the route did not already set.
         let mut headers = route.headers.clone();
@@ -336,7 +448,8 @@ impl DefaultLicenseForwarder {
             .headers(headers)
             .body(request.body.clone())
             .send()
-            .await?;
+            .await
+            .map_err(|err| err.to_string())?;
         let status = response.status().as_u16();
         let content_type = response
             .headers()
@@ -344,7 +457,7 @@ impl DefaultLicenseForwarder {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let body = response.bytes().await?.to_vec();
+        let body = read_body_bounded(response, MAX_LICENSE_RESPONSE_BYTES).await?;
         Ok(LicenseResponse {
             body,
             content_type,
@@ -658,7 +771,7 @@ mod tests {
             StreamType::Live,
         );
         let (manifest_routes, _) = collect_routes(&media);
-        let proxy = SessionProxy::new(
+        let proxy = SessionProxy::for_test(
             Arc::new(UnreachableSession),
             test_context(),
             manifest_routes,
@@ -718,7 +831,7 @@ mod tests {
             StreamType::Live,
         );
         let (manifest_routes, _) = collect_routes(&media);
-        let proxy = SessionProxy::new(
+        let proxy = SessionProxy::for_test(
             Arc::new(UnreachableSession),
             test_context(),
             manifest_routes,
@@ -828,5 +941,256 @@ mod tests {
             .unwrap();
         assert!(head.body.is_empty());
         assert_eq!(head.content_type, "application/dash+xml");
+    }
+
+    #[test]
+    fn dns_filter_rejects_loopback_link_local_and_empty_sets() {
+        use std::net::SocketAddr;
+        let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        assert_eq!(
+            vibecast_sdk::filter_resolved_addrs([public], false).unwrap(),
+            vec![public]
+        );
+        assert!(
+            vibecast_sdk::filter_resolved_addrs(std::iter::empty::<SocketAddr>(), false).is_err()
+        );
+
+        for restricted in [
+            "127.0.0.1:80",
+            "169.254.169.254:80",
+            "100.100.100.200:80",
+            "255.255.255.255:80",
+            "0.0.0.0:80",
+            "[::1]:80",
+            "[fe80::1]:80",
+            "[fd00:ec2::254]:80",
+            "[::ffff:127.0.0.1]:80",
+        ] {
+            let addr: SocketAddr = restricted.parse().unwrap();
+            assert!(
+                vibecast_sdk::filter_resolved_addrs([public, addr], false).is_err(),
+                "expected DNS filter to reject {restricted}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn production_manifest_proxy_blocks_loopback_and_redirects_to_restricted_ips() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/redirect.mpd"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "http://169.254.169.254/latest/meta-data/"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/hop1"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/hop2", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/hop2"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/hop3", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/hop3"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/hop4", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/hop4"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/hop5", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/hop5"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/hop6", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/hop6"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "http://169.254.169.254/latest/meta-data/"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/html.mpd"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(b"<MPD/>", "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+
+        let req = ManifestProxyRequest {
+            session_id: "sess".into(),
+            route_id: RouteId::manifest(0),
+            method: http::Method::GET,
+            headers: HeaderMap::new(),
+            child: None,
+        };
+
+        // Production SessionProxy::new (allow_loopback = false) blocks direct loopback up front.
+        let direct_media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/redirect.mpd", server.uri()),
+                "application/dash+xml",
+            )],
+            StreamType::Buffered,
+        );
+        let (direct_routes, _) = collect_routes(&direct_media);
+        let prod_proxy = SessionProxy::new(
+            Arc::new(UnreachableSession),
+            test_context(),
+            direct_routes,
+            HashMap::new(),
+        );
+        let direct_resp = prod_proxy.handle_manifest(req.clone()).await.unwrap();
+        assert_eq!(direct_resp.status, 502);
+
+        // Production license proxy also blocks loopback/restricted targets.
+        let lic_routes = HashMap::from([(
+            RouteId::license(0),
+            LicenseRoute {
+                system: DrmSystem::ClearKey,
+                upstream_url: format!("{}/license", server.uri()),
+                headers: HeaderMap::new(),
+            },
+        )]);
+        let lic_proxy = SessionProxy::new(
+            Arc::new(UnreachableSession),
+            test_context(),
+            HashMap::new(),
+            lic_routes,
+        );
+        let lic_resp = lic_proxy
+            .handle_license(WireLicenseRequest {
+                session_id: "sess".into(),
+                body: b"q".to_vec(),
+                content_type: "application/octet-stream".into(),
+                route_id: Some(RouteId::license(0)),
+                headers: HeaderMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(lic_resp.status, 502);
+
+        // Even with loopback allowed in test, a 302 redirect to link-local metadata must be blocked.
+        let (redir_routes, _) = collect_routes(&direct_media);
+        let redir_proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            redir_routes,
+            HashMap::new(),
+        );
+        let redir_resp = redir_proxy.handle_manifest(req.clone()).await.unwrap();
+        assert_eq!(redir_resp.status, 502);
+
+        // Redirect exhaustion (> 5 hops) must fail closed (502), never returning raw 302 Location.
+        let loop_media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/hop1", server.uri()),
+                "application/dash+xml",
+            )],
+            StreamType::Buffered,
+        );
+        let (loop_routes, _) = collect_routes(&loop_media);
+        let loop_proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            loop_routes,
+            HashMap::new(),
+        );
+        let loop_resp = loop_proxy.handle_manifest(req.clone()).await.unwrap();
+        assert_eq!(loop_resp.status, 502);
+
+        // Upstream text/html Content-Type must be sanitized on the same-origin bridge.
+        let html_media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/html.mpd", server.uri()),
+                "application/dash+xml",
+            )],
+            StreamType::Buffered,
+        );
+        let (html_routes, _) = collect_routes(&html_media);
+        let html_proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            html_routes,
+            HashMap::new(),
+        );
+        let html_resp = html_proxy.handle_manifest(req).await.unwrap();
+        assert_eq!(html_resp.status, 200);
+        assert_eq!(html_resp.content_type, "application/octet-stream");
+
+        // Inline manifests also sanitize Content-Type, and ChildRegistry bounds growth.
+        let inline_media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::inline_manifest(
+                "#EXTM3U\n#EXT-X-VERSION:3\n",
+                "text/html; charset=utf-8",
+            )],
+            StreamType::Buffered,
+        );
+        let (inline_routes, _) = collect_routes(&inline_media);
+        let inline_proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            inline_routes,
+            HashMap::new(),
+        );
+        let inline_resp = inline_proxy
+            .handle_manifest(ManifestProxyRequest {
+                session_id: "sess".into(),
+                route_id: RouteId::manifest(0),
+                method: http::Method::GET,
+                headers: HeaderMap::new(),
+                child: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(inline_resp.status, 200);
+        assert_eq!(inline_resp.content_type, "application/octet-stream");
+
+        let cap_route = ManifestRoute {
+            kind: ManifestKind::Hls,
+            content_type: "application/vnd.apple.mpegurl".into(),
+            source: ManifestSource::Inline(Vec::new()),
+            segment_query: None,
+            request_headers: HeaderMap::new(),
+            children: Mutex::default(),
+        };
+        for i in 0..MAX_HLS_CHILDREN {
+            assert_eq!(cap_route.child(&format!("https://cdn.example/{i}.m3u8")), i);
+        }
+        assert_eq!(
+            cap_route.child("https://cdn.example/overflow.m3u8"),
+            usize::MAX
+        );
     }
 }

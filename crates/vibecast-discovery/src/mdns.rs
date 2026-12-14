@@ -59,15 +59,31 @@ pub struct CastServiceTxt {
     pub rm: String,
 }
 
+fn sanitize_txt_value(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let mut end = max_bytes;
+    while !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_string()
+}
+
 impl CastServiceTxt {
     fn new(model: &str, friendly_name: &str, clean_id: &str, cd: String, bs: &str) -> Self {
         Self {
             ve: "05".into(),
-            md: model.into(),
-            friendly_name: friendly_name.into(),
+            md: sanitize_txt_value(model, 200),
+            friendly_name: sanitize_txt_value(friendly_name, 200),
             id: clean_id.into(),
             cd,
-            ca: "463365".into(),
+            ca: DEFAULT_VIDEO_CAPS.to_string(),
             bs: bs.into(),
             st: "0".into(),
             nf: "1".into(),

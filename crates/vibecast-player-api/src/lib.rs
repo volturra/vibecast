@@ -26,11 +26,11 @@ pub use manifest::{
 };
 pub use player::Player;
 pub use protocol::{
-    AppSettingsPayload, ClientMessage, DrmCapabilityPayload, DrmPayload, DrmSystem,
-    PlaybackMediaPayload, PlaybackStreamPayload, PlayerCapabilitiesPayload, PlayerCommand,
-    PlayerRegistration, PlayerReport, ResolutionPayload, ServerMessage, SettingOptionPayload,
-    SettingPayload, SettingsSnapshotMessage, SettingsUpdateResultMessage, SettingsUpdateStatus,
-    SinkKindPayload,
+    normalize_and_validate_registration, AppSettingsPayload, ClientMessage, DrmCapabilityPayload,
+    DrmPayload, DrmSystem, PlaybackMediaPayload, PlaybackStreamPayload, PlayerCapabilitiesPayload,
+    PlayerCommand, PlayerRegistration, PlayerReport, ResolutionPayload, ServerMessage,
+    SettingOptionPayload, SettingPayload, SettingsSnapshotMessage, SettingsUpdateResultMessage,
+    SettingsUpdateStatus, SinkKindPayload,
 };
 pub use proxy::{
     LicenseHandler, LicenseRequest, LicenseResponse, ManifestHandler, ManifestProxyRequest,

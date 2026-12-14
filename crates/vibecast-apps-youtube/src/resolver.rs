@@ -546,12 +546,23 @@ struct VideoRep<'a> {
     approx_duration_ms: Option<&'a str>,
 }
 
+fn parse_duration_ms(ms: Option<&str>) -> Option<f64> {
+    ms?.trim()
+        .parse::<f64>()
+        .ok()
+        .map(|millis| millis / 1000.0)
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+}
+
+fn container_if_prefix<'a>(mime_type: &'a str, prefix: &str) -> Option<&'a str> {
+    let container = vibecast_sdk::base_mime(mime_type);
+    (container.len() >= prefix.len() && container[..prefix.len()].eq_ignore_ascii_case(prefix))
+        .then_some(container)
+}
+
 impl<'a> VideoRep<'a> {
     fn from_format(format: &'a AdaptiveFormat) -> Option<Self> {
-        let container = container_of(&format.mime_type);
-        if !container.starts_with("video/") {
-            return None;
-        }
+        let container = container_if_prefix(&format.mime_type, "video/")?;
         let codecs = codecs_of(&format.mime_type)?;
         Some(Self {
             itag: format.itag?,
@@ -582,7 +593,7 @@ impl<'a> VideoRep<'a> {
     }
 
     fn duration_secs(&self) -> Option<f64> {
-        Some(self.approx_duration_ms?.parse::<f64>().ok()? / 1000.0)
+        parse_duration_ms(self.approx_duration_ms)
     }
 }
 
@@ -604,14 +615,12 @@ struct AudioRep<'a> {
     kind: AudioKind,
     is_default: bool,
     is_drc: bool,
+    approx_duration_ms: Option<&'a str>,
 }
 
 impl<'a> AudioRep<'a> {
     fn from_format(format: &'a AdaptiveFormat) -> Option<Self> {
-        let container = container_of(&format.mime_type);
-        if !container.starts_with("audio/") {
-            return None;
-        }
+        let container = container_if_prefix(&format.mime_type, "audio/")?;
         let codecs = codecs_of(&format.mime_type)?;
         let tags = decode_xtags(format.xtags.as_deref());
         let track = format.audio_track.as_ref();
@@ -656,7 +665,12 @@ impl<'a> AudioRep<'a> {
             kind,
             is_default: track.is_some_and(|track| track.audio_is_default),
             is_drc: format.is_drc,
+            approx_duration_ms: format.approx_duration_ms.as_deref(),
         })
+    }
+
+    fn duration_secs(&self) -> Option<f64> {
+        parse_duration_ms(self.approx_duration_ms)
     }
 }
 
@@ -748,10 +762,6 @@ fn normalize_language(value: &str) -> Option<String> {
     Some(value)
 }
 
-fn container_of(mime: &str) -> &str {
-    mime.split(';').next().unwrap_or("").trim()
-}
-
 fn codecs_of(mime: &str) -> Option<&str> {
     let start = mime.find("codecs=\"")? + "codecs=\"".len();
     let rest = &mime[start..];
@@ -778,54 +788,59 @@ fn build_dash_manifest(
     capabilities: &PlayerCapabilities,
     preferred_video_codec: PreferredVideoCodec,
 ) -> Result<(String, Option<f64>), ResolveError> {
-    let videos: Vec<VideoRep> = formats
-        .iter()
-        .filter_map(VideoRep::from_format)
-        .filter(|rep| rep.within_resolution(capabilities))
-        .collect();
-
-    let preference = match preferred_video_codec {
-        PreferredVideoCodec::Auto | PreferredVideoCodec::Av1 => {
-            [VideoCodec::Av1, VideoCodec::Vp9, VideoCodec::H264]
-        }
-        PreferredVideoCodec::Vp9 => [VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264],
-        PreferredVideoCodec::H264 => [VideoCodec::H264, VideoCodec::Av1, VideoCodec::Vp9],
-    };
-    let family = preference
-        .into_iter()
-        .find(|codec| {
-            capabilities.supports_video_codec(codec.token())
-                && videos.iter().any(|rep| {
-                    rep.family == *codec && (rep.hdr.is_none() || rep.hdr_advertised(capabilities))
-                })
-        })
-        .ok_or(ResolveError::NoCompatibleStream)?;
-
-    // Use HDR only when the player advertises a matching format; never mix HDR
-    // and SDR renditions in one AdaptationSet.
-    let use_hdr = capabilities.supports_hdr()
-        && videos
+    let mut video_reps: Vec<&VideoRep> = Vec::new();
+    let videos: Vec<VideoRep>;
+    if !capabilities.is_audio_only() {
+        videos = formats
             .iter()
-            .any(|rep| rep.family == family && rep.hdr_advertised(capabilities));
-    let mut video_reps: Vec<&VideoRep> = videos
-        .iter()
-        .filter(|rep| {
-            rep.family == family
-                && if use_hdr {
-                    rep.hdr_advertised(capabilities)
-                } else {
-                    rep.hdr.is_none()
-                }
-        })
-        .collect();
-    // A family is single-container in practice; stay defensive so one
-    // AdaptationSet holds a single container.
-    if let Some(&first) = video_reps.first() {
-        video_reps.retain(|rep| rep.container == first.container);
-    }
-    video_reps.sort_by_key(|rep| rep.bitrate);
-    if video_reps.is_empty() {
-        return Err(ResolveError::NoCompatibleStream);
+            .filter_map(VideoRep::from_format)
+            .filter(|rep| rep.within_resolution(capabilities))
+            .collect();
+
+        let preference = match preferred_video_codec {
+            PreferredVideoCodec::Auto | PreferredVideoCodec::Av1 => {
+                [VideoCodec::Av1, VideoCodec::Vp9, VideoCodec::H264]
+            }
+            PreferredVideoCodec::Vp9 => [VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264],
+            PreferredVideoCodec::H264 => [VideoCodec::H264, VideoCodec::Av1, VideoCodec::Vp9],
+        };
+        let family = preference
+            .into_iter()
+            .find(|codec| {
+                capabilities.supports_video_codec(codec.token())
+                    && videos.iter().any(|rep| {
+                        rep.family == *codec
+                            && (rep.hdr.is_none() || rep.hdr_advertised(capabilities))
+                    })
+            })
+            .ok_or(ResolveError::NoCompatibleStream)?;
+
+        // Use HDR only when the player advertises a matching format; never mix HDR
+        // and SDR renditions in one AdaptationSet.
+        let use_hdr = capabilities.supports_hdr()
+            && videos
+                .iter()
+                .any(|rep| rep.family == family && rep.hdr_advertised(capabilities));
+        video_reps = videos
+            .iter()
+            .filter(|rep| {
+                rep.family == family
+                    && if use_hdr {
+                        rep.hdr_advertised(capabilities)
+                    } else {
+                        rep.hdr.is_none()
+                    }
+            })
+            .collect();
+        // A family is single-container in practice; stay defensive so one
+        // AdaptationSet holds a single container.
+        if let Some(&first) = video_reps.first() {
+            video_reps.retain(|rep| rep.container == first.container);
+        }
+        video_reps.sort_by_key(|rep| rep.bitrate);
+        if video_reps.is_empty() {
+            return Err(ResolveError::NoCompatibleStream);
+        }
     }
 
     // Keep each logical YouTube audio track separate. Codec selection happens
@@ -856,7 +871,7 @@ fn build_dash_manifest(
         let selected_codec = [AudioCodec::Opus, AudioCodec::Aac]
             .into_iter()
             .find(|codec| {
-                capabilities.audio_codecs.iter().any(|c| c == codec.token())
+                capabilities.supports_audio_codec(codec.token())
                     && group.reps.iter().any(|rep| rep.codec == *codec)
             });
         match selected_codec {
@@ -869,6 +884,9 @@ fn build_dash_manifest(
         group.reps.sort_by_key(|rep| rep.bitrate);
     }
     audio_groups.retain(|group| !group.reps.is_empty());
+    if video_reps.is_empty() && audio_groups.is_empty() {
+        return Err(ResolveError::NoCompatibleStream);
+    }
     let main_audio = audio_groups
         .iter()
         .position(|group| group.is_default && !group.is_drc)
@@ -889,12 +907,23 @@ fn build_dash_manifest(
         &[]
     };
 
-    let duration = video_reps
-        .iter()
-        .filter_map(|rep| rep.duration_secs())
-        .fold(None, |acc: Option<f64>, secs| {
-            Some(acc.map_or(secs, |current| current.max(secs)))
-        });
+    let duration = if !video_reps.is_empty() {
+        video_reps
+            .iter()
+            .filter_map(|rep| rep.duration_secs())
+            .reduce(f64::max)
+    } else {
+        audio_groups
+            .iter()
+            .flat_map(|group| &group.reps)
+            .filter_map(|rep| rep.duration_secs())
+            .chain(
+                formats
+                    .iter()
+                    .filter_map(|format| parse_duration_ms(format.approx_duration_ms.as_deref())),
+            )
+            .reduce(f64::max)
+    };
 
     Ok((
         render_mpd(
@@ -962,53 +991,55 @@ minBufferTime=\"PT1.5S\" mediaPresentationDuration=\"PT{:.3}S\">",
     );
     out.push_str("<Period>\n");
 
-    let _ = writeln!(
-        out,
-        "<AdaptationSet id=\"video\" contentType=\"video\" mimeType=\"{}\" \
-subsegmentAlignment=\"true\" startWithSAP=\"1\">",
-        video_reps[0].container
-    );
-    out.push_str("<Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"main\"/>\n");
-    if video_reps[0].hdr.is_some() {
-        if let Some((primaries, transfer, matrix)) = cicp(video_reps[0].color) {
-            let _ = writeln!(
-                out,
-                "<SupplementalProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:ColourPrimaries\" value=\"{primaries}\"/>"
-            );
-            let _ = writeln!(
-                out,
-                "<SupplementalProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:TransferCharacteristics\" value=\"{transfer}\"/>"
-            );
-            let _ = writeln!(
-                out,
-                "<SupplementalProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:MatrixCoefficients\" value=\"{matrix}\"/>"
-            );
-        }
-    }
-    for rep in video_reps {
-        let mut tag = format!(
-            "<Representation id=\"{}\" codecs=\"{}\" bandwidth=\"{}\"",
-            rep.itag, rep.codecs, rep.bitrate
-        );
-        if let Some(width) = rep.width {
-            let _ = write!(tag, " width=\"{width}\"");
-        }
-        if let Some(height) = rep.height {
-            let _ = write!(tag, " height=\"{height}\"");
-        }
-        if let Some(fps) = rep.fps {
-            let _ = write!(tag, " frameRate=\"{fps}\"");
-        }
-        let _ = writeln!(out, "{tag}>");
-        let _ = writeln!(out, "<BaseURL>{}</BaseURL>", xml_escape(rep.url));
+    if !video_reps.is_empty() {
         let _ = writeln!(
             out,
-            "<SegmentBase indexRange=\"{}-{}\"><Initialization range=\"{}-{}\"/></SegmentBase>",
-            rep.index.start, rep.index.end, rep.init.start, rep.init.end
+            "<AdaptationSet id=\"video\" contentType=\"video\" mimeType=\"{}\" \
+subsegmentAlignment=\"true\" startWithSAP=\"1\">",
+            video_reps[0].container
         );
-        out.push_str("</Representation>\n");
+        out.push_str("<Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"main\"/>\n");
+        if video_reps[0].hdr.is_some() {
+            if let Some((primaries, transfer, matrix)) = cicp(video_reps[0].color) {
+                let _ = writeln!(
+                    out,
+                    "<SupplementalProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:ColourPrimaries\" value=\"{primaries}\"/>"
+                );
+                let _ = writeln!(
+                    out,
+                    "<SupplementalProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:TransferCharacteristics\" value=\"{transfer}\"/>"
+                );
+                let _ = writeln!(
+                    out,
+                    "<SupplementalProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:MatrixCoefficients\" value=\"{matrix}\"/>"
+                );
+            }
+        }
+        for rep in video_reps {
+            let mut tag = format!(
+                "<Representation id=\"{}\" codecs=\"{}\" bandwidth=\"{}\"",
+                rep.itag, rep.codecs, rep.bitrate
+            );
+            if let Some(width) = rep.width {
+                let _ = write!(tag, " width=\"{width}\"");
+            }
+            if let Some(height) = rep.height {
+                let _ = write!(tag, " height=\"{height}\"");
+            }
+            if let Some(fps) = rep.fps {
+                let _ = write!(tag, " frameRate=\"{fps}\"");
+            }
+            let _ = writeln!(out, "{tag}>");
+            let _ = writeln!(out, "<BaseURL>{}</BaseURL>", xml_escape(rep.url));
+            let _ = writeln!(
+                out,
+                "<SegmentBase indexRange=\"{}-{}\"><Initialization range=\"{}-{}\"/></SegmentBase>",
+                rep.index.start, rep.index.end, rep.init.start, rep.init.end
+            );
+            out.push_str("</Representation>\n");
+        }
+        out.push_str("</AdaptationSet>\n");
     }
-    out.push_str("</AdaptationSet>\n");
 
     for (index, group) in audio_groups.iter().enumerate() {
         let first = group.reps[0];
@@ -1623,6 +1654,45 @@ mod tests {
         .0;
 
         assert!(!mpd.contains("contentType=\"text\""));
+    }
+
+    #[test]
+    fn audio_only_sink_builds_audio_dash_manifest_without_video_set() {
+        let mut audio_caps = caps(&[], &["opus", "aac"], &[], (0, 0));
+        audio_caps.sink_kind = vibecast_sdk::SinkKind::Audio;
+        let (mpd, duration) = build_dash_manifest(
+            &formats(),
+            &[],
+            &audio_caps,
+            PreferredVideoCodec::Auto,
+        )
+        .unwrap();
+
+        assert!(!mpd.contains("contentType=\"video\""));
+        assert!(mpd.contains("contentType=\"audio\""));
+        assert!(mpd.contains("codecs=\"opus\""));
+        assert!(duration.is_some());
+
+        let (multi_mpd, _) = build_dash_manifest(
+            &multilingual_formats(),
+            &caption_tracks(),
+            &audio_caps,
+            PreferredVideoCodec::Auto,
+        )
+        .unwrap();
+        assert!(!multi_mpd.contains("contentType=\"video\""));
+        assert!(multi_mpd.contains("https://media.example/en-opus-high"));
+
+        let incompatible_audio = caps(&[], &["flac"], &[], (0, 0));
+        assert!(matches!(
+            build_dash_manifest(
+                &multilingual_formats(),
+                &[],
+                &incompatible_audio,
+                PreferredVideoCodec::Auto,
+            ),
+            Err(ResolveError::NoCompatibleStream)
+        ));
     }
 
     #[tokio::test]

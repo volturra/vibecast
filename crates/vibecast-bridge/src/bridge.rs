@@ -13,28 +13,32 @@
 //! (session ids are globally unique), shared across all players' receivers.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
+use url::Url;
 
 use vibecast_player_api::headers::{filter_upstream_headers, filter_upstream_response_headers};
+use vibecast_sdk::{format_url_host, is_loopback_host_str};
 use vibecast_player_api::{
-    AppSettingsPayload, ClientMessage, LicenseHandler, LicenseRequest, ManifestHandler,
-    ManifestProxyRequest, Player, PlayerCommand, PlayerRegistration, PlayerReport, ProxyRegistrar,
-    RouteId, ServerMessage, SettingOptionPayload, SettingPayload, SettingsSnapshotMessage,
-    SettingsUpdateResultMessage, SettingsUpdateStatus,
+    normalize_and_validate_registration, AppSettingsPayload, ClientMessage, LicenseHandler,
+    LicenseRequest, ManifestHandler, ManifestProxyRequest, Player, PlayerCommand,
+    PlayerRegistration, PlayerReport, ProxyRegistrar, RouteId, ServerMessage, SettingOptionPayload,
+    SettingPayload, SettingsSnapshotMessage, SettingsUpdateResultMessage, SettingsUpdateStatus,
 };
 use vibecast_settings::{
     AppSettingsReader, AppSettingsSchema, PlayerSettings, SettingDescriptor, SettingMutation,
@@ -96,6 +100,9 @@ impl Player for PlayerSink {
 
 // -- bridge server ---------------------------------------------------------
 
+const MAX_WS_CONNECTIONS: usize = 32;
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Shared, cheaply-cloneable bridge state (axum handler state).
 #[derive(Clone)]
 struct BridgeState {
@@ -110,6 +117,11 @@ struct BridgeState {
     epochs: Arc<AtomicU64>,
     /// Current writable connection epoch for each stable player id.
     current_epochs: Arc<Mutex<HashMap<String, u64>>>,
+    /// Player ids currently owned by trusted in-process sinks (`register_sink`),
+    /// mapped to their claimed epoch so WebSocket clients cannot hijack them.
+    inproc_players: Arc<Mutex<HashMap<String, u64>>>,
+    /// Concurrent WebSocket player connection cap.
+    ws_permits: Arc<Semaphore>,
 }
 
 impl BridgeState {
@@ -172,12 +184,44 @@ impl PlayerBridge {
             port: Arc::new(AtomicU16::new(0)),
             epochs: Arc::new(AtomicU64::new(0)),
             current_epochs: Arc::new(Mutex::new(HashMap::new())),
+            inproc_players: Arc::new(Mutex::new(HashMap::new())),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
         };
 
         Self {
             state,
             bind_host: Arc::from(host.as_str()),
             tasks: Mutex::new(None),
+        }
+    }
+
+    /// Claim `player_id` for an in-process sink so `/player` WebSocket clients
+    /// cannot hijack it or continue issuing `settingsUpdate` under its old epoch.
+    ///
+    /// Returns `Some(ws_watermark)` when the claim succeeds, or `None` if an
+    /// active in-process claim already holds `player_id` (preventing duplicate
+    /// callers from overwriting or wiping a live sink's ownership).
+    pub fn claim_inproc_player(&self, player_id: &str, epoch: u64) -> Option<u64> {
+        let mut inproc = self.state.inproc_players.lock().unwrap();
+        if inproc.contains_key(player_id) {
+            return None;
+        }
+        let mut current = self.state.current_epochs.lock().unwrap();
+        let ws_watermark = self.state.epochs.fetch_add(1, Ordering::Relaxed);
+        inproc.insert(player_id.to_string(), epoch);
+        current.insert(player_id.to_string(), epoch);
+        Some(ws_watermark)
+    }
+
+    /// Release in-process ownership when its [`SinkHandle`] unregisters/drops.
+    pub fn release_inproc_player(&self, player_id: &str, epoch: u64) {
+        let mut inproc = self.state.inproc_players.lock().unwrap();
+        if inproc.get(player_id).copied() == Some(epoch) {
+            inproc.remove(player_id);
+        }
+        let mut current = self.state.current_epochs.lock().unwrap();
+        if current.get(player_id).copied() == Some(epoch) {
+            current.remove(player_id);
         }
     }
 
@@ -212,24 +256,34 @@ impl PlayerBridge {
             shutdown: shutdown_tx,
         });
 
+        let url_host = format_url_host(&self.state.resolved_host);
         tracing::info!(
             host = %self.state.resolved_host,
             port,
             "player bridge started (web=http://{}:{}/)",
-            self.state.resolved_host,
+            url_host,
             port
         );
         Ok(())
     }
 
-    /// Gracefully stop serving, await task completion, and clear session
-    /// handlers. Safe to call when not running.
+    /// Gracefully stop serving, await task completion (with a bounded timeout
+    /// before aborting), and clear session handlers. Safe to call when not running.
     pub async fn stop(&self) {
         let tasks = self.tasks.lock().unwrap().take();
         if let Some(tasks) = tasks {
             let _ = tasks.shutdown.send(());
-            if let Err(error) = tasks.server.await {
-                tracing::warn!(%error, "player bridge server task join failed");
+            let mut server = tasks.server;
+            match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "player bridge server task join failed");
+                }
+                Err(_) => {
+                    tracing::warn!("player bridge server did not stop within 5s; aborting");
+                    server.abort();
+                    let _ = server.await;
+                }
+                Ok(Ok(())) => {}
             }
         }
         self.state.port.store(0, Ordering::SeqCst);
@@ -258,7 +312,7 @@ impl PlayerBridge {
             .insert(session_id.clone(), handler);
         format!(
             "http://{}:{}/license/{}",
-            self.state.resolved_host,
+            format_url_host(&self.state.resolved_host),
             self.state.effective_port(),
             session_id
         )
@@ -283,7 +337,7 @@ impl PlayerBridge {
             .insert(session_id.clone(), handler);
         format!(
             "http://{}:{}/manifest/{}",
-            self.state.resolved_host,
+            format_url_host(&self.state.resolved_host),
             self.state.effective_port(),
             session_id
         )
@@ -335,8 +389,91 @@ async fn serve_script() -> impl IntoResponse {
     ([(CONTENT_TYPE, PLAYER_JS_CONTENT_TYPE)], PLAYER_JS)
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<BridgeState>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+fn bare_host(host: &str) -> String {
+    host.trim()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+fn is_allowed_host_target(host_bare: &str, resolved_host: &str) -> bool {
+    is_loopback_host_str(host_bare)
+        || host_bare.parse::<IpAddr>().is_ok()
+        || host_bare.ends_with(".local")
+        || host_bare == bare_host(resolved_host)
+}
+
+fn is_allowed_ws_origin(headers: &HeaderMap, resolved_host: &str) -> bool {
+    let Some(origin_header) = headers.get(ORIGIN) else {
+        // Non-browser WebSocket clients do not send Origin.
+        return true;
+    };
+    let Ok(origin_raw) = origin_header.to_str() else {
+        // Non-UTF-8 Origin header is malformed: reject rather than bypass.
+        return false;
+    };
+    let Ok(origin_url) = Url::parse(origin_raw) else {
+        return false;
+    };
+    if !matches!(origin_url.scheme(), "http" | "https")
+        || !origin_url.username().is_empty()
+        || origin_url.password().is_some()
+    {
+        return false;
+    }
+    let Some(origin_host) = origin_url.host_str() else {
+        return false;
+    };
+    let Some(origin_port) = origin_url.port_or_known_default() else {
+        return false;
+    };
+
+    let Some(host_raw) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Ok(req_url) = Url::parse(&format!("http://{host_raw}")) else {
+        return false;
+    };
+    if !req_url.username().is_empty()
+        || req_url.password().is_some()
+        || req_url.path() != "/"
+        || req_url.query().is_some()
+        || req_url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(req_host) = req_url.host_str() else {
+        return false;
+    };
+    let req_port = req_url.port().unwrap_or(80);
+    if origin_port != req_port {
+        return false;
+    }
+
+    let origin_bare = bare_host(origin_host);
+    let req_bare = bare_host(req_host);
+    if !is_allowed_host_target(&req_bare, resolved_host) {
+        return false;
+    }
+    if is_loopback_host_str(&origin_bare) && is_loopback_host_str(&req_bare) {
+        return true;
+    }
+    origin_bare == req_bare
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<BridgeState>,
+) -> Response {
+    if !is_allowed_ws_origin(&headers, &state.resolved_host) {
+        return (StatusCode::FORBIDDEN, "cross-origin WebSocket rejected").into_response();
+    }
+    let Ok(permit) = state.ws_permits.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many connected players").into_response();
+    };
+    ws.on_upgrade(move |socket| handle_socket(socket, state, permit))
 }
 
 async fn settings_snapshot(
@@ -468,11 +605,17 @@ async fn apply_settings_update(
     ServerMessage::SettingsUpdateResult(SettingsUpdateResultMessage::new(request_id, status, app))
 }
 
-async fn handle_socket(socket: WebSocket, state: BridgeState) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: BridgeState,
+    _permit: OwnedSemaphorePermit,
+) {
     let (mut sink, mut stream) = socket.split();
 
-    // The first frame must be a `register` client message.
-    let Some(Ok(Message::Text(first_frame))) = stream.next().await else {
+    // The first frame must be a `register` client message within FIRST_FRAME_TIMEOUT.
+    let Ok(Some(Ok(Message::Text(first_frame)))) =
+        tokio::time::timeout(FIRST_FRAME_TIMEOUT, stream.next()).await
+    else {
         return;
     };
     let Ok(ClientMessage::Register {
@@ -483,15 +626,19 @@ async fn handle_socket(socket: WebSocket, state: BridgeState) {
         return;
     };
 
-    registration.player_id = registration.player_id.trim().to_owned();
-    registration.name = registration.name.trim().to_owned();
-    if registration.player_id.is_empty() || registration.name.is_empty() {
-        tracing::warn!("player registration has an empty id or name");
+    if let Err(reason) = normalize_and_validate_registration(&mut registration) {
+        tracing::warn!(reason, "rejecting invalid player registration");
         return;
     }
 
     let player_id = registration.player_id.clone();
-    let epoch = state.epochs.fetch_add(1, Ordering::Relaxed);
+    if state.inproc_players.lock().unwrap().contains_key(&player_id) {
+        tracing::warn!(
+            player_id = %player_id,
+            "rejecting WebSocket registration: player_id owned by in-process sink"
+        );
+        return;
+    }
     let player_settings = match state.settings.player(player_id.clone()) {
         Ok(settings) => settings,
         Err(_) => return,
@@ -530,47 +677,55 @@ async fn handle_socket(socket: WebSocket, state: BridgeState) {
         return;
     }
 
+    struct AbortOnDrop(Vec<JoinHandle<()>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            for task in self.0.drain(..) {
+                task.abort();
+            }
+        }
+    }
+
     let (settings_changed_tx, mut settings_changed_rx) = mpsc::channel::<()>(1);
-    let mut settings_watch_tasks = Vec::new();
+    let mut settings_watch_tasks = AbortOnDrop(Vec::new());
     for reader in settings_readers {
-        settings_watch_tasks.push(spawn_settings_watch(reader, settings_changed_tx.clone()));
+        settings_watch_tasks
+            .0
+            .push(spawn_settings_watch(reader, settings_changed_tx.clone()));
     }
     drop(settings_changed_tx);
 
     let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
     let (reports_tx, reports_rx) = mpsc::channel::<PlayerReport>(64);
     let player: Arc<dyn Player> = Arc::new(PlayerSink { out: out_tx });
-    let previous_epoch = state
-        .current_epochs
-        .lock()
-        .unwrap()
-        .insert(player_id.clone(), epoch);
 
-    if state
-        .events
-        .send(PlayerEvent::Registered {
+    let Ok(permit) = state.events.reserve().await else {
+        return;
+    };
+    let epoch = {
+        let inproc = state.inproc_players.lock().unwrap();
+        if inproc.contains_key(&player_id) {
+            tracing::warn!(
+                player_id = %player_id,
+                "rejecting WebSocket registration: player_id claimed by in-process sink"
+            );
+            return;
+        }
+        let epoch = state.epochs.fetch_add(1, Ordering::Relaxed);
+        state
+            .current_epochs
+            .lock()
+            .unwrap()
+            .insert(player_id.clone(), epoch);
+        permit.send(PlayerEvent::Registered {
             registration: Box::new(registration),
             player,
             reports: reports_rx,
             settings: player_settings.clone(),
             epoch,
-        })
-        .await
-        .is_err()
-    {
-        let mut current_epochs = state.current_epochs.lock().unwrap();
-        if current_epochs.get(&player_id).copied() == Some(epoch) {
-            match previous_epoch {
-                Some(previous_epoch) => {
-                    current_epochs.insert(player_id, previous_epoch);
-                }
-                None => {
-                    current_epochs.remove(&player_id);
-                }
-            }
-        }
-        return;
-    }
+        });
+        epoch
+    };
     tracing::info!(player_id = %player_id, "player registered");
 
     loop {
@@ -675,9 +830,7 @@ async fn handle_socket(socket: WebSocket, state: BridgeState) {
         }
     }
 
-    for task in settings_watch_tasks {
-        task.abort();
-    }
+    drop(settings_watch_tasks);
 
     let _ = state
         .events
@@ -735,6 +888,7 @@ async fn license_handler(
         Ok(response) => Response::builder()
             .status(response.status)
             .header(CONTENT_TYPE, response.content_type)
+            .header("x-content-type-options", "nosniff")
             .body(Body::from(response.body))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         Err(error) => {
@@ -760,20 +914,28 @@ async fn manifest_handler(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
+    let child = match params.get("child") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(idx) => Some(idx),
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        },
+        None => None,
+    };
     let is_head = method == Method::HEAD;
     let request = ManifestProxyRequest {
         session_id,
         route_id,
         method,
         headers: filter_upstream_headers(&request_headers),
-        child: params.get("child").and_then(|raw| raw.parse().ok()),
+        child,
     };
 
     match handler.handle_manifest(request).await {
         Ok(response) => {
             let mut builder = Response::builder()
                 .status(response.status)
-                .header(CONTENT_TYPE, response.content_type);
+                .header(CONTENT_TYPE, response.content_type)
+                .header("x-content-type-options", "nosniff");
             let forwarded = filter_upstream_response_headers(&response.headers);
             for (name, value) in &forwarded {
                 // Drop upstream caching directives; the proxy URL is reused
@@ -1587,5 +1749,119 @@ mod tests {
             headers.get("x-preserved").and_then(|v| v.to_str().ok()),
             Some("yes")
         );
+    }
+
+    #[test]
+    fn ws_origin_policy_rejects_cross_origin_rebinding_and_port_mismatch() {
+        let resolved = "192.168.1.10";
+        let native = HeaderMap::new();
+        assert!(is_allowed_ws_origin(&native, resolved));
+
+        let mut evil = HeaderMap::new();
+        evil.insert(ORIGIN, "https://evil.example".parse().unwrap());
+        evil.insert(HOST, "192.168.1.10:8010".parse().unwrap());
+        assert!(!is_allowed_ws_origin(&evil, resolved));
+
+        // DNS rebinding: attacker controls external Origin == Host pointing to local IP.
+        let mut rebind = HeaderMap::new();
+        rebind.insert(ORIGIN, "http://evil.example:8010".parse().unwrap());
+        rebind.insert(HOST, "evil.example:8010".parse().unwrap());
+        assert!(!is_allowed_ws_origin(&rebind, resolved));
+
+        let mut same = HeaderMap::new();
+        same.insert(ORIGIN, "http://192.168.1.10:8010".parse().unwrap());
+        same.insert(HOST, "192.168.1.10:8010".parse().unwrap());
+        assert!(is_allowed_ws_origin(&same, resolved));
+
+        // LAN mDNS hostname with port must not parse `mybox.local` as a URI scheme.
+        let mut mdns_same = HeaderMap::new();
+        mdns_same.insert(ORIGIN, "http://mybox.local:8010".parse().unwrap());
+        mdns_same.insert(HOST, "mybox.local:8010".parse().unwrap());
+        assert!(is_allowed_ws_origin(&mdns_same, resolved));
+
+        let mut loopback_same = HeaderMap::new();
+        loopback_same.insert(ORIGIN, "http://127.0.0.1:8010".parse().unwrap());
+        loopback_same.insert(HOST, "localhost:8010".parse().unwrap());
+        assert!(is_allowed_ws_origin(&loopback_same, resolved));
+
+        // Reject cross-port loopback (e.g. localhost:3000 -> localhost:8010).
+        let mut loopback_cross_port = HeaderMap::new();
+        loopback_cross_port.insert(ORIGIN, "http://localhost:3000".parse().unwrap());
+        loopback_cross_port.insert(HOST, "127.0.0.1:8010".parse().unwrap());
+        assert!(!is_allowed_ws_origin(&loopback_cross_port, resolved));
+
+        // Reject cross-host loopback (localhost:8010 -> 192.168.1.10:8010).
+        let mut loopback_cross_host = HeaderMap::new();
+        loopback_cross_host.insert(ORIGIN, "http://localhost:8010".parse().unwrap());
+        loopback_cross_host.insert(HOST, "192.168.1.10:8010".parse().unwrap());
+        assert!(!is_allowed_ws_origin(&loopback_cross_host, resolved));
+
+        // Reject Origin without Host.
+        let mut no_host = HeaderMap::new();
+        no_host.insert(ORIGIN, "http://127.0.0.1:8010".parse().unwrap());
+        assert!(!is_allowed_ws_origin(&no_host, resolved));
+
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            ORIGIN,
+            axum::http::HeaderValue::from_bytes(b"http://\xff.example").unwrap(),
+        );
+        assert!(!is_allowed_ws_origin(&non_utf8, resolved));
+    }
+
+    #[tokio::test]
+    async fn inproc_ownership_blocks_websocket_hijacking() {
+        let (bridge, _events) = bridge().await;
+        assert!(bridge.claim_inproc_player("sink-1", 42).is_some());
+        // Neither older nor newer duplicate claims can overwrite a live in-process owner.
+        assert!(bridge.claim_inproc_player("sink-1", 41).is_none());
+        assert!(bridge.claim_inproc_player("sink-1", 43).is_none());
+        assert!(bridge.state.inproc_players.lock().unwrap().contains_key("sink-1"));
+        assert_eq!(
+            bridge.state.current_epochs.lock().unwrap().get("sink-1").copied(),
+            Some(42)
+        );
+        bridge.release_inproc_player("sink-1", 99);
+        assert!(bridge.state.inproc_players.lock().unwrap().contains_key("sink-1"));
+        bridge.release_inproc_player("sink-1", 42);
+        assert!(!bridge.state.inproc_players.lock().unwrap().contains_key("sink-1"));
+    }
+
+    #[tokio::test]
+    async fn ipv6_proxy_urls_are_bracketed_and_ws_host_defaults_to_port_80() {
+        assert_eq!(format_url_host("::1"), "[::1]");
+        assert_eq!(format_url_host("[::1]"), "[::1]");
+        assert_eq!(format_url_host("127.0.0.1"), "127.0.0.1");
+
+        let (base_bridge, _rx) = bridge().await;
+        let (tx, _rx2) = mpsc::channel(4);
+        let ipv6_bridge = PlayerBridge::new("::1", 8010, tx, base_bridge.state.settings.clone());
+        struct DummyHandler;
+        #[async_trait]
+        impl LicenseHandler for DummyHandler {
+            async fn handle_license(&self, _req: LicenseRequest) -> ProxyResult<LicenseResponse> {
+                unreachable!()
+            }
+        }
+        #[async_trait]
+        impl ManifestHandler for DummyHandler {
+            async fn handle_manifest(&self, _req: ManifestProxyRequest) -> ProxyResult<ManifestProxyResponse> {
+                unreachable!()
+            }
+        }
+        let h = Arc::new(DummyHandler);
+        assert_eq!(
+            ipv6_bridge.register_license_handler("s1", h.clone()),
+            "http://[::1]:8010/license/s1"
+        );
+        assert_eq!(
+            ipv6_bridge.register_manifest_handler("s1", h),
+            "http://[::1]:8010/manifest/s1"
+        );
+
+        let mut cross_scheme = HeaderMap::new();
+        cross_scheme.insert(ORIGIN, "https://localhost".parse().unwrap());
+        cross_scheme.insert(HOST, "localhost".parse().unwrap());
+        assert!(!is_allowed_ws_origin(&cross_scheme, "127.0.0.1"));
     }
 }

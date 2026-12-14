@@ -61,6 +61,19 @@ pub struct ServerConfig {
     pub local_ip: Option<String>,
 }
 
+/// Optional external HTTP identity/signing bridge configuration for FFI callers.
+#[derive(uniffi::Record)]
+pub struct ExternalAuthConfig {
+    /// Loopback HTTP base URL (e.g. `http://127.0.0.1:8011`).
+    pub url: String,
+    /// Optional local PEM private-key file path (relative paths resolve from `data_dir`).
+    pub tls_key: Option<String>,
+    /// Optional bearer token file path (relative paths resolve from `data_dir`).
+    pub token_file: Option<String>,
+    /// Allow signing even when local TLS peer cert differs from signer's cert.
+    pub allow_cert_mismatch: bool,
+}
+
 /// A single Cast TXT record entry, mirrored into the frontend's discovery
 /// registration (Android `NsdServiceInfo.setAttribute`, iOS TXT record, ...).
 #[derive(uniffi::Record)]
@@ -216,27 +229,19 @@ impl ReceiverHandle {
         config: ServerConfig,
         observer: Arc<dyn ReceiverObserver>,
     ) -> Result<(), ReceiverError> {
-        let mut state = self.state.lock().expect("state mutex poisoned");
-        if state.running.is_some() {
-            return Err(ReceiverError::AlreadyRunning);
-        }
-
         let (platform_config, inputs) = build_config(config);
+        self.start_inner(platform_config, inputs, observer)
+    }
 
-        // Forward per-player lifecycle to the foreign observer.
-        let player_observer: Arc<dyn PlayerObserver> = Arc::new(ForeignObserver {
-            inner: observer.clone(),
-        });
-
-        let running = self.runtime.block_on(vibecast_platform::run(
-            platform_config,
-            inputs,
-            Some(player_observer),
-        ))?;
-
-        state.observer = Some(observer);
-        state.running = Some(running);
-        Ok(())
+    /// Start the receiver using an external loopback HTTP identity/signing bridge.
+    fn start_with_external_auth(
+        &self,
+        config: ServerConfig,
+        external_auth: ExternalAuthConfig,
+        observer: Arc<dyn ReceiverObserver>,
+    ) -> Result<(), ReceiverError> {
+        let (platform_config, inputs) = build_config_with_external_auth(config, external_auth);
+        self.start_inner(platform_config, inputs, observer)
     }
 
     /// Stop the server (blocking). Shutting down drains every per-player
@@ -274,6 +279,35 @@ impl ReceiverHandle {
     }
 }
 
+impl ReceiverHandle {
+    fn start_inner(
+        &self,
+        platform_config: Config,
+        inputs: PlatformInputs,
+        observer: Arc<dyn ReceiverObserver>,
+    ) -> Result<(), ReceiverError> {
+        let mut state = self.state.lock().expect("state mutex poisoned");
+        if state.running.is_some() {
+            return Err(ReceiverError::AlreadyRunning);
+        }
+
+        // Forward per-player lifecycle to the foreign observer.
+        let player_observer: Arc<dyn PlayerObserver> = Arc::new(ForeignObserver {
+            inner: observer.clone(),
+        });
+
+        let running = self.runtime.block_on(vibecast_platform::run(
+            platform_config,
+            inputs,
+            Some(player_observer),
+        ))?;
+
+        state.observer = Some(observer);
+        state.running = Some(running);
+        Ok(())
+    }
+}
+
 /// Map a [`ServerConfig`] onto the shared [`Config`] + [`PlatformInputs`].
 fn build_config(config: ServerConfig) -> (Config, PlatformInputs) {
     let mut platform_config = Config::default();
@@ -294,6 +328,19 @@ fn build_config(config: ServerConfig) -> (Config, PlatformInputs) {
     (platform_config, inputs)
 }
 
+fn build_config_with_external_auth(
+    config: ServerConfig,
+    external_auth: ExternalAuthConfig,
+) -> (Config, PlatformInputs) {
+    let (mut platform_config, inputs) = build_config(config);
+    platform_config.auth.provider = vibecast_platform::AuthProviderKind::External;
+    platform_config.auth.url = Some(external_auth.url);
+    platform_config.auth.tls_key = external_auth.tls_key.filter(|s| !s.trim().is_empty());
+    platform_config.auth.token_file = external_auth.token_file.filter(|s| !s.trim().is_empty());
+    platform_config.auth.allow_cert_mismatch = external_auth.allow_cert_mismatch;
+    (platform_config, inputs)
+}
+
 fn to_txt_entries(pairs: Vec<(String, String)>) -> Vec<TxtEntry> {
     pairs
         .into_iter()
@@ -311,13 +358,15 @@ impl From<PlatformError> for ReceiverError {
             | PlatformError::InvalidHeader(_) => ReceiverError::Certs { reason: message },
             PlatformError::Registry(_)
             | PlatformError::SettingsCatalog(_)
-            | PlatformError::Settings(_) => ReceiverError::Config { reason: message },
+            | PlatformError::Settings(_)
+            | PlatformError::InvalidRegistration(_) => ReceiverError::Config { reason: message },
             PlatformError::Discovery(_)
             | PlatformError::HttpClient(_)
             | PlatformError::BridgeStart(_)
             | PlatformError::StateRead { .. }
             | PlatformError::InvalidInstallationId { .. }
-            | PlatformError::StateWrite { .. } => ReceiverError::Other { reason: message },
+            | PlatformError::StateWrite { .. }
+            | PlatformError::BlockingTask(_) => ReceiverError::Other { reason: message },
         }
     }
 }
@@ -420,5 +469,26 @@ mod tests {
             ReceiverError::from(err),
             ReceiverError::BindFailed { port: 9009 }
         ));
+    }
+
+    #[test]
+    fn build_config_with_external_auth_populates_auth_fields() {
+        let (config, _) = build_config_with_external_auth(
+            base_config(),
+            ExternalAuthConfig {
+                url: "http://127.0.0.1:8011".into(),
+                tls_key: Some("key.pem".into()),
+                token_file: Some("signer.token".into()),
+                allow_cert_mismatch: true,
+            },
+        );
+        assert_eq!(
+            config.auth.provider,
+            vibecast_platform::AuthProviderKind::External
+        );
+        assert_eq!(config.auth.url.as_deref(), Some("http://127.0.0.1:8011"));
+        assert_eq!(config.auth.tls_key.as_deref(), Some("key.pem"));
+        assert_eq!(config.auth.token_file.as_deref(), Some("signer.token"));
+        assert!(config.auth.allow_cert_mismatch);
     }
 }

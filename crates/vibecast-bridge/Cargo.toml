@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 vibecast-messages = { path = "../vibecast-messages" }
 vibecast-player-api = { path = "../vibecast-player-api" }
+vibecast-sdk = { path = "../vibecast-sdk" }
 vibecast-settings = { path = "../vibecast-settings" }
 
 tokio = { workspace = true }
@@ -19,6 +20,7 @@ http = { workspace = true }
 futures-util = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]

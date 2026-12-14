@@ -37,7 +37,7 @@ pub struct DeviceInfoResponse {
 }
 
 impl DeviceInfoResponse {
-    /// Build a DEVICE_INFO response with Cast-default fields.
+    /// Build a DEVICE_INFO response with Cast-default fields (video output enabled).
     #[must_use]
     pub fn new(
         request_id: i64,
@@ -45,13 +45,27 @@ impl DeviceInfoResponse {
         device_model: String,
         friendly_name: String,
     ) -> Self {
+        Self::with_video_support(request_id, device_id, device_model, friendly_name, true)
+    }
+
+    /// Build a DEVICE_INFO response honoring whether the sink supports video out.
+    #[must_use]
+    pub fn with_video_support(
+        request_id: i64,
+        device_id: String,
+        device_model: String,
+        friendly_name: String,
+        supports_video: bool,
+    ) -> Self {
+        // 4096 (multizone) | 4 (audio_out) | 1 (video_out)
+        let device_capabilities = if supports_video { 4101 } else { 4100 };
         Self {
             kind: "DEVICE_INFO",
             request_id,
             device_id,
             device_model,
             friendly_name,
-            device_capabilities: 4101,
+            device_capabilities,
             device_icon_url: String::new(),
             control_notifications: 1,
             receiver_metrics_id: String::new(),

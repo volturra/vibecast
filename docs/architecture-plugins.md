@@ -21,9 +21,9 @@
                            │ PlaybackMedia (candidate streams)
                            ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ 3. Processing Pipeline (`MediaPipeline` / `MediaProcessor`) │
-│    • ProfileNegotiator (built-in): audio/container ranking  │
+│ 3. Processing Pipeline (`vibecast-sdk::pipeline`)             │
 │    • Custom stages via `PlatformInputs::media_processors`   │
+│    • ProfileNegotiator (built-in): runs after custom stages │
 └──────────────────────────┬──────────────────────────────────┘
                            │ Adapted streams + SessionProxy
                            ▼
@@ -42,14 +42,14 @@
 ## 2. Sources (`AppProvider` / `AppSession`)
 Sources resolve a Cast `LOAD` into canonical `PlaybackMedia` candidates without knowing what speaker or display will play them. Register additional sources at runtime with `PlatformInputs::extra_apps`.
 
-Built-in sources include `DefaultMedia` (`CC1AD845`), `YouTube`, `PrimeVideo`, `DAZN`, `SVT Play`, `TV4 Play`, and `Viaplay`.
+Built-in sources include `DefaultMedia` (`CC1AD845`, which blocks loopback, unspecified, and link-local/metadata URLs by default via `DefaultMedia::new()`, with opt-in `DefaultMedia::allowing_loopback()` paired with `PlatformInputs::allow_loopback_proxy`), `YouTube`, `PrimeVideo`, `DAZN`, `SVT Play`, `TV4 Play`, and `Viaplay`. Extra sources supplied via `PlatformInputs::extra_apps` can override built-in providers claiming the same `app_key` or `app_id`.
 
-## 3. Media Processing Pipeline (`MediaProcessor` / `MediaPipeline`)
-Before `SessionProxy` rewrites stream URLs and sends `PlayerCommand::Load`, `DeviceHub` passes `(ProcessingContext { session_id, app_id, capabilities }, PlaybackMedia)` through `MediaPipeline`:
-- **`ProfileNegotiator`** (enabled by default):
-  - When `capabilities.is_audio_only()` is true (`SinkKind::Audio` or empty `video_codecs`), filters out pure `video/*` streams if any `audio/*` stream exists and ranks `audio/*` streams first.
-  - When `capabilities.containers` is non-empty, promotes matching containers ahead of unsupported ones.
-- Add custom remux/transcode or header-enrichment stages once in core via `PlatformInputs::media_processors` instead of duplicating `ffmpeg`/HTTP logic inside individual sinks.
+## 3. Media Processing Pipeline (`vibecast-sdk::pipeline`)
+Off the `DeviceHub` mailbox, before `SessionProxy` rewrites stream URLs and sends `PlayerCommand::Load`, resolved streams pass through `MediaPipeline` (`(ProcessingContext { session_id, app_id, capabilities, http }, PlaybackMedia)`):
+- Custom `PlatformInputs::media_processors` stages execute first so adapters/transcoders can inspect or rewrite all source candidates, and receive `MediaProcessor::on_session_stop` on session teardown/failure.
+- **`ProfileNegotiator`** (appended by default):
+  - When `capabilities.is_audio_only()` is true (`SinkKind::Audio` or empty `video_codecs`), strips pure `video/*` streams, rejects video-only media with `IncompatibleMedia`, and ranks `audio/*` streams ahead of adaptive manifests.
+  - When `capabilities.has_container_preferences()` is true, promotes matching containers first within each audio tier in a single stable sort.
 
 ## 4. Sinks (`Video` and `Audio`)
 A single `vibecast` instance can advertise and drive any mix of video and audio sinks simultaneously:

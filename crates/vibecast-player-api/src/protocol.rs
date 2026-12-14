@@ -224,6 +224,114 @@ impl PlayerReport {
     }
 }
 
+/// Maximum byte length for registration identifiers (`player_id`).
+pub const MAX_PLAYER_ID_LEN: usize = 128;
+/// Maximum byte length for display fields (`name`, `model`).
+pub const MAX_PLAYER_LABEL_LEN: usize = 200;
+/// Maximum items in each capability token list.
+pub const MAX_CAPABILITY_LIST_LEN: usize = 64;
+/// Maximum byte length for a single capability token string.
+pub const MAX_CAPABILITY_TOKEN_LEN: usize = 128;
+
+fn has_control_chars(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn clean_token_list(list: &mut Vec<String>, field: &'static str) -> Result<(), &'static str> {
+    if list.len() > MAX_CAPABILITY_LIST_LEN {
+        return Err(field);
+    }
+    let mut cleaned = Vec::with_capacity(list.len());
+    for raw in list.drain(..) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_CAPABILITY_TOKEN_LEN || has_control_chars(trimmed) {
+            return Err(field);
+        }
+        cleaned.push(trimmed.to_owned());
+    }
+    *list = cleaned;
+    Ok(())
+}
+
+fn normalize_required_field(
+    value: &mut String,
+    max_len: usize,
+    err: &'static str,
+) -> Result<(), &'static str> {
+    let trimmed = value.trim().to_owned();
+    if trimmed.is_empty() || trimmed.len() > max_len || has_control_chars(&trimmed) {
+        return Err(err);
+    }
+    *value = trimmed;
+    Ok(())
+}
+
+fn normalize_optional_field(
+    slot: &mut Option<String>,
+    max_len: usize,
+    err: &'static str,
+) -> Result<(), &'static str> {
+    if let Some(raw) = slot.take() {
+        let trimmed = raw.trim();
+        if trimmed.len() > max_len || has_control_chars(trimmed) {
+            return Err(err);
+        }
+        if !trimmed.is_empty() {
+            *slot = Some(trimmed.to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Trim, sanitize, and validate a [`PlayerRegistration`] (shared by `/player` WS and `register_sink`).
+pub fn normalize_and_validate_registration(
+    reg: &mut PlayerRegistration,
+) -> Result<(), &'static str> {
+    normalize_required_field(&mut reg.player_id, MAX_PLAYER_ID_LEN, "invalid player_id")?;
+    normalize_required_field(&mut reg.name, MAX_PLAYER_LABEL_LEN, "invalid player name")?;
+    normalize_optional_field(&mut reg.model, MAX_PLAYER_LABEL_LEN, "invalid player model")?;
+    normalize_optional_field(
+        &mut reg.capabilities.platform,
+        MAX_CAPABILITY_TOKEN_LEN,
+        "invalid capabilities.platform",
+    )?;
+    normalize_optional_field(
+        &mut reg.capabilities.hdcp_level,
+        MAX_CAPABILITY_TOKEN_LEN,
+        "invalid capabilities.hdcpLevel",
+    )?;
+    if reg.capabilities.drm.len() > MAX_CAPABILITY_LIST_LEN {
+        return Err("invalid capabilities.drm");
+    }
+    for drm in &mut reg.capabilities.drm {
+        normalize_required_field(
+            &mut drm.system,
+            MAX_CAPABILITY_TOKEN_LEN,
+            "invalid capabilities.drm.system",
+        )?;
+        normalize_optional_field(
+            &mut drm.security_level,
+            MAX_CAPABILITY_TOKEN_LEN,
+            "invalid capabilities.drm.securityLevel",
+        )?;
+    }
+    if reg.capabilities.frame_rates.len() > MAX_CAPABILITY_LIST_LEN {
+        return Err("invalid capabilities.frameRates");
+    }
+    clean_token_list(&mut reg.capabilities.video_codecs, "invalid videoCodecs")?;
+    clean_token_list(&mut reg.capabilities.audio_codecs, "invalid audioCodecs")?;
+    clean_token_list(&mut reg.capabilities.containers, "invalid containers")?;
+    clean_token_list(&mut reg.capabilities.hdr_formats, "invalid hdrFormats")?;
+    clean_token_list(
+        &mut reg.capabilities.subtitle_formats,
+        "invalid subtitleFormats",
+    )?;
+    Ok(())
+}
+
 /// High-level output sink class declared during `/player` registration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -587,5 +695,36 @@ mod tests {
         };
         assert_eq!(changes["codec"], Some(SettingValue::String("vp9".into())));
         assert_eq!(changes["other"], None);
+    }
+
+    #[test]
+    fn registration_validator_trims_and_rejects_bad_inputs() {
+        let mut reg = PlayerRegistration {
+            player_id: "  kitchen  ".into(),
+            name: "  Kitchen Speaker  ".into(),
+            kind: SinkKindPayload::Audio,
+            model: Some("   ".into()),
+            capabilities: PlayerCapabilitiesPayload {
+                containers: vec![" mp3 ".into(), "".into(), "flac".into()],
+                ..PlayerCapabilitiesPayload::default()
+            },
+        };
+        normalize_and_validate_registration(&mut reg).unwrap();
+        assert_eq!(reg.player_id, "kitchen");
+        assert_eq!(reg.name, "Kitchen Speaker");
+        assert_eq!(reg.model, None);
+        assert_eq!(reg.capabilities.containers, ["mp3", "flac"]);
+
+        let mut blank_id = reg.clone();
+        blank_id.player_id = "   ".into();
+        assert!(normalize_and_validate_registration(&mut blank_id).is_err());
+
+        let mut ctrl_name = reg.clone();
+        ctrl_name.name = "bad\nname".into();
+        assert!(normalize_and_validate_registration(&mut ctrl_name).is_err());
+
+        let mut huge_containers = reg;
+        huge_containers.capabilities.containers = vec!["mp3".into(); MAX_CAPABILITY_LIST_LEN + 1];
+        assert!(normalize_and_validate_registration(&mut huge_containers).is_err());
     }
 }

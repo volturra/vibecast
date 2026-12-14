@@ -178,23 +178,45 @@ impl PlayerCapabilities {
     /// Whether the player can decode the given (neutral-token) video codec.
     #[must_use]
     pub fn supports_video_codec(&self, codec: &str) -> bool {
-        self.video_codecs.iter().any(|c| c == codec)
+        let needle = codec.trim();
+        !needle.is_empty()
+            && self
+                .video_codecs
+                .iter()
+                .any(|c| c.trim().eq_ignore_ascii_case(needle))
     }
 
     /// Whether the player can decode the given (neutral-token) audio codec.
     #[must_use]
     pub fn supports_audio_codec(&self, codec: &str) -> bool {
-        self.audio_codecs.iter().any(|c| c == codec)
+        let needle = codec.trim();
+        !needle.is_empty()
+            && self
+                .audio_codecs
+                .iter()
+                .any(|c| c.trim().eq_ignore_ascii_case(needle))
     }
 
-    /// Whether `container` is acceptable to the sink (`true` when `containers` is empty).
+    /// Whether the sink declared any non-empty container preferences.
+    #[must_use]
+    pub fn has_container_preferences(&self) -> bool {
+        self.containers.iter().any(|c| !c.trim().is_empty())
+    }
+
+    /// Whether `container` is acceptable to the sink (`true` when no
+    /// non-empty containers are configured).
     #[must_use]
     pub fn supports_container(&self, container: &str) -> bool {
-        self.containers.is_empty()
-            || self
-                .containers
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(container))
+        let needle = container.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        if !self.has_container_preferences() {
+            return true;
+        }
+        self.containers
+            .iter()
+            .any(|c| c.trim().eq_ignore_ascii_case(needle))
     }
 
     /// Whether the player can output any HDR format.

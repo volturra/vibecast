@@ -41,11 +41,13 @@ use vibecast_apps_svtplay::SvtPlay;
 use vibecast_apps_tv4play::Tv4Play;
 use vibecast_apps_viaplay::Viaplay;
 use vibecast_apps_youtube::YouTube;
-use vibecast_bridge::{PlayerBridge, PlayerEvent, PlayerRegistration};
+use vibecast_bridge::PlayerBridge;
 use vibecast_core::{AppRegistry, RegistryError};
 use vibecast_discovery::DiscoveryError;
 use vibecast_messages::Volume;
-use vibecast_player_api::{Player, PlayerReport};
+use vibecast_player_api::{
+    normalize_and_validate_registration, Player, PlayerRegistration, PlayerReport,
+};
 use vibecast_receiver::ReceiverError;
 use vibecast_sdk::AppProvider;
 use vibecast_security::{CertResolver, CertificateStore, SecurityError};
@@ -54,7 +56,7 @@ use vibecast_settings::{
     SettingsCatalog, SettingsPersistence, SettingsService, SettingsServiceError,
 };
 
-use manager::{EurekaConfig, ManagerConfig, PlayerManager};
+use manager::{EurekaConfig, InProcControl, ManagerConfig, PlayerManager};
 
 pub use auth::{
     ExternalAuthConfig, ExternalIdentityProvider, IdentityProvider, ManifestIdentityProvider,
@@ -65,8 +67,10 @@ pub use config::{
 };
 pub use manager::{PlayerObserver, PlayerStarted};
 pub use vibecast_core::{
-    MediaPipeline, MediaProcessError, MediaProcessor, ProcessingContext, ProfileNegotiator,
+    base_mime, infer_container, is_audio_mime, is_video_mime, MediaPipeline, MediaProcessError,
+    MediaProcessor, ProcessingContext, ProfileNegotiator,
 };
+pub use vibecast_sdk::format_url_host;
 
 const INSTALLATION_ID_FILE: &str = "installation_id";
 const SETTINGS_FILE: &str = "settings.json";
@@ -99,8 +103,11 @@ pub struct PlatformInputs {
     pub auth_provider: Option<Arc<dyn IdentityProvider>>,
     /// Additional source (`AppProvider`) plugins beyond the compiled-in set.
     pub extra_apps: Vec<Arc<dyn AppProvider>>,
-    /// Additional [`MediaProcessor`] stages appended after built-in stages.
+    /// Additional [`MediaProcessor`] stages executed before the built-in
+    /// `ProfileNegotiator` stage.
     pub media_processors: Vec<Arc<dyn MediaProcessor>>,
+    /// Allow proxy/pipeline HTTP fetches against loopback targets (disabled by default).
+    pub allow_loopback_proxy: bool,
 }
 
 impl std::fmt::Debug for PlatformInputs {
@@ -113,6 +120,7 @@ impl std::fmt::Debug for PlatformInputs {
             .field("has_auth_provider", &self.auth_provider.is_some())
             .field("extra_apps", &self.extra_apps.len())
             .field("media_processors", &self.media_processors.len())
+            .field("allow_loopback_proxy", &self.allow_loopback_proxy)
             .finish()
     }
 }
@@ -127,6 +135,7 @@ impl Default for PlatformInputs {
             auth_provider: None,
             extra_apps: Vec::new(),
             media_processors: Vec::new(),
+            allow_loopback_proxy: false,
         }
     }
 }
@@ -167,6 +176,9 @@ pub enum PlatformError {
     /// Configuring or querying the external identity/auth provider failed.
     #[error("auth provider error: {0}")]
     AuthProvider(String),
+    /// In-process sink registration failed validation.
+    #[error("invalid player registration: {0}")]
+    InvalidRegistration(&'static str),
     /// Building the app registry failed (e.g. a duplicate app id).
     #[error("building app registry")]
     Registry(#[from] RegistryError),
@@ -199,6 +211,9 @@ pub enum PlatformError {
         #[source]
         source: std::io::Error,
     },
+    /// A blocking platform setup or persistence task failed unexpectedly.
+    #[error("blocking platform task failed")]
+    BlockingTask(#[from] tokio::task::JoinError),
 }
 
 impl From<ReceiverError> for PlatformError {
@@ -209,20 +224,26 @@ impl From<ReceiverError> for PlatformError {
             ReceiverError::Bind { what, port, source } => {
                 PlatformError::Bind { what, port, source }
             }
+            ReceiverError::MdnsTask(source) => PlatformError::BlockingTask(source),
         }
     }
+}
+
+struct ShutdownState {
+    shutdown: CancellationToken,
+    manager: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    bridge: Arc<PlayerBridge>,
+    done: tokio::sync::OnceCell<()>,
 }
 
 /// A running vibecast server: the shared player bridge plus the per-player
 /// orchestrator. No Cast device exists until a player registers; each registered
 /// player gets its own receiver (see the per-player orchestrator, `PlayerManager`).
 #[derive(Clone)]
-/// Handle to a running vibecast server.
 pub struct RunningReceiver {
-    shutdown: CancellationToken,
-    manager: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    shutdown_state: Arc<ShutdownState>,
     bridge: Arc<PlayerBridge>,
-    events_tx: mpsc::Sender<PlayerEvent>,
+    inproc_tx: mpsc::UnboundedSender<InProcControl>,
     settings: SettingsService,
     next_inproc_epoch: Arc<AtomicU64>,
     /// Player-bridge port actually serving (players connect here to register).
@@ -233,22 +254,93 @@ pub struct RunningReceiver {
 
 /// Registration guard for an in-process sink registered via
 /// [`RunningReceiver::register_sink`].
+///
+/// Unregisters automatically on drop if [`Self::unregister`] was not called.
 pub struct SinkHandle {
     player_id: String,
     epoch: u64,
-    events_tx: mpsc::Sender<PlayerEvent>,
+    inproc_tx: mpsc::UnboundedSender<InProcControl>,
+    bridge: Arc<PlayerBridge>,
+    disarmed: bool,
+}
+
+fn release_inproc_slot(
+    inproc_tx: Option<&mpsc::UnboundedSender<InProcControl>>,
+    bridge: &PlayerBridge,
+    player_id: &str,
+    epoch: u64,
+) {
+    if let Some(tx) = inproc_tx {
+        if tx
+            .send(InProcControl::Disconnect {
+                player_id: player_id.to_string(),
+                epoch,
+                ack: None,
+            })
+            .is_ok()
+        {
+            return;
+        }
+    }
+    bridge.release_inproc_player(player_id, epoch);
+}
+
+struct PendingSinkClaim<'a> {
+    player_id: &'a str,
+    epoch: u64,
+    inproc_tx: &'a mpsc::UnboundedSender<InProcControl>,
+    bridge: &'a PlayerBridge,
+    disarmed: bool,
+    sent_register: bool,
+}
+
+impl Drop for PendingSinkClaim<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        release_inproc_slot(
+            self.sent_register.then_some(self.inproc_tx),
+            self.bridge,
+            self.player_id,
+            self.epoch,
+        );
+    }
 }
 
 impl SinkHandle {
-    /// Unregister this in-process sink and tear down its Cast receiver.
-    pub async fn unregister(self) {
-        let _ = self
-            .events_tx
-            .send(PlayerEvent::Disconnected {
-                player_id: self.player_id,
+    /// Unregister this in-process sink and await teardown of its Cast receiver.
+    pub async fn unregister(mut self) {
+        self.disarmed = true;
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self
+            .inproc_tx
+            .send(InProcControl::Disconnect {
+                player_id: self.player_id.clone(),
                 epoch: self.epoch,
+                ack: Some(ack_tx),
             })
-            .await;
+            .is_ok()
+        {
+            if ack_rx.await.is_ok() {
+                return;
+            }
+        }
+        self.bridge
+            .release_inproc_player(&self.player_id, self.epoch);
+    }
+}
+
+impl Drop for SinkHandle {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            release_inproc_slot(
+                Some(&self.inproc_tx),
+                &self.bridge,
+                &self.player_id,
+                self.epoch,
+            );
+        }
     }
 }
 
@@ -257,50 +349,112 @@ impl RunningReceiver {
     /// WebSocket connection to `/player`.
     pub async fn register_sink(
         &self,
-        registration: PlayerRegistration,
+        mut registration: PlayerRegistration,
         player: Arc<dyn Player>,
         reports: mpsc::Receiver<PlayerReport>,
     ) -> Result<SinkHandle, PlatformError> {
+        if self.shutdown_state.shutdown.is_cancelled() {
+            return Err(PlatformError::BridgeStart(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "receiver is shutting down",
+            )));
+        }
+        normalize_and_validate_registration(&mut registration)
+            .map_err(PlatformError::InvalidRegistration)?;
         let player_id = registration.player_id.clone();
-        let settings = self.settings.player(&player_id)?;
+        let settings = self.settings.player(player_id.clone())?;
         let epoch = self.next_inproc_epoch.fetch_add(1, Ordering::Relaxed);
-        self.events_tx
-            .send(PlayerEvent::Registered {
+        let Some(ws_watermark) = self.bridge.claim_inproc_player(&player_id, epoch) else {
+            return Err(PlatformError::InvalidRegistration(
+                "player_id is already owned by an active in-process sink",
+            ));
+        };
+
+        let mut claim = PendingSinkClaim {
+            player_id: &player_id,
+            epoch,
+            inproc_tx: &self.inproc_tx,
+            bridge: &self.bridge,
+            disarmed: false,
+            sent_register: false,
+        };
+
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self
+            .inproc_tx
+            .send(InProcControl::Register {
                 registration: Box::new(registration),
                 player,
                 reports,
                 settings,
                 epoch,
+                ws_watermark,
+                ack: ack_tx,
             })
-            .await
-            .map_err(|_| PlatformError::BridgeStart(std::io::Error::new(
+            .is_err()
+        {
+            return Err(PlatformError::BridgeStart(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "receiver orchestrator stopped",
-            )))?;
-        Ok(SinkHandle {
-            player_id,
-            epoch,
-            events_tx: self.events_tx.clone(),
-        })
+            )));
+        }
+        claim.sent_register = true;
+
+        match ack_rx.await {
+            Ok(Ok(())) => {
+                claim.disarmed = true;
+                let sink_player_id = claim.player_id.to_owned();
+                drop(claim);
+                Ok(SinkHandle {
+                    player_id: sink_player_id,
+                    epoch,
+                    inproc_tx: self.inproc_tx.clone(),
+                    bridge: self.bridge.clone(),
+                    disarmed: false,
+                })
+            }
+            Ok(Err(err)) => {
+                claim.sent_register = false;
+                Err(err)
+            }
+            Err(_) => {
+                claim.sent_register = false;
+                Err(PlatformError::BridgeStart(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "receiver orchestrator stopped",
+                )))
+            }
+        }
     }
 
     /// Cooperatively tear everything down: cancel the orchestrator (which stops
     /// every per-player receiver), then stop the shared bridge.
+    ///
+    /// Safe for concurrent calls across [`RunningReceiver`] clones: every caller
+    /// awaits the same single-shot teardown sequence.
     pub async fn shutdown(self) {
-        self.shutdown.cancel();
-        let manager = self.manager.lock().await.take();
-        if let Some(mut handle) = manager {
-            if tokio::time::timeout(Duration::from_secs(15), &mut handle)
-                .await
-                .is_err()
-            {
-                tracing::warn!("orchestrator did not stop within 15s; aborting it");
-                handle.abort();
-            }
-        }
-        // Bound: the bridge's graceful shutdown awaits in-flight connections, and
-        // a long-lived `/player` WebSocket would otherwise never drain.
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.bridge.stop()).await;
+        self.shutdown_state
+            .done
+            .get_or_init(|| async {
+                self.shutdown_state.shutdown.cancel();
+                let mut manager = self.shutdown_state.manager.lock().await;
+                if let Some(mut handle) = manager.take() {
+                    if tokio::time::timeout(Duration::from_secs(15), &mut handle)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("orchestrator did not stop within 15s; aborting it");
+                        handle.abort();
+                        let _ = handle.await;
+                    }
+                }
+                // Bound: the bridge's graceful shutdown awaits in-flight connections, and
+                // a long-lived `/player` WebSocket would otherwise never drain.
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), self.shutdown_state.bridge.stop())
+                        .await;
+            })
+            .await;
     }
 }
 
@@ -322,66 +476,33 @@ pub async fn run(
         auth_provider,
         extra_apps,
         media_processors,
+        allow_loopback_proxy,
     } = inputs;
 
     let model = config.device.model.clone();
     let bind_host = config.network.bind_host.clone();
     let local_ip = local_ip.unwrap_or_else(|| detect_local_ip(&bind_host));
-    std::fs::create_dir_all(&data_dir).map_err(|source| PlatformError::StateWrite {
-        path: data_dir.clone(),
-        source,
-    })?;
-    let installation_id = load_or_create_installation_id(&data_dir)?;
+    let dir_for_init = data_dir.clone();
+    let installation_id = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir_for_init).map_err(|source| PlatformError::StateWrite {
+            path: dir_for_init.clone(),
+            source,
+        })?;
+        load_or_create_installation_id(&dir_for_init)
+    })
+    .await??;
 
-    // --- shared HTTP client (User-Agent + CAST-DEVICE-CAPABILITIES + timeout) ---
+    // --- shared HTTP client (apps and proxies) ---
     let http = build_http_client(&config)?;
 
     // --- certificates / identity provider (shared across every per-player receiver) ---
-    let identity_provider: Arc<dyn IdentityProvider> = match auth_provider {
-        Some(provider) => provider,
-        None => match config.auth.provider {
-            AuthProviderKind::Manifest => Arc::new(ManifestIdentityProvider::new(
-                CertificateStore::from_manifest_path(&certs_path)?,
-            )),
-            AuthProviderKind::External => {
-                let url = config.auth.url.clone().ok_or_else(|| {
-                    PlatformError::AuthProvider(
-                        "external auth provider requires `auth.url` (`--auth-url`)".into(),
-                    )
-                })?;
-                let tls_key = config
-                    .auth
-                    .tls_key
-                    .as_ref()
-                    .map(|raw| resolve_data_path(&data_dir, raw));
-                let bearer_token = config
-                    .auth
-                    .token_file
-                    .as_ref()
-                    .map(|raw| read_token_file(&resolve_data_path(&data_dir, raw)))
-                    .transpose()?;
-                Arc::new(
-                    ExternalIdentityProvider::connect(
-                        http.clone(),
-                        ExternalAuthConfig {
-                            url,
-                            tls_key,
-                            bearer_token,
-                            allow_cert_mismatch: config.auth.allow_cert_mismatch,
-                        },
-                    )
-                    .await?,
-                )
-            }
-        },
-    };
+    let identity_provider =
+        build_identity_provider(&config, &data_dir, &certs_path, auth_provider).await?;
     let bundle = identity_provider.active_bundle();
     let resolver = CertResolver::new(&bundle)?;
 
-    // --- apps ---
-    let mut app_providers = build_app_providers();
-    app_providers.extend(extra_apps);
-    let registry = AppRegistry::new(app_providers)?;
+    // --- apps (extra_apps can override built-in providers by app_key or app_id) ---
+    let registry = AppRegistry::new(merge_app_providers(build_app_providers(), extra_apps))?;
     tracing::info!(
         apps = ?registry
             .all()
@@ -407,8 +528,8 @@ pub async fn run(
     .await?;
 
     // Device-auth CRL: prefer the bundle's embedded CRL, else fetch from Google
-    // when using static signatures.
-    let crl = if identity_provider.signer().is_some() {
+    // when using an identity provider that does not manage its own CRL.
+    let crl = if identity_provider.manages_crl() {
         bundle.crl.clone()
     } else {
         resolve_crl(&http, bundle.crl.clone()).await
@@ -416,19 +537,17 @@ pub async fn run(
 
     // --- shared player bridge (registration + proxy hosting) ---
     let (events_tx, events_rx) = mpsc::channel(64);
+    let (inproc_tx, inproc_rx) = mpsc::unbounded_channel();
     let bridge = Arc::new(PlayerBridge::new(
         bind_host.clone(),
         config.network.player_port,
-        events_tx.clone(),
+        events_tx,
         settings.clone(),
     ));
     bridge.start().await.map_err(PlatformError::BridgeStart)?;
     let player_port = bridge.serving_port().unwrap_or(config.network.player_port);
 
-    let mut pipeline = MediaPipeline::with_default_processors();
-    for processor in media_processors {
-        pipeline = pipeline.with_processor(processor);
-    }
+    let pipeline = MediaPipeline::with_default_negotiator(media_processors);
 
     // --- per-player orchestrator ---
     let manager_config = ManagerConfig {
@@ -456,18 +575,24 @@ pub async fn run(
             capabilities: config.device.capabilities.clone(),
         },
         advertise_mdns,
+        allow_loopback_proxy,
         cert_rotation_poll: config.network.cert_rotation_poll,
         observer,
     };
     let shutdown = CancellationToken::new();
     let manager = PlayerManager::new(manager_config, bundle);
-    let manager_task = tokio::spawn(manager.run(events_rx, shutdown.clone()));
+    let manager_task = tokio::spawn(manager.run(events_rx, inproc_rx, shutdown.clone()));
+    let shutdown_state = Arc::new(ShutdownState {
+        shutdown,
+        manager: tokio::sync::Mutex::new(Some(manager_task)),
+        bridge: bridge.clone(),
+        done: tokio::sync::OnceCell::new(),
+    });
 
     Ok(RunningReceiver {
-        shutdown,
-        manager: Arc::new(tokio::sync::Mutex::new(Some(manager_task))),
+        shutdown_state,
         bridge,
-        events_tx,
+        inproc_tx,
         settings,
         next_inproc_epoch: Arc::new(AtomicU64::new(1 << 62)),
         player_port,
@@ -475,30 +600,96 @@ pub async fn run(
     })
 }
 
-fn resolve_data_path(data_dir: &Path, raw: &str) -> PathBuf {
-    let path = PathBuf::from(raw);
+async fn build_identity_provider(
+    config: &Config,
+    data_dir: &Path,
+    certs_path: &Path,
+    auth_provider: Option<Arc<dyn IdentityProvider>>,
+) -> Result<Arc<dyn IdentityProvider>, PlatformError> {
+    if let Some(provider) = auth_provider {
+        return Ok(provider);
+    }
+    match config.auth.provider {
+        AuthProviderKind::Manifest => {
+            let manifest_path = certs_path.to_path_buf();
+            let store = tokio::task::spawn_blocking(move || {
+                CertificateStore::from_manifest_path(&manifest_path)
+            })
+            .await??;
+            Ok(Arc::new(ManifestIdentityProvider::new(store)))
+        }
+        AuthProviderKind::External => {
+            let url = config.auth.url.clone().ok_or_else(|| {
+                PlatformError::AuthProvider(
+                    "external auth provider requires `auth.url` (`--auth-url`)".into(),
+                )
+            })?;
+            let tls_key = config
+                .auth
+                .tls_key
+                .as_deref()
+                .map(|raw| resolve_data_path(data_dir, raw, "auth.tls_key"))
+                .transpose()?;
+            let token_file = config
+                .auth
+                .token_file
+                .as_deref()
+                .map(|raw| resolve_data_path(data_dir, raw, "auth.token_file"))
+                .transpose()?;
+            Ok(Arc::new(
+                ExternalIdentityProvider::connect(ExternalAuthConfig {
+                    url,
+                    tls_key,
+                    token_file,
+                    bearer_token: None,
+                    allow_cert_mismatch: config.auth.allow_cert_mismatch,
+                })
+                .await?,
+            ))
+        }
+    }
+}
+
+fn merge_app_providers(
+    builtins: Vec<Arc<dyn AppProvider>>,
+    extra: Vec<Arc<dyn AppProvider>>,
+) -> Vec<Arc<dyn AppProvider>> {
+    if extra.is_empty() {
+        return builtins;
+    }
+    let extra_manifests: Vec<_> = extra.iter().map(|p| p.manifest()).collect();
+    let mut merged: Vec<Arc<dyn AppProvider>> = builtins
+        .into_iter()
+        .filter(|builtin| {
+            let bm = builtin.manifest();
+            !extra_manifests.iter().any(|em| {
+                em.app_key == bm.app_key
+                    || em.app_ids.iter().any(|id| bm.app_ids.contains(id))
+            })
+        })
+        .collect();
+    merged.extend(extra);
+    merged
+}
+
+/// Resolve a `Path` against `data_dir` when relative.
+#[must_use]
+pub fn resolve_path(data_dir: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
-        path
+        path.to_path_buf()
     } else {
         data_dir.join(path)
     }
 }
 
-fn read_token_file(path: &Path) -> Result<String, PlatformError> {
-    let raw = std::fs::read_to_string(path).map_err(|err| {
-        PlatformError::AuthProvider(format!(
-            "reading external auth token file {}: {err}",
-            path.display()
-        ))
-    })?;
-    let trimmed = raw.trim().to_string();
+fn resolve_data_path(data_dir: &Path, raw: &str, field: &str) -> Result<PathBuf, PlatformError> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(PlatformError::AuthProvider(format!(
-            "external auth token file {} is empty",
-            path.display()
+            "`{field}` must not be empty"
         )));
     }
-    Ok(trimmed)
+    Ok(resolve_path(data_dir, Path::new(trimmed)))
 }
 
 fn load_or_create_installation_id(data_dir: &Path) -> Result<uuid::Uuid, PlatformError> {
@@ -680,13 +871,26 @@ impl FileSettingsPersistence {
 #[async_trait]
 impl SettingsPersistence for FileSettingsPersistence {
     async fn load(&self) -> Result<PersistedSettings, PersistenceError> {
-        self.load_file()
-            .map_err(|error| Box::new(error) as PersistenceError)
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            FileSettingsPersistence::new(path)
+                .load_file()
+                .map_err(|error| Box::new(error) as PersistenceError)
+        })
+        .await
+        .map_err(|error| Box::new(error) as PersistenceError)?
     }
 
     async fn save(&self, settings: &PersistedSettings) -> Result<(), PersistenceError> {
-        self.save_file(settings)
-            .map_err(|error| Box::new(error) as PersistenceError)
+        let path = self.path.clone();
+        let settings = settings.clone();
+        tokio::task::spawn_blocking(move || {
+            FileSettingsPersistence::new(path)
+                .save_file(&settings)
+                .map_err(|error| Box::new(error) as PersistenceError)
+        })
+        .await
+        .map_err(|error| Box::new(error) as PersistenceError)?
     }
 }
 
@@ -810,19 +1014,33 @@ fn initial_volume(config: &Config) -> Volume {
     }
 }
 
-fn build_http_client(config: &Config) -> Result<reqwest::Client, PlatformError> {
-    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+const MAX_HTTP_TIMEOUT_SECS: f64 = 86_400.0;
 
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        HeaderName::from_static("cast-device-capabilities"),
-        HeaderValue::from_str(&config.cast.device_capabilities.header_value())?,
-    );
+fn build_http_client(config: &Config) -> Result<reqwest::Client, PlatformError> {
+    let raw = config.network.http_timeout;
+    let timeout_secs = if raw.is_finite() && raw > 0.0 {
+        if raw > MAX_HTTP_TIMEOUT_SECS {
+            tracing::warn!(
+                configured_secs = raw,
+                max_secs = MAX_HTTP_TIMEOUT_SECS,
+                "clamping network.http_timeout to 24h maximum"
+            );
+            MAX_HTTP_TIMEOUT_SECS
+        } else {
+            raw
+        }
+    } else {
+        tracing::warn!(
+            configured_secs = raw,
+            default_secs = 15.0,
+            "invalid network.http_timeout; using default"
+        );
+        15.0
+    };
     reqwest::Client::builder()
         .user_agent(&config.cast.user_agent)
-        .default_headers(headers)
         .cookie_store(true)
-        .timeout(Duration::from_secs_f64(config.network.http_timeout))
+        .timeout(Duration::from_secs_f64(timeout_secs))
         .build()
         .map_err(PlatformError::HttpClient)
 }
@@ -1065,5 +1283,103 @@ mod tests {
         // `None` falls back to the heuristic, which yields a valid IP.
         let fallback = resolve(None, "0.0.0.0");
         assert!(fallback.parse::<IpAddr>().is_ok(), "not an IP: {fallback}");
+    }
+
+    #[test]
+    fn resolve_data_path_rejects_empty_and_resolves_relative() {
+        let base = Path::new("/tmp/vc-data");
+        assert!(resolve_data_path(base, "   ", "auth.tls_key").is_err());
+        assert_eq!(
+            resolve_data_path(base, "key.pem", "auth.tls_key").unwrap(),
+            PathBuf::from("/tmp/vc-data/key.pem")
+        );
+        assert_eq!(
+            resolve_data_path(base, "/abs/key.pem", "auth.tls_key").unwrap(),
+            PathBuf::from("/abs/key.pem")
+        );
+    }
+
+    #[test]
+    fn extra_apps_override_builtin_by_key_or_app_id() {
+        struct OverrideDefault;
+        #[async_trait]
+        impl AppProvider for OverrideDefault {
+            fn manifest(&self) -> vibecast_sdk::AppManifest {
+                vibecast_sdk::AppManifest::without_settings(
+                    "custom_default",
+                    &["CC1AD845"],
+                    "Custom Default",
+                )
+            }
+            async fn launch(
+                &self,
+                _ctx: &vibecast_sdk::AppContext,
+                _credentials: vibecast_sdk::LaunchCredentials,
+            ) -> Result<Arc<dyn vibecast_sdk::AppSession>, vibecast_sdk::LaunchError> {
+                unreachable!()
+            }
+        }
+
+        let merged = merge_app_providers(build_app_providers(), vec![Arc::new(OverrideDefault)]);
+        let registry = AppRegistry::new(merged).unwrap();
+        let entry = registry.get("CC1AD845").unwrap();
+        assert_eq!(entry.manifest.app_key, "custom_default");
+        assert_eq!(entry.manifest.display_name, "Custom Default");
+    }
+
+    #[tokio::test]
+    async fn dropping_many_sink_handles_dispatches_all_disconnects_and_fallback_releases() {
+        let (events_tx, _events_rx) = mpsc::channel(4);
+        let (inproc_tx, mut inproc_rx) = mpsc::unbounded_channel();
+        let settings = SettingsService::new(
+            SettingsCatalog::default(),
+            Arc::new(vibecast_settings::MemorySettingsPersistence::default()),
+        )
+        .await
+        .unwrap();
+        let bridge = Arc::new(PlayerBridge::new("127.0.0.1", 0, events_tx, settings));
+
+        // Dropping > 32 handles synchronously must not lose any Disconnect command.
+        let mut handles = Vec::new();
+        for i in 0..40_u64 {
+            let id = format!("inproc-{i}");
+            assert!(bridge.claim_inproc_player(&id, i + 1).is_some());
+            handles.push(SinkHandle {
+                player_id: id,
+                epoch: i + 1,
+                inproc_tx: inproc_tx.clone(),
+                bridge: bridge.clone(),
+                disarmed: false,
+            });
+        }
+        drop(handles);
+        for i in 0..40_u64 {
+            match inproc_rx.recv().await.unwrap() {
+                InProcControl::Disconnect {
+                    player_id,
+                    epoch,
+                    ack,
+                } => {
+                    assert_eq!(player_id, format!("inproc-{i}"));
+                    assert_eq!(epoch, i + 1);
+                    assert!(ack.is_none());
+                }
+                InProcControl::Register { .. } => panic!("expected Disconnect on Drop"),
+            }
+        }
+
+        // Once the manager stops (inproc_rx closed), SinkHandle drop falls back to releasing bridge ownership directly.
+        drop(inproc_rx);
+        assert!(bridge.claim_inproc_player("fallback-id", 7).is_some());
+        let fallback = SinkHandle {
+            player_id: "fallback-id".into(),
+            epoch: 7,
+            inproc_tx,
+            bridge: bridge.clone(),
+            disarmed: false,
+        };
+        drop(fallback);
+        // After fallback release, claiming with epoch >= 8 is no longer blocked or stale.
+        assert!(bridge.claim_inproc_player("fallback-id", 6).is_some());
     }
 }

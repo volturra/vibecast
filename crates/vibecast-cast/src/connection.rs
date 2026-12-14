@@ -206,10 +206,20 @@ async fn dispatch(
         ns::DEVICE_AUTH => {
             tracing::debug!(peer = %handle.peer, "device auth challenge");
             let payload = if let Some(signer) = &auth.signer {
-                let raw = message.payload_binary.unwrap_or_default();
-                match signer.sign(raw, auth.bundle.peer_cert_der.clone()).await {
-                    Ok(reply) => reply,
-                    Err(err_type) => build_auth_error(err_type),
+                match parse_challenge(&message, true) {
+                    Ok(_) => {
+                        let raw = message.payload_binary.unwrap_or_default();
+                        match signer.sign(raw, auth.bundle.peer_cert_der.clone()).await {
+                            Ok(reply) if is_valid_auth_reply(&reply) => reply,
+                            Ok(_) => {
+                                tracing::warn!(peer = %handle.peer, "external signer returned invalid DeviceAuthMessage");
+                                build_auth_error(AuthErrorType::InternalError)
+                            }
+                            Err(err_type) => build_auth_error(err_type),
+                        }
+                    }
+                    Err(Some(err_type)) => build_auth_error(err_type),
+                    Err(None) => return true,
                 }
             } else {
                 let Some(payload) = device_auth_response(&message, auth) else {
@@ -262,25 +272,39 @@ async fn dispatch(
     }
 }
 
-/// Build the deviceauth reply for a challenge, or `None` if it can't be parsed.
-fn device_auth_response(message: &CastMessage, auth: &AuthMaterial) -> Option<Vec<u8>> {
+/// Parse and validate a `DEVICE_AUTH` challenge payload.
+///
+/// Returns `Err(None)` if the payload cannot be decoded as protobuf or fails
+/// `require_challenge`, or `Err(Some(err_type))` for unsupported algorithms.
+fn parse_challenge(
+    message: &CastMessage,
+    require_challenge: bool,
+) -> Result<HashAlgorithm, Option<AuthErrorType>> {
     let payload = message.payload_binary.as_deref().unwrap_or(&[]);
-    let challenge = match DeviceAuthMessage::decode(payload) {
-        Ok(challenge) => challenge,
+    if require_challenge && payload.is_empty() {
+        tracing::warn!("rejecting empty device auth challenge");
+        return Err(Some(AuthErrorType::InternalError));
+    }
+    let decoded = match DeviceAuthMessage::decode(payload) {
+        Ok(decoded) => decoded,
         Err(_) => {
             tracing::warn!("failed to parse device auth challenge");
-            return None;
+            return Err(None);
         }
     };
 
     // proto2 defaults: hash=SHA1, signature=RSASSA_PKCS1v15 when unset.
-    let (requested_hash, requested_sig) = match &challenge.challenge {
+    let (requested_hash, requested_sig) = match &decoded.challenge {
         Some(inner) => (
             inner.hash_algorithm.unwrap_or(HashAlgorithm::Sha1 as i32),
             inner
                 .signature_algorithm
                 .unwrap_or(SignatureAlgorithm::RsassaPkcs1v15 as i32),
         ),
+        None if require_challenge => {
+            tracing::warn!("rejecting device auth message without challenge field");
+            return Err(Some(AuthErrorType::InternalError));
+        }
         None => (
             HashAlgorithm::Sha1 as i32,
             SignatureAlgorithm::RsassaPkcs1v15 as i32,
@@ -288,16 +312,29 @@ fn device_auth_response(message: &CastMessage, auth: &AuthMaterial) -> Option<Ve
     };
 
     if requested_sig != SignatureAlgorithm::RsassaPkcs1v15 as i32 {
-        return Some(build_auth_error(
-            AuthErrorType::SignatureAlgorithmUnavailable,
-        ));
+        return Err(Some(AuthErrorType::SignatureAlgorithmUnavailable));
     }
 
-    match HashAlgorithm::try_from(requested_hash) {
+    HashAlgorithm::try_from(requested_hash)
+        .map_err(|_| Some(AuthErrorType::SignatureAlgorithmUnavailable))
+}
+
+fn is_valid_auth_reply(reply: &[u8]) -> bool {
+    if reply.is_empty() {
+        return false;
+    }
+    matches!(
+        DeviceAuthMessage::decode(reply),
+        Ok(msg) if msg.response.is_some() || msg.error.is_some()
+    )
+}
+
+/// Build the deviceauth reply for a challenge, or `None` if it can't be parsed.
+fn device_auth_response(message: &CastMessage, auth: &AuthMaterial) -> Option<Vec<u8>> {
+    match parse_challenge(message, false) {
         Ok(hash) => Some(build_auth_response(&auth.bundle, hash, auth.crl.as_deref())),
-        Err(_) => Some(build_auth_error(
-            AuthErrorType::SignatureAlgorithmUnavailable,
-        )),
+        Err(Some(err_type)) => Some(build_auth_error(err_type)),
+        Err(None) => None,
     }
 }
 

@@ -132,14 +132,36 @@ impl Coordinator {
     }
 }
 
+fn category_for_media(
+    explicit: Option<MediaCategory>,
+    content_type: &str,
+    audio_sink: bool,
+) -> MediaCategory {
+    if let Some(cat) = explicit {
+        return cat;
+    }
+    if vibecast_sdk::is_audio_mime(content_type)
+        || (audio_sink && !vibecast_sdk::is_video_mime(content_type))
+    {
+        MediaCategory::Audio
+    } else {
+        MediaCategory::Video
+    }
+}
+
 /// Build a minimal `MediaInfo` from the original LOAD request for the initial
 /// LOADING broadcast (before the app resolves streams).
-pub(crate) fn loading_media_info(request: &LoadRequest) -> MediaInfo {
-    let content_type = if request.media.content_type.is_empty() {
-        "video/*".to_string()
+pub(crate) fn loading_media_info(request: &LoadRequest, audio_sink: bool) -> MediaInfo {
+    let content_type = if request.media.content_type.trim().is_empty() {
+        if audio_sink || request.media.media_category == Some(MediaCategory::Audio) {
+            "audio/*".to_string()
+        } else {
+            "video/*".to_string()
+        }
     } else {
         request.media.content_type.clone()
     };
+    let category = category_for_media(request.media.media_category, &content_type, audio_sink);
     MediaInfo {
         content_id: request.media.content_id.clone(),
         content_type,
@@ -148,14 +170,14 @@ pub(crate) fn loading_media_info(request: &LoadRequest) -> MediaInfo {
         duration: Some(0.0),
         custom_data: None,
         content_url: None,
-        media_category: Some(MediaCategory::Video),
+        media_category: Some(category),
         start_absolute_time: None,
         is_live_media: None,
     }
 }
 
 /// Build a fully resolved `MediaInfo` from app-resolved media.
-pub(crate) fn media_info(media: &PlaybackMedia) -> MediaInfo {
+pub(crate) fn media_info(media: &PlaybackMedia, audio_sink: bool) -> MediaInfo {
     let primary = media.streams.first();
     let metadata = if media.title.is_some() || media.subtitle.is_some() || !media.images.is_empty()
     {
@@ -181,12 +203,7 @@ pub(crate) fn media_info(media: &PlaybackMedia) -> MediaInfo {
     let content_type = primary
         .map(|stream| stream.content_type.clone())
         .unwrap_or_default();
-    let media_category = if content_type.trim_start().to_ascii_lowercase().starts_with("audio/")
-    {
-        MediaCategory::Audio
-    } else {
-        MediaCategory::Video
-    };
+    let media_category = category_for_media(None, &content_type, audio_sink);
     MediaInfo {
         content_id,
         content_type,
