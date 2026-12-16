@@ -98,16 +98,6 @@ struct CommandInner {
     callback: Option<StatusCallback>,
 }
 
-struct WatcherAbortGuard(Option<JoinHandle<()>>);
-
-impl Drop for WatcherAbortGuard {
-    fn drop(&mut self) {
-        if let Some(h) = self.0.take() {
-            h.abort();
-        }
-    }
-}
-
 /// Subprocess audio backend spawning a command template containing `{url}` (and
 /// optionally `{start_time}`). Matches `cast_audio_lab/backend.py::CommandAudioBackend`:
 /// pause/resume via `SIGSTOP`/`SIGCONT`, no shell execution, and fixed-volume
@@ -204,7 +194,7 @@ impl CommandSink {
     }
 
     async fn terminate_locked(&self) {
-        let mut watcher_guard = WatcherAbortGuard(self.watcher.lock().unwrap().take());
+        let mut watcher_guard = crate::state::AbortOnDrop(self.watcher.lock().unwrap().take());
         let pid = self.inner.lock().unwrap().pid;
         if let Some(pid) = pid {
             let _ = Self::send_posix_signal(pid, "-CONT").await;

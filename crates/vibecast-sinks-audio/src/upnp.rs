@@ -533,11 +533,17 @@ pub async fn upnp_load_common(
     content_type: &str,
     autoplay: bool,
     start_time: f64,
-    metadata: SinkMetadata,
+    mut metadata: SinkMetadata,
     protocol_info_extra: &str,
     profile: UpnpTransportProfile,
+    allow_loopback: bool,
     state: &Arc<Mutex<UpnpState>>,
 ) -> Result<(), String> {
+    if !metadata.artwork_url.is_empty()
+        && crate::state::validate_sink_media_url(&metadata.artwork_url, allow_loopback).is_err()
+    {
+        metadata.artwork_url.clear();
+    }
     let didl = build_didl_track(url, content_type, &metadata, protocol_info_extra);
     soap_action(
         http,
@@ -873,6 +879,61 @@ mod tests {
         let rc_url = format!("http://127.0.0.1:{}/rc", addr.port());
         assert!(read_upnp_volume(&client, &rc_url).await.is_err());
         assert!(read_upnp_volume(&client, &rc_url).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn upnp_load_common_strips_unsafe_artwork_urls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    captured_srv
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 5\r\nConnection: close\r\n\r\n<ok/>";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let av_url = format!("http://127.0.0.1:{}/av", addr.port());
+        let state = Arc::new(Mutex::new(UpnpState::default()));
+        for bad_art in ["file:///etc/passwd", "http://169.254.169.254/latest/meta-data/"] {
+            upnp_load_common(
+                &client,
+                &av_url,
+                "http://192.168.1.10:8080/track.mp3",
+                "audio/mpeg",
+                false,
+                0.0,
+                SinkMetadata {
+                    title: "Test".into(),
+                    artwork_url: bad_art.into(),
+                    ..SinkMetadata::default()
+                },
+                "*",
+                UpnpTransportProfile {
+                    seek_unit: "REL_TIME",
+                    enforce_buffering_timeout: false,
+                },
+                false,
+                &state,
+            )
+            .await
+            .unwrap();
+        }
+        let bodies = captured.lock().unwrap();
+        assert!(bodies.iter().all(|b| !b.contains("albumArtURI")), "{bodies:?}");
         server.abort();
     }
 }

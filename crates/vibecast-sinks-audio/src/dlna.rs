@@ -308,6 +308,7 @@ impl AudioBackend for DlnaSink {
             metadata,
             dlna_extra,
             DLNA_PROFILE,
+            self.allow_loopback,
             &self.state,
         )
         .await?;

@@ -155,6 +155,7 @@ impl AudioBackend for SonosSink {
             metadata,
             proto_extra,
             SONOS_PROFILE,
+            self.allow_loopback,
             &self.state,
         )
         .await?;

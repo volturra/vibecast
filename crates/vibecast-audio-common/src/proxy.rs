@@ -36,6 +36,17 @@ const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+const HTTP_SCHEMES: &[&str] = &["http://", "https://"];
+const DISALLOWED_URI_SCHEMES: &[&str] = &[
+    "file:",
+    "tcp:",
+    "tls:",
+    "crypto:",
+    "concat:",
+    "data:",
+    "subfile:",
+];
+
 const MANIFEST_PREFIXES: &[&[u8]] = &[
     b"#extm3u",
     b"#ext",
@@ -49,13 +60,6 @@ const MANIFEST_PREFIXES: &[&[u8]] = &[
     b"<smil",
     b"[playlist]",
     b"ffconcat",
-    b"http://",
-    b"https://",
-    b"tcp://",
-    b"file://",
-    b"concat:",
-    b"data:",
-    b"subfile:",
 ];
 
 const EMBEDDED_MANIFEST_SIGS: &[&[u8]] = &[
@@ -462,10 +466,7 @@ async fn handle_proxy(
                         )
                             .into_response();
                     }
-                    if tail.len() >= SNIFF_WINDOW_BYTES {
-                        break;
-                    }
-                    if !could_be_manifest_prefix(tail) && !looks_text_like(tail) {
+                    if !should_continue_sniffing(tail) {
                         break;
                     }
                     continue;
@@ -480,10 +481,7 @@ async fn handle_proxy(
                     }
                     break;
                 }
-                if !could_be_manifest_prefix(&sniff_buf)
-                    && !could_be_id3v2_prefix(&sniff_buf)
-                    && !looks_text_like(&sniff_buf)
-                {
+                if !should_continue_sniffing(&sniff_buf) && !could_be_id3v2_prefix(&sniff_buf) {
                     break;
                 }
             }
@@ -508,7 +506,7 @@ async fn handle_proxy(
             }
         } else if !hint_manifest
             && !starts_like_manifest(&sniff_buf)
-            && contains_embedded_manifest_sig(&sniff_buf)
+            && is_disguised_manifest(&sniff_buf)
         {
             return (StatusCode::FORBIDDEN, "disguised manifest payload is forbidden")
                 .into_response();
@@ -612,10 +610,8 @@ async fn handle_proxy(
         st.pos = inspect_at;
         st.post_id3_buf.extend_from_slice(&raw);
 
-        while st.post_id3_buf.len() < SNIFF_WINDOW_BYTES
-            && !starts_like_manifest(&st.post_id3_buf)
-            && !contains_embedded_manifest_sig(&st.post_id3_buf)
-            && (could_be_manifest_prefix(&st.post_id3_buf) || looks_text_like(&st.post_id3_buf))
+        while !is_disallowed_post_id3(&st.post_id3_buf)
+            && should_continue_sniffing(&st.post_id3_buf)
         {
             let Some(mut up) = st.up.take() else {
                 break;
@@ -702,27 +698,171 @@ fn could_be_id3v2_prefix(bytes: &[u8]) -> bool {
     bytes.len() < 10 && bytes.starts_with(b"ID3")
 }
 
+fn prefix_matches_ci(body: &[u8], pat: &[u8]) -> bool {
+    body.len() >= pat.len() && body[..pat.len()].eq_ignore_ascii_case(pat)
+}
+
+fn could_prefix_match_ci(body: &[u8], pat: &[u8]) -> bool {
+    let n = body.len().min(pat.len());
+    body[..n].eq_ignore_ascii_case(&pat[..n])
+}
+
 fn contains_embedded_manifest_sig(bytes: &[u8]) -> bool {
-    let check_len = bytes.len().min(SNIFF_WINDOW_BYTES);
-    let lower: Vec<u8> = bytes[..check_len]
-        .iter()
-        .map(u8::to_ascii_lowercase)
-        .collect();
+    let window = &bytes[..bytes.len().min(SNIFF_WINDOW_BYTES)];
     EMBEDDED_MANIFEST_SIGS
         .iter()
-        .any(|sig| lower.windows(sig.len()).any(|w| w == *sig))
+        .any(|sig| window.windows(sig.len()).any(|w| w.eq_ignore_ascii_case(sig)))
+}
+
+fn is_c_hspace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | 0x0B | 0x0C)
+}
+
+fn is_c_space(b: u8) -> bool {
+    is_c_hspace(b) || matches!(b, b'\r' | b'\n')
+}
+
+fn trim_start_c_hspace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if is_c_hspace(b) {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn trim_end_ascii_control(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_last() {
+        if b.is_ascii_control() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 fn looks_text_like(bytes: &[u8]) -> bool {
     !bytes
         .iter()
-        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n' | 0x0C)))
+        .any(|&b| b == 0 || (b < 0x20 && !is_c_space(b)))
+}
+
+fn has_cue_file_directive_bytes(bytes: &[u8]) -> bool {
+    bytes.split(|&b| b == b'\n' || b == b'\r').any(|line| {
+        let trimmed = trim_start_c_hspace(line);
+        if !prefix_matches_ci(trimmed, b"file") {
+            return false;
+        }
+        let rest = &trimmed[4..];
+        if !rest.first().copied().is_some_and(is_c_hspace) {
+            return false;
+        }
+        let arg = trim_start_c_hspace(rest);
+        if matches!(arg.first(), Some(b'"' | b'\'')) {
+            return true;
+        }
+        if HTTP_SCHEMES
+            .iter()
+            .chain(DISALLOWED_URI_SCHEMES.iter())
+            .any(|scheme| prefix_matches_ci(arg, scheme.as_bytes()))
+        {
+            return true;
+        }
+        let mut words = arg.split(|&b| is_c_space(b)).filter(|w| !w.is_empty());
+        if words.next().is_some() {
+            if let Some(last) = words.last() {
+                let norm = trim_end_ascii_control(last);
+                return [
+                    b"wave".as_slice(),
+                    b"mp3".as_slice(),
+                    b"aiff".as_slice(),
+                    b"binary".as_slice(),
+                    b"motorola".as_slice(),
+                ]
+                .iter()
+                .any(|fmt| norm.eq_ignore_ascii_case(fmt));
+            }
+        }
+        false
+    })
+}
+
+fn has_cue_file_directive(text: &str) -> bool {
+    has_cue_file_directive_bytes(text.as_bytes())
+}
+
+const CUE_KEYWORDS: &[&[u8]] = &[
+    b"rem",
+    b"file",
+    b"title",
+    b"performer",
+    b"catalog",
+    b"cdtextfile",
+    b"songwriter",
+    b"track",
+    b"flags",
+    b"index",
+    b"isrc",
+    b"pregap",
+    b"postgap",
+    b"message",
+];
+
+fn starts_like_cue_header(bytes: &[u8]) -> bool {
+    let body = strip_bom_and_ws(bytes);
+    let head = &body[..body.len().min(64)];
+    let Some(tok_end) = head
+        .iter()
+        .position(|&b| is_c_space(b) || b.is_ascii_control())
+    else {
+        return false;
+    };
+    let tok = &head[..tok_end];
+    CUE_KEYWORDS.iter().any(|kw| tok.eq_ignore_ascii_case(kw))
+}
+
+fn could_be_cue_header_prefix(bytes: &[u8]) -> bool {
+    let body = strip_bom_and_ws(bytes);
+    if body.is_empty() {
+        return bytes.len() < SNIFF_WINDOW_BYTES;
+    }
+    let head = &body[..body.len().min(64)];
+    if head
+        .iter()
+        .any(|&b| is_c_space(b) || b.is_ascii_control())
+    {
+        return starts_like_cue_header(bytes);
+    }
+    CUE_KEYWORDS
+        .iter()
+        .any(|kw| head.len() <= kw.len() && could_prefix_match_ci(head, kw))
+}
+
+fn looks_like_cue_sheet(bytes: &[u8]) -> bool {
+    let body = strip_bom_and_ws(bytes);
+    let slice = &body[..body.len().min(SNIFF_WINDOW_BYTES)];
+    !slice.is_empty() && has_cue_file_directive_bytes(slice)
+}
+
+fn is_disguised_manifest(bytes: &[u8]) -> bool {
+    contains_embedded_manifest_sig(bytes)
+        || looks_like_cue_sheet(bytes)
+        || (bytes.len() >= SNIFF_WINDOW_BYTES
+            && (strip_bom_and_ws(bytes).is_empty() || starts_like_cue_header(bytes)))
 }
 
 fn is_disallowed_post_id3(tail: &[u8]) -> bool {
-    starts_like_manifest(tail)
-        || contains_embedded_manifest_sig(tail)
-        || (tail.len() >= SNIFF_WINDOW_BYTES && strip_bom_and_ws(tail).is_empty())
+    starts_like_manifest(tail) || is_disguised_manifest(tail)
+}
+
+fn should_continue_sniffing(bytes: &[u8]) -> bool {
+    bytes.len() < SNIFF_WINDOW_BYTES
+        && (could_be_manifest_prefix(bytes)
+            || could_be_cue_header_prefix(bytes)
+            || looks_text_like(bytes))
 }
 
 fn copy_safe_headers(
@@ -765,6 +905,7 @@ fn manifest_header_or_ext(content_type: &str, final_url: &url::Url) -> bool {
         || ct.contains("xspf")
         || ct.contains("x-ms-wax")
         || ct.contains("x-ms-wvx")
+        || ct.contains("cue")
         || ct.contains("text/plain")
         || ct.contains("text/xml")
         || ct.contains("application/xml")
@@ -777,13 +918,14 @@ fn manifest_header_or_ext(content_type: &str, final_url: &url::Url) -> bool {
         || path.ends_with(".mpd")
         || path.ends_with(".pls")
         || path.ends_with(".xspf")
+        || path.ends_with(".cue")
 }
 
 /// Strip leading UTF-8 BOM (`EF BB BF`) sequences and ASCII whitespace from raw bytes.
 fn strip_bom_and_ws(mut bytes: &[u8]) -> &[u8] {
     loop {
         while let Some((&b, rest)) = bytes.split_first() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C) {
+            if is_c_space(b) {
                 bytes = rest;
             } else {
                 break;
@@ -804,14 +946,12 @@ fn could_be_manifest_prefix(bytes: &[u8]) -> bool {
         // Still only BOM (possibly split across chunks) / whitespace so far: could be padded manifest.
         return bytes.len() < SNIFF_WINDOW_BYTES;
     }
-    let check_len = body.len().min(32);
-    let lower: Vec<u8> = body[..check_len]
-        .iter()
-        .map(u8::to_ascii_lowercase)
-        .collect();
     MANIFEST_PREFIXES
         .iter()
-        .any(|pat| pat.starts_with(&lower) || lower.starts_with(pat))
+        .copied()
+        .chain(HTTP_SCHEMES.iter().map(|s| s.as_bytes()))
+        .chain(DISALLOWED_URI_SCHEMES.iter().map(|s| s.as_bytes()))
+        .any(|pat| could_prefix_match_ci(body, pat))
 }
 
 fn starts_like_manifest(bytes: &[u8]) -> bool {
@@ -819,12 +959,12 @@ fn starts_like_manifest(bytes: &[u8]) -> bool {
     if body.is_empty() {
         return false;
     }
-    let check_len = body.len().min(32);
-    let lower: Vec<u8> = body[..check_len]
+    MANIFEST_PREFIXES
         .iter()
-        .map(u8::to_ascii_lowercase)
-        .collect();
-    MANIFEST_PREFIXES.iter().any(|pat| lower.starts_with(pat))
+        .copied()
+        .chain(HTTP_SCHEMES.iter().map(|s| s.as_bytes()))
+        .chain(DISALLOWED_URI_SCHEMES.iter().map(|s| s.as_bytes()))
+        .any(|pat| prefix_matches_ci(body, pat))
 }
 
 fn rewrite_sub_url(
@@ -839,14 +979,9 @@ fn rewrite_sub_url(
     if candidate.is_empty() {
         return Err("empty sub-resource URI in manifest".into());
     }
-    let lower = candidate.to_ascii_lowercase();
-    if lower.starts_with("file:")
-        || lower.starts_with("tcp:")
-        || lower.starts_with("tls:")
-        || lower.starts_with("crypto:")
-        || lower.starts_with("concat:")
-        || lower.starts_with("data:")
-        || lower.starts_with("subfile:")
+    if DISALLOWED_URI_SCHEMES
+        .iter()
+        .any(|scheme| prefix_matches_ci(candidate.as_bytes(), scheme.as_bytes()))
     {
         return Err(format!("disallowed manifest URI scheme: {candidate}"));
     }
@@ -889,8 +1024,15 @@ fn rewrite_manifest(
         .take(64)
         .collect::<String>()
         .to_ascii_lowercase();
-    if lower_head.contains("ffconcat") || lower_head.contains("# mpv edl") {
-        return Err("ffconcat/EDL manifests are forbidden".into());
+    let ct_lower = content_type.to_ascii_lowercase();
+    let path_lower = base_url.path().to_ascii_lowercase();
+    if lower_head.contains("ffconcat")
+        || lower_head.contains("# mpv edl")
+        || ct_lower.contains("cue")
+        || path_lower.ends_with(".cue")
+        || has_cue_file_directive(trimmed)
+    {
+        return Err("ffconcat/EDL/CUE manifests are forbidden".into());
     }
     if lower_head.starts_with("<?xml")
         || lower_head.starts_with("<!--")
@@ -899,9 +1041,9 @@ fn rewrite_manifest(
         || lower_head.starts_with("<asx")
         || lower_head.starts_with("<playlist")
         || lower_head.starts_with("<smil")
-        || content_type.to_ascii_lowercase().contains("dash+xml")
-        || content_type.to_ascii_lowercase().contains("xspf")
-        || content_type.to_ascii_lowercase().contains("xml")
+        || ct_lower.contains("dash+xml")
+        || ct_lower.contains("xspf")
+        || ct_lower.contains("xml")
     {
         return rewrite_dash_xml(
             trimmed,
@@ -912,7 +1054,7 @@ fn rewrite_manifest(
             trusted_manifest_source,
         );
     }
-    if lower_head.starts_with("[playlist]") || content_type.to_ascii_lowercase().contains("scpls") {
+    if lower_head.starts_with("[playlist]") || ct_lower.contains("scpls") {
         return rewrite_pls(
             trimmed,
             base_url,
@@ -1500,6 +1642,194 @@ mod tests {
         let seg_res = client.get(seg_line).send().await.unwrap();
         assert_eq!(seg_res.status(), StatusCode::OK);
         assert_eq!(seg_res.text().await.unwrap(), "OK");
+
+        // 4. Block CUE sheets disguised as audio/mpeg or text/plain (including multi-space, \v/\f, control bytes on FILE, >4 KiB REM/MESSAGE padding, and NUL in REM).
+        let padded_rem = "REM pad\n".repeat(700);
+        let padded_rem_vtab = "REM\x0bpad\n".repeat(700);
+        let padded_msg = "MESSAGE hi\n".repeat(700);
+        let cue_bodies = [
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nPERFORMER \"Evil\"\nFILE \"http://169.254.169.254/secret\" WAVE\n  TRACK 01 AUDIO\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-cue\r\nConnection: close\r\n\r\nFILE \"http://169.254.169.254/secret\" WAVE\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nFILE  \"http://169.254.169.254/secret\" WAVE\n  TRACK 01 AUDIO\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nFILE\t\t\"http://169.254.169.254/secret\" WAVE\n  TRACK 01 AUDIO\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nFILE\x0b\"http://169.254.169.254/secret\" WAVE\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nFILE\x0c\"http://169.254.169.254/secret\" WAVE\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n\x0cFILE \"http://169.254.169.254/secret\" WAVE\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nFILE \"http://169.254.169.254/secret\" WAVE\x01\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nFILE \"http://169.254.169.254/secret\"\x00\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n".to_string(),
+            format!("HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n{padded_rem}FILE \"http://169.254.169.254/secret\" WAVE\nTRACK 01 AUDIO\n"),
+            format!("HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n{padded_rem_vtab}FILE \"http://169.254.169.254/secret\" WAVE\nTRACK 01 AUDIO\n"),
+            format!("HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n{padded_msg}FILE \"http://169.254.169.254/secret\" WAVE\nTRACK 01 AUDIO\n"),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nREM pad\x00\nFILE \"http://169.254.169.254/secret\" WAVE\nTRACK 01 AUDIO\n".to_string(),
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{padded_rem}FILE \"http://169.254.169.254/secret\" WAVE\nTRACK 01 AUDIO\n"),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nFILE http://169.254.169.254/secret\nTRACK 01 AUDIO\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nFILE tls://169.254.169.254/secret\nTRACK 01 AUDIO\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nFILE crypto:foo\nTRACK 01 AUDIO\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nFILE track01.bin WAVE\nTRACK 01 AUDIO\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\ntls://169.254.169.254/secret\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\ncrypto:http://169.254.169.254/secret\n".to_string(),
+        ];
+        let cue_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cue_addr = cue_srv.local_addr().unwrap();
+        let cue_handle = tokio::spawn(async move {
+            for body in cue_bodies {
+                if let Ok((mut s, _)) = cue_srv.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut s, body.as_bytes()).await;
+                }
+            }
+        });
+        let cue_trusted = vec![("127.0.0.1".to_string(), cue_addr.port())];
+        for path in [
+            "/fake.mp3",
+            "/evil.cue",
+            "/spaces.mp3",
+            "/tabs.mp3",
+            "/vtab.mp3",
+            "/ff.mp3",
+            "/leading-ff.mp3",
+            "/ctrl-byte-cue.mp3",
+            "/nul-on-file.mp3",
+            "/rem-padded.mp3",
+            "/rem-vtab-padded.mp3",
+            "/msg-padded.mp3",
+            "/nul-rem.mp3",
+            "/rem-padded.txt",
+            "/unquoted-http.mp3",
+            "/unquoted-tls.mp3",
+            "/unquoted-crypto.mp3",
+            "/unquoted-wave.mp3",
+            "/direct-tls.mp3",
+            "/direct-crypto.mp3",
+        ] {
+            let (_gcue, cue_proxy_url) = proxy
+                .register_guarded(
+                    &format!("http://127.0.0.1:{}{path}", cue_addr.port()),
+                    &HashMap::new(),
+                    None,
+                    false,
+                    &cue_trusted,
+                )
+                .await;
+            let cue_resp = client.get(&cue_proxy_url).send().await.unwrap();
+            assert_eq!(cue_resp.status(), StatusCode::FORBIDDEN, "expected 403 for {path}");
+        }
+        cue_handle.abort();
+
+        // 5. Chunked post-ID3v2 CUE sniffing (both small ID3v2 header and deferred >2 MiB ID3v2 header).
+        let id3_chunked_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id3_addr = id3_chunked_srv.local_addr().unwrap();
+        let id3_handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // Connection 1: small ID3v2 tag (16 bytes payload), then split REM + FILE across chunks.
+            if let Ok((mut s, _)) = id3_chunked_srv.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let mut hdr = Vec::from(
+                    &b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n"[..],
+                );
+                hdr.extend_from_slice(&[b'I', b'D', b'3', 4, 0, 0, 0, 0, 0, 16]);
+                hdr.extend_from_slice(&[0u8; 16]);
+                hdr.extend_from_slice(b"REM pad\n");
+                let _ = s.write_all(&hdr).await;
+                let _ = s.flush().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = s
+                    .write_all(b"FILE \"http://169.254.169.254/secret\" WAVE\n")
+                    .await;
+            }
+            // Connection 2: deferred >2 MiB ID3v2 tag, then split REM + FILE across chunks.
+            if let Ok((mut s, _)) = id3_chunked_srv.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let tag_size: usize = 2 * 1024 * 1024 + 16;
+                let sync = [
+                    ((tag_size >> 21) & 0x7F) as u8,
+                    ((tag_size >> 14) & 0x7F) as u8,
+                    ((tag_size >> 7) & 0x7F) as u8,
+                    (tag_size & 0x7F) as u8,
+                ];
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = s.write_all(&[b'I', b'D', b'3', 4, 0, 0]).await;
+                let _ = s.write_all(&sync).await;
+                let pad = vec![b'A'; 64 * 1024];
+                let mut rem = tag_size;
+                while rem > 0 {
+                    let take = rem.min(pad.len());
+                    if s.write_all(&pad[..take]).await.is_err() {
+                        return;
+                    }
+                    rem -= take;
+                }
+                let _ = s.write_all(b"REM pad\n").await;
+                let _ = s.flush().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = s
+                    .write_all(b"FILE \"http://169.254.169.254/secret\" WAVE\n")
+                    .await;
+            }
+            // Connection 3: chunk-split CUE header ending with NUL (`REM\x00` then `\nFILE ...`).
+            if let Ok((mut s, _)) = id3_chunked_srv.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nREM\x00",
+                    )
+                    .await;
+                let _ = s.flush().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = s
+                    .write_all(b"\nFILE \"http://169.254.169.254/secret\" WAVE\nTRACK 01 AUDIO\n")
+                    .await;
+            }
+        });
+        let id3_trusted = vec![("127.0.0.1".to_string(), id3_addr.port())];
+        let (_g_id3_small, small_id3_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/small-id3-cue.mp3", id3_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &id3_trusted,
+            )
+            .await;
+        let small_id3_resp = client.get(&small_id3_url).send().await.unwrap();
+        assert_eq!(small_id3_resp.status(), StatusCode::FORBIDDEN);
+
+        let (_g_id3_big, big_id3_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/big-id3-cue.mp3", id3_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &id3_trusted,
+            )
+            .await;
+        let big_id3_resp = client.get(&big_id3_url).send().await.unwrap();
+        assert_eq!(big_id3_resp.status(), StatusCode::OK);
+        assert!(
+            big_id3_resp.bytes().await.is_err(),
+            "deferred >2 MiB ID3v2 post-tag CUE sheet must abort stream"
+        );
+
+        let (_g_split_nul, split_nul_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/split-nul-cue.mp3", id3_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &id3_trusted,
+            )
+            .await;
+        let split_nul_resp = client.get(&split_nul_url).send().await.unwrap();
+        assert_eq!(split_nul_resp.status(), StatusCode::FORBIDDEN);
+        id3_handle.abort();
 
         proxy.shutdown().await;
         server.abort();

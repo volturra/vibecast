@@ -126,6 +126,7 @@ impl DacpServer {
             .local_addr()
             .map_err(|e| format!("failed reading DACP local port: {e}"))?
             .port();
+        tracing::debug!(dacp_port = bound_port, local_ip = %local_ip, "DACP HTTP server listening");
 
         let instance = format!("iTunes_Ctrl_{dacp_id}");
         let host_label = format!(
