@@ -3120,7 +3120,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-bindgen"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "uniffi",
 ]
@@ -3286,7 +3286,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibecast-apps-dazn"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3303,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-apps-default-media"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -3314,7 +3314,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-apps-primevideo"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-apps-svtplay"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "regex",
@@ -3347,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-apps-tv4play"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "regex",
@@ -3363,7 +3363,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-apps-viaplay"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-apps-youtube"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3399,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-audio-common"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axum",
  "bytes",
@@ -3416,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-audio-daemon"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3437,7 +3437,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-bridge"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3457,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-cast"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "futures-util",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3489,7 +3489,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3514,7 +3514,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-discovery"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -3536,7 +3536,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-ffi"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -3550,7 +3550,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-messages"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3558,7 +3558,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-platform"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-player-api"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "http",
@@ -3611,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-primitives-ffi"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "prost",
  "serde_json",
@@ -3624,7 +3624,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-processor-ffmpeg"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3642,7 +3642,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-proto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -3655,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-receiver"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "reqwest",
  "rustls",
@@ -3675,7 +3675,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-sdk"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "http",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-security"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -3712,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-settings"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "vibecast-sinks-audio"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
