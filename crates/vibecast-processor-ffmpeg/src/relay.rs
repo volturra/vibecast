@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -18,7 +18,7 @@ use axum::Router;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
@@ -225,21 +225,32 @@ impl MediaRelayServer {
         size: u64,
         converted: bool,
     ) -> String {
-        struct UnregisteredPathGuard(Option<PathBuf>);
-        impl Drop for UnregisteredPathGuard {
+        struct RegisteredEvictionGuard<'a> {
+            store: &'a RwLock<RelayStore>,
+            token: Option<String>,
+            pending_evictions: Vec<PathBuf>,
+        }
+        impl Drop for RegisteredEvictionGuard<'_> {
             fn drop(&mut self) {
-                if let Some(p) = self.0.take() {
-                    let _ = std::fs::remove_file(p);
+                if let Some(token) = self.token.take() {
+                    if let Ok(mut guard) = self.store.write() {
+                        if let Some(path) = remove_token_locked(&mut guard, &token) {
+                            self.pending_evictions.push(path);
+                        }
+                    }
+                }
+                for path in self.pending_evictions.drain(..) {
+                    let _ = std::fs::remove_file(path);
                 }
             }
         }
 
+        let mut path_guard = crate::TempFileCleanup::new(path);
         let token = Uuid::new_v4().simple().to_string();
-        let mut path_guard = UnregisteredPathGuard(Some(path));
-        let mut evicted_paths = Vec::new();
-        {
-            let mut guard = self.store.write().await;
-            let owned_path = path_guard.0.take().expect("path present");
+        let evicted_paths = {
+            let mut evicted_paths = Vec::new();
+            let mut guard = self.store.write().unwrap();
+            let owned_path = path_guard.path.take().expect("path present");
             guard.total_bytes = guard.total_bytes.saturating_add(size);
             guard.entries.insert(
                 token.clone(),
@@ -288,18 +299,40 @@ impl MediaRelayServer {
                     evicted_paths.push(old.path);
                 }
             }
-        }
-        for path in evicted_paths {
+            evicted_paths
+        };
+
+        let mut evict_guard = RegisteredEvictionGuard {
+            store: &self.store,
+            token: Some(token.clone()),
+            pending_evictions: evicted_paths,
+        };
+        while let Some(path) = evict_guard.pending_evictions.pop() {
             let _ = tokio::fs::remove_file(path).await;
         }
+        evict_guard.token = None;
         format!("{}/media/{token}", self.base_url())
+    }
+
+    /// Remove and delete the temporary media file for a specific `/media/<token>` URL.
+    pub async fn remove_url(&self, url: &str) {
+        let Some(token) = url.rsplit('/').next().filter(|t| !t.is_empty()) else {
+            return;
+        };
+        let evicted_path = {
+            let mut guard = self.store.write().unwrap();
+            remove_token_locked(&mut guard, token)
+        };
+        if let Some(path) = evicted_path {
+            let _ = tokio::fs::remove_file(path).await;
+        }
     }
 
     /// Remove and delete all temporary media files owned by `session_id`.
     pub async fn remove_session(&self, session_id: &str) {
-        let mut evicted_paths = Vec::new();
-        {
-            let mut guard = self.store.write().await;
+        let evicted_paths = {
+            let mut evicted_paths = Vec::new();
+            let mut guard = self.store.write().unwrap();
             if let Some(tokens) = guard.session_order.remove(session_id) {
                 for token in tokens {
                     if let Some(entry) = guard.entries.remove(&token) {
@@ -308,7 +341,8 @@ impl MediaRelayServer {
                     }
                 }
             }
-        }
+            evicted_paths
+        };
         for path in evicted_paths {
             let _ = tokio::fs::remove_file(path).await;
         }
@@ -324,7 +358,7 @@ impl MediaRelayServer {
             let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
         }
         let paths: Vec<PathBuf> = {
-            let mut guard = self.store.write().await;
+            let mut guard = self.store.write().unwrap();
             guard.session_order.clear();
             guard.global_order.clear();
             guard.total_bytes = 0;
@@ -337,6 +371,17 @@ impl MediaRelayServer {
             let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
         }
     }
+}
+
+fn remove_token_locked(guard: &mut RelayStore, token: &str) -> Option<PathBuf> {
+    let entry = guard.entries.remove(token)?;
+    guard.total_bytes = guard.total_bytes.saturating_sub(entry.size);
+    guard.global_order.retain(|t| t != token);
+    guard.session_order.retain(|_, queue| {
+        queue.retain(|t| t != token);
+        !queue.is_empty()
+    });
+    Some(entry.path)
 }
 
 async fn head_media(
@@ -361,10 +406,7 @@ async fn serve_common(
     req_headers: &HeaderMap,
     is_head: bool,
 ) -> Response {
-    let entry = {
-        let guard = store.read().await;
-        guard.entries.get(token).cloned()
-    };
+    let entry = store.read().unwrap().entries.get(token).cloned();
     let Some(entry) = entry else {
         return StatusCode::NOT_FOUND.into_response();
     };

@@ -139,7 +139,9 @@ impl MpvSink {
         }
     }
 
-    /// Construct with additional flags appended before `--input-ipc-server`.
+    /// Construct with additional flags (excluding bare `"--"`) placed before built-in
+    /// defaults, `lavf` protocol whitelists, `--volume`, and `--input-ipc-server` so built-in
+    /// hardening options take precedence on conflicting flags.
     #[must_use]
     pub fn with_extra_args(mut self, args: Vec<String>) -> Self {
         self.extra_args = args;

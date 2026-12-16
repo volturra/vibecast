@@ -53,6 +53,78 @@ pub async fn prepare_square_artwork_with_policy(
     ))
 }
 
+fn is_ssrf_rejection(err: &reqwest::Error) -> bool {
+    if err.is_redirect() {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(src) = cur {
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                return true;
+            }
+        }
+        cur = src.source();
+    }
+    false
+}
+
+struct ArtworkSsrfResolver {
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for ArtworkSsrfResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_loopback = self.allow_loopback;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await.map_err(|err| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("artwork DNS lookup failed: {err}"),
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            let safe = vibecast_sdk::filter_resolved_addrs(addrs, allow_loopback)
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            let iter: reqwest::dns::Addrs = Box::new(safe.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Reusable SSRF-hardened HTTP client for remote artwork fetches.
+#[derive(Debug, Clone)]
+pub struct ArtworkHttpClient(reqwest::Client);
+
+/// Build an SSRF-hardened [`ArtworkHttpClient`] for artwork fetches (no system
+/// proxies, no HTTP redirects, bounded fetch timeout, and single-lookup SSRF DNS
+/// validation failing closed on DNS lookup failure or restricted IPs).
+pub fn build_artwork_http_client(allow_loopback: bool) -> Result<ArtworkHttpClient, std::io::Error> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(ArtworkSsrfResolver { allow_loopback }))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(ARTWORK_FETCH_TIMEOUT)
+        .build()
+        .map(ArtworkHttpClient)
+        .map_err(std::io::Error::other)
+}
+
+/// Checked variant of [`prepare_square_artwork_with_policy`] reusing a caller-built
+/// hardened [`ArtworkHttpClient`] (from [`build_artwork_http_client`]).
+pub async fn prepare_square_artwork_checked_with_client(
+    source: &str,
+    client: &ArtworkHttpClient,
+    output: &Path,
+    ffmpeg: &str,
+    allow_loopback: bool,
+) -> Result<ArtworkPrepOutcome, std::io::Error> {
+    if vibecast_sdk::validate_outbound_url(source, allow_loopback).is_err() {
+        return Ok(ArtworkPrepOutcome::Rejected);
+    }
+    prepare_square_artwork_with_client(source, &client.0, output, ffmpeg).await
+}
+
 /// Checked variant of [`prepare_square_artwork_with_policy`] that distinguishes
 /// SSRF/scheme/redirect rejections ([`ArtworkPrepOutcome::Rejected`]) from
 /// transient fetch/decode failures ([`ArtworkPrepOutcome::Skipped`]).
@@ -62,24 +134,24 @@ pub async fn prepare_square_artwork_checked(
     ffmpeg: &str,
     allow_loopback: bool,
 ) -> Result<ArtworkPrepOutcome, std::io::Error> {
-    let Ok(parsed) = vibecast_sdk::validate_outbound_url(source, allow_loopback) else {
-        return Ok(ArtworkPrepOutcome::Rejected);
-    };
-    if vibecast_sdk::validate_outbound_dns(&parsed, allow_loopback)
-        .await
-        .is_err()
-    {
+    if vibecast_sdk::validate_outbound_url(source, allow_loopback).is_err() {
         return Ok(ArtworkPrepOutcome::Rejected);
     }
-
-    let Ok(client) =
-        vibecast_sdk::build_hardened_http_client(None, allow_loopback, 0, ARTWORK_FETCH_TIMEOUT)
-    else {
+    let Ok(client) = build_artwork_http_client(allow_loopback) else {
         return Ok(ArtworkPrepOutcome::Skipped);
     };
+    prepare_square_artwork_with_client(source, &client.0, output, ffmpeg).await
+}
+
+async fn prepare_square_artwork_with_client(
+    source: &str,
+    client: &reqwest::Client,
+    output: &Path,
+    ffmpeg: &str,
+) -> Result<ArtworkPrepOutcome, std::io::Error> {
     let resp = match client.get(source).send().await {
         Ok(r) => r,
-        Err(err) if err.is_redirect() => return Ok(ArtworkPrepOutcome::Rejected),
+        Err(err) if is_ssrf_rejection(&err) => return Ok(ArtworkPrepOutcome::Rejected),
         Err(_) => return Ok(ArtworkPrepOutcome::Skipped),
     };
     if resp.status().is_redirection() {
@@ -358,5 +430,34 @@ mod tests {
             .unwrap();
         assert!(!ok);
         assert!(!out.exists());
+
+        // Simulate DNS rebinding after pre-check: SsrfSafeResolver returns PermissionDenied
+        // when `localhost` resolves to loopback with `allow_loopback = false`, which must fail
+        // closed as `ArtworkPrepOutcome::Rejected` rather than `Skipped`.
+        let ssrf_client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(vibecast_sdk::SsrfSafeResolver {
+                allow_loopback: false,
+            }))
+            .build()
+            .unwrap();
+        let outcome =
+            prepare_square_artwork_with_client("http://localhost:9/art.png", &ssrf_client, &out, "ffmpeg")
+                .await
+                .unwrap();
+        assert_eq!(outcome, ArtworkPrepOutcome::Rejected);
+
+        // Unresolvable host via build_artwork_http_client must also fail closed as Rejected.
+        let artwork_client = build_artwork_http_client(false).unwrap();
+        let dns_err_outcome = prepare_square_artwork_checked_with_client(
+            "http://nonexistent.invalid/cover.png",
+            &artwork_client,
+            &out,
+            "ffmpeg",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dns_err_outcome, ArtworkPrepOutcome::Rejected);
     }
 }

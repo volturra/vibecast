@@ -288,6 +288,23 @@ struct DriverSession {
     load_notify: Arc<Notify>,
 }
 
+impl DriverSession {
+    fn matches_ready_gen(&self, session_id: &str, cmd_gen: u64) -> bool {
+        self.active_session_id.as_deref() == Some(session_id)
+            && self.load_gen == cmd_gen
+            && !self.preparing_load
+    }
+
+    fn clear_if_ready_gen(&mut self, session_id: &str, cmd_gen: u64) -> bool {
+        if self.matches_ready_gen(session_id, cmd_gen) {
+            self.active_session_id = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Bridges [`AudioBackend`] implementations to `vibecast`'s non-blocking
 /// [`Player`] command sink + [`PlayerReport`] feedback channel.
 pub struct SinkDriver<B: AudioBackend + 'static> {
@@ -959,18 +976,10 @@ async fn handle_ctrl_command_error<B: AudioBackend>(
     session: &Arc<Mutex<DriverSession>>,
     err: &str,
 ) {
-    let still_current = {
-        let mut guard = session.lock().unwrap();
-        if guard.active_session_id.as_deref() == Some(session_id)
-            && guard.load_gen == cmd_gen
-            && !guard.preparing_load
-        {
-            guard.active_session_id = None;
-            true
-        } else {
-            false
-        }
-    };
+    let still_current = session
+        .lock()
+        .unwrap()
+        .clear_if_ready_gen(session_id, cmd_gen);
     if !still_current {
         return;
     }
@@ -985,24 +994,15 @@ async fn report_backend_status<B: AudioBackend>(
     cmd_gen: u64,
     session: &Arc<Mutex<DriverSession>>,
 ) {
-    let still_active = {
-        let guard = session.lock().unwrap();
-        guard.active_session_id.as_deref() == Some(session_id)
-            && guard.load_gen == cmd_gen
-            && !guard.preparing_load
-    };
-    if !still_active {
+    if !session.lock().unwrap().matches_ready_gen(session_id, cmd_gen) {
         return;
     }
     let snap = backend.status();
     if snap.state == PlayerState::Idle {
-        let mut guard = session.lock().unwrap();
-        if guard.active_session_id.as_deref() == Some(session_id)
-            && guard.load_gen == cmd_gen
-            && !guard.preparing_load
-        {
-            guard.active_session_id = None;
-        }
+        session
+            .lock()
+            .unwrap()
+            .clear_if_ready_gen(session_id, cmd_gen);
     }
     send_state_report(reports, session_id.to_string(), snap).await;
 }
@@ -1594,12 +1594,17 @@ mod tests {
         struct OrderedBackend {
             events: Mutex<Vec<String>>,
             state: Mutex<PlaybackSnapshot>,
+            gate_seek_pos: Mutex<Option<f64>>,
+            seek_entered: Notify,
+            seek_gate: Notify,
+            vol_done: Notify,
         }
 
         #[async_trait]
         impl AudioBackend for OrderedBackend {
             async fn set_status_callback(&self, _cb: StatusCallback) {}
             async fn set_volume(&self, _level: f64, _muted: bool) -> Result<(), String> {
+                self.vol_done.notify_one();
                 Ok(())
             }
             async fn load(
@@ -1630,7 +1635,18 @@ mod tests {
                 Ok(())
             }
             async fn seek(&self, position: f64) -> Result<(), String> {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                let should_gate = self
+                    .gate_seek_pos
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|target| (target - position).abs() < f64::EPSILON);
+                if should_gate {
+                    let notified = self.seek_gate.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    self.seek_entered.notify_one();
+                    notified.await;
+                }
                 self.events
                     .lock()
                     .unwrap()
@@ -1651,8 +1667,12 @@ mod tests {
         let backend = Arc::new(OrderedBackend {
             events: Mutex::new(Vec::new()),
             state: Mutex::new(PlaybackSnapshot::default()),
+            gate_seek_pos: Mutex::new(Some(10.0)),
+            seek_entered: Notify::new(),
+            seek_gate: Notify::new(),
+            vol_done: Notify::new(),
         });
-        let (tx, mut rx) = mpsc::channel(32);
+        let (tx, mut rx) = mpsc::channel(64);
         let driver = SinkDriver::start(Arc::clone(&backend), tx).await;
 
         driver
@@ -1661,41 +1681,83 @@ mod tests {
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
             .await;
-        // Wait for Buffering + Loaded(Paused)
-        let _ = rx.recv().await.unwrap();
-        let _ = rx.recv().await.unwrap();
+        // Wait for Buffering + Loaded(Paused).
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
 
+        // Gate Seek(10.0) in-flight so subsequent Seek(15.0/20.0/25.0) + Play all enter CtrlQueue;
+        // trailing seeks coalesce into Seek(25.0) while preserving Seek->Play order.
         driver
             .send(PlayerCommand::Seek {
                 session_id: "s-seq".into(),
-                position: 12.0,
+                position: 10.0,
             })
             .await;
+        tokio::time::timeout(Duration::from_secs(2), backend.seek_entered.notified())
+            .await
+            .expect("Seek(10.0) did not enter backend");
+
+        for pos in [15.0, 20.0, 25.0] {
+            driver
+                .send(PlayerCommand::Seek {
+                    session_id: "s-seq".into(),
+                    position: pos,
+                })
+                .await;
+        }
         driver
             .send(PlayerCommand::Play {
                 session_id: "s-seq".into(),
             })
             .await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let vol_fence = backend.vol_done.notified();
+        tokio::pin!(vol_fence);
+        vol_fence.as_mut().enable();
+        driver
+            .send(PlayerCommand::Volume {
+                session_id: "s-seq".into(),
+                level: 0.4,
+                muted: false,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), vol_fence)
+            .await
+            .expect("volume fence failed before releasing Seek(10.0)");
+        backend.seek_gate.notify_waiters();
+
+        for _ in 0..3 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
         assert_eq!(
             *backend.events.lock().unwrap(),
-            vec!["seek:12.0".to_string(), "play".to_string()]
+            vec![
+                "seek:10.0".to_string(),
+                "seek:25.0".to_string(),
+                "play".to_string(),
+            ]
         );
 
-        // Consecutive queued seeks coalesce while Stop cancels pending Play cleanly.
+        // Stop cancels pending Play while a prior Seek is in flight.
         backend.events.lock().unwrap().clear();
+        *backend.gate_seek_pos.lock().unwrap() = Some(30.0);
         driver
             .send(PlayerCommand::Seek {
                 session_id: "s-seq".into(),
-                position: 15.0,
+                position: 30.0,
             })
             .await;
-        driver
-            .send(PlayerCommand::Seek {
-                session_id: "s-seq".into(),
-                position: 20.0,
-            })
-            .await;
+        tokio::time::timeout(Duration::from_secs(2), backend.seek_entered.notified())
+            .await
+            .expect("Seek(30.0) did not enter backend");
         driver
             .send(PlayerCommand::Play {
                 session_id: "s-seq".into(),
@@ -1706,7 +1768,19 @@ mod tests {
                 session_id: "s-seq".into(),
             })
             .await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let vol_fence = backend.vol_done.notified();
+        tokio::pin!(vol_fence);
+        vol_fence.as_mut().enable();
+        driver
+            .send(PlayerCommand::Volume {
+                session_id: "s-seq".into(),
+                level: 0.5,
+                muted: false,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), vol_fence)
+            .await
+            .expect("volume fence failed after Stop");
         assert!(
             !backend.events.lock().unwrap().iter().any(|e| e == "play"),
             "Stop must cancel trailing queued Play: {:?}",
@@ -1717,11 +1791,15 @@ mod tests {
         struct FailSeekBackend {
             events: Mutex<Vec<String>>,
             state: Mutex<PlaybackSnapshot>,
+            seek_entered: Notify,
+            seek_gate: Notify,
+            vol_done: Notify,
         }
         #[async_trait]
         impl AudioBackend for FailSeekBackend {
             async fn set_status_callback(&self, _cb: StatusCallback) {}
             async fn set_volume(&self, _level: f64, _muted: bool) -> Result<(), String> {
+                self.vol_done.notify_one();
                 Ok(())
             }
             async fn load(
@@ -1749,7 +1827,11 @@ mod tests {
                 Ok(())
             }
             async fn seek(&self, _position: f64) -> Result<(), String> {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                let notified = self.seek_gate.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                self.seek_entered.notify_one();
+                notified.await;
                 self.events.lock().unwrap().push("seek:err".into());
                 Err("seek boom".into())
             }
@@ -1767,6 +1849,9 @@ mod tests {
         let fail_backend = Arc::new(FailSeekBackend {
             events: Mutex::new(Vec::new()),
             state: Mutex::new(PlaybackSnapshot::default()),
+            seek_entered: Notify::new(),
+            seek_gate: Notify::new(),
+            vol_done: Notify::new(),
         });
         let (ftx, mut frx) = mpsc::channel(32);
         let fail_driver = SinkDriver::start(Arc::clone(&fail_backend), ftx).await;
@@ -1776,26 +1861,240 @@ mod tests {
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
             .await;
-        let _ = frx.recv().await.unwrap();
-        let _ = frx.recv().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), frx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), frx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         fail_driver
             .send(PlayerCommand::Seek {
                 session_id: "s-fail".into(),
                 position: 5.0,
             })
             .await;
+        tokio::time::timeout(Duration::from_secs(2), fail_backend.seek_entered.notified())
+            .await
+            .expect("FailSeekBackend::seek never entered");
         fail_driver
             .send(PlayerCommand::Play {
                 session_id: "s-fail".into(),
             })
             .await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let fail_vol_fence = fail_backend.vol_done.notified();
+        tokio::pin!(fail_vol_fence);
+        fail_vol_fence.as_mut().enable();
+        fail_driver
+            .send(PlayerCommand::Volume {
+                session_id: "s-fail".into(),
+                level: 0.4,
+                muted: false,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), fail_vol_fence)
+            .await
+            .expect("FailSeekBackend volume fence failed");
+        fail_backend.seek_gate.notify_waiters();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), frx.recv()).await {
+                Ok(Some(PlayerReport::Error { code, .. }))
+                    if code == "PLAYBACK_COMMAND_FAILED" =>
+                {
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                other => panic!("expected PLAYBACK_COMMAND_FAILED report, got {other:?}"),
+            }
+        }
+        fail_driver.shutdown().await;
         assert_eq!(
             *fail_backend.events.lock().unwrap(),
             vec!["seek:err".to_string(), "stop".to_string()]
         );
-        fail_driver.shutdown().await;
 
         driver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ctrl_queue_drops_commands_beyond_max_pending_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BoundedBackend {
+            play_pause_count: AtomicUsize,
+            state: Mutex<PlaybackSnapshot>,
+            seek_entered: Notify,
+            seek_gate: Notify,
+            vol_done: Notify,
+        }
+        #[async_trait]
+        impl AudioBackend for BoundedBackend {
+            async fn set_status_callback(&self, _cb: StatusCallback) {}
+            async fn set_volume(&self, _level: f64, _muted: bool) -> Result<(), String> {
+                self.vol_done.notify_one();
+                Ok(())
+            }
+            async fn load(
+                &self,
+                _url: &str,
+                _ct: &str,
+                _h: &HashMap<String, String>,
+                _autoplay: bool,
+                _start_time: f64,
+                _metadata: SinkMetadata,
+            ) -> Result<(), String> {
+                *self.state.lock().unwrap() = PlaybackSnapshot {
+                    state: PlayerState::Paused,
+                    current_time: 0.0,
+                    duration: Some(30.0),
+                    idle_reason: None,
+                };
+                Ok(())
+            }
+            async fn play(&self) -> Result<(), String> {
+                self.play_pause_count.fetch_add(1, Ordering::SeqCst);
+                self.state.lock().unwrap().state = PlayerState::Playing;
+                Ok(())
+            }
+            async fn pause(&self) -> Result<(), String> {
+                self.play_pause_count.fetch_add(1, Ordering::SeqCst);
+                self.state.lock().unwrap().state = PlayerState::Paused;
+                Ok(())
+            }
+            async fn seek(&self, position: f64) -> Result<(), String> {
+                let notified = self.seek_gate.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                self.seek_entered.notify_one();
+                notified.await;
+                self.state.lock().unwrap().current_time = position;
+                Ok(())
+            }
+            async fn stop(&self) -> Result<(), String> {
+                self.state.lock().unwrap().state = PlayerState::Idle;
+                Ok(())
+            }
+            async fn shutdown(&self) {}
+            fn status(&self) -> PlaybackSnapshot {
+                self.state.lock().unwrap().clone()
+            }
+        }
+
+        let backend = Arc::new(BoundedBackend {
+            play_pause_count: AtomicUsize::new(0),
+            state: Mutex::new(PlaybackSnapshot::default()),
+            seek_entered: Notify::new(),
+            seek_gate: Notify::new(),
+            vol_done: Notify::new(),
+        });
+        let (tx, mut rx) = mpsc::channel(256);
+        let driver = SinkDriver::start(Arc::clone(&backend), tx).await;
+
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s-cap".into(),
+                media: make_media("http://192.168.1.50/a.mp3"),
+            })
+            .await;
+        // Consume Buffering + Loaded(Paused).
+        for _ in 0..2 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        // Hold ctrl_task inside Seek(1.0) while overflowing CtrlQueue past MAX_PENDING_CTRL_OPS.
+        driver
+            .send(PlayerCommand::Seek {
+                session_id: "s-cap".into(),
+                position: 1.0,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), backend.seek_entered.notified())
+            .await
+            .expect("initial seek never entered backend");
+
+        for i in 0..(MAX_PENDING_CTRL_OPS + 8) {
+            let cmd = if i % 2 == 0 {
+                PlayerCommand::Play {
+                    session_id: "s-cap".into(),
+                }
+            } else {
+                PlayerCommand::Pause {
+                    session_id: "s-cap".into(),
+                }
+            };
+            driver.send(cmd).await;
+        }
+        let vol_fence = backend.vol_done.notified();
+        tokio::pin!(vol_fence);
+        vol_fence.as_mut().enable();
+        driver
+            .send(PlayerCommand::Volume {
+                session_id: "s-cap".into(),
+                level: 0.4,
+                muted: false,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), vol_fence)
+            .await
+            .expect("volume fence failed before releasing seek");
+        backend.seek_gate.notify_waiters();
+
+        // Expect 1 report for Seek(1.0) + MAX_PENDING_CTRL_OPS reports (8 overflow ops dropped).
+        let mut drained = 0usize;
+        while drained < MAX_PENDING_CTRL_OPS + 1 {
+            match tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+                Ok(Some(PlayerReport::State { .. })) => drained += 1,
+                other => {
+                    panic!("unexpected report while draining capped queue ({drained}): {other:?}")
+                }
+            }
+        }
+        driver.shutdown().await;
+        assert_eq!(
+            backend.play_pause_count.load(Ordering::SeqCst),
+            MAX_PENDING_CTRL_OPS
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_slot_prepare_url_proxies_and_strips_headers_even_when_allow_loopback_true() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let m3u = "#EXTM3U\n#EXTINF:5,\nhttp://169.254.169.254/latest/meta-data/\n";
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    m3u.len(),
+                    m3u
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let slot = SinkProxySlot::default();
+        let raw_url = format!("http://127.0.0.1:{port}/stream.m3u8");
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Authorization".into(), "Bearer secret-token".into());
+
+        let (proxied_url, forwarded_headers) =
+            slot.prepare_url(&raw_url, &hdrs, true, &[]).await.unwrap();
+        assert_ne!(proxied_url, raw_url);
+        assert!(proxied_url.starts_with("http://127.0.0.1:") && proxied_url.contains("/p/"));
+        assert!(forwarded_headers.is_empty());
+
+        let res = reqwest::get(&proxied_url).await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+
+        slot.shutdown().await;
+        server.abort();
     }
 }

@@ -31,10 +31,15 @@ use vibecast_sdk::{
 pub use dash::{extract_audio_from_inline_mpd, extract_audio_from_inline_mpd_with_policy};
 pub use relay::{local_address_for, normalize_ip, GuardedListener, MediaRelayServer};
 pub use vibecast_audio_common::{
-    collect_stderr, drain_capped, embedded_bar_inset, format_ffmpeg_headers,
-    prepare_square_artwork, prepare_square_artwork_checked, prepare_square_artwork_with_policy,
-    strip_proxy_env, ArtworkPrepOutcome,
+    build_artwork_http_client, collect_stderr, drain_capped, embedded_bar_inset,
+    format_ffmpeg_headers, prepare_square_artwork, prepare_square_artwork_checked,
+    prepare_square_artwork_checked_with_client, prepare_square_artwork_with_policy,
+    strip_proxy_env, ArtworkHttpClient, ArtworkPrepOutcome,
 };
+
+/// Default platform labels treated as remote-pull targets requiring relay
+/// normalization and square artwork preparation.
+pub const DEFAULT_REMOTE_PULL_PLATFORMS: &[&str] = &["sonos", "dlna"];
 
 const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
 
@@ -143,11 +148,14 @@ pub fn select_encoding(mime_type: &str, capabilities: &PlayerCapabilities) -> Au
     AudioTranscodeProfile::Mp3
 }
 
-fn is_upnp_remote(capabilities: &PlayerCapabilities) -> bool {
+fn matches_remote_pull_platforms<S: AsRef<str>>(
+    capabilities: &PlayerCapabilities,
+    platforms: &[S],
+) -> bool {
     matches!(
         &capabilities.platform,
         Platform::Other(label)
-            if label.eq_ignore_ascii_case("sonos") || label.eq_ignore_ascii_case("dlna")
+            if platforms.iter().any(|p| label.eq_ignore_ascii_case(p.as_ref()))
     )
 }
 
@@ -160,7 +168,23 @@ pub fn needs_relay(
     has_request_headers: bool,
     capabilities: &PlayerCapabilities,
 ) -> bool {
-    let is_remote_pull = is_upnp_remote(capabilities);
+    needs_relay_with_platforms(
+        url,
+        content_type,
+        has_request_headers,
+        capabilities,
+        DEFAULT_REMOTE_PULL_PLATFORMS,
+    )
+}
+
+fn needs_relay_with_platforms<S: AsRef<str>>(
+    url: &str,
+    content_type: &str,
+    has_request_headers: bool,
+    capabilities: &PlayerCapabilities,
+    remote_pull_platforms: &[S],
+) -> bool {
+    let is_remote_pull = matches_remote_pull_platforms(capabilities, remote_pull_platforms);
     let is_dlna = matches!(
         &capabilities.platform,
         Platform::Other(label) if label.eq_ignore_ascii_case("dlna")
@@ -206,8 +230,14 @@ impl Drop for ChildKillGuard {
     }
 }
 
-struct TempFileCleanup {
-    path: Option<PathBuf>,
+pub(crate) struct TempFileCleanup {
+    pub(crate) path: Option<PathBuf>,
+}
+
+impl TempFileCleanup {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
 }
 
 impl Drop for TempFileCleanup {
@@ -242,6 +272,8 @@ pub struct FfmpegAudioProcessor {
     config: FfmpegProcessorConfig,
     relay: Arc<MediaRelayServer>,
     proxy: Arc<SsrfSafeProxy>,
+    artwork_client: ArtworkHttpClient,
+    remote_pull_platforms: Vec<String>,
     next_job_id: AtomicU64,
     active_cancels: Arc<Mutex<HashMap<String, (u64, watch::Sender<bool>)>>>,
 }
@@ -258,6 +290,7 @@ impl std::fmt::Debug for FfmpegAudioProcessor {
 impl FfmpegAudioProcessor {
     /// Start the internal [`MediaRelayServer`] and [`SsrfSafeProxy`] and build the processor.
     pub async fn start(config: FfmpegProcessorConfig) -> std::io::Result<Self> {
+        let artwork_client = build_artwork_http_client(config.allow_loopback_sources)?;
         let relay =
             MediaRelayServer::start(&config.bind_host, config.relay_port, config.public_host.clone())
                 .await?;
@@ -272,9 +305,29 @@ impl FfmpegAudioProcessor {
             config,
             relay: Arc::new(relay),
             proxy,
+            artwork_client,
+            remote_pull_platforms: DEFAULT_REMOTE_PULL_PLATFORMS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             next_job_id: AtomicU64::new(1),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Override platform labels treated as remote-pull targets (defaults to
+    /// [`DEFAULT_REMOTE_PULL_PLATFORMS`]).
+    #[must_use]
+    pub fn with_remote_pull_platforms(
+        mut self,
+        platforms: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.remote_pull_platforms = platforms.into_iter().map(Into::into).collect();
+        self
+    }
+
+    fn is_remote_pull(&self, capabilities: &PlayerCapabilities) -> bool {
+        matches_remote_pull_platforms(capabilities, &self.remote_pull_platforms)
     }
 
     /// Borrow the underlying [`MediaRelayServer`].
@@ -332,9 +385,7 @@ impl FfmpegAudioProcessor {
         let profile = select_encoding(source_mime, &ctx.capabilities);
         let (muxer, suffix) = profile.muxer_and_suffix();
         let output_path = self.relay.allocate_temp_path(suffix);
-        let mut temp_guard = TempFileCleanup {
-            path: Some(output_path.clone()),
-        };
+        let mut temp_guard = TempFileCleanup::new(output_path.clone());
 
         // For non-manifest finite audio streams, pre-fetch via `send_validated_request`
         // and run `ffmpeg` with `-protocol_whitelist file` offline.
@@ -502,7 +553,7 @@ impl FfmpegAudioProcessor {
             .await;
 
         if *cancel_rx.borrow() {
-            self.relay.remove_session(&ctx.session_id).await;
+            self.relay.remove_url(&relay_url).await;
             return Err(MediaProcessError::ProcessingFailed(
                 "ffmpeg preparation cancelled on session stop".into(),
             ));
@@ -521,31 +572,29 @@ impl FfmpegAudioProcessor {
         &self,
         ctx: &ProcessingContext,
         cancel_rx: &watch::Receiver<bool>,
-        media: &mut PlaybackMedia,
-    ) {
-        if !is_upnp_remote(&ctx.capabilities) || *cancel_rx.borrow() {
-            return;
+        images: &mut Vec<vibecast_sdk::MediaImage>,
+    ) -> Option<String> {
+        if !self.is_remote_pull(&ctx.capabilities) || *cancel_rx.borrow() {
+            return None;
         }
-        let Some(raw_url) = media
-            .images
+        let Some(raw_url) = images
             .first()
             .map(|img| img.url.trim().to_string())
             .filter(|u| !u.is_empty())
         else {
-            return;
+            return None;
         };
         let relay_prefix = format!("{}/media/", self.relay.base_url());
         if raw_url.starts_with(&relay_prefix) {
-            return;
+            return None;
         }
 
         let art_path = self.relay.allocate_temp_path("jpg");
-        let mut temp_guard = TempFileCleanup {
-            path: Some(art_path.clone()),
-        };
+        let mut temp_guard = TempFileCleanup::new(art_path.clone());
         let mut cancel_watch = cancel_rx.clone();
-        let prep_fut = prepare_square_artwork_checked(
+        let prep_fut = prepare_square_artwork_checked_with_client(
             &raw_url,
+            &self.artwork_client,
             &art_path,
             &self.config.ffmpeg_bin,
             self.config.allow_loopback_sources,
@@ -555,30 +604,30 @@ impl FfmpegAudioProcessor {
                 Ok(v) => v,
                 Err(err) => {
                     tracing::debug!(%err, session_id = %ctx.session_id, "square artwork normalization failed");
-                    return;
+                    return None;
                 }
             },
             _ = cancel_watch.wait_for(|&stopped| stopped) => {
-                return;
+                return None;
             }
         };
         match outcome {
             ArtworkPrepOutcome::Normalized => {}
             ArtworkPrepOutcome::Rejected => {
                 // Fail closed on SSRF, disallowed scheme, or redirect artwork URLs.
-                media.images.clear();
-                return;
+                images.clear();
+                return None;
             }
-            ArtworkPrepOutcome::Skipped => return,
+            ArtworkPrepOutcome::Skipped => return None,
         }
         if *cancel_rx.borrow() {
-            return;
+            return None;
         }
         let Ok(meta) = tokio::fs::metadata(&art_path).await else {
-            return;
+            return None;
         };
         if meta.len() == 0 {
-            return;
+            return None;
         }
         let registered_path = temp_guard.path.take().expect("path present");
         let relay_art_url = self
@@ -592,14 +641,15 @@ impl FfmpegAudioProcessor {
             )
             .await;
         if *cancel_rx.borrow() {
-            self.relay.remove_session(&ctx.session_id).await;
-            return;
+            self.relay.remove_url(&relay_art_url).await;
+            return None;
         }
-        if let Some(first) = media.images.first_mut() {
-            first.url = relay_art_url;
+        if let Some(first) = images.first_mut() {
+            first.url = relay_art_url.clone();
             first.width = None;
             first.height = None;
         }
+        Some(relay_art_url)
     }
 }
 
@@ -687,18 +737,23 @@ async fn download_validated_audio(
     Ok(())
 }
 
-fn stream_direct_compatible(stream: &PlaybackStream, capabilities: &PlayerCapabilities) -> bool {
+fn stream_direct_compatible<S: AsRef<str>>(
+    stream: &PlaybackStream,
+    capabilities: &PlayerCapabilities,
+    remote_pull_platforms: &[S],
+) -> bool {
     let StreamSource::Url(ref url) = stream.source else {
         return false;
     };
     if is_video_mime(&stream.content_type) {
         return false;
     }
-    if needs_relay(
+    if needs_relay_with_platforms(
         url,
         &stream.content_type,
         !stream.request_headers.is_empty(),
         capabilities,
+        remote_pull_platforms,
     ) {
         return false;
     }
@@ -775,15 +830,29 @@ impl MediaProcessor for FfmpegAudioProcessor {
         // 3. If any non-DRM audio stream plays directly without relay, filter out
         // relay-requiring streams so ProfileNegotiator + SinkDriver.first() never
         // pick an unplayable URL at index 0.
-        if expanded
-            .iter()
-            .any(|s| s.drm.is_none() && stream_direct_compatible(s, &ctx.capabilities))
-        {
-            expanded.retain(|s| s.drm.is_none() && stream_direct_compatible(s, &ctx.capabilities));
+        if expanded.iter().any(|s| {
+            s.drm.is_none()
+                && stream_direct_compatible(s, &ctx.capabilities, &self.remote_pull_platforms)
+        }) {
+            expanded.retain(|s| {
+                s.drm.is_none()
+                    && stream_direct_compatible(s, &ctx.capabilities, &self.remote_pull_platforms)
+            });
             media.streams = expanded;
-            let (cancel_rx, _cancel_guard) = self.register_session_cancel(&ctx.session_id);
-            self.prepare_remote_artwork_if_needed(ctx, &cancel_rx, &mut media)
-                .await;
+            if self.is_remote_pull(&ctx.capabilities) && !media.images.is_empty() {
+                let (cancel_rx, _cancel_guard) = self.register_session_cancel(&ctx.session_id);
+                let art_url = self
+                    .prepare_remote_artwork_if_needed(ctx, &cancel_rx, &mut media.images)
+                    .await;
+                if *cancel_rx.borrow() {
+                    if let Some(url) = art_url {
+                        self.relay.remove_url(&url).await;
+                    }
+                    return Err(MediaProcessError::ProcessingFailed(
+                        "media preparation cancelled on session stop".into(),
+                    ));
+                }
+            }
             return Ok(media);
         }
 
@@ -809,19 +878,51 @@ impl MediaProcessor for FfmpegAudioProcessor {
             return Ok(media);
         };
         let (cancel_rx, _cancel_guard) = self.register_session_cancel(&ctx.session_id);
-        let (relay_url, relay_mime) = self
-            .prepare_via_relay(
+        let (relay_url, relay_mime) = {
+            let audio_fut = self.prepare_via_relay(
                 ctx,
                 &cancel_rx,
                 &source_url,
                 &candidate.content_type,
                 &candidate.request_headers,
                 candidate.segment_query.as_deref(),
-            )
-            .await?;
+            );
+            let art_fut = self.prepare_remote_artwork_if_needed(ctx, &cancel_rx, &mut media.images);
+            tokio::pin!(audio_fut);
+            tokio::pin!(art_fut);
+            let mut audio_done = None;
+            let mut art_done: Option<Option<String>> = None;
+            while audio_done.is_none() || art_done.is_none() {
+                tokio::select! {
+                    res = &mut audio_fut, if audio_done.is_none() => {
+                        match res {
+                            Ok(val) => audio_done = Some(val),
+                            Err(err) => {
+                                if let Some(Some(art_url)) = art_done {
+                                    self.relay.remove_url(&art_url).await;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                    art = &mut art_fut, if art_done.is_none() => {
+                        art_done = Some(art);
+                    }
+                }
+            }
+            let (url, mime) = audio_done.expect("audio result set");
+            if *cancel_rx.borrow() {
+                self.relay.remove_url(&url).await;
+                if let Some(Some(art_url)) = art_done {
+                    self.relay.remove_url(&art_url).await;
+                }
+                return Err(MediaProcessError::ProcessingFailed(
+                    "ffmpeg preparation cancelled on session stop".into(),
+                ));
+            }
+            (url, mime)
+        };
         media.streams = vec![PlaybackStream::url(relay_url, relay_mime)];
-        self.prepare_remote_artwork_if_needed(ctx, &cancel_rx, &mut media)
-            .await;
         Ok(media)
     }
 
@@ -1494,7 +1595,7 @@ mod tests {
             StreamSource::Url(u) if u.starts_with(&proc.relay().base_url())
         ));
 
-        // 4. SSRF-rejected and HTTP-redirecting artwork URLs are stripped (fail closed) on UPnP streams.
+        // 4. Strip SSRF-rejected and HTTP-redirecting artwork URLs (fail closed) on UPnP streams.
         let mut media_ssrf_art = PlaybackMedia::new(
             "art-ssrf",
             vec![PlaybackStream::url(
@@ -1595,6 +1696,407 @@ mod tests {
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(resp.headers()["content-type"], "audio/wav");
         assert!(!resp.bytes().await.unwrap().is_empty());
+
+        proc.shutdown().await;
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn remove_url_on_cancelled_job_preserves_superseding_session_relay_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("job1.mp3");
+        let f2 = dir.path().join("job2.mp3");
+        std::fs::write(&f1, b"old-job-bytes").unwrap();
+        std::fs::write(&f2, b"new-job-bytes").unwrap();
+
+        let relay = MediaRelayServer::start("127.0.0.1", 0, None)
+            .await
+            .unwrap();
+        let url1 = relay
+            .register_file("same-sess", f1, "audio/mpeg".into(), 13, false)
+            .await;
+        let url2 = relay
+            .register_file("same-sess", f2, "audio/mpeg".into(), 13, false)
+            .await;
+
+        // Removing the cancelled job's URL must leave the superseding job's file intact for the session.
+        relay.remove_url(&url1).await;
+        let r1 = reqwest::get(&url1).await.unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::NOT_FOUND);
+        let r2 = reqwest::get(&url2).await.unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::OK);
+        assert_eq!(r2.bytes().await.unwrap().as_ref(), b"new-job-bytes");
+
+        relay.remove_session("same-sess").await;
+        let r2_after = reqwest::get(&url2).await.unwrap();
+        assert_eq!(r2_after.status(), reqwest::StatusCode::NOT_FOUND);
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn process_fails_promptly_and_cleans_artwork_when_relay_fails_with_valid_cover() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let proc = Arc::new(
+            FfmpegAudioProcessor::start(FfmpegProcessorConfig {
+                bind_host: "127.0.0.1".into(),
+                allow_loopback_sources: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        );
+        let art_gate = Arc::new(tokio::sync::Notify::new());
+        let proc_srv = Arc::clone(&proc);
+        let art_gate_srv = Arc::clone(&art_gate);
+        let app = axum::Router::new()
+            .route(
+                "/cover.bmp",
+                get(|| async {
+                    ([(axum::http::header::CONTENT_TYPE, "image/bmp")], minimal_bmp_4x2())
+                }),
+            )
+            .route(
+                "/hanging-cover.bmp",
+                get(move || {
+                    let g = Arc::clone(&art_gate_srv);
+                    async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), g.notified()).await;
+                        ([(axum::http::header::CONTENT_TYPE, "image/bmp")], minimal_bmp_4x2())
+                    }
+                }),
+            )
+            .route(
+                "/slow-missing.ogg",
+                get(move || {
+                    let p = Arc::clone(&proc_srv);
+                    async move {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                        while tokio::time::Instant::now() < deadline {
+                            let registered = std::fs::read_dir(p.relay().temp_root())
+                                .map(|d| {
+                                    d.filter_map(Result::ok)
+                                        .any(|e| {
+                                            e.path().extension().and_then(|s| s.to_str())
+                                                == Some("jpg")
+                                        })
+                                })
+                                .unwrap_or(false);
+                            if registered {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        StatusCode::NOT_FOUND
+                    }
+                }),
+            )
+            .route("/missing.ogg", get(|| async { StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ctx = ProcessingContext {
+            session_id: "sess-fail-art-clean".into(),
+            app_id: "default-media".into(),
+            capabilities: sonos_caps(),
+            http: reqwest::Client::new(),
+        };
+
+        // Case A: Artwork registers first (art_done == Some(Some(_))) before audio fails -> remove_url cleans up.
+        let mut media_art_first = PlaybackMedia::new(
+            "fail-relay-art-first",
+            vec![PlaybackStream::url(
+                format!("http://127.0.0.1:{port}/slow-missing.ogg"),
+                "audio/ogg",
+            )],
+            StreamType::Buffered,
+        );
+        media_art_first.images = vec![vibecast_sdk::MediaImage {
+            url: format!("http://127.0.0.1:{port}/cover.bmp"),
+            width: None,
+            height: None,
+        }];
+        let err_a = proc.process(&ctx, media_art_first).await.unwrap_err();
+        assert!(matches!(err_a, MediaProcessError::ProcessingFailed(_)));
+        assert_eq!(
+            std::fs::read_dir(proc.relay().temp_root()).unwrap().count(),
+            0
+        );
+
+        // Case B: Audio fails immediately while artwork fetch hangs -> returns promptly without waiting 5s.
+        let mut media_audio_first = PlaybackMedia::new(
+            "fail-relay-audio-first",
+            vec![PlaybackStream::url(
+                format!("http://127.0.0.1:{port}/missing.ogg"),
+                "audio/ogg",
+            )],
+            StreamType::Buffered,
+        );
+        media_audio_first.images = vec![vibecast_sdk::MediaImage {
+            url: format!("http://127.0.0.1:{port}/hanging-cover.bmp"),
+            width: None,
+            height: None,
+        }];
+        let start = tokio::time::Instant::now();
+        let err_b = proc.process(&ctx, media_audio_first).await.unwrap_err();
+        assert!(matches!(err_b, MediaProcessError::ProcessingFailed(_)));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "process waited on hanging artwork: {:?}",
+            start.elapsed()
+        );
+        art_gate.notify_waiters();
+        assert_eq!(
+            std::fs::read_dir(proc.relay().temp_root()).unwrap().count(),
+            0
+        );
+
+        proc.shutdown().await;
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_process_superseding_same_session_preserves_new_relay_file() {
+        use axum::routing::get;
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered_srv = Arc::clone(&entered);
+        let gate_srv = Arc::clone(&gate);
+        let app = axum::Router::new()
+            .route(
+                "/gated.wav",
+                get(move || {
+                    let e = Arc::clone(&entered_srv);
+                    let g = Arc::clone(&gate_srv);
+                    async move {
+                        e.notify_one();
+                        let _ = tokio::time::timeout(Duration::from_secs(5), g.notified()).await;
+                        ([(axum::http::header::CONTENT_TYPE, "audio/wav")], minimal_wav_pcm())
+                    }
+                }),
+            )
+            .route(
+                "/track.wav",
+                get(|| async {
+                    ([(axum::http::header::CONTENT_TYPE, "audio/wav")], minimal_wav_pcm())
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let proc = Arc::new(
+            FfmpegAudioProcessor::start(FfmpegProcessorConfig {
+                bind_host: "127.0.0.1".into(),
+                allow_loopback_sources: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        );
+
+        let ctx = ProcessingContext {
+            session_id: "sess-race".into(),
+            app_id: "default-media".into(),
+            capabilities: sonos_caps(),
+            http: reqwest::Client::new(),
+        };
+        let proc1 = Arc::clone(&proc);
+        let ctx1 = ctx.clone();
+        let job1 = tokio::spawn(async move {
+            let media1 = PlaybackMedia::new(
+                "job-1",
+                vec![PlaybackStream::url(
+                    format!("http://127.0.0.1:{port}/gated.wav"),
+                    "audio/wav",
+                )],
+                StreamType::Buffered,
+            );
+            proc1.process(&ctx1, media1).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("job1 never hit gated audio route");
+
+        let media2 = PlaybackMedia::new(
+            "job-2",
+            vec![PlaybackStream::url(
+                format!("http://127.0.0.1:{port}/track.wav"),
+                "audio/wav",
+            )],
+            StreamType::Buffered,
+        );
+        let out2 = proc.process(&ctx, media2).await.unwrap();
+        gate.notify_waiters();
+
+        let err1 = job1.await.unwrap().unwrap_err();
+        assert!(matches!(err1, MediaProcessError::ProcessingFailed(_)));
+
+        let StreamSource::Url(relay_url2) = &out2.streams[0].source else {
+            panic!("expected relay URL for job 2");
+        };
+        let resp2 = reqwest::get(relay_url2).await.unwrap();
+        assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+        assert!(!resp2.bytes().await.unwrap().is_empty());
+
+        proc.shutdown().await;
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_artwork_rejected_when_allow_loopback_sources_false() {
+        let (port, srv_handle) = spawn_test_media_http_server().await;
+        let proc = FfmpegAudioProcessor::start(FfmpegProcessorConfig {
+            bind_host: "127.0.0.1".into(),
+            allow_loopback_sources: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let mut media = PlaybackMedia::new(
+            "no-loopback-art",
+            vec![PlaybackStream::url(
+                "http://198.51.100.10/direct.mp3".to_string(),
+                "audio/mpeg",
+            )],
+            StreamType::Buffered,
+        );
+        media.images = vec![vibecast_sdk::MediaImage {
+            url: format!("http://127.0.0.1:{port}/cover.bmp"),
+            width: None,
+            height: None,
+        }];
+        let ctx = ProcessingContext {
+            session_id: "sess-no-loopback-art".into(),
+            app_id: "default-media".into(),
+            capabilities: sonos_caps(),
+            http: reqwest::Client::new(),
+        };
+        let out = proc.process(&ctx, media).await.unwrap();
+        assert!(
+            out.images.is_empty(),
+            "loopback artwork must fail closed when allow_loopback_sources=false"
+        );
+
+        proc.shutdown().await;
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn custom_remote_pull_platform_normalizes_artwork_and_cancels_on_stop() {
+        use axum::routing::get;
+
+        let art_entered = Arc::new(tokio::sync::Notify::new());
+        let art_gate = Arc::new(tokio::sync::Notify::new());
+        let art_entered_srv = Arc::clone(&art_entered);
+        let art_gate_srv = Arc::clone(&art_gate);
+        let app = axum::Router::new()
+            .route(
+                "/cover.bmp",
+                get(|| async {
+                    ([(axum::http::header::CONTENT_TYPE, "image/bmp")], minimal_bmp_4x2())
+                }),
+            )
+            .route(
+                "/gated-cover.bmp",
+                get(move || {
+                    let e = Arc::clone(&art_entered_srv);
+                    let g = Arc::clone(&art_gate_srv);
+                    async move {
+                        e.notify_one();
+                        let _ = tokio::time::timeout(Duration::from_secs(5), g.notified()).await;
+                        ([(axum::http::header::CONTENT_TYPE, "image/bmp")], minimal_bmp_4x2())
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let proc = Arc::new(
+            FfmpegAudioProcessor::start(FfmpegProcessorConfig {
+                bind_host: "127.0.0.1".into(),
+                allow_loopback_sources: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .with_remote_pull_platforms(["heos"]),
+        );
+
+        let heos_caps = PlayerCapabilities {
+            sink_kind: SinkKind::Audio,
+            platform: Platform::Other("heos".into()),
+            audio_codecs: vec!["mp3".into()],
+            containers: vec!["mp3".into()],
+            ..PlayerCapabilities::default()
+        };
+
+        // 1. Custom platform normalizes square cover onto relay for direct MP3.
+        let mut media_heos = PlaybackMedia::new(
+            "heos-art",
+            vec![PlaybackStream::url(
+                "http://198.51.100.10/direct.mp3".to_string(),
+                "audio/mpeg",
+            )],
+            StreamType::Buffered,
+        );
+        media_heos.images = vec![vibecast_sdk::MediaImage {
+            url: format!("http://127.0.0.1:{port}/cover.bmp"),
+            width: None,
+            height: None,
+        }];
+        let ctx_heos = ProcessingContext {
+            session_id: "sess-heos".into(),
+            app_id: "default-media".into(),
+            capabilities: heos_caps.clone(),
+            http: reqwest::Client::new(),
+        };
+        let out = proc.process(&ctx_heos, media_heos).await.unwrap();
+        assert!(out.images[0].url.starts_with(&proc.relay().base_url()));
+
+        // 2. Cancelling via on_session_stop during direct-path artwork prep fails closed cleanly.
+        let proc_cancel = Arc::clone(&proc);
+        let job = tokio::spawn(async move {
+            let mut media_cancel = PlaybackMedia::new(
+                "heos-cancel",
+                vec![PlaybackStream::url(
+                    "http://198.51.100.10/direct.mp3".to_string(),
+                    "audio/mpeg",
+                )],
+                StreamType::Buffered,
+            );
+            media_cancel.images = vec![vibecast_sdk::MediaImage {
+                url: format!("http://127.0.0.1:{port}/gated-cover.bmp"),
+                width: None,
+                height: None,
+            }];
+            let ctx_cancel = ProcessingContext {
+                session_id: "sess-heos-cancel".into(),
+                app_id: "default-media".into(),
+                capabilities: heos_caps,
+                http: reqwest::Client::new(),
+            };
+            proc_cancel.process(&ctx_cancel, media_cancel).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), art_entered.notified())
+            .await
+            .expect("artwork gate not reached");
+        proc.on_session_stop("sess-heos-cancel").await;
+        art_gate.notify_waiters();
+        let cancel_err = job.await.unwrap().unwrap_err();
+        assert!(matches!(cancel_err, MediaProcessError::ProcessingFailed(_)));
 
         proc.shutdown().await;
         srv_handle.abort();

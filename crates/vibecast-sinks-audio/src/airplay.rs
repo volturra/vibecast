@@ -438,6 +438,18 @@ impl Default for AirPlayOptions {
     }
 }
 
+#[derive(Clone)]
+struct AirPlayControlCtx<'a> {
+    state: &'a Arc<Mutex<SharedState>>,
+    cmd_lock: &'a AsyncMutex<()>,
+    cmd_pipe: &'a AsyncMutex<Option<tokio::fs::File>>,
+    cli_stdin: &'a AsyncMutex<Option<ChildStdin>>,
+    pcm_notify: &'a Arc<Notify>,
+    rt: &'a AsyncMutex<PipelineRuntime>,
+    proxy: &'a SinkProxySlot,
+    persistent: bool,
+}
+
 /// AirPlay 2 / RAOP audio backend driving `cliairplay` + `ffmpeg` PCM + `DacpServer`.
 pub struct AirPlaySink {
     target: AirPlayTarget,
@@ -536,10 +548,21 @@ impl AirPlaySink {
         self.send_pipe_cmd(&msg).await
     }
 
+    fn control_ctx(&self) -> AirPlayControlCtx<'_> {
+        AirPlayControlCtx {
+            state: &self.state,
+            cmd_lock: &self.cmd_lock,
+            cmd_pipe: &self.cmd_pipe,
+            cli_stdin: &self.cli_stdin,
+            pcm_notify: &self.pcm_notify,
+            rt: &self.rt,
+            proxy: &self.proxy,
+            persistent: self.options.persistent,
+        }
+    }
+
     async fn stop_track_only(&self) {
-        stop_track_tasks(&self.rt).await;
-        let mut st = self.state.lock().unwrap();
-        reset_track_state(&mut st);
+        stop_track_only_on(&self.control_ctx()).await;
     }
 
     fn reset_error_state(&self, expected_gen: Option<u64>) {
@@ -570,40 +593,7 @@ impl AirPlaySink {
     }
 
     async fn stop_pipeline(&self) {
-        self.stop_track_only().await;
-        let _ = self.send_pipe_cmd("ACTION=STOP\n").await;
-        drop(self.cli_stdin.lock().await.take());
-        drop(self.cmd_pipe.lock().await.take());
-
-        let (cli, dacp, dacp_task, readers, temp_dir) = {
-            let mut rt = self.rt.lock().await;
-            (
-                rt.cli.take(),
-                rt.dacp.take(),
-                rt.dacp_task.take(),
-                std::mem::take(&mut rt.reader_tasks),
-                rt.temp_dir.take(),
-            )
-        };
-        if let Some(t) = dacp_task {
-            t.abort();
-            let _ = t.await;
-        }
-        for h in readers {
-            h.abort();
-            let _ = h.await;
-        }
-        if let Some(mut child) = cli {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-        if let Some(d) = dacp {
-            d.close().await;
-        }
-        if let Some(dir) = temp_dir {
-            let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
-        }
-        self.proxy.clear_grant();
+        stop_pipeline_if_gen(&self.control_ctx(), true, None).await;
     }
 
     async fn start_pipeline(&self) -> Result<(), String> {
@@ -661,7 +651,9 @@ impl AirPlaySink {
         };
 
         let (vol, muted) = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            st.transport_failed = false;
+            st.route_protocol = self.target.protocol;
             (st.volume, st.muted)
         };
         let argv = cliairplay_argv(
@@ -728,31 +720,26 @@ impl AirPlaySink {
         let st_d = Arc::clone(&self.state);
         let cmd_lock_d = Arc::clone(&self.cmd_lock);
         let cmd_pipe_d = Arc::clone(&self.cmd_pipe);
+        let cli_stdin_d = Arc::clone(&self.cli_stdin);
         let pcm_n_d = Arc::clone(&self.pcm_notify);
         let rt_d = Arc::clone(&self.rt);
         let proxy_d = Arc::clone(&self.proxy);
         let persist_d = self.options.persistent;
         let dacp_task = tokio::spawn(async move {
+            let ctx = AirPlayControlCtx {
+                state: &st_d,
+                cmd_lock: &cmd_lock_d,
+                cmd_pipe: &cmd_pipe_d,
+                cli_stdin: &cli_stdin_d,
+                pcm_notify: &pcm_n_d,
+                rt: &rt_d,
+                proxy: &proxy_d,
+                persistent: persist_d,
+            };
             while let Some(action) = dacp_rx.recv().await {
-                dispatch_dacp_action(
-                    action,
-                    &st_d,
-                    &cmd_lock_d,
-                    &cmd_pipe_d,
-                    &pcm_n_d,
-                    &rt_d,
-                    &proxy_d,
-                    persist_d,
-                )
-                .await;
+                dispatch_dacp_action(action, &ctx).await;
             }
         });
-
-        {
-            let mut st = self.state.lock().unwrap();
-            st.transport_failed = false;
-            st.route_protocol = self.target.protocol;
-        }
 
         *self.cli_stdin.lock().await = stdin;
         *self.cmd_pipe.lock().await = Some(cmd_pipe);
@@ -958,21 +945,6 @@ async fn wait_notified_timeout<T>(
     .map_err(|_| "timed out waiting for AirPlay readiness".to_string())?
 }
 
-async fn stop_track_tasks(rt: &AsyncMutex<PipelineRuntime>) {
-    let (t, a, p) = {
-        let mut rt_g = rt.lock().await;
-        (
-            rt_g.track_task.take(),
-            rt_g.artwork_task.take(),
-            rt_g.progress_task.take(),
-        )
-    };
-    for h in [a, p, t].into_iter().flatten() {
-        h.abort();
-        let _ = h.await;
-    }
-}
-
 fn mark_error_state(st: &mut SharedState) -> bool {
     let changed = st.playback.state != PlayerState::Idle
         || st.playback.idle_reason != Some(IdleReason::Error)
@@ -1001,10 +973,14 @@ fn reset_track_state(st: &mut SharedState) {
     st.input_starved = false;
 }
 
-fn apply_play_pause_state(state_ref: &Arc<Mutex<SharedState>>, playing: bool) {
+fn apply_play_pause_state(state_ref: &Arc<Mutex<SharedState>>, playing: bool, expected_gen: u64) {
     let emit = {
         let mut st = state_ref.lock().unwrap();
-        if st.playback.state == PlayerState::Idle {
+        if st.closed
+            || st.playback.state == PlayerState::Idle
+            || st.load_gen != expected_gen
+            || !st.start_cmd_sent
+        {
             return;
         }
         st.autoplay = playing;
@@ -1021,17 +997,17 @@ fn apply_play_pause_state(state_ref: &Arc<Mutex<SharedState>>, playing: bool) {
     }
 }
 
-async fn handle_dacp_play_pause(
+async fn execute_play_pause_on(
     target_playing: Option<bool>,
     state_ref: &Arc<Mutex<SharedState>>,
     cmd_lock: &AsyncMutex<()>,
     cmd_pipe: &AsyncMutex<Option<tokio::fs::File>>,
-) {
+) -> Result<(), String> {
     let _cmd_guard = cmd_lock.lock().await;
-    let resolved_playing = {
+    let (resolved_playing, play_gen) = {
         let mut st = state_ref.lock().unwrap();
         if st.closed || st.playback.state == PlayerState::Idle {
-            return;
+            return Ok(());
         }
         let next = target_playing.unwrap_or_else(|| {
             !(st.playback.state == PlayerState::Playing
@@ -1039,40 +1015,162 @@ async fn handle_dacp_play_pause(
         });
         if !st.start_cmd_sent {
             st.autoplay = next;
-            return;
+            return Ok(());
         }
-        next
+        (next, st.load_gen)
     };
     let cmd = if resolved_playing {
         "ACTION=PLAY\n"
     } else {
         "ACTION=PAUSE\n"
     };
-    if write_pipe_cmd_locked(cmd_pipe, cmd).await.is_ok() {
-        apply_play_pause_state(state_ref, resolved_playing);
+    write_pipe_cmd_locked(cmd_pipe, cmd).await?;
+    apply_play_pause_state(state_ref, resolved_playing, play_gen);
+    Ok(())
+}
+
+fn is_gen_active(state: &Arc<Mutex<SharedState>>, expected_gen: Option<u64>) -> bool {
+    let st = state.lock().unwrap();
+    expected_gen.is_none_or(|g| !st.closed && st.load_gen == g)
+}
+
+fn mark_cancelled_state(st: &mut SharedState) -> (PlaybackSnapshot, Option<StatusCallback>) {
+    st.url = None;
+    st.headers.clear();
+    reset_track_state(st);
+    st.pos.reset(0.0, false);
+    st.playback.state = PlayerState::Idle;
+    st.playback.current_time = 0.0;
+    st.playback.idle_reason = Some(IdleReason::Cancelled);
+    (st.playback.clone(), st.callback.clone())
+}
+
+async fn stop_track_only_if_gen(ctx: &AirPlayControlCtx<'_>, expected_gen: Option<u64>) {
+    let (t, a, p) = {
+        let mut rt_g = ctx.rt.lock().await;
+        if !is_gen_active(ctx.state, expected_gen) {
+            return;
+        }
+        (
+            rt_g.track_task.take(),
+            rt_g.artwork_task.take(),
+            rt_g.progress_task.take(),
+        )
+    };
+    for h in [a, p, t].into_iter().flatten() {
+        h.abort();
+        let _ = h.await;
+    }
+    let mut st = ctx.state.lock().unwrap();
+    if expected_gen.is_none_or(|g| !st.closed && st.load_gen == g) {
+        reset_track_state(&mut st);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_dacp_action(
-    action: DacpAction,
-    state_ref: &Arc<Mutex<SharedState>>,
-    cmd_lock: &AsyncMutex<()>,
-    cmd_pipe: &AsyncMutex<Option<tokio::fs::File>>,
-    pcm_notify: &Arc<Notify>,
-    rt: &AsyncMutex<PipelineRuntime>,
-    proxy: &SinkProxySlot,
-    persistent: bool,
+async fn stop_track_only_on(ctx: &AirPlayControlCtx<'_>) {
+    stop_track_only_if_gen(ctx, None).await;
+}
+
+async fn stop_pipeline_if_gen(
+    ctx: &AirPlayControlCtx<'_>,
+    abort_dacp_task: bool,
+    expected_gen: Option<u64>,
 ) {
+    stop_track_only_if_gen(ctx, expected_gen).await;
+    {
+        let _cmd_guard = ctx.cmd_lock.lock().await;
+        if !is_gen_active(ctx.state, expected_gen) {
+            return;
+        }
+        let _ = write_pipe_cmd_locked(ctx.cmd_pipe, "ACTION=STOP\n").await;
+    }
+
+    let (cli_stdin, cmd_pipe, cli, dacp, dacp_task, readers, temp_dir) = {
+        let mut cli_stdin_g = ctx.cli_stdin.lock().await;
+        let mut cmd_pipe_g = ctx.cmd_pipe.lock().await;
+        let mut rt = ctx.rt.lock().await;
+        if !is_gen_active(ctx.state, expected_gen) {
+            return;
+        }
+        (
+            cli_stdin_g.take(),
+            cmd_pipe_g.take(),
+            rt.cli.take(),
+            rt.dacp.take(),
+            if abort_dacp_task {
+                rt.dacp_task.take()
+            } else {
+                None
+            },
+            std::mem::take(&mut rt.reader_tasks),
+            rt.temp_dir.take(),
+        )
+    };
+    drop(cli_stdin);
+    drop(cmd_pipe);
+    if let Some(t) = dacp_task {
+        t.abort();
+        let _ = t.await;
+    }
+    for h in readers {
+        h.abort();
+        let _ = h.await;
+    }
+    if let Some(mut child) = cli {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    if let Some(d) = dacp {
+        d.close().await;
+    }
+    if let Some(dir) = temp_dir {
+        let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+    }
+    let st = ctx.state.lock().unwrap();
+    if expected_gen.is_none_or(|g| !st.closed && st.load_gen == g) {
+        ctx.proxy.clear_grant();
+    }
+}
+
+async fn stop_playback_on(ctx: &AirPlayControlCtx<'_>, abort_dacp_task: bool) {
+    let (stop_gen, emit) = {
+        let mut st = ctx.state.lock().unwrap();
+        if st.closed {
+            return;
+        }
+        st.load_gen = st.load_gen.wrapping_add(1);
+        let emit = mark_cancelled_state(&mut st);
+        ctx.proxy.clear_grant();
+        (st.load_gen, emit)
+    };
+    ctx.pcm_notify.notify_waiters();
+    if ctx.persistent {
+        stop_track_only_if_gen(ctx, Some(stop_gen)).await;
+        let _cmd_guard = ctx.cmd_lock.lock().await;
+        if is_gen_active(ctx.state, Some(stop_gen)) {
+            let _ = write_pipe_cmd_locked(ctx.cmd_pipe, "ACTION=FLUSH\n").await;
+        }
+    } else if is_gen_active(ctx.state, Some(stop_gen)) {
+        stop_pipeline_if_gen(ctx, abort_dacp_task, Some(stop_gen)).await;
+    }
+    if !is_gen_active(ctx.state, Some(stop_gen)) {
+        return;
+    }
+    if let (snap, Some(cb)) = emit {
+        cb(snap);
+    }
+}
+
+async fn dispatch_dacp_action(action: DacpAction, ctx: &AirPlayControlCtx<'_>) {
     match action {
         DacpAction::Volume { level, muted } => {
-            let mut st = state_ref.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap();
             st.volume = level.clamp(0.0, 1.0);
             st.muted = muted;
         }
         DacpAction::Control("volumeup") | DacpAction::Control("volumedown") => {
             let pct = {
-                let mut st = state_ref.lock().unwrap();
+                let mut st = ctx.state.lock().unwrap();
                 let delta = if matches!(action, DacpAction::Control("volumeup")) {
                     0.05
                 } else {
@@ -1082,11 +1180,11 @@ async fn dispatch_dacp_action(
                 st.muted = false;
                 (st.volume * 100.0).round() as u32
             };
-            let _ = send_pipe_cmd_on(cmd_lock, cmd_pipe, &format!("VOLUME={pct}\n")).await;
+            let _ = send_pipe_cmd_on(ctx.cmd_lock, ctx.cmd_pipe, &format!("VOLUME={pct}\n")).await;
         }
         DacpAction::Control("mutetoggle") => {
             let pct = {
-                let mut st = state_ref.lock().unwrap();
+                let mut st = ctx.state.lock().unwrap();
                 st.muted = !st.muted;
                 if st.muted {
                     0
@@ -1094,45 +1192,19 @@ async fn dispatch_dacp_action(
                     (st.volume * 100.0).round() as u32
                 }
             };
-            let _ = send_pipe_cmd_on(cmd_lock, cmd_pipe, &format!("VOLUME={pct}\n")).await;
+            let _ = send_pipe_cmd_on(ctx.cmd_lock, ctx.cmd_pipe, &format!("VOLUME={pct}\n")).await;
         }
         DacpAction::Control("play") => {
-            handle_dacp_play_pause(Some(true), state_ref, cmd_lock, cmd_pipe).await;
+            let _ = execute_play_pause_on(Some(true), ctx.state, ctx.cmd_lock, ctx.cmd_pipe).await;
         }
         DacpAction::Control("pause") => {
-            handle_dacp_play_pause(Some(false), state_ref, cmd_lock, cmd_pipe).await;
+            let _ = execute_play_pause_on(Some(false), ctx.state, ctx.cmd_lock, ctx.cmd_pipe).await;
         }
         DacpAction::Control("toggle_play_pause") => {
-            handle_dacp_play_pause(None, state_ref, cmd_lock, cmd_pipe).await;
+            let _ = execute_play_pause_on(None, ctx.state, ctx.cmd_lock, ctx.cmd_pipe).await;
         }
         DacpAction::Control("stop") => {
-            {
-                let mut st = state_ref.lock().unwrap();
-                st.load_gen = st.load_gen.wrapping_add(1);
-                st.url = None;
-                st.headers.clear();
-                reset_track_state(&mut st);
-                st.pos.reset(0.0, false);
-                st.playback.state = PlayerState::Idle;
-                st.playback.current_time = 0.0;
-                st.playback.idle_reason = Some(IdleReason::Cancelled);
-            }
-            proxy.clear_grant();
-            pcm_notify.notify_waiters();
-            stop_track_tasks(rt).await;
-            let cmd = if persistent {
-                "ACTION=FLUSH\n"
-            } else {
-                "ACTION=STOP\n"
-            };
-            let _ = send_pipe_cmd_on(cmd_lock, cmd_pipe, cmd).await;
-            let emit = {
-                let st = state_ref.lock().unwrap();
-                (st.playback.clone(), st.callback.clone())
-            };
-            if let (snap, Some(cb)) = emit {
-                cb(snap);
-            }
+            stop_playback_on(ctx, false).await;
         }
         _ => {}
     }
@@ -1617,7 +1689,7 @@ impl AirPlaySink {
         }
 
         // Release op_lock while awaiting `[STATUS] audio` (up to 30s) so concurrent
-        // `stop()`/`shutdown()` calls are not blocked behind a slow or stalled stream.
+        // `stop()`/`shutdown()` calls do not block behind a slow or stalled stream.
         drop(op_guard);
         let ready = self.wait_for_audio_ready(my_gen).await;
         let _guard = self.op_lock.lock().await;
@@ -1770,27 +1842,7 @@ impl AirPlaySink {
 
     async fn set_play_state(&self, playing: bool) -> Result<(), String> {
         let _guard = self.op_lock.lock().await;
-        {
-            let _cmd_guard = self.cmd_lock.lock().await;
-            {
-                let mut st = self.state.lock().unwrap();
-                if st.closed || st.playback.state == PlayerState::Idle {
-                    return Ok(());
-                }
-                if !st.start_cmd_sent {
-                    st.autoplay = playing;
-                    return Ok(());
-                }
-            }
-            let cmd = if playing {
-                "ACTION=PLAY\n"
-            } else {
-                "ACTION=PAUSE\n"
-            };
-            write_pipe_cmd_locked(&self.cmd_pipe, cmd).await?;
-        }
-        apply_play_pause_state(&self.state, playing);
-        Ok(())
+        execute_play_pause_on(Some(playing), &self.state, &self.cmd_lock, &self.cmd_pipe).await
     }
 }
 
@@ -1878,31 +1930,7 @@ impl AudioBackend for AirPlaySink {
         }
         self.pcm_notify.notify_waiters();
         let _guard = self.op_lock.lock().await;
-        if self.state.lock().unwrap().closed {
-            return Ok(());
-        }
-        {
-            let mut st = self.state.lock().unwrap();
-            st.load_gen = st.load_gen.wrapping_add(1);
-        }
-        self.pcm_notify.notify_waiters();
-        self.proxy.clear_grant();
-        self.stop_track_only().await;
-        if self.options.persistent {
-            let _ = self.send_pipe_cmd("ACTION=FLUSH\n").await;
-        } else {
-            self.stop_pipeline().await;
-        }
-        {
-            let mut st = self.state.lock().unwrap();
-            st.url = None;
-            st.headers.clear();
-            st.pos.reset(0.0, false);
-            st.playback.state = PlayerState::Idle;
-            st.playback.current_time = 0.0;
-            st.playback.idle_reason = Some(IdleReason::Cancelled);
-        }
-        self.emit(self.status());
+        stop_playback_on(&self.control_ctx(), true).await;
         Ok(())
     }
 
@@ -2134,7 +2162,7 @@ mod tests {
                 .await
         });
 
-        // Wait until load_with_lock reaches Buffering + track_task stored (meaning Phase 1 dropped op_lock
+        // Wait until load_with_lock reaches Buffering + track_task stored (meaning op_lock has been dropped
         // and wait_for_audio_ready is now parked waiting on `[STATUS] audio`).
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -2258,12 +2286,12 @@ mod tests {
             st.start_cmd_sent = false;
         }
 
-        // Before ACTION=START is sent, pause() must defer by updating autoplay without writing to pipe.
+        // Before load_with_lock sends ACTION=START, pause() must defer by updating autoplay without writing to pipe.
         sink.pause().await.unwrap();
         assert!(!sink.state.lock().unwrap().autoplay);
         assert!(std::fs::read_to_string(pipe_file.path()).unwrap().is_empty());
 
-        // Once ACTION=START has been written (start_cmd_sent == true) even before [STATUS] started,
+        // Once load_with_lock writes ACTION=START (start_cmd_sent == true), even before [STATUS] started,
         // pause() and play() must write ACTION=PAUSE / ACTION=PLAY to the pipe.
         {
             let mut st = sink.state.lock().unwrap();
@@ -2289,5 +2317,366 @@ mod tests {
         );
 
         sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dacp_control_play_pause_and_stop_clear_proxy_grant_and_state() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                    .await;
+            }
+        });
+
+        let mut opts = AirPlayOptions::default();
+        opts.persistent = false;
+        opts.allow_loopback = false;
+        opts.allowed_loopback_origins = vec![("127.0.0.1".into(), port)];
+        let sink = AirPlaySink::new(AirPlayTarget::default(), opts);
+
+        let pipe_file = tempfile::NamedTempFile::new().unwrap();
+        let writer = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(pipe_file.path())
+            .await
+            .unwrap();
+        *sink.cmd_pipe.lock().await = Some(writer);
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Authorization".into(), "Bearer secret".into());
+        let (proxy_url, _) = sink
+            .proxy
+            .prepare_url(
+                &format!("http://127.0.0.1:{port}/track.mp3"),
+                &hdrs,
+                false,
+                &sink.options.allowed_loopback_origins,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reqwest::get(&proxy_url).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+
+        {
+            let mut st = sink.state.lock().unwrap();
+            st.url = Some(format!("http://127.0.0.1:{port}/track.mp3"));
+            st.headers = hdrs;
+            st.playback.state = PlayerState::Buffering;
+            st.autoplay = true;
+            st.start_pending = true;
+            st.start_cmd_sent = false;
+        }
+
+        // Toggle before start_cmd_sent defers via autoplay without writing to cmd_pipe.
+        let ctx = sink.control_ctx();
+        dispatch_dacp_action(DacpAction::Control("toggle_play_pause"), &ctx).await;
+        assert!(!sink.state.lock().unwrap().autoplay);
+        assert!(std::fs::read_to_string(pipe_file.path()).unwrap().is_empty());
+
+        // Play / pause after start_cmd_sent writes pipe commands even while start_pending.
+        sink.state.lock().unwrap().start_cmd_sent = true;
+        dispatch_dacp_action(DacpAction::Control("play"), &ctx).await;
+        assert_eq!(sink.status().state, PlayerState::Playing);
+        dispatch_dacp_action(DacpAction::Control("pause"), &ctx).await;
+        assert_eq!(sink.status().state, PlayerState::Paused);
+
+        // DACP stop in !persistent mode clears state/grant, tears down cmd_pipe, and sends ACTION=STOP.
+        dispatch_dacp_action(DacpAction::Control("stop"), &ctx).await;
+        {
+            let st = sink.state.lock().unwrap();
+            assert!(st.url.is_none());
+            assert!(st.headers.is_empty());
+            assert_eq!(st.playback.state, PlayerState::Idle);
+            assert_eq!(st.playback.idle_reason, Some(IdleReason::Cancelled));
+        }
+        assert!(sink.cmd_pipe.lock().await.is_none());
+        assert_eq!(
+            std::fs::read_to_string(pipe_file.path()).unwrap(),
+            "ACTION=PLAY\nACTION=PAUSE\nACTION=STOP\n"
+        );
+        assert_eq!(
+            reqwest::get(&proxy_url).await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        // DACP stop when st.closed == true is a no-op and must not overwrite playback state.
+        sink.state.lock().unwrap().closed = true;
+        sink.state.lock().unwrap().playback.idle_reason = Some(IdleReason::Error);
+        dispatch_dacp_action(DacpAction::Control("stop"), &ctx).await;
+        assert_eq!(
+            sink.state.lock().unwrap().playback.idle_reason,
+            Some(IdleReason::Error)
+        );
+
+        sink.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn load_with_lock_re_reads_autoplay_and_allows_play_before_started_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let audio_go = dir.path().join("audio.go");
+        let started_go = dir.path().join("started.go");
+        let cmd_log = dir.path().join("cmds.log");
+        let mock_cli = dir.path().join("mock-cli.sh");
+        let mock_ff = dir.path().join("mock-ff.sh");
+
+        let cli_script = format!(
+            "#!/bin/sh\nset -e\ncmd=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--cmdpipe\" ]; then cmd=\"$2\"; shift 2; else shift; fi\ndone\necho \"[STATUS] route protocol=airplay2\"\ncat >/dev/null &\npcm_pid=$!\n{{\n  while [ ! -f \"{audio_go}\" ]; do sleep 0.01; done\n  echo \"[STATUS] audio\"\n}} &\nwhile IFS= read -r line; do\n  echo \"$line\" >> \"{cmd_log}\"\n  if [ \"$line\" = \"ACTION=START\" ]; then\n    {{\n      while [ ! -f \"{started_go}\" ]; do sleep 0.01; done\n      echo \"[STATUS] started\"\n    }} &\n  fi\ndone < \"$cmd\"\nwait $pcm_pid 2>/dev/null || true\n",
+            audio_go = audio_go.display(),
+            started_go = started_go.display(),
+            cmd_log = cmd_log.display(),
+        );
+        let ff_script = "#!/bin/sh\nhead -c 65536 /dev/zero\nsleep 30\n";
+        std::fs::write(&mock_cli, cli_script).unwrap();
+        std::fs::write(&mock_ff, ff_script).unwrap();
+        std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&mock_ff, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opts = AirPlayOptions {
+            cliairplay_bin: mock_cli.to_string_lossy().into_owned(),
+            ffmpeg_bin: mock_ff.to_string_lossy().into_owned(),
+            allow_loopback: true,
+            ..Default::default()
+        };
+        let target = AirPlayTarget {
+            host: "192.168.1.50".into(),
+            ..Default::default()
+        };
+        let sink = Arc::new(AirPlaySink::new(target, opts));
+        let sink_load = Arc::clone(&sink);
+        let load_task = tokio::spawn(async move {
+            sink_load
+                .load(
+                    "http://127.0.0.1:9/dummy.mp3",
+                    "audio/mpeg",
+                    &HashMap::new(),
+                    true,
+                    0.0,
+                    SinkMetadata::default(),
+                )
+                .await
+        });
+
+        // Wait until load_with_lock has entered wait_for_audio_ready (op_lock released, !start_cmd_sent).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let ready = {
+                let st = sink.state.lock().unwrap();
+                st.playback.state == PlayerState::Buffering && !st.start_cmd_sent
+            };
+            let has_task = sink.rt.lock().await.track_task.is_some();
+            if ready && has_task {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for Buffering state");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Calling pause() before ACTION=START must mutate st.autoplay without writing ACTION=PAUSE yet.
+        sink.pause().await.unwrap();
+        assert!(!sink.state.lock().unwrap().autoplay);
+        let pre_start_cmds = std::fs::read_to_string(&cmd_log).unwrap_or_default();
+        assert!(!pre_start_cmds.contains("ACTION=PAUSE"), "{pre_start_cmds}");
+
+        // Release [STATUS] audio and wait for load_with_lock to send ACTION=START and complete.
+        std::fs::write(&audio_go, b"1").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), load_task)
+            .await
+            .expect("load_task timed out after audio ready")
+            .unwrap()
+            .unwrap();
+
+        let start_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let start_cmds = std::fs::read_to_string(&cmd_log).unwrap_or_default();
+            if start_cmds.contains("ACTION=START\nACTION=PAUSE\n") {
+                break;
+            }
+            assert!(
+                Instant::now() < start_deadline,
+                "expected ACTION=START+PAUSE in {start_cmds}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Before [STATUS] started arrives (start_pending == true), play() must write ACTION=PLAY.
+        assert!(sink.state.lock().unwrap().start_pending);
+        assert!(sink.state.lock().unwrap().start_cmd_sent);
+        sink.play().await.unwrap();
+        let play_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let cmds = std::fs::read_to_string(&cmd_log).unwrap_or_default();
+            if cmds.contains("ACTION=PLAY\n") {
+                break;
+            }
+            assert!(Instant::now() < play_deadline, "expected ACTION=PLAY in {cmds}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        std::fs::write(&started_go, b"1").unwrap();
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_playback_on_does_not_clobber_superseding_load_gen() {
+        let pipe_file = tempfile::NamedTempFile::new().unwrap();
+        let writer = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(pipe_file.path())
+            .await
+            .unwrap();
+
+        let sink = Arc::new(AirPlaySink::new(
+            AirPlayTarget::default(),
+            AirPlayOptions::default(),
+        ));
+        *sink.cmd_pipe.lock().await = Some(writer);
+        {
+            let mut st = sink.state.lock().unwrap();
+            st.load_gen = 1;
+            st.url = Some("http://example.com/old.mp3".into());
+            st.playback.state = PlayerState::Playing;
+        }
+
+        // Hold rt lock so stop_playback_on suspends before stop_track_only_if_gen.
+        let rt_guard = sink.rt.lock().await;
+        let sink_stop = Arc::clone(&sink);
+        let stop_task = tokio::spawn(async move {
+            stop_playback_on(&sink_stop.control_ctx(), false).await;
+        });
+
+        // Wait until stop_playback_on applies its initial load_gen bump & mark_cancelled_state.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sink.state.lock().unwrap().load_gen < 2 {
+            assert!(Instant::now() < deadline, "stop_playback_on did not advance load_gen");
+            tokio::task::yield_now().await;
+        }
+
+        // Simulate a superseding load advancing load_gen and populating new track state.
+        {
+            let mut st = sink.state.lock().unwrap();
+            st.load_gen = st.load_gen.wrapping_add(1);
+            st.url = Some("http://example.com/new.mp3".into());
+            st.playback.state = PlayerState::Buffering;
+            st.start_pending = true;
+        }
+        drop(rt_guard);
+
+        tokio::time::timeout(Duration::from_secs(2), stop_task)
+            .await
+            .expect("stop_task timed out")
+            .unwrap();
+
+        {
+            let st = sink.state.lock().unwrap();
+            assert_eq!(st.url.as_deref(), Some("http://example.com/new.mp3"));
+            assert_eq!(st.playback.state, PlayerState::Buffering);
+            assert!(st.start_pending);
+        }
+        assert!(std::fs::read_to_string(pipe_file.path()).unwrap().is_empty());
+
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_playback_on_non_persistent_does_not_clobber_superseding_pipeline_or_grant() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest",
+                    )
+                    .await;
+            }
+        });
+
+        let pipe_file = tempfile::NamedTempFile::new().unwrap();
+        let writer = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(pipe_file.path())
+            .await
+            .unwrap();
+        let pipeline_dir = tempfile::tempdir().unwrap();
+        let pipeline_dir_path = pipeline_dir.path().to_path_buf();
+
+        let mut opts = AirPlayOptions::default();
+        opts.persistent = false;
+        opts.allow_loopback = false;
+        opts.allowed_loopback_origins = vec![("127.0.0.1".into(), port)];
+        let sink = Arc::new(AirPlaySink::new(AirPlayTarget::default(), opts));
+        *sink.cmd_pipe.lock().await = Some(writer);
+        sink.rt.lock().await.temp_dir = Some(pipeline_dir);
+        {
+            let mut st = sink.state.lock().unwrap();
+            st.load_gen = 1;
+            st.url = Some(format!("http://127.0.0.1:{port}/old.mp3"));
+            st.playback.state = PlayerState::Playing;
+        }
+
+        // Hold rt lock so !persistent stop_playback_on suspends inside stop_pipeline_if_gen.
+        let rt_guard = sink.rt.lock().await;
+        let sink_stop = Arc::clone(&sink);
+        let stop_task = tokio::spawn(async move {
+            stop_playback_on(&sink_stop.control_ctx(), false).await;
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sink.state.lock().unwrap().load_gen < 2 {
+            assert!(Instant::now() < deadline, "stop_playback_on did not advance load_gen");
+            tokio::task::yield_now().await;
+        }
+
+        // Simulate a superseding load advancing load_gen and creating a new proxy grant.
+        let (new_proxy_url, _) = sink
+            .proxy
+            .prepare_url(
+                &format!("http://127.0.0.1:{port}/new.mp3"),
+                &HashMap::new(),
+                false,
+                &sink.options.allowed_loopback_origins,
+            )
+            .await
+            .unwrap();
+        {
+            let mut st = sink.state.lock().unwrap();
+            st.load_gen = st.load_gen.wrapping_add(1);
+            st.url = Some(format!("http://127.0.0.1:{port}/new.mp3"));
+            st.playback.state = PlayerState::Buffering;
+            st.start_pending = true;
+        }
+        drop(rt_guard);
+
+        tokio::time::timeout(Duration::from_secs(2), stop_task)
+            .await
+            .expect("stop_task timed out")
+            .unwrap();
+
+        assert!(sink.cmd_pipe.lock().await.is_some());
+        assert!(sink.rt.lock().await.temp_dir.is_some());
+        assert!(pipeline_dir_path.exists());
+        assert!(std::fs::read_to_string(pipe_file.path()).unwrap().is_empty());
+        let grant_resp = reqwest::get(&new_proxy_url).await.unwrap();
+        assert_eq!(grant_resp.status(), reqwest::StatusCode::OK);
+
+        sink.shutdown().await;
+        srv.abort();
     }
 }
