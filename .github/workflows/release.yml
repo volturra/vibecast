@@ -22,6 +22,7 @@ name: Release
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 # Never cancel an in-flight release; overlapping releases would race on tags/tap.
 concurrency:
@@ -46,6 +47,8 @@ jobs:
       release_created: ${{ steps.rp.outputs.release_created }}
       tag: ${{ steps.rp.outputs.tag_name }}
       version: ${{ steps.rp.outputs.version }}
+      android_enabled: ${{ steps.caps.outputs.android_enabled }}
+      homebrew_enabled: ${{ steps.caps.outputs.homebrew_enabled }}
     steps:
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: rp
@@ -56,6 +59,26 @@ jobs:
           # "Approve workflows to run" banner (no long-lived credential).
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+      - name: Detect optional release secrets
+        id: caps
+        if: steps.rp.outputs.release_created == 'true'
+        env:
+          HAS_ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_ANDROID_STORE_PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_ANDROID_KEY_PW: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+          HAS_HOMEBREW_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
+        run: |
+          if [ "$HAS_ANDROID_KEYSTORE" = "true" ] && [ "$HAS_ANDROID_STORE_PW" = "true" ] && [ "$HAS_ANDROID_KEY_ALIAS" = "true" ] && [ "$HAS_ANDROID_KEY_PW" = "true" ]; then
+            echo "android_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "android_enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$HAS_HOMEBREW_KEY" = "true" ]; then
+            echo "homebrew_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "homebrew_enabled=false" >> "$GITHUB_OUTPUT"
+          fi
       # release-please bumps [workspace.package].version via the toml updater but
       # cannot update Cargo.lock's member entries (the cargo-workspace plugin
       # rejects `version.workspace = true`). Let cargo sync the lockfile on the
@@ -114,16 +137,21 @@ jobs:
           key: release-${{ matrix.target }}
       - name: Install aws-lc-rs build deps
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang
-      - name: Build vibecast (release)
-        run: cargo build -p vibecast-cli --release --locked --target ${{ matrix.target }}
+      - name: Build vibecast + vibecast-audio-daemon (release)
+        run: cargo build -p vibecast-cli -p vibecast-audio-daemon --release --locked --target ${{ matrix.target }}
       - name: Package
         run: |
-          name="vibecast-${{ needs.release-please.outputs.tag }}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/vibecast" "dist/$name/vibecast"
-          cp LICENSE README.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          set -euo pipefail
+          tag='${{ needs.release-please.outputs.tag }}'
+          target='${{ matrix.target }}'
+          for bin in vibecast vibecast-audio-daemon; do
+            name="${bin}-${tag}-${target}"
+            mkdir -p "dist/$name"
+            cp "target/$target/release/$bin" "dist/$name/$bin"
+            cp LICENSE README.md "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: linux-${{ matrix.arch }}
@@ -151,16 +179,21 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: release-aarch64-apple-darwin
-      - name: Build vibecast (release)
-        run: cargo build -p vibecast-cli --release --locked --target aarch64-apple-darwin
+      - name: Build vibecast + vibecast-audio-daemon (release)
+        run: cargo build -p vibecast-cli -p vibecast-audio-daemon --release --locked --target aarch64-apple-darwin
       - name: Package
         run: |
-          name="vibecast-${{ needs.release-please.outputs.tag }}-aarch64-apple-darwin"
-          mkdir -p "dist/$name"
-          cp "target/aarch64-apple-darwin/release/vibecast" "dist/$name/vibecast"
-          cp LICENSE README.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          set -euo pipefail
+          tag='${{ needs.release-please.outputs.tag }}'
+          target='aarch64-apple-darwin'
+          for bin in vibecast vibecast-audio-daemon; do
+            name="${bin}-${tag}-${target}"
+            mkdir -p "dist/$name"
+            cp "target/$target/release/$bin" "dist/$name/$bin"
+            cp LICENSE README.md "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: macos-arm64
@@ -172,7 +205,7 @@ jobs:
   # --- Signed Android APK ---------------------------------------------------
   build-android:
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.android_enabled == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -288,11 +321,14 @@ jobs:
     # any build failure means no assets, no promote, no tap, and the release
     # stays a hidden draft.
     if: >-
+      always() &&
+      !cancelled() &&
+      needs.release-please.result == 'success' &&
       needs.release-please.outputs.release_created == 'true' &&
       needs.build-linux.result == 'success' &&
       needs.build-macos.result == 'success' &&
-      needs.build-android.result == 'success' &&
-      needs.docker.result == 'success'
+      needs.docker.result == 'success' &&
+      (needs.build-android.result == 'success' || (needs.release-please.outputs.android_enabled != 'true' && needs.build-android.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -310,14 +346,26 @@ jobs:
           tag='${{ needs.release-please.outputs.tag }}'
           mkdir -p release
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.apk' \) -exec cp {} release/ \;
-          (cd release && sha256sum -- *.tar.gz *.apk > "vibecast-$tag-SHA256SUMS.txt")
+          (
+            cd release
+            shopt -s nullglob
+            files=(*.tar.gz *.apk)
+            if [ "${#files[@]}" -eq 0 ]; then
+              echo "No release assets collected" >&2
+              exit 1
+            fi
+            sha256sum -- "${files[@]}" > "vibecast-$tag-SHA256SUMS.txt"
+          )
           ls -l release
-      - name: Attest binary provenance
+      - name: Attest tarball provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: |
-            release/*.tar.gz
-            release/*.apk
+          subject-path: release/*.tar.gz
+      - name: Attest Android APK provenance
+        if: needs.release-please.outputs.android_enabled == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*.apk
       - name: Upload assets, add :latest + semver tag, publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -337,7 +385,7 @@ jobs:
   # --- Update the public Homebrew tap ---------------------------------------
   homebrew:
     needs: [release-please, publish]
-    if: needs.release-please.outputs.release_created == 'true'
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.homebrew_enabled == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -352,10 +400,15 @@ jobs:
           version='${{ needs.release-please.outputs.version }}'
           gh release download "$tag" -p '*SHA256SUMS.txt' -D sums
           sums="sums/vibecast-$tag-SHA256SUMS.txt"
-          get() { awk -v f="$1" '$2 ~ f {print $1}' "$sums"; }
+          get() { awk -v f="vibecast-$tag-$1" '{ sub(/^\*/, "", $2); if ($2 == f) print $1 }' "$sums"; }
           sha_macos=$(get "aarch64-apple-darwin.tar.gz")
           sha_linux_arm=$(get "aarch64-unknown-linux-gnu.tar.gz")
           sha_linux_amd=$(get "x86_64-unknown-linux-gnu.tar.gz")
+          if [ -z "$sha_macos" ] || [ -z "$sha_linux_arm" ] || [ -z "$sha_linux_amd" ]; then
+            echo "Missing expected tarball checksum in $sums" >&2
+            cat "$sums" >&2
+            exit 1
+          fi
           base="https://github.com/${{ github.repository }}/releases/download/$tag"
           sed \
             -e "s|__VERSION__|$version|g" \
