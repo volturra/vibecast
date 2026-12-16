@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.3.0](https://github.com/volturra/vibecast/compare/v0.2.1...v0.3.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* **settings:** add typed per-player app settings ([#76](https://github.com/volturra/vibecast/issues/76))
+* `PlatformInputs` and the FFI `ServerConfig` gain a `local_ip` field, and `CastAdvertisement` no longer owns the mDNS responder (use `MdnsResponder` under the `mdns` feature).
+
+### Features
+
+* add pluggable media pipeline, multi-sink audio/video, and DefaultMedia ([68a2595](https://github.com/volturra/vibecast/commit/68a259507982c3e30c35917016e71171fe596c39))
+* **android:** always-on receiver with log dashboard ([#132](https://github.com/volturra/vibecast/issues/132)) ([a647eb8](https://github.com/volturra/vibecast/commit/a647eb8f3c2dc59f98debe9d457f77f134557aa0))
+* **dazn:** add DAZN app provider ([#94](https://github.com/volturra/vibecast/issues/94)) ([d6061c0](https://github.com/volturra/vibecast/commit/d6061c0f5ebfdf6f9248a8364ed91475a6d623f0))
+* **ffi:** add log sink callback ([#131](https://github.com/volturra/vibecast/issues/131)) ([88b8a5c](https://github.com/volturra/vibecast/commit/88b8a5cc85fdbd4e5766c59ae1705ae2bb876c4f))
+* **kodi:** selectable player settings and HDMI HDCP reporting ([#127](https://github.com/volturra/vibecast/issues/127)) ([91176bf](https://github.com/volturra/vibecast/commit/91176bf57703a4facd116dbe3eb4d140dd29f6e3))
+* **platform:** add bearer token auth for external IdentityProvider ([6740397](https://github.com/volturra/vibecast/commit/67403973b93d50ab90cd340fb9f3a6a07c02f33f))
+* **platform:** add pluggable IdentityProvider with manifest and external HTTP backends ([ae5602d](https://github.com/volturra/vibecast/commit/ae5602d9e8ee694003eba5e7b4bf192650728ba6))
+* **settings:** add typed per-player app settings ([#76](https://github.com/volturra/vibecast/issues/76)) ([bdc8cdb](https://github.com/volturra/vibecast/commit/bdc8cdb469cd429f351425ccb8c0b83e21bb5dc5))
+* **tools:** standalone Cast dev tooling + primitives FFI facade ([#73](https://github.com/volturra/vibecast/issues/73)) ([e334de9](https://github.com/volturra/vibecast/commit/e334de954c578a4e86dca8627fc9eb04a16104e2))
+* **youtube:** add optional SponsorBlock skipping ([#78](https://github.com/volturra/vibecast/issues/78)) ([1f89fba](https://github.com/volturra/vibecast/commit/1f89fba49289be2d9e88824a4140a5cbbb2a341c))
+* **youtube:** YouTube receiver app with adaptive DASH streaming ([#74](https://github.com/volturra/vibecast/issues/74)) ([872c901](https://github.com/volturra/vibecast/commit/872c9015231608def674657ad81f2c8c5879df17))
+
+
+### Bug Fixes
+
+* **android:** resolve ktlint chain-method-continuation violation ([d896f44](https://github.com/volturra/vibecast/commit/d896f441f80616e7be5bf450f6a1b4c178435ffd))
+* **audio:** address review hardening findings across audio crates ([80354ca](https://github.com/volturra/vibecast/commit/80354ca96ff1c88f06f514269dd35b7a8f2cf9e7))
+* **audio:** bug fixes and hardening across audio crates ([33043b8](https://github.com/volturra/vibecast/commit/33043b8099aa13e383f83368e1e1f9f31f693e69))
+* **audio:** harden proxy CUE/protocol security, AirPlay lifecycle, ctrl queueing, and UPnP relay ([749de65](https://github.com/volturra/vibecast/commit/749de658f7fd15ed8be0a453d86a2371554fe8e8))
+* **audio:** harden proxy CUE/protocol security, AirPlay lifecycle, ctrl queueing, and UPnP relay ([00e6a20](https://github.com/volturra/vibecast/commit/00e6a20ecce1ca64c21c392a954462df29c4b209))
+* **ci:** correct Android path filter; document CI/CD in AGENTS.md ([#69](https://github.com/volturra/vibecast/issues/69)) ([250bd67](https://github.com/volturra/vibecast/commit/250bd676aea9bbfa408ad273950d9039d1adab71))
+* **discovery:** stable per-player identity and base-only mDNS advertisement ([#72](https://github.com/volturra/vibecast/issues/72)) ([8af03f6](https://github.com/volturra/vibecast/commit/8af03f67d98dc6abea274c365bfb6bb613bdaa57)), closes [#49](https://github.com/volturra/vibecast/issues/49)
+* harden pluggable media pipeline, auth rotation, proxy SSRF, and sink lifecycle ([e6d3a30](https://github.com/volturra/vibecast/commit/e6d3a30f31110258bacdfb8c9b29a7f0b8277b56))
+* **platform:** wait out concurrent installation-id publication on read ([#134](https://github.com/volturra/vibecast/issues/134)) ([6eb242f](https://github.com/volturra/vibecast/commit/6eb242fa7f324839c0f2d653c12aa7329f3f750e))
+* **platform:** widen concurrent installation-id creation retry window ([#102](https://github.com/volturra/vibecast/issues/102)) ([4a73ca9](https://github.com/volturra/vibecast/commit/4a73ca985b10563f7a213b23dcec5fb78bff20da))
+* **primevideo:** update to Amazon's current receiver protocol ([#126](https://github.com/volturra/vibecast/issues/126)) ([f17f0f1](https://github.com/volturra/vibecast/commit/f17f0f17afdbf2a5728940f16932c7ae428cc997))
+* **release:** enable force-tag-creation for draft releases ([#106](https://github.com/volturra/vibecast/issues/106)) ([4cde20b](https://github.com/volturra/vibecast/commit/4cde20b3f49b296debec8cb9a2badb51c7bae940))
+* **youtube:** playable streams via ANDROID client + Lounge control fixes ([#97](https://github.com/volturra/vibecast/issues/97)) ([c46d05d](https://github.com/volturra/vibecast/commit/c46d05dc9b451e328f6aafb91b1eff676b55eec8))
+* **youtube:** session parity with a real Cast device (Now playing, reconnect, bot check) ([#98](https://github.com/volturra/vibecast/issues/98)) ([85c8074](https://github.com/volturra/vibecast/commit/85c807402cdce388182cf5e82a08e980bc14c9b9))
+* **youtube:** stop Lounge discovery request loop ([#77](https://github.com/volturra/vibecast/issues/77)) ([b4616f8](https://github.com/volturra/vibecast/commit/b4616f8f399be706a1409ed21922aa2df892e303))
+
+
+### Refactors
+
+* gate mdns-sd behind a feature and inject reported LAN IP ([#51](https://github.com/volturra/vibecast/issues/51)) ([56bc33a](https://github.com/volturra/vibecast/commit/56bc33acd43e1c258d0cfc85ff1dd22cbdc2a6ed))
+
+
+### Documentation
+
+* **agents:** adopt conventional commits and PR title format ([#50](https://github.com/volturra/vibecast/issues/50)) ([0901aff](https://github.com/volturra/vibecast/commit/0901affa3c88ba4bb6a2d269a291dea8d542badc))
+* rewrite README and Android README ([#99](https://github.com/volturra/vibecast/issues/99)) ([4a5acb8](https://github.com/volturra/vibecast/commit/4a5acb8f243d38881b76febb66da053cc10dde8d))
+
 ## [0.2.1](https://github.com/emilsvennesson/vibecast/compare/v0.2.0...v0.2.1) (2026-12-05)
 
 
