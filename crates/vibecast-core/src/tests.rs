@@ -805,7 +805,7 @@ async fn platform_setup_returns_eureka_info() {
 }
 
 #[tokio::test]
-async fn platform_app_availability_marks_registered_app() {
+async fn platform_app_availability_reports_registered_apps_only() {
     let mut harness = setup().await;
     let client = &mut harness.client;
     send(
@@ -819,12 +819,13 @@ async fn platform_app_availability_marks_registered_app() {
         client,
         ns::RECEIVER,
         "receiver-0",
-        r#"{"type":"GET_APP_AVAILABILITY","requestId":4,"appId":["APP1"]}"#,
+        r#"{"type":"GET_APP_AVAILABILITY","requestId":4,"appId":["APP1","UNKNOWN1"]}"#,
     )
     .await;
     let reply = next_json(client).await;
     assert_eq!(reply["type"], "GET_APP_AVAILABILITY");
     assert_eq!(reply["availability"]["APP1"], "APP_AVAILABLE");
+    assert_eq!(reply["availability"]["UNKNOWN1"], "APP_UNAVAILABLE");
 }
 
 #[tokio::test]

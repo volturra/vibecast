@@ -530,8 +530,12 @@ impl DeviceHub {
                     .await;
             }
             ReceiverRequest::GetAppAvailability(r) => {
-                let response =
-                    vibecast_messages::AppAvailabilityResponse::available(r.request_id, &r.app_id);
+                let registry = &self.registry;
+                let response = vibecast_messages::AppAvailabilityResponse::new(
+                    r.request_id,
+                    &r.app_id,
+                    |id| registry.get(id).is_some(),
+                );
                 self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response)
                     .await;
             }
@@ -801,11 +805,21 @@ impl DeviceHub {
                     self.subscriptions
                         .insert((conn_id, source.clone()), transport.clone());
                     let (ctx, response, jobs) = match self.sessions.get(&transport) {
-                        Some(session) => (
-                            self.callback_context(session, Some((conn_id, source.clone()))),
-                            session.coordinator.status_response(0),
-                            session.jobs.clone(),
-                        ),
+                        Some(session) => {
+                            // Ties a Cast app id to the sender app that drives it
+                            // (Android senders identify as `<package>-<n>`).
+                            tracing::info!(
+                                app_id = %session.app_id,
+                                app_key = %session.app_key,
+                                sender = %source,
+                                "sender joined app session"
+                            );
+                            (
+                                self.callback_context(session, Some((conn_id, source.clone()))),
+                                session.coordinator.status_response(0),
+                                session.jobs.clone(),
+                            )
+                        }
                         None => return,
                     };
                     self.send_to(conn_id, &transport, &source, ns::MEDIA, &response)

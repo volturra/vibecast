@@ -1327,6 +1327,14 @@ mod tests {
         assert_eq!(entry.manifest.display_name, "Custom Default");
     }
 
+    #[test]
+    fn youtube_music_app_id_launches_the_youtube_provider() {
+        let registry = AppRegistry::new(build_app_providers()).unwrap();
+        for app_id in ["233637DE", "2DB7CC49"] {
+            assert_eq!(registry.get(app_id).unwrap().manifest.app_key, "youtube");
+        }
+    }
+
     #[tokio::test]
     async fn dropping_many_sink_handles_dispatches_all_disconnects_and_fallback_releases() {
         let (events_tx, _events_rx) = mpsc::channel(4);

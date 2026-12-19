@@ -1150,7 +1150,7 @@ pub(crate) fn extract_video_id(content_id: &str) -> Option<String> {
     let host = url.host_str()?.trim_start_matches("www.");
     let id = if host == "youtu.be" {
         url.path_segments()?.next().map(str::to_string)
-    } else if host == "youtube.com" || host == "m.youtube.com" {
+    } else if matches!(host, "youtube.com" | "m.youtube.com" | "music.youtube.com") {
         if url.path() == "/watch" {
             url.query_pairs()
                 .find_map(|(key, value)| (key == "v").then(|| value.into_owned()))
@@ -1191,6 +1191,7 @@ mod tests {
             "https://youtu.be/dQw4w9WgXcQ?si=test",
             "https://youtube.com/shorts/dQw4w9WgXcQ",
             "https://youtube.com/embed/dQw4w9WgXcQ",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM",
         ] {
             assert_eq!(extract_video_id(value).as_deref(), Some("dQw4w9WgXcQ"));
         }

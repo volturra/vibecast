@@ -21,7 +21,9 @@ use lounge::{LoungeCommand, LoungeConnection, LoungeIdentity};
 use resolver::{PreferredVideoCodec, ResolveError, Resolver, PREFERRED_VIDEO_CODEC_KEY};
 use sponsorblock::SponsorBlock;
 
-const APP_IDS: &[&str] = &["233637DE"];
+/// YouTube (`233637DE`) and YouTube Music (`2DB7CC49`, launched on audio-only
+/// receivers) share the same MDX/Lounge control flow.
+const APP_IDS: &[&str] = &["233637DE", "2DB7CC49"];
 const MDX_NAMESPACE: &str = "urn:x-cast:com.google.youtube.mdx";
 const CUSTOM_DATA_NAMESPACE: &str = "urn:x-cast:com.google.cast.customdata";
 const ICON_URL: &str = "https://www.gstatic.com/youtube/img/branding/favicon/favicon_144x144.png";

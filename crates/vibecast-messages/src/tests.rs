@@ -131,15 +131,16 @@ fn application_status_omits_none_fields() {
 }
 
 #[test]
-fn app_availability_marks_all_available() {
-    let value = serde_json::to_value(AppAvailabilityResponse::available(
+fn app_availability_marks_each_app_by_predicate() {
+    let value = serde_json::to_value(AppAvailabilityResponse::new(
         3,
         &["A".into(), "B".into()],
+        |id| id == "A",
     ))
     .unwrap();
     assert_eq!(value["type"], "GET_APP_AVAILABILITY");
     assert_eq!(value["availability"]["A"], "APP_AVAILABLE");
-    assert_eq!(value["availability"]["B"], "APP_AVAILABLE");
+    assert_eq!(value["availability"]["B"], "APP_UNAVAILABLE");
 }
 
 #[test]
