@@ -806,8 +806,8 @@ impl DeviceHub {
                         .insert((conn_id, source.clone()), transport.clone());
                     let (ctx, response, jobs) = match self.sessions.get(&transport) {
                         Some(session) => {
-                            // Ties a Cast app id to the sender app that drives it
-                            // (Android senders identify as `<package>-<n>`).
+                            // Logs which sender drives each Cast app id; Android
+                            // sender ids are `<package>-<n>`.
                             tracing::info!(
                                 app_id = %session.app_id,
                                 app_key = %session.app_key,
