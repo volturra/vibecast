@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+mod challenge;
 mod lounge;
+mod player;
 mod resolver;
 mod sponsorblock;
 
@@ -18,6 +20,7 @@ use vibecast_sdk::{
 };
 
 use lounge::{LoungeCommand, LoungeConnection, LoungeIdentity};
+use player::PlayerCache;
 use resolver::{PreferredVideoCodec, ResolveError, Resolver, PREFERRED_VIDEO_CODEC_KEY};
 use sponsorblock::SponsorBlock;
 
@@ -31,12 +34,15 @@ const ICON_URL: &str = "https://www.gstatic.com/youtube/img/branding/favicon/fav
 
 /// YouTube app provider.
 #[derive(Debug, Default)]
-pub struct YouTube;
+pub struct YouTube {
+    /// Shared by all sessions: loading a player version takes seconds.
+    players: Arc<PlayerCache>,
+}
 
 impl YouTube {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -71,7 +77,8 @@ impl AppProvider for YouTube {
         ctx: &AppContext,
         _credentials: LaunchCredentials,
     ) -> Result<Arc<dyn AppSession>, LaunchError> {
-        let resolver = Resolver::new(ctx.http.clone());
+        let resolver = Resolver::new(ctx.http.clone(), self.players.clone());
+        resolver.prewarm();
         let playback = ctx.playback_controller();
         let capabilities = ctx.receiver.capabilities.clone();
         let sponsorblock = SponsorBlock::new(ctx.http.clone());
@@ -82,7 +89,7 @@ impl AppProvider for YouTube {
         let (cancel, _) = watch::channel(false);
         tokio::spawn(run_commands(
             command_rx,
-            resolver,
+            resolver.clone(),
             playback.clone(),
             capabilities,
             ctx.settings.clone(),
@@ -99,7 +106,7 @@ impl AppProvider for YouTube {
         ));
 
         Ok(Arc::new(YouTubeSession {
-            resolver: Resolver::new(ctx.http.clone()),
+            resolver: resolver.clone(),
             capabilities: ctx.receiver.capabilities.clone(),
             identity,
             playback_tx,
@@ -422,6 +429,7 @@ fn map_resolve_error(error: ResolveError) -> MediaResolveError {
         ResolveError::NoCompatibleStream => {
             MediaResolveError::content_unavailable("NO_COMPATIBLE_STREAM")
         }
+        ResolveError::Challenge(_) => MediaResolveError::internal("YOUTUBE_CHALLENGE"),
         ResolveError::Protocol(message) => {
             MediaResolveError::internal("YOUTUBE_PROTOCOL").with_message(message)
         }
@@ -528,7 +536,7 @@ mod tests {
         let (_cancel, cancel_rx) = watch::channel(false);
         let worker = tokio::spawn(run_commands(
             rx,
-            Resolver::new(reqwest::Client::new()),
+            Resolver::new(reqwest::Client::new(), Arc::default()),
             playback.clone(),
             vibecast_sdk::PlayerCapabilities::default(),
             vibecast_sdk::AppContext::new(
@@ -580,7 +588,7 @@ mod tests {
         let (playback_tx, _playback_rx) = mpsc::channel(1);
         let (cancel, _) = watch::channel(false);
         let session = YouTubeSession {
-            resolver: Resolver::new(reqwest::Client::new()),
+            resolver: Resolver::new(reqwest::Client::new(), Arc::default()),
             capabilities: vibecast_sdk::PlayerCapabilities::default(),
             identity,
             playback_tx,
@@ -661,7 +669,7 @@ mod tests {
         let (playback_tx, mut playback_rx) = mpsc::channel(4);
         let (cancel, _) = watch::channel(false);
         let session = YouTubeSession {
-            resolver: Resolver::new(reqwest::Client::new()),
+            resolver: Resolver::new(reqwest::Client::new(), Arc::default()),
             capabilities: vibecast_sdk::PlayerCapabilities::default(),
             identity,
             playback_tx,

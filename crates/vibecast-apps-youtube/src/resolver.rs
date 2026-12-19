@@ -1,5 +1,8 @@
 //! YouTube video metadata and progressive-stream resolution.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use prost::Message as _;
@@ -11,15 +14,18 @@ use vibecast_sdk::{
     StreamType,
 };
 
-/// The VISIONOS client's stream URLs play in full without a GVS PO token; the
-/// ANDROID/IOS clients' URLs 403 after roughly the first minute of media.
-const CLIENT_NAME: &str = "VISIONOS";
-const CLIENT_VERSION: &str = "1.02";
-const CLIENT_NAME_HEADER: &str = "101";
-const CLIENT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) \
-     AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
-/// InnerTube key accepted by the player endpoint; avoids scraping the watch page.
-const INNERTUBE_API_KEY: &str = "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w";
+use crate::challenge::ChallengeError;
+use crate::player::{
+    EncodedUrl, LoadedPlayer, PlayerCache, PlayerEndpoints, TvSession, CLIENT_NAME,
+    CLIENT_NAME_HEADER, CLIENT_VERSION, DEVICE_MAKE, DEVICE_MODEL, OS_NAME, OS_VERSION, USER_AGENT,
+};
+
+/// Resolves as the YouTube TV app does. Its stream URLs download in full
+/// without a GVS PO token once their signature and `n` challenges are solved
+/// with the player JavaScript. Clients that skip the player JavaScript, such
+/// as VISIONOS or IOS, are served URLs that googlevideo cuts off with 403
+/// after about the first minute.
+const ORIGIN: &str = "https://www.youtube.com";
 
 pub(crate) const PREFERRED_VIDEO_CODEC_KEY: SettingKey<String> =
     SettingKey::new("preferred_video_codec");
@@ -58,37 +64,61 @@ impl PreferredVideoCodec {
 pub(crate) struct Resolver {
     http: reqwest::Client,
     endpoints: Endpoints,
+    players: Arc<PlayerCache>,
 }
 
 #[derive(Clone)]
 struct Endpoints {
     player: String,
+    player_js: PlayerEndpoints,
 }
 
 impl Default for Endpoints {
     fn default() -> Self {
         Self {
             player: "https://www.youtube.com/youtubei/v1/player".to_string(),
+            player_js: PlayerEndpoints::default(),
         }
     }
 }
 
 impl Resolver {
-    pub(crate) fn new(http: reqwest::Client) -> Self {
+    pub(crate) fn new(http: reqwest::Client, players: Arc<PlayerCache>) -> Self {
         Self {
             http,
             endpoints: Endpoints::default(),
+            players,
         }
     }
 
     #[cfg(test)]
-    fn with_endpoints(http: reqwest::Client, base: &str) -> Self {
+    pub(crate) fn with_endpoints(http: reqwest::Client, base: &str) -> Self {
         Self {
             http,
             endpoints: Endpoints {
                 player: format!("{base}/youtubei/v1/player"),
+                player_js: PlayerEndpoints {
+                    tv_page: format!("{base}/tv"),
+                    origin: base.to_owned(),
+                },
             },
+            players: Arc::default(),
         }
+    }
+
+    /// Starts loading the player JavaScript so the first resolve does not
+    /// wait for all of it.
+    pub(crate) fn prewarm(&self) {
+        let resolver = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = resolver
+                .players
+                .session(&resolver.http, &resolver.endpoints.player_js)
+                .await
+            {
+                tracing::debug!(%error, "could not prewarm the YouTube player");
+            }
+        });
     }
 
     pub(crate) async fn resolve(
@@ -98,7 +128,13 @@ impl Resolver {
         capabilities: &PlayerCapabilities,
         preferred_video_codec: PreferredVideoCodec,
     ) -> Result<PlaybackMedia, ResolveError> {
-        let mut response = self.player(video_id, None).await?;
+        let session = self
+            .players
+            .session(&self.http, &self.endpoints.player_js)
+            .await?;
+        let mut response = self
+            .player(video_id, &session, session.visitor_data.as_deref())
+            .await?;
         // An anonymous request without a visitor identity is often bot-checked,
         // but the response hands one out; retrying with it passes the check.
         if response.playability_status.status == "LOGIN_REQUIRED" {
@@ -106,8 +142,9 @@ impl Resolver {
                 .response_context
                 .as_ref()
                 .and_then(|context| context.visitor_data.clone())
+                .filter(|issued| Some(issued.as_str()) != session.visitor_data.as_deref())
             {
-                response = self.player(video_id, Some(&visitor_data)).await?;
+                response = self.player(video_id, &session, Some(&visitor_data)).await?;
             }
         }
 
@@ -120,36 +157,146 @@ impl Resolver {
             ));
         }
 
-        playback_media(response, start_time, capabilities, preferred_video_codec)
+        let available_at = tokio::time::Instant::now() + preroll_wait(&response);
+        decode_stream_urls(&mut response, &session.player).await?;
+        let media = playback_media(response, start_time, capabilities, preferred_video_codec)?;
+        let wait = available_at.saturating_duration_since(tokio::time::Instant::now());
+        if !wait.is_zero() {
+            tracing::debug!(
+                wait_ms = wait.as_millis() as u64,
+                "waiting out YouTube's pre-roll ad before playback"
+            );
+            tokio::time::sleep_until(available_at).await;
+        }
+        Ok(media)
     }
 
     async fn player(
         &self,
         video_id: &str,
+        session: &TvSession,
         visitor_data: Option<&str>,
     ) -> Result<PlayerResponse, ResolveError> {
         let mut player_url = Url::parse(&self.endpoints.player)
             .map_err(|_| ResolveError::Protocol("invalid player endpoint"))?;
         player_url
             .query_pairs_mut()
-            .append_pair("key", INNERTUBE_API_KEY);
+            .append_pair("prettyPrint", "false");
         let mut request = self
             .http
             .post(player_url)
-            .header("User-Agent", CLIENT_USER_AGENT)
+            .header("User-Agent", USER_AGENT)
+            .header("Origin", ORIGIN)
             .header("X-YouTube-Client-Name", CLIENT_NAME_HEADER)
             .header("X-YouTube-Client-Version", CLIENT_VERSION);
         if let Some(visitor_data) = visitor_data {
             request = request.header("X-Goog-Visitor-Id", visitor_data);
         }
         Ok(request
-            .json(&PlayerRequest::new(video_id, visitor_data))
+            .json(&PlayerRequest::new(
+                video_id,
+                visitor_data,
+                session.player.signature_timestamp,
+            ))
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?)
     }
+}
+
+/// How long googlevideo withholds the content after the player response.
+/// When YouTube schedules a pre-roll ad for the TV client, the stream URLs
+/// answer 403 until a real TV would have shown the ad: its skip offset, or
+/// the whole ad when it cannot be skipped. yt-dlp waits the same way.
+fn preroll_wait(response: &PlayerResponse) -> Duration {
+    let placements = response
+        .ad_placements
+        .iter()
+        .filter(|placement| {
+            placement.pointer("/adPlacementRenderer/config/adPlacementConfig/kind")
+                == Some(&serde_json::Value::from("AD_PLACEMENT_KIND_START"))
+        })
+        .filter_map(|placement| {
+            placement.pointer("/adPlacementRenderer/renderer/instreamVideoAdRenderer")
+        });
+    let slots = response
+        .ad_slots
+        .iter()
+        .filter(|slot| {
+            slot.pointer("/adSlotRenderer/adSlotMetadata/triggerEvent")
+                == Some(&serde_json::Value::from(
+                    "SLOT_TRIGGER_EVENT_BEFORE_CONTENT",
+                ))
+        })
+        .filter_map(|slot| {
+            slot.pointer(
+                "/adSlotRenderer/fulfillmentContent/fulfilledLayout/\
+                 playerBytesAdLayoutRenderer/renderingContent",
+            )
+        })
+        .flat_map(|content| {
+            let sequence = content
+                .pointer("/playerBytesSequentialLayoutRenderer/sequentialLayouts")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|layout| {
+                    layout.pointer(
+                        "/playerBytesAdLayoutRenderer/renderingContent/instreamVideoAdRenderer",
+                    )
+                });
+            content
+                .get("instreamVideoAdRenderer")
+                .into_iter()
+                .chain(sequence)
+        });
+    placements
+        .chain(slots)
+        .filter_map(|ad| {
+            if let Some(skip_ms) = ad
+                .get("skipOffsetMilliseconds")
+                .and_then(serde_json::Value::as_f64)
+            {
+                return Some(skip_ms / 1000.0);
+            }
+            let player_vars = ad.get("playerVars")?.as_str()?;
+            url::form_urlencoded::parse(player_vars.as_bytes())
+                .filter(|(key, _)| key == "length_seconds")
+                .last()
+                .and_then(|(_, value)| value.parse::<f64>().ok())
+        })
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(|secs| Duration::from_secs_f64(secs.min(MAX_PREROLL_WAIT_SECS)))
+        .sum::<Duration>()
+        .min(Duration::from_secs_f64(MAX_PREROLL_WAIT_SECS))
+}
+
+/// Caps the pre-roll wait so a malformed response cannot stall a resolve.
+const MAX_PREROLL_WAIT_SECS: f64 = 120.0;
+
+/// Replaces each adaptive format's URL with its decoded form: the signature
+/// cipher applied and the `n` challenge solved. Formats that cannot be
+/// decoded lose their URL and drop out of the manifest.
+async fn decode_stream_urls(
+    response: &mut PlayerResponse,
+    player: &LoadedPlayer,
+) -> Result<(), ResolveError> {
+    let Some(streaming_data) = response.streaming_data.as_mut() else {
+        return Ok(());
+    };
+    let formats = &mut streaming_data.adaptive_formats;
+    let encoded = formats
+        .iter()
+        .map(|format| EncodedUrl::parse(format.url.as_deref(), format.signature_cipher.as_deref()))
+        .collect();
+    let decoded = player.decode(encoded).await?;
+    for (format, url) in formats.iter_mut().zip(decoded) {
+        format.url = url;
+        format.signature_cipher = None;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Error)]
@@ -162,6 +309,8 @@ pub(crate) enum ResolveError {
     Unplayable(String),
     #[error("no compatible video stream is available")]
     NoCompatibleStream,
+    #[error("could not solve the YouTube player challenges")]
+    Challenge(#[from] ChallengeError),
 }
 
 #[derive(Serialize)]
@@ -169,27 +318,58 @@ struct PlayerRequest<'a> {
     #[serde(rename = "videoId")]
     video_id: &'a str,
     context: RequestContext<'a>,
+    #[serde(rename = "playbackContext")]
+    playback_context: PlaybackContext,
+    #[serde(rename = "contentCheckOk")]
+    content_check_ok: bool,
+    #[serde(rename = "racyCheckOk")]
+    racy_check_ok: bool,
 }
 
 impl<'a> PlayerRequest<'a> {
-    fn new(video_id: &'a str, visitor_data: Option<&'a str>) -> Self {
+    fn new(video_id: &'a str, visitor_data: Option<&'a str>, signature_timestamp: u32) -> Self {
         Self {
             video_id,
             context: RequestContext {
                 client: ClientContext {
                     client_name: CLIENT_NAME,
                     client_version: CLIENT_VERSION,
+                    user_agent: USER_AGENT,
                     hl: "en",
                     gl: "US",
-                    device_make: "Apple",
-                    device_model: "RealityDevice17,1",
-                    os_name: "visionOS",
-                    os_version: "26.5.23O471",
+                    device_make: DEVICE_MAKE,
+                    device_model: DEVICE_MODEL,
+                    os_name: OS_NAME,
+                    os_version: OS_VERSION,
                     visitor_data,
                 },
             },
+            playback_context: PlaybackContext {
+                content_playback_context: ContentPlaybackContext {
+                    html5_preference: "HTML5_PREF_WANTS",
+                    signature_timestamp,
+                },
+            },
+            content_check_ok: true,
+            racy_check_ok: true,
         }
     }
+}
+
+#[derive(Serialize)]
+struct PlaybackContext {
+    #[serde(rename = "contentPlaybackContext")]
+    content_playback_context: ContentPlaybackContext,
+}
+
+/// `signatureTimestamp` names the player version whose challenge functions
+/// the returned stream URLs expect.
+#[derive(Serialize)]
+struct ContentPlaybackContext {
+    #[serde(rename = "html5Preference")]
+    html5_preference: &'static str,
+    #[serde(rename = "signatureTimestamp")]
+    signature_timestamp: u32,
 }
 
 /// Deliberately anonymous: vouching with the sender's `ctt` binds the stream
@@ -206,6 +386,8 @@ struct ClientContext<'a> {
     client_name: &'static str,
     #[serde(rename = "clientVersion")]
     client_version: &'static str,
+    #[serde(rename = "userAgent")]
+    user_agent: &'static str,
     hl: &'static str,
     gl: &'static str,
     #[serde(rename = "deviceMake")]
@@ -231,6 +413,10 @@ struct PlayerResponse {
     #[serde(rename = "videoDetails")]
     video_details: Option<VideoDetails>,
     captions: Option<Captions>,
+    #[serde(rename = "adPlacements", default)]
+    ad_placements: Vec<serde_json::Value>,
+    #[serde(rename = "adSlots", default)]
+    ad_slots: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,15 +438,18 @@ struct StreamingData {
     adaptive_formats: Vec<AdaptiveFormat>,
 }
 
-/// One adaptive (video-only or audio-only) rendition. The VISIONOS client returns
-/// plain `url`s (signature pre-applied, no `n` throttling parameter) plus byte
-/// ranges, which is exactly what a DASH `SegmentBase` manifest needs.
+/// One adaptive (video-only or audio-only) rendition: a stream URL plus byte
+/// ranges, which is exactly what a DASH `SegmentBase` manifest needs. The URL
+/// comes as `url` or, signature still scrambled, as `signatureCipher`; either
+/// way it is decoded with the player JavaScript before use.
 #[derive(Debug, Deserialize)]
 struct AdaptiveFormat {
     itag: Option<u32>,
     #[serde(rename = "mimeType", default)]
     mime_type: String,
     url: Option<String>,
+    #[serde(rename = "signatureCipher")]
+    signature_cipher: Option<String>,
     bitrate: Option<u64>,
     width: Option<u32>,
     height: Option<u32>,
@@ -1180,8 +1369,34 @@ fn valid_video_id(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_partial_json, header, method, path};
+    use crate::challenge::tests::SYNTHETIC_PLAYER;
+    use wiremock::matchers::{body_partial_json, header, header_regex, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PLAYER_PATH: &str = "/s/player/deadbeef/tv-player-ias.vflset/tv-player-ias.js";
+
+    /// Serves the TV page and the synthetic player JavaScript, each expected
+    /// to be fetched exactly once.
+    async fn mount_tv(server: &MockServer, visitor_data: Option<&str>) {
+        let visitor = visitor_data
+            .map(|value| format!(r#""visitorData":"{value}","#))
+            .unwrap_or_default();
+        Mock::given(method("GET"))
+            .and(path("/tv"))
+            .and(header_regex("User-Agent", "SMART-TV; Linux; Tizen"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<script>ytcfg.set({{"INNERTUBE_CONTEXT":{{"client":{{{visitor}"clientName":"TVHTML5"}}}},"WEB_PLAYER_CONTEXT_CONFIGS":{{"WEB_PLAYER_CONTEXT_CONFIG_ID_LIVING_ROOM_WATCH":{{"jsUrl":"{PLAYER_PATH}"}}}}}});</script>"#
+            )))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(PLAYER_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string(SYNTHETIC_PLAYER))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
 
     #[test]
     fn extracts_supported_video_id_forms() {
@@ -1694,6 +1909,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_returns_inline_dash_manifest() {
         let server = MockServer::start().await;
+        mount_tv(&server, None).await;
         Mock::given(method("POST"))
             .and(path("/youtubei/v1/player"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1750,6 +1966,7 @@ mod tests {
         // must report an unplayable error carrying the reason rather than a
         // compatible stream.
         let server = MockServer::start().await;
+        mount_tv(&server, None).await;
         Mock::given(method("POST"))
             .and(path("/youtubei/v1/player"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1777,6 +1994,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_retries_a_bot_check_with_the_issued_visitor_identity() {
         let server = MockServer::start().await;
+        mount_tv(&server, Some("visitor-tv")).await;
         Mock::given(method("POST"))
             .and(path("/youtubei/v1/player"))
             .and(header("X-Goog-Visitor-Id", "visitor-1"))
@@ -1810,5 +2028,240 @@ mod tests {
             .resolve("dQw4w9WgXcQ", 0.0, &capabilities, PreferredVideoCodec::Auto)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_requests_as_the_tv_client_and_decodes_stream_urls() {
+        let server = MockServer::start().await;
+        mount_tv(&server, Some("visitor-tv")).await;
+        Mock::given(method("POST"))
+            .and(path("/youtubei/v1/player"))
+            .and(header_regex("User-Agent", "SMART-TV; Linux; Tizen"))
+            .and(header("X-YouTube-Client-Name", "7"))
+            .and(header("X-Goog-Visitor-Id", "visitor-tv"))
+            .and(body_partial_json(serde_json::json!({
+                "videoId": "dQw4w9WgXcQ",
+                "context": {"client": {
+                    "clientName": "TVHTML5",
+                    "clientVersion": CLIENT_VERSION,
+                    "deviceMake": "Samsung",
+                    "visitorData": "visitor-tv"
+                }},
+                "playbackContext": {"contentPlaybackContext": {"signatureTimestamp": 20802001}}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "playabilityStatus": {"status": "OK"},
+                "streamingData": {"adaptiveFormats": [
+                    {
+                        "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                        "signatureCipher": "s=abcdef&sp=sig&url=https%3A%2F%2Fmedia.example%2Fopus%3Fitag%3D251%26n%3Dxyz",
+                        "bitrate": 130000,
+                        "initRange": {"start": "0", "end": "258"},
+                        "indexRange": {"start": "259", "end": "629"},
+                        "audioSampleRate": "48000", "audioChannels": 2
+                    },
+                    {
+                        "itag": 250, "mimeType": "audio/webm; codecs=\"opus\"",
+                        "url": "https://media.example/opus-low?itag=250&n=xyz",
+                        "bitrate": 70000,
+                        "initRange": {"start": "0", "end": "258"},
+                        "indexRange": {"start": "259", "end": "629"},
+                        "audioSampleRate": "48000", "audioChannels": 2
+                    },
+                    {
+                        "itag": 249, "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 50000,
+                        "initRange": {"start": "0", "end": "258"},
+                        "indexRange": {"start": "259", "end": "629"}
+                    }
+                ]}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        let mut audio_caps = caps(&[], &["opus"], &[], (0, 0));
+        audio_caps.sink_kind = vibecast_sdk::SinkKind::Audio;
+        // The second resolve reuses the cached TV config and player: the
+        // mocks expect a single fetch of each.
+        for _ in 0..2 {
+            let media = resolver
+                .resolve("dQw4w9WgXcQ", 0.0, &audio_caps, PreferredVideoCodec::Auto)
+                .await
+                .unwrap();
+            let StreamSource::InlineManifest(manifest) = &media.streams[0].source else {
+                panic!("expected an inline manifest");
+            };
+            assert!(
+                manifest.contains("https://media.example/opus?itag=251&amp;n=zyx_3&amp;sig=aedcbf")
+            );
+            assert!(manifest.contains("https://media.example/opus-low?itag=250&amp;n=zyx_3"));
+            // A format with neither URL nor cipher (SABR-only) is left out.
+            assert!(!manifest.contains("id=\"249\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_reports_a_tv_page_without_a_player() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/tv"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html></html>"))
+            .mount(&server)
+            .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        let error = resolver
+            .resolve(
+                "dQw4w9WgXcQ",
+                0.0,
+                &PlayerCapabilities::default(),
+                PreferredVideoCodec::Auto,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ResolveError::Protocol(_)), "{error:?}");
+    }
+
+    fn preroll(response: serde_json::Value) -> Duration {
+        preroll_wait(&serde_json::from_value(response).unwrap())
+    }
+
+    #[test]
+    fn waits_out_pre_roll_ads_like_a_tv() {
+        let placement = |kind: &str, ad: serde_json::Value| {
+            serde_json::json!({"adPlacementRenderer": {
+                "config": {"adPlacementConfig": {"kind": kind}},
+                "renderer": {"instreamVideoAdRenderer": ad}
+            }})
+        };
+        // Skippable: until the skip button would appear.
+        let skippable = placement(
+            "AD_PLACEMENT_KIND_START",
+            serde_json::json!({"skipOffsetMilliseconds": 5000, "playerVars": "length_seconds=15"}),
+        );
+        // Unskippable: the whole ad.
+        let unskippable = placement(
+            "AD_PLACEMENT_KIND_START",
+            serde_json::json!({"playerVars": "video_id=x&length_seconds=6"}),
+        );
+        let mid_roll = placement(
+            "AD_PLACEMENT_KIND_MILLISECONDS",
+            serde_json::json!({"playerVars": "length_seconds=30"}),
+        );
+        assert_eq!(preroll(serde_json::json!({})), Duration::ZERO);
+        assert_eq!(
+            preroll(serde_json::json!({"adPlacements": [skippable, mid_roll]})),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            preroll(serde_json::json!({"adPlacements": [unskippable]})),
+            Duration::from_secs(6)
+        );
+
+        let slot = serde_json::json!({"adSlotRenderer": {
+            "adSlotMetadata": {"triggerEvent": "SLOT_TRIGGER_EVENT_BEFORE_CONTENT"},
+            "fulfillmentContent": {"fulfilledLayout": {"playerBytesAdLayoutRenderer": {
+                "renderingContent": {"playerBytesSequentialLayoutRenderer": {"sequentialLayouts": [
+                    {"playerBytesAdLayoutRenderer": {"renderingContent": {
+                        "instreamVideoAdRenderer": {"playerVars": "length_seconds=4"}}}},
+                    {"playerBytesAdLayoutRenderer": {"renderingContent": {
+                        "instreamVideoAdRenderer": {"skipOffsetMilliseconds": 2500}}}}
+                ]}}
+            }}}
+        }});
+        assert_eq!(
+            preroll(serde_json::json!({"adSlots": [slot]})),
+            Duration::from_millis(6500)
+        );
+
+        // A bogus duration cannot stall a resolve indefinitely.
+        let endless = placement(
+            "AD_PLACEMENT_KIND_START",
+            serde_json::json!({"playerVars": "length_seconds=99999"}),
+        );
+        assert_eq!(
+            preroll(serde_json::json!({"adPlacements": [endless]})),
+            Duration::from_secs_f64(MAX_PREROLL_WAIT_SECS)
+        );
+    }
+
+    /// Live check against YouTube: every audio URL must download in full,
+    /// including URLs in the experiment (`fexp` 52227522) that cuts
+    /// undecoded clients off after about a minute. Prints counts only.
+    /// `VIBECAST_LIVE_VIDEOS` (comma-separated) and `VIBECAST_LIVE_ROUNDS`
+    /// override the defaults.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "talks to YouTube and downloads media"]
+    async fn live_audio_urls_download_in_full() {
+        let videos = std::env::var("VIBECAST_LIVE_VIDEOS")
+            .unwrap_or_else(|_| "EivQ8dpCphM,dQw4w9WgXcQ,jNQXAC9IVRw".to_owned());
+        let rounds: usize = std::env::var("VIBECAST_LIVE_ROUNDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(10);
+        let http = reqwest::Client::new();
+        let resolver = Resolver::new(http.clone(), Arc::default());
+        let mut audio_caps = caps(&[], &["opus", "aac"], &[], (0, 0));
+        audio_caps.sink_kind = vibecast_sdk::SinkKind::Audio;
+
+        let (mut resolves, mut urls, mut full, mut flagged, mut flagged_full) = (0, 0, 0, 0, 0);
+        for round in 0..rounds {
+            for video in videos.split(',') {
+                let started = std::time::Instant::now();
+                let media = resolver
+                    .resolve(video, 0.0, &audio_caps, PreferredVideoCodec::Auto)
+                    .await
+                    .unwrap_or_else(|error| panic!("{video}: {error}"));
+                resolves += 1;
+                let StreamSource::InlineManifest(manifest) = &media.streams[0].source else {
+                    panic!("expected an inline manifest");
+                };
+                let resolve_ms = started.elapsed().as_millis();
+                for base in manifest.split("<BaseURL>").skip(1) {
+                    let url = base
+                        .split("</BaseURL>")
+                        .next()
+                        .unwrap()
+                        .replace("&amp;", "&");
+                    let parsed = Url::parse(&url).unwrap();
+                    let query = |key: &str| {
+                        parsed
+                            .query_pairs()
+                            .find(|(name, _)| name == key)
+                            .map(|(_, value)| value.into_owned())
+                    };
+                    let length: u64 = query("clen").unwrap().parse().unwrap();
+                    let in_experiment = query("fexp")
+                        .is_some_and(|fexp| fexp.split(',').any(|flag| flag == "52227522"));
+                    let mut response = http
+                        .get(&url)
+                        .header("Range", format!("bytes=0-{}", length - 1))
+                        .send()
+                        .await
+                        .unwrap();
+                    let status = response.status().as_u16();
+                    let mut received = 0u64;
+                    while let Ok(Some(chunk)) = response.chunk().await {
+                        received += chunk.len() as u64;
+                    }
+                    let complete = status == 206 && received == length;
+                    urls += 1;
+                    full += u32::from(complete);
+                    flagged += u32::from(in_experiment);
+                    flagged_full += u32::from(in_experiment && complete);
+                    eprintln!(
+                        "round {round} {video} itag={} fexp52227522={in_experiment} \
+                         status={status} bytes={received}/{length} resolve_ms={resolve_ms}",
+                        query("itag").unwrap_or_default()
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "resolves={resolves} audio_urls={urls} full={full} \
+             in_experiment={flagged} in_experiment_full={flagged_full}"
+        );
+        assert_eq!(full, urls);
     }
 }
