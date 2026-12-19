@@ -13,7 +13,9 @@ use vibecast_proto::{
 use vibecast_security::{AuthErrorType, CertificateBundle};
 
 use crate::{message, namespace as ns};
-use crate::{AuthMaterial, CastServer, ConnectionHandle, DeviceAuthFuture, DeviceAuthSigner, ServerEvent};
+use crate::{
+    AuthMaterial, CastServer, ConnectionHandle, DeviceAuthFuture, DeviceAuthSigner, ServerEvent,
+};
 
 fn dummy_bundle() -> CertificateBundle {
     CertificateBundle {
@@ -414,7 +416,8 @@ async fn custom_signer_overrides_static_bundle_and_maps_errors() {
         .await
         .unwrap();
     let reject_reply = reject_client.next().await.unwrap().unwrap();
-    let reject_msg = DeviceAuthMessage::decode(reject_reply.payload_binary.as_deref().unwrap()).unwrap();
+    let reject_msg =
+        DeviceAuthMessage::decode(reject_reply.payload_binary.as_deref().unwrap()).unwrap();
     assert_eq!(
         reject_msg.error.unwrap().error_type,
         AuthErrorType::InternalError as i32
@@ -447,12 +450,11 @@ async fn cast_server_update_auth_swaps_tls_and_device_auth_atomically() {
 
     // Connection A connects before rotation, rotates server to B mid-session, then verifies DeviceAuth still matches A.
     let stream_a = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let tls_a = connector.connect(server_name.clone(), stream_a).await.unwrap();
-    let peer_a = tls_a
-        .get_ref()
-        .1
-        .peer_certificates()
-        .unwrap()[0]
+    let tls_a = connector
+        .connect(server_name.clone(), stream_a)
+        .await
+        .unwrap();
+    let peer_a = tls_a.get_ref().1.peer_certificates().unwrap()[0]
         .as_ref()
         .to_vec();
     assert_eq!(peer_a, cert_a_der);
@@ -462,11 +464,7 @@ async fn cast_server_update_auth_swaps_tls_and_device_auth_atomically() {
 
     let stream_b = tokio::net::TcpStream::connect(addr).await.unwrap();
     let tls_b = connector.connect(server_name, stream_b).await.unwrap();
-    let peer_b = tls_b
-        .get_ref()
-        .1
-        .peer_certificates()
-        .unwrap()[0]
+    let peer_b = tls_b.get_ref().1.peer_certificates().unwrap()[0]
         .as_ref()
         .to_vec();
     assert_eq!(peer_b, cert_b_der);

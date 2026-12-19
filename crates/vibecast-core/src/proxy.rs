@@ -423,8 +423,7 @@ impl DefaultLicenseForwarder {
         request: &LicenseRequest,
         route: &SdkLicenseRoute,
     ) -> Result<LicenseResponse, String> {
-        validate_outbound_url(&route.upstream_url, self.allow_loopback)
-            .map_err(str::to_string)?;
+        validate_outbound_url(&route.upstream_url, self.allow_loopback).map_err(str::to_string)?;
         // Route headers take precedence; add non-hop-by-hop request headers that
         // the route did not already set.
         let mut headers = route.headers.clone();

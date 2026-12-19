@@ -96,7 +96,10 @@ pub fn validate_outbound_url(raw: &str, allow_loopback: bool) -> Result<Url, &'s
 }
 
 /// Validate an already-parsed [`Url`] against SSRF restrictions.
-pub fn validate_outbound_parsed_url(parsed: &Url, allow_loopback: bool) -> Result<(), &'static str> {
+pub fn validate_outbound_parsed_url(
+    parsed: &Url,
+    allow_loopback: bool,
+) -> Result<(), &'static str> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("unsupported media URL scheme (expected http or https)");
     }
@@ -316,7 +319,12 @@ mod tests {
     fn filter_resolved_addrs_is_fail_closed() {
         let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
         assert!(filter_resolved_addrs(std::iter::empty::<SocketAddr>(), false).is_err());
-        assert!(filter_resolved_addrs([public, "[fd00:ec2::254]:80".parse().unwrap()], false).is_err());
-        assert_eq!(filter_resolved_addrs([public], false).unwrap(), vec![public]);
+        assert!(
+            filter_resolved_addrs([public, "[fd00:ec2::254]:80".parse().unwrap()], false).is_err()
+        );
+        assert_eq!(
+            filter_resolved_addrs([public], false).unwrap(),
+            vec![public]
+        );
     }
 }

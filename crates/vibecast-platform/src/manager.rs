@@ -212,10 +212,7 @@ impl RotationState {
 
     fn apply_or_retry(&mut self, manager: &mut PlayerManager, bundle: CertificateBundle) {
         if manager.apply_rotated_bundle(&bundle) {
-            PlayerManager::clear_retry_backoff(
-                &mut self.retry_backoff_secs,
-                &mut self.retry_sleep,
-            );
+            PlayerManager::clear_retry_backoff(&mut self.retry_backoff_secs, &mut self.retry_sleep);
         } else {
             manager.pending_rotation = Some(bundle);
             PlayerManager::arm_retry_backoff(&mut self.retry_backoff_secs, &mut self.retry_sleep);
@@ -346,6 +343,7 @@ impl PlayerManager {
         *retry_sleep = None;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_retire_instance(
         &mut self,
         player_id: String,
@@ -707,7 +705,8 @@ impl PlayerManager {
             .model
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| self.config.model.clone());
-        let eureka_identity = self.eureka_identity(&friendly_name, &model, &device_id, supports_video);
+        let eureka_identity =
+            self.eureka_identity(&friendly_name, &model, &device_id, supports_video);
         let mut header_caps = self.config.cast_device_capabilities.clone();
         header_caps.display_supported = supports_video;
         let cast_device_capabilities = header_caps.header_value();
@@ -771,6 +770,7 @@ impl PlayerManager {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cleanup_failed_spawn(
         &self,
         player_id: &str,
@@ -813,7 +813,11 @@ impl PlayerManager {
             _ => self.superseded_spawns.remove(&spawn_id),
         };
         let (was_cancelled, disconnect_acks, mut done_tx) = match entry {
-            Some(mut e) => (e.cancelled, std::mem::take(&mut e.disconnect_acks), e.done_tx.take()),
+            Some(mut e) => (
+                e.cancelled,
+                std::mem::take(&mut e.disconnect_acks),
+                e.done_tx.take(),
+            ),
             None => (true, Vec::new(), None),
         };
 
@@ -923,12 +927,7 @@ impl PlayerManager {
         }
     }
 
-    fn on_disconnected(
-        &mut self,
-        player_id: &str,
-        epoch: u64,
-        ack: Option<oneshot::Sender<()>>,
-    ) {
+    fn on_disconnected(&mut self, player_id: &str, epoch: u64, ack: Option<oneshot::Sender<()>>) {
         if let Some(pending) = self.pending_spawns.get_mut(player_id) {
             if !pending.cancelled && pending.epoch == epoch {
                 pending.cancelled = true;
@@ -977,17 +976,14 @@ impl PlayerManager {
         };
         let signer = self.config.identity_provider.signer();
         for tracked in self.receivers.values() {
-            tracked
-                .receiver
-                .rotation_handle()
-                .update_auth_prevalidated(
-                    Arc::clone(&tls_config),
-                    AuthMaterial {
-                        bundle: rotated.clone(),
-                        crl: self.current_crl.clone(),
-                        signer: signer.clone(),
-                    },
-                );
+            tracked.receiver.rotation_handle().update_auth_prevalidated(
+                Arc::clone(&tls_config),
+                AuthMaterial {
+                    bundle: rotated.clone(),
+                    crl: self.current_crl.clone(),
+                    signer: signer.clone(),
+                },
+            );
         }
         tracing::info!("rotated active certificate (TLS + device-auth)");
         true

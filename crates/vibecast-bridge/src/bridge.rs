@@ -33,13 +33,13 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use vibecast_player_api::headers::{filter_upstream_headers, filter_upstream_response_headers};
-use vibecast_sdk::{format_url_host, is_loopback_host_str};
 use vibecast_player_api::{
     normalize_and_validate_registration, AppSettingsPayload, ClientMessage, LicenseHandler,
     LicenseRequest, ManifestHandler, ManifestProxyRequest, Player, PlayerCommand,
     PlayerRegistration, PlayerReport, ProxyRegistrar, RouteId, ServerMessage, SettingOptionPayload,
     SettingPayload, SettingsSnapshotMessage, SettingsUpdateResultMessage, SettingsUpdateStatus,
 };
+use vibecast_sdk::{format_url_host, is_loopback_host_str};
 use vibecast_settings::{
     AppSettingsReader, AppSettingsSchema, PlayerSettings, SettingDescriptor, SettingMutation,
     SettingValue, SettingsService, SettingsServiceError, SettingsSnapshot,
@@ -471,7 +471,11 @@ async fn ws_handler(
         return (StatusCode::FORBIDDEN, "cross-origin WebSocket rejected").into_response();
     }
     let Ok(permit) = state.ws_permits.clone().try_acquire_owned() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "too many connected players").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many connected players",
+        )
+            .into_response();
     };
     ws.on_upgrade(move |socket| handle_socket(socket, state, permit))
 }
@@ -605,11 +609,7 @@ async fn apply_settings_update(
     ServerMessage::SettingsUpdateResult(SettingsUpdateResultMessage::new(request_id, status, app))
 }
 
-async fn handle_socket(
-    socket: WebSocket,
-    state: BridgeState,
-    _permit: OwnedSemaphorePermit,
-) {
+async fn handle_socket(socket: WebSocket, state: BridgeState, _permit: OwnedSemaphorePermit) {
     let (mut sink, mut stream) = socket.split();
 
     // The first frame must be a `register` client message within FIRST_FRAME_TIMEOUT.
@@ -632,7 +632,12 @@ async fn handle_socket(
     }
 
     let player_id = registration.player_id.clone();
-    if state.inproc_players.lock().unwrap().contains_key(&player_id) {
+    if state
+        .inproc_players
+        .lock()
+        .unwrap()
+        .contains_key(&player_id)
+    {
         tracing::warn!(
             player_id = %player_id,
             "rejecting WebSocket registration: player_id owned by in-process sink"
@@ -718,7 +723,7 @@ async fn handle_socket(
             .unwrap()
             .insert(player_id.clone(), epoch);
         permit.send(PlayerEvent::Registered {
-            registration: Box::new(registration),
+            registration,
             player,
             reports: reports_rx,
             settings: player_settings.clone(),
@@ -1816,15 +1821,36 @@ mod tests {
         // Neither older nor newer duplicate claims can overwrite a live in-process owner.
         assert!(bridge.claim_inproc_player("sink-1", 41).is_none());
         assert!(bridge.claim_inproc_player("sink-1", 43).is_none());
-        assert!(bridge.state.inproc_players.lock().unwrap().contains_key("sink-1"));
+        assert!(bridge
+            .state
+            .inproc_players
+            .lock()
+            .unwrap()
+            .contains_key("sink-1"));
         assert_eq!(
-            bridge.state.current_epochs.lock().unwrap().get("sink-1").copied(),
+            bridge
+                .state
+                .current_epochs
+                .lock()
+                .unwrap()
+                .get("sink-1")
+                .copied(),
             Some(42)
         );
         bridge.release_inproc_player("sink-1", 99);
-        assert!(bridge.state.inproc_players.lock().unwrap().contains_key("sink-1"));
+        assert!(bridge
+            .state
+            .inproc_players
+            .lock()
+            .unwrap()
+            .contains_key("sink-1"));
         bridge.release_inproc_player("sink-1", 42);
-        assert!(!bridge.state.inproc_players.lock().unwrap().contains_key("sink-1"));
+        assert!(!bridge
+            .state
+            .inproc_players
+            .lock()
+            .unwrap()
+            .contains_key("sink-1"));
     }
 
     #[tokio::test]
@@ -1845,7 +1871,10 @@ mod tests {
         }
         #[async_trait]
         impl ManifestHandler for DummyHandler {
-            async fn handle_manifest(&self, _req: ManifestProxyRequest) -> ProxyResult<ManifestProxyResponse> {
+            async fn handle_manifest(
+                &self,
+                _req: ManifestProxyRequest,
+            ) -> ProxyResult<ManifestProxyResponse> {
                 unreachable!()
             }
         }

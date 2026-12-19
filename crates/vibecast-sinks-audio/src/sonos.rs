@@ -92,12 +92,7 @@ impl SonosSink {
                     "alac".into(),
                     "wav".into(),
                 ],
-                containers: vec![
-                    "flac".into(),
-                    "mp3".into(),
-                    "mp4".into(),
-                    "wav".into(),
-                ],
+                containers: vec!["flac".into(), "mp3".into(), "mp4".into(), "wav".into()],
                 ..PlayerCapabilitiesPayload::default()
             },
         }
@@ -188,13 +183,25 @@ impl AudioBackend for SonosSink {
 
     async fn seek(&self, position: f64) -> Result<(), String> {
         let _guard = self.cmd_lock.lock().await;
-        upnp_seek_common(&self.http, &self.av_url(), SONOS_PROFILE.seek_unit, position, &self.state)
-            .await
+        upnp_seek_common(
+            &self.http,
+            &self.av_url(),
+            SONOS_PROFILE.seek_unit,
+            position,
+            &self.state,
+        )
+        .await
     }
 
     async fn stop(&self) -> Result<(), String> {
         let _guard = self.cmd_lock.lock().await;
-        upnp_stop_common(&self.http, Some(&self.av_url()), &self.state, &self.poll_task).await
+        upnp_stop_common(
+            &self.http,
+            Some(&self.av_url()),
+            &self.state,
+            &self.poll_task,
+        )
+        .await
     }
 
     async fn shutdown(&self) {

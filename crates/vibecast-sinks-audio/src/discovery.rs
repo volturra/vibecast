@@ -101,9 +101,7 @@ impl DiscoveredAirPlayDevice {
         let (service, protocol) = match (&self.airplay, &self.raop) {
             (Some(ap), _) => (ap, AirPlayProtocol::Auto),
             (None, Some(raop)) => (raop, AirPlayProtocol::Raop),
-            (None, None) => {
-                return Err("discovered device contains no usable service".to_string())
-            }
+            (None, None) => return Err("discovered device contains no usable service".to_string()),
         };
         Ok(AirPlayTarget {
             host: service.address.clone(),
@@ -302,7 +300,11 @@ fn handle_mdns_event(
                 .get_addresses_v4()
                 .into_iter()
                 .map(IpAddr::V4)
-                .chain(info.get_addresses().iter().map(|scoped| scoped.to_ip_addr()))
+                .chain(
+                    info.get_addresses()
+                        .iter()
+                        .map(|scoped| scoped.to_ip_addr()),
+                )
                 .find(|ip| !vibecast_sdk::is_restricted_ip(*ip, false))
                 .map(|ip| ip.to_string());
             let Some(address) = address else {
@@ -492,25 +494,20 @@ async fn ssdp_search(
     let mut hits = Vec::new();
     let mut seen_locs = BTreeSet::new();
 
-    loop {
-        match timeout_at(deadline, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, peer))) => {
-                let Ok(packet) = std::str::from_utf8(&buf[..n]) else {
-                    continue;
-                };
-                let Some(loc_raw) = parse_ssdp_location(packet) else {
-                    continue;
-                };
-                if let Some(validated) = validate_description_location(&loc_raw, peer.ip()) {
-                    if seen_locs.insert(validated.clone()) {
-                        hits.push((validated, normalize_ip(peer.ip())));
-                        if hits.len() >= MAX_SSDP_LOCATIONS {
-                            break;
-                        }
-                    }
+    while let Ok(Ok((n, peer))) = timeout_at(deadline, sock.recv_from(&mut buf)).await {
+        let Ok(packet) = std::str::from_utf8(&buf[..n]) else {
+            continue;
+        };
+        let Some(loc_raw) = parse_ssdp_location(packet) else {
+            continue;
+        };
+        if let Some(validated) = validate_description_location(&loc_raw, peer.ip()) {
+            if seen_locs.insert(validated.clone()) {
+                hits.push((validated, normalize_ip(peer.ip())));
+                if hits.len() >= MAX_SSDP_LOCATIONS {
+                    break;
                 }
             }
-            Ok(Err(_)) | Err(_) => break,
         }
     }
 
@@ -709,10 +706,7 @@ mod tests {
             None
         );
         assert_eq!(
-            validate_description_location(
-                "http://8.8.8.8:80/desc.xml",
-                "8.8.8.8".parse().unwrap()
-            ),
+            validate_description_location("http://8.8.8.8:80/desc.xml", "8.8.8.8".parse().unwrap()),
             None
         );
     }
@@ -731,10 +725,7 @@ mod tests {
 </root>"#;
         let dlna = parse_dlna_renderer(dlna_xml, "http://192.168.1.40:49152/desc.xml").unwrap();
         assert_eq!(dlna.name, "Living Room Receiver");
-        assert_eq!(
-            dlna.device_id,
-            "uuid:12345678-1111-2222-3333-444455556666"
-        );
+        assert_eq!(dlna.device_id, "uuid:12345678-1111-2222-3333-444455556666");
         assert_eq!(dlna.model_name.as_deref(), Some("WiiM Pro"));
 
         let sonos_xml = r#"<?xml version="1.0"?>

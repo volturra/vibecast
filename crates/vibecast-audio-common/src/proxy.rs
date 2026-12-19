@@ -38,13 +38,7 @@ const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 const HTTP_SCHEMES: &[&str] = &["http://", "https://"];
 const DISALLOWED_URI_SCHEMES: &[&str] = &[
-    "file:",
-    "tcp:",
-    "tls:",
-    "crypto:",
-    "concat:",
-    "data:",
-    "subfile:",
+    "file:", "tcp:", "tls:", "crypto:", "concat:", "data:", "subfile:",
 ];
 
 const MANIFEST_PREFIXES: &[&[u8]] = &[
@@ -202,7 +196,8 @@ impl SsrfSafeProxy {
     ) -> (String, String) {
         let stream_id = Uuid::new_v4().simple().to_string();
         let initial_origin = url::Url::parse(url.trim()).ok().map(|u| origin_key(&u));
-        let clean_headers: HashMap<String, String> = sanitize_http_headers(headers).into_iter().collect();
+        let clean_headers: HashMap<String, String> =
+            sanitize_http_headers(headers).into_iter().collect();
         let is_trusted = !allow_loopback && is_trusted_origin(url, trusted_origins);
         let scoped_origins = if is_trusted {
             trusted_origins.to_vec()
@@ -381,7 +376,9 @@ async fn handle_proxy(
         grant.allow_loopback,
         &grant.scoped_origins,
         PROXY_READ_TIMEOUT,
-        ProbeMode::StreamGet { allow_non_2xx: true },
+        ProbeMode::StreamGet {
+            allow_non_2xx: true,
+        },
         range_hdr,
         head_only,
     )
@@ -413,7 +410,13 @@ async fn handle_proxy(
             Response::new(Body::from(err_bytes))
         };
         *resp.status_mut() = status;
-        copy_safe_headers(&mut resp, &content_type, content_length, content_range, accept_ranges);
+        copy_safe_headers(
+            &mut resp,
+            &content_type,
+            content_length,
+            content_range,
+            accept_ranges,
+        );
         return resp;
     }
 
@@ -435,7 +438,10 @@ async fn handle_proxy(
             Ok(Some(c)) => {
                 if sniff_buf.len().saturating_add(c.len()) > MAX_PLAYLIST_BYTES {
                     if hint_manifest || starts_like_manifest(&sniff_buf) {
-                        return (StatusCode::PAYLOAD_TOO_LARGE, "manifest exceeds 2 MiB limit")
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "manifest exceeds 2 MiB limit",
+                        )
                             .into_response();
                     }
                     sniff_buf.extend_from_slice(&c);
@@ -508,7 +514,10 @@ async fn handle_proxy(
             && !starts_like_manifest(&sniff_buf)
             && is_disguised_manifest(&sniff_buf)
         {
-            return (StatusCode::FORBIDDEN, "disguised manifest payload is forbidden")
+            return (
+                StatusCode::FORBIDDEN,
+                "disguised manifest payload is forbidden",
+            )
                 .into_response();
         }
     }
@@ -517,21 +526,31 @@ async fn handle_proxy(
 
     if is_manifest {
         if sniff_buf.len() > MAX_PLAYLIST_BYTES {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "manifest exceeds 2 MiB limit").into_response();
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "manifest exceeds 2 MiB limit",
+            )
+                .into_response();
         }
-        while !hit_eof {
-            match upstream.chunk().await {
-                Ok(Some(c)) => {
-                    if sniff_buf.len().saturating_add(c.len()) > MAX_PLAYLIST_BYTES {
-                        return (StatusCode::PAYLOAD_TOO_LARGE, "manifest exceeds 2 MiB limit")
+        // The sniff above may already have reached EOF; otherwise drain the rest.
+        if !hit_eof {
+            loop {
+                match upstream.chunk().await {
+                    Ok(Some(c)) => {
+                        if sniff_buf.len().saturating_add(c.len()) > MAX_PLAYLIST_BYTES {
+                            return (
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "manifest exceeds 2 MiB limit",
+                            )
+                                .into_response();
+                        }
+                        sniff_buf.extend_from_slice(&c);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        return (StatusCode::BAD_GATEWAY, format!("manifest read: {err}"))
                             .into_response();
                     }
-                    sniff_buf.extend_from_slice(&c);
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    return (StatusCode::BAD_GATEWAY, format!("manifest read: {err}"))
-                        .into_response();
                 }
             }
         }
@@ -583,7 +602,9 @@ async fn handle_proxy(
                 Ok(None) => return None,
                 Err(err) => {
                     return Some((
-                        Err(std::io::Error::other(format!("upstream stream error: {err}"))),
+                        Err(std::io::Error::other(format!(
+                            "upstream stream error: {err}"
+                        ))),
                         st,
                     ));
                 }
@@ -625,7 +646,9 @@ async fn handle_proxy(
                 Err(err) => {
                     st.post_id3_buf.clear();
                     return Some((
-                        Err(std::io::Error::other(format!("upstream stream error: {err}"))),
+                        Err(std::io::Error::other(format!(
+                            "upstream stream error: {err}"
+                        ))),
                         st,
                     ));
                 }
@@ -636,7 +659,9 @@ async fn handle_proxy(
             st.up = None;
             st.post_id3_buf.clear();
             return Some((
-                Err(std::io::Error::other("disallowed manifest after ID3v2 header")),
+                Err(std::io::Error::other(
+                    "disallowed manifest after ID3v2 header",
+                )),
                 st,
             ));
         }
@@ -709,9 +734,11 @@ fn could_prefix_match_ci(body: &[u8], pat: &[u8]) -> bool {
 
 fn contains_embedded_manifest_sig(bytes: &[u8]) -> bool {
     let window = &bytes[..bytes.len().min(SNIFF_WINDOW_BYTES)];
-    EMBEDDED_MANIFEST_SIGS
-        .iter()
-        .any(|sig| window.windows(sig.len()).any(|w| w.eq_ignore_ascii_case(sig)))
+    EMBEDDED_MANIFEST_SIGS.iter().any(|sig| {
+        window
+            .windows(sig.len())
+            .any(|w| w.eq_ignore_ascii_case(sig))
+    })
 }
 
 fn is_c_hspace(b: u8) -> bool {
@@ -773,7 +800,7 @@ fn has_cue_file_directive_bytes(bytes: &[u8]) -> bool {
         }
         let mut words = arg.split(|&b| is_c_space(b)).filter(|w| !w.is_empty());
         if words.next().is_some() {
-            if let Some(last) = words.last() {
+            if let Some(last) = words.next_back() {
                 let norm = trim_end_ascii_control(last);
                 return [
                     b"wave".as_slice(),
@@ -830,10 +857,7 @@ fn could_be_cue_header_prefix(bytes: &[u8]) -> bool {
         return bytes.len() < SNIFF_WINDOW_BYTES;
     }
     let head = &body[..body.len().min(64)];
-    if head
-        .iter()
-        .any(|&b| is_c_space(b) || b.is_ascii_control())
-    {
+    if head.iter().any(|&b| is_c_space(b) || b.is_ascii_control()) {
         return starts_like_cue_header(bytes);
     }
     CUE_KEYWORDS
@@ -989,7 +1013,10 @@ fn rewrite_sub_url(
         .join(candidate)
         .map_err(|e| format!("invalid manifest URI {candidate:?}: {e}"))?;
     if let Some(ref extra_q) = grant.segment_query {
-        let extra = extra_q.trim().trim_start_matches('?').trim_start_matches('&');
+        let extra = extra_q
+            .trim()
+            .trim_start_matches('?')
+            .trim_start_matches('&');
         if !extra.is_empty() {
             let merged = match joined.query() {
                 Some(q) if !q.is_empty() => format!("{q}&{extra}"),
@@ -1135,11 +1162,8 @@ fn rewrite_hls_uri_attrs(
         };
         let match_pos = idx + rel;
         // Require delimiter before `uri=` so attributes like `security=...` aren't split.
-        let boundary_ok = match_pos == 0
-            || matches!(
-                line.as_bytes()[match_pos - 1],
-                b':' | b',' | b' ' | b'\t'
-            );
+        let boundary_ok =
+            match_pos == 0 || matches!(line.as_bytes()[match_pos - 1], b':' | b',' | b' ' | b'\t');
         if !boundary_ok {
             out.push_str(&line[idx..match_pos + 4]);
             idx = match_pos + 4;
@@ -1184,8 +1208,14 @@ fn rewrite_pls(
         let t = line.trim_start_matches('\u{FEFF}').trim();
         if let Some((k, v)) = t.split_once('=') {
             if k.trim().to_ascii_lowercase().starts_with("file") {
-                let proxied =
-                    rewrite_sub_url(v, base_url, state, stream_id, grant, trusted_manifest_source)?;
+                let proxied = rewrite_sub_url(
+                    v,
+                    base_url,
+                    state,
+                    stream_id,
+                    grant,
+                    trusted_manifest_source,
+                )?;
                 out.push(format!("{k}={proxied}"));
                 continue;
             }
@@ -1219,7 +1249,9 @@ fn rewrite_dash_xml(
             .name(),
     );
     if !root_name.eq_ignore_ascii_case("MPD") {
-        return Err(format!("unsupported XML playlist root element <{root_name}>"));
+        return Err(format!(
+            "unsupported XML playlist root element <{root_name}>"
+        ));
     }
 
     let mut stack: Vec<(xot::Node, url::Url)> = vec![(doc_el, base_url.clone())];
@@ -1229,7 +1261,10 @@ fn rewrite_dash_xml(
 
         for &child in &children {
             if let Some(el) = xot.element(child) {
-                if xot.local_name_str(el.name()).eq_ignore_ascii_case("BaseURL") {
+                if xot
+                    .local_name_str(el.name())
+                    .eq_ignore_ascii_case("BaseURL")
+                {
                     let raw = collect_element_text(&xot, child);
                     let trimmed = raw.trim();
                     if !trimmed.is_empty() {
@@ -1244,7 +1279,10 @@ fn rewrite_dash_xml(
 
         for child in children {
             if let Some(el) = xot.element(child) {
-                let child_base = if xot.local_name_str(el.name()).eq_ignore_ascii_case("BaseURL") {
+                let child_base = if xot
+                    .local_name_str(el.name())
+                    .eq_ignore_ascii_case("BaseURL")
+                {
                     parent_base.clone()
                 } else {
                     effective_base.clone()
@@ -1414,7 +1452,8 @@ mod tests {
                     }
                     let resp = if path_line.contains("/id3-evil") {
                         let payload = b"#EXTM3U\nhttp://169.254.169.254/latest/meta-data/\n";
-                        let mut id3 = vec![b'I', b'D', b'3', 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                        let mut id3 =
+                            vec![b'I', b'D', b'3', 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                         id3.extend_from_slice(payload);
                         let resp_head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1478,7 +1517,10 @@ mod tests {
                             body
                         )
                     } else if path_line.contains("/seg1.ts") {
-                        if req.to_ascii_lowercase().contains("x-stream-auth: secret-tok") {
+                        if req
+                            .to_ascii_lowercase()
+                            .contains("x-stream-auth: secret-tok")
+                        {
                             "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_string()
                         } else {
                             "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
@@ -1504,7 +1546,10 @@ mod tests {
                 &[],
             )
             .await;
-        assert_eq!(client.get(&blocked_url).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            client.get(&blocked_url).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
 
         // 2. Trusted-origin grant blocks redirects, disguised split-chunk/BOM playlists, and XSPF XML.
         let trusted = vec![("127.0.0.1".to_string(), up_addr.port())];
@@ -1517,7 +1562,10 @@ mod tests {
                 &trusted,
             )
             .await;
-        assert_eq!(client.get(&redir_url).send().await.unwrap().status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            client.get(&redir_url).send().await.unwrap().status(),
+            StatusCode::BAD_GATEWAY
+        );
 
         let (_g3, evil_url) = proxy
             .register_guarded(
@@ -1528,7 +1576,10 @@ mod tests {
                 &trusted,
             )
             .await;
-        assert_eq!(client.get(&evil_url).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            client.get(&evil_url).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
 
         let (_g3b, split_bom_url) = proxy
             .register_guarded(
@@ -1595,7 +1646,8 @@ mod tests {
         let id3_body_res = id3_resp.bytes().await;
         assert!(
             id3_body_res.is_err()
-                || !String::from_utf8_lossy(id3_body_res.as_ref().unwrap()).contains("169.254.169.254"),
+                || !String::from_utf8_lossy(id3_body_res.as_ref().unwrap())
+                    .contains("169.254.169.254"),
             "post-ID3v2 split MPD must be aborted before reaching client"
         );
 
@@ -1713,7 +1765,11 @@ mod tests {
                 )
                 .await;
             let cue_resp = client.get(&cue_proxy_url).send().await.unwrap();
-            assert_eq!(cue_resp.status(), StatusCode::FORBIDDEN, "expected 403 for {path}");
+            assert_eq!(
+                cue_resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {path}"
+            );
         }
         cue_handle.abort();
 

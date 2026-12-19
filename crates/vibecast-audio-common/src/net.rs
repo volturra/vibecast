@@ -25,7 +25,11 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
 /// Constant-time byte-slice comparison for shared bearer/control tokens.
 #[must_use]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
 }
 
 /// Trim whitespace and balanced or outer `[` / `]` brackets from a host string.
@@ -104,8 +108,9 @@ pub fn is_trusted_parsed_origin(parsed: &url::Url, allowed_origins: &[(String, u
 /// - a **non-resettable** `header_deadline` until the first response byte begins
 ///   to be written (defeating 1-byte trickle slowloris attacks);
 /// - a **non-resettable** `max_lifetime` total connection ceiling; and
-/// - a per-progress `idle_deadline` reset only when actual bytes are read/written;
-/// while holding an [`OwnedSemaphorePermit`] for bounded open sockets.
+/// - a per-progress `idle_deadline` reset only when actual bytes are read/written.
+///
+/// It holds an [`OwnedSemaphorePermit`] for bounded open sockets.
 pub struct GuardedStream {
     inner: TcpStream,
     idle_deadline: Pin<Box<Sleep>>,
@@ -129,8 +134,7 @@ impl GuardedStream {
             inner,
             idle_deadline: Box::pin(tokio::time::sleep_until(now + idle_timeout)),
             header_deadline: Box::pin(tokio::time::sleep_until(now + header_timeout)),
-            lifetime_deadline: max_lifetime
-                .map(|d| Box::pin(tokio::time::sleep_until(now + d))),
+            lifetime_deadline: max_lifetime.map(|d| Box::pin(tokio::time::sleep_until(now + d))),
             idle_timeout,
             responded: false,
             _permit: permit,
@@ -224,10 +228,7 @@ impl AsyncWrite for GuardedStream {
         }
     }
 
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

@@ -17,8 +17,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vibecast_audio_common::{
-    constant_time_eq, local_address_for, normalize_ip, parse_ip_ignoring_zone,
-    strip_host_brackets, GuardedListener,
+    constant_time_eq, local_address_for, normalize_ip, parse_ip_ignoring_zone, strip_host_brackets,
+    GuardedListener,
 };
 
 /// Incoming DACP callbacks forwarded into `AirPlaySink`.

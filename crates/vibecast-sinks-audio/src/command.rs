@@ -256,7 +256,12 @@ impl AudioBackend for CommandSink {
     ) -> Result<(), String> {
         let (valid_url, _) = self
             .proxy
-            .prepare_url(url, headers, self.allow_loopback, &self.allowed_loopback_origins)
+            .prepare_url(
+                url,
+                headers,
+                self.allow_loopback,
+                &self.allowed_loopback_origins,
+            )
             .await?;
         let _guard = self.op_lock.lock().await;
         // Advance generation before terminating the old child so its SIGTERM watcher exit

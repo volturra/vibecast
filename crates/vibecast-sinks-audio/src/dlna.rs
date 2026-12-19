@@ -61,7 +61,10 @@ impl DlnaSink {
     }
 
     /// Construct with explicit loopback policy (intended for `wiremock` tests).
-    pub fn with_allow_loopback(description_url: impl Into<String>, allow_loopback: bool) -> Result<Self, String> {
+    pub fn with_allow_loopback(
+        description_url: impl Into<String>,
+        allow_loopback: bool,
+    ) -> Result<Self, String> {
         let raw = description_url.into();
         vibecast_sdk::validate_outbound_url(raw.trim(), allow_loopback)
             .map_err(|reason| format!("invalid DLNA description URL: {reason}"))?;
@@ -69,9 +72,13 @@ impl DlnaSink {
     }
 
     fn with_policy(description_url: String, allow_loopback: bool) -> Result<Self, String> {
-        let http =
-            vibecast_sdk::build_hardened_http_client(None, allow_loopback, 0, Duration::from_secs(5))
-                .map_err(|e| format!("failed building DLNA HTTP client: {e}"))?;
+        let http = vibecast_sdk::build_hardened_http_client(
+            None,
+            allow_loopback,
+            0,
+            Duration::from_secs(5),
+        )
+        .map_err(|e| format!("failed building DLNA HTTP client: {e}"))?;
         Ok(Self {
             description_url: description_url.trim().to_string(),
             allow_loopback,
@@ -154,8 +161,9 @@ impl DlnaSink {
         if let Some(ep) = guard.as_ref() {
             return Ok(ep.clone());
         }
-        let base_url = vibecast_sdk::validate_outbound_url(&self.description_url, self.allow_loopback)
-            .map_err(|reason| format!("invalid description URL: {reason}"))?;
+        let base_url =
+            vibecast_sdk::validate_outbound_url(&self.description_url, self.allow_loopback)
+                .map_err(|reason| format!("invalid description URL: {reason}"))?;
         vibecast_sdk::validate_outbound_dns(&base_url, self.allow_loopback)
             .await
             .map_err(|reason| format!("blocked DLNA description host: {reason}"))?;
@@ -218,8 +226,10 @@ fn parse_dlna_endpoints(
             }
         }
         if let (Some(st), Some(c)) = (stype, ctrl) {
-            if let Some(validated) = validate_same_origin_control_url(base_url, &c, allow_loopback) {
-                if st == AV_TRANSPORT_URN || st.starts_with("urn:schemas-upnp-org:service:AVTransport:")
+            if let Some(validated) = validate_same_origin_control_url(base_url, &c, allow_loopback)
+            {
+                if st == AV_TRANSPORT_URN
+                    || st.starts_with("urn:schemas-upnp-org:service:AVTransport:")
                 {
                     av_transport = Some(validated);
                 } else if st == RENDERING_CONTROL_URN
@@ -485,7 +495,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let sink = DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
+        let sink =
+            DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
         let reg = sink
             .registration("dlna-1", "Living Room DLNA", Some("WiiM".into()))
             .await;
@@ -529,7 +540,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let sink = DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
+        let sink =
+            DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
         sink.initialize_volume().await.unwrap();
         sink.set_volume(0.5, false).await.unwrap();
     }
@@ -581,7 +593,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let sink = DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
+        let sink =
+            DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
         // 1. Slow-starting DLNA renderer must remain Buffering across initial STOPPED poll.
         sink.load(
             "http://192.168.1.10:8080/song.mp3",
@@ -593,9 +606,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(sink.status().state, vibecast_messages::PlayerState::Buffering);
+        assert_eq!(
+            sink.status().state,
+            vibecast_messages::PlayerState::Buffering
+        );
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert_eq!(sink.status().state, vibecast_messages::PlayerState::Buffering);
+        assert_eq!(
+            sink.status().state,
+            vibecast_messages::PlayerState::Buffering
+        );
 
         // 2. autoplay = false then pause() preserves awaiting_play so STOPPED poll stays Paused.
         sink.load(

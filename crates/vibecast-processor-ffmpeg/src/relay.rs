@@ -116,7 +116,7 @@ impl MediaRelayServer {
                 .tempdir()
         })
         .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))??;
+        .map_err(std::io::Error::other)??;
         let temp_root = temp_dir.path().to_path_buf();
         let store = Arc::new(RwLock::new(RelayStore::default()));
         let app_store = Arc::clone(&store);
@@ -367,7 +367,8 @@ impl MediaRelayServer {
         for path in paths {
             let _ = tokio::fs::remove_file(path).await;
         }
-        if let Some(dir) = self.temp_dir.lock().unwrap().take() {
+        let dir = self.temp_dir.lock().unwrap().take();
+        if let Some(dir) = dir {
             let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
         }
     }

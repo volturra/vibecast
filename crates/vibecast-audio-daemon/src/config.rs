@@ -107,6 +107,7 @@ impl ProcessorConfig {
 /// Secrets (`credentials`, `legacy_secret`, `password`) are redacted in `Debug`.
 #[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)] // parsed once from config; size doesn't matter
 pub enum SinkEntry {
     /// Local or networked `mpv` JSON-IPC player.
     Mpv {
@@ -179,26 +180,42 @@ pub enum SinkEntry {
 impl std::fmt::Debug for SinkEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Mpv { id, name, enabled, .. } => f
+            Self::Mpv {
+                id, name, enabled, ..
+            } => f
                 .debug_struct("SinkEntry::Mpv")
                 .field("id", id)
                 .field("name", name)
                 .field("enabled", enabled)
                 .finish(),
-            Self::Command { id, name, enabled, .. } => f
+            Self::Command {
+                id, name, enabled, ..
+            } => f
                 .debug_struct("SinkEntry::Command")
                 .field("id", id)
                 .field("name", name)
                 .field("enabled", enabled)
                 .finish(),
-            Self::Sonos { id, name, enabled, host, .. } => f
+            Self::Sonos {
+                id,
+                name,
+                enabled,
+                host,
+                ..
+            } => f
                 .debug_struct("SinkEntry::Sonos")
                 .field("id", id)
                 .field("name", name)
                 .field("enabled", enabled)
                 .field("host", host)
                 .finish(),
-            Self::Dlna { id, name, enabled, description_url, .. } => f
+            Self::Dlna {
+                id,
+                name,
+                enabled,
+                description_url,
+                ..
+            } => f
                 .debug_struct("SinkEntry::Dlna")
                 .field("id", id)
                 .field("name", name)
@@ -409,7 +426,11 @@ impl AudioDaemonConfig {
                         bail!("airplay sink {id:?} port must be >= 1");
                     }
                     for (field, inline, file) in [
-                        ("credentials", credentials.as_deref(), credentials_file.as_deref()),
+                        (
+                            "credentials",
+                            credentials.as_deref(),
+                            credentials_file.as_deref(),
+                        ),
                         (
                             "legacy_secret",
                             legacy_secret.as_deref(),
@@ -417,7 +438,8 @@ impl AudioDaemonConfig {
                         ),
                         ("password", password.as_deref(), password_file.as_deref()),
                     ] {
-                        if inline.is_some_and(|s| !s.is_empty()) && file.is_some_and(|s| !s.is_empty())
+                        if inline.is_some_and(|s| !s.is_empty())
+                            && file.is_some_and(|s| !s.is_empty())
                         {
                             bail!("airplay sink {id:?}: specify only one of `{field}` or `{field}_file`");
                         }
@@ -450,12 +472,14 @@ pub async fn resolve_secret(
         return Ok(None);
     };
     let resolved = vibecast_platform::resolve_path(data_dir, Path::new(rel_or_abs));
-    let raw = tokio::fs::read_to_string(&resolved).await.with_context(|| {
-        format!(
-            "reading `{field}_file` for sink {sink_id:?} from {}",
-            resolved.display()
-        )
-    })?;
+    let raw = tokio::fs::read_to_string(&resolved)
+        .await
+        .with_context(|| {
+            format!(
+                "reading `{field}_file` for sink {sink_id:?} from {}",
+                resolved.display()
+            )
+        })?;
     let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
     if trimmed.is_empty() {
         bail!(
