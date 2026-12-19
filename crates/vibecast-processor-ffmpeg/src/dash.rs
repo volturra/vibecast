@@ -57,7 +57,8 @@ pub fn extract_audio_from_inline_mpd_with_policy(
             let is_main = child_elements_named(&xot, adap, "Role")
                 .into_iter()
                 .any(|role| attr_str(&xot, role, "value").as_deref() == Some("main"));
-            let adap_base = direct_base_url(&xot, adap, period_base.as_deref()).or(period_base.clone());
+            let adap_base =
+                direct_base_url(&xot, adap, period_base.as_deref()).or(period_base.clone());
 
             for rep in child_elements_named(&xot, adap, "Representation") {
                 let rep_mime = attr_str(&xot, rep, "mimeType").or_else(|| adap_mime.clone());
@@ -109,10 +110,12 @@ pub fn extract_audio_from_inline_mpd_with_policy(
             .then_with(|| b.bandwidth.cmp(&a.bandwidth))
     });
 
-    candidates
-        .into_iter()
-        .next()
-        .map(|best| (best.url, vibecast_sdk::base_mime(&best.mime_type).to_string()))
+    candidates.into_iter().next().map(|best| {
+        (
+            best.url,
+            vibecast_sdk::base_mime(&best.mime_type).to_string(),
+        )
+    })
 }
 
 fn codec_matches(codecs: Option<&str>, capabilities: &PlayerCapabilities) -> bool {
@@ -132,7 +135,9 @@ fn codec_matches(codecs: Option<&str>, capabilities: &PlayerCapabilities) -> boo
             "aac" => lower.contains("mp4a.40") || lower.contains("aac"),
             "opus" => lower.contains("opus"),
             "flac" => lower.contains("flac"),
-            "mp3" => lower.contains("mp3") || lower.contains("mp4a.69") || lower.contains("mp4a.6b"),
+            "mp3" => {
+                lower.contains("mp3") || lower.contains("mp4a.69") || lower.contains("mp4a.6b")
+            }
             "vorbis" => lower.contains("vorbis"),
             "alac" => lower.contains("alac"),
             "ac3" => lower.contains("ac-3"),
@@ -147,8 +152,9 @@ fn codec_matches(codecs: Option<&str>, capabilities: &PlayerCapabilities) -> boo
 }
 
 fn is_http_url(raw: &str) -> bool {
-    Url::parse(raw)
-        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some())
+    Url::parse(raw).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+    })
 }
 
 fn xml_depth_within(xot: &Xot, root: Node, max_depth: usize) -> bool {
@@ -183,7 +189,9 @@ fn attr_str(xot: &Xot, node: Node, name: &str) -> Option<String> {
 }
 
 fn direct_base_url(xot: &Xot, parent: Node, inherited: Option<&str>) -> Option<String> {
-    let base_node = child_elements_named(xot, parent, "BaseURL").into_iter().next()?;
+    let base_node = child_elements_named(xot, parent, "BaseURL")
+        .into_iter()
+        .next()?;
     let raw = xot.text_content_str(base_node)?.trim().to_string();
     if raw.is_empty() {
         return None;

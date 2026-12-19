@@ -97,6 +97,7 @@ pub struct ValidatedHttpResponse {
 /// `build_hardened_http_client(..., 0, timeout)` (`SsrfSafeResolver`), validating
 /// every hop with `validate_outbound_url` + `validate_outbound_dns` and stripping
 /// custom headers on cross-origin redirects.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_validated_request(
     raw_url: &str,
     headers: &HashMap<String, String>,
@@ -108,7 +109,8 @@ pub async fn send_validated_request(
     head_only: bool,
 ) -> Result<ValidatedHttpResponse, String> {
     let parse_check = |candidate: &str| -> Result<url::Url, String> {
-        let parsed = url::Url::parse(candidate.trim()).map_err(|_| "invalid media URL".to_string())?;
+        let parsed =
+            url::Url::parse(candidate.trim()).map_err(|_| "invalid media URL".to_string())?;
         if !allow_loopback && is_trusted_parsed_origin(&parsed, trusted_origins) {
             return Ok(parsed);
         }
@@ -119,7 +121,8 @@ pub async fn send_validated_request(
     let initial_origin = origin_key(&current);
 
     for _ in 0..=MAX_REDIRECT_HOPS {
-        let hop_allow_loopback = allow_loopback || is_trusted_parsed_origin(&current, trusted_origins);
+        let hop_allow_loopback =
+            allow_loopback || is_trusted_parsed_origin(&current, trusted_origins);
         let client = if matches!(mode, ProbeMode::StreamGet { .. }) {
             reqwest::Client::builder()
                 .no_proxy()
@@ -182,7 +185,11 @@ pub async fn send_validated_request(
 
         let allow_non_2xx = matches!(
             mode,
-            ProbeMode::Get { allow_non_2xx: true } | ProbeMode::StreamGet { allow_non_2xx: true }
+            ProbeMode::Get {
+                allow_non_2xx: true
+            } | ProbeMode::StreamGet {
+                allow_non_2xx: true
+            }
         );
         if !allow_non_2xx && !resp.status().is_success() {
             return Err(format!("upstream URL returned HTTP {}", resp.status()));

@@ -46,7 +46,8 @@ impl CastServer {
         events: mpsc::Sender<ServerEvent>,
     ) -> Self {
         let fallback_config = Arc::new(config);
-        let tls_config = if auth.bundle.peer_key_pem.is_empty() || auth.bundle.peer_cert_der.is_empty()
+        let tls_config = if auth.bundle.peer_key_pem.is_empty()
+            || auth.bundle.peer_cert_der.is_empty()
         {
             fallback_config
         } else {
@@ -115,7 +116,9 @@ impl CastServer {
                 let acceptor = TlsAcceptor::from(tls_config);
                 match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                     Ok(Ok(tls)) => run_connection(tls, id, peer, auth, events).await,
-                    Ok(Err(err)) => tracing::warn!(peer = %peer, error = %err, "TLS handshake failed"),
+                    Ok(Err(err)) => {
+                        tracing::warn!(peer = %peer, error = %err, "TLS handshake failed")
+                    }
                     Err(_) => tracing::warn!(peer = %peer, "TLS handshake timed out"),
                 }
             });

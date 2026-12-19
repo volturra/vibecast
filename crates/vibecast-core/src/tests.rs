@@ -888,7 +888,9 @@ impl MediaProcessor for TestRejectProcessor {
         _ctx: &ProcessingContext,
         _media: vibecast_sdk::PlaybackMedia,
     ) -> Result<vibecast_sdk::PlaybackMedia, MediaProcessError> {
-        Err(MediaProcessError::IncompatibleMedia("unsupported sink".into()))
+        Err(MediaProcessError::IncompatibleMedia(
+            "unsupported sink".into(),
+        ))
     }
 }
 
@@ -911,10 +913,7 @@ impl MediaProcessor for EmptyStreamsProcessor {
     }
 }
 
-async fn setup_with_pipeline(
-    capabilities: PlayerCapabilities,
-    pipeline: MediaPipeline,
-) -> Harness {
+async fn setup_with_pipeline(capabilities: PlayerCapabilities, pipeline: MediaPipeline) -> Harness {
     let catalog = SettingsCatalog::new(vec![fake_manifest().settings]).unwrap();
     let service = SettingsService::new(catalog, Arc::new(MemorySettingsPersistence::default()))
         .await
@@ -933,7 +932,13 @@ async fn hub_runs_media_pipeline_before_player_load_and_maps_errors() {
     let mut client = harness.client;
     let player = harness.player;
     let transport_id = launch(&mut client).await;
-    send(&mut client, ns::CONNECTION, &transport_id, r#"{"type":"CONNECT"}"#).await;
+    send(
+        &mut client,
+        ns::CONNECTION,
+        &transport_id,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
     let _ = next_json(&mut client).await;
     send(
         &mut client,
@@ -1000,13 +1005,21 @@ async fn hub_runs_media_pipeline_before_player_load_and_maps_errors() {
 
 #[tokio::test]
 async fn audio_sink_device_info_clears_video_out_and_loading_uses_audio_category() {
-    let mut audio_caps = PlayerCapabilities::default();
-    audio_caps.sink_kind = vibecast_sdk::SinkKind::Audio;
+    let mut audio_caps = PlayerCapabilities {
+        sink_kind: vibecast_sdk::SinkKind::Audio,
+        ..PlayerCapabilities::default()
+    };
     audio_caps.video_codecs.clear();
     let harness = setup_with_pipeline(audio_caps, MediaPipeline::with_default_processors()).await;
     let mut client = harness.client;
 
-    send(&mut client, ns::CONNECTION, "receiver-0", r#"{"type":"CONNECT"}"#).await;
+    send(
+        &mut client,
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
     send(
         &mut client,
         ns::DISCOVERY,
@@ -1019,7 +1032,13 @@ async fn audio_sink_device_info_clears_video_out_and_loading_uses_audio_category
     assert_eq!(info["deviceCapabilities"], 4100);
 
     let transport_id = launch(&mut client).await;
-    send(&mut client, ns::CONNECTION, &transport_id, r#"{"type":"CONNECT"}"#).await;
+    send(
+        &mut client,
+        ns::CONNECTION,
+        &transport_id,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
     let _ = next_json(&mut client).await;
     send(
         &mut client,
@@ -1073,7 +1092,13 @@ async fn hub_notifies_pipeline_on_idle_and_drains_on_shutdown() {
     let mut client = harness.client;
     let hub = harness.hub;
     let transport_id = launch(&mut client).await;
-    send(&mut client, ns::CONNECTION, &transport_id, r#"{"type":"CONNECT"}"#).await;
+    send(
+        &mut client,
+        ns::CONNECTION,
+        &transport_id,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
     let _ = next_json(&mut client).await;
     send(
         &mut client,
@@ -1116,7 +1141,10 @@ impl AppSession for ResolveErrorOnSecondLoadApp {
         if idx == 0 {
             let mut media = PlaybackMedia::new(
                 "s",
-                vec![PlaybackStream::url("http://93.184.216.34/a.mp3", "audio/mpeg")],
+                vec![PlaybackStream::url(
+                    "http://93.184.216.34/a.mp3",
+                    "audio/mpeg",
+                )],
                 StreamType::Buffered,
             );
             media.duration = Some(10.0);
@@ -1161,7 +1189,11 @@ async fn stale_error_does_not_abort_inflight_load_and_pipeline_stops_keep_order(
             String::new()
         }
         fn unregister_license(&self, _session_id: &str) {}
-        fn register_manifest(&self, _session_id: &str, _handler: Arc<dyn ManifestHandler>) -> String {
+        fn register_manifest(
+            &self,
+            _session_id: &str,
+            _handler: Arc<dyn ManifestHandler>,
+        ) -> String {
             String::new()
         }
         fn unregister_manifest(&self, _session_id: &str) {}
@@ -1208,8 +1240,14 @@ async fn stale_error_does_not_abort_inflight_load_and_pipeline_stops_keep_order(
         Arc::new(dummy_auth()),
         srv_ev_tx,
     ));
-    let mut client = Framed::new(client_io, CastCodec::default());
-    send(&mut client, ns::CONNECTION, "receiver-0", r#"{"type":"CONNECT"}"#).await;
+    let mut client = Framed::new(client_io, CastCodec);
+    send(
+        &mut client,
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
     let launch_req = serde_json::json!({"type":"LAUNCH","requestId":1,"appId":app_id}).to_string();
     send(&mut client, ns::RECEIVER, "receiver-0", &launch_req).await;
     let status = next_json(&mut client).await;
@@ -1217,16 +1255,34 @@ async fn stale_error_does_not_abort_inflight_load_and_pipeline_stops_keep_order(
         .as_str()
         .unwrap()
         .to_string();
-    send(&mut client, ns::CONNECTION, &transport_id, r#"{"type":"CONNECT"}"#).await;
+    send(
+        &mut client,
+        ns::CONNECTION,
+        &transport_id,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
     let _ = next_json(&mut client).await;
 
     // First load succeeds and runs pipeline.
-    send(&mut client, ns::MEDIA, &transport_id, r#"{"type":"LOAD","requestId":2,"media":{"contentId":"1"}}"#).await;
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport_id,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"1"}}"#,
+    )
+    .await;
     let _l1 = next_json(&mut client).await;
     let _b1 = next_json(&mut client).await;
 
     // Start second load (takes 60ms to resolve); send a stale Idle/Error from stream #1 immediately.
-    send(&mut client, ns::MEDIA, &transport_id, r#"{"type":"LOAD","requestId":3,"media":{"contentId":"2"}}"#).await;
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport_id,
+        r#"{"type":"LOAD","requestId":3,"media":{"contentId":"2"}}"#,
+    )
+    .await;
     let _l2 = next_json(&mut client).await;
     handle
         .send_player_report(PlayerReport::State {
@@ -1249,7 +1305,10 @@ async fn stale_error_does_not_abort_inflight_load_and_pipeline_stops_keep_order(
             break;
         }
     }
-    assert!(got_load_failed, "expected LOAD_FAILED after stale Idle/Error");
+    assert!(
+        got_load_failed,
+        "expected LOAD_FAILED after stale Idle/Error"
+    );
     let _idle2 = next_json(&mut client).await;
 
     handle.shutdown().await;

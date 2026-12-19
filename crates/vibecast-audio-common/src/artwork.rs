@@ -78,12 +78,14 @@ impl reqwest::dns::Resolve for ArtworkSsrfResolver {
         let allow_loopback = self.allow_loopback;
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await.map_err(|err| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("artwork DNS lookup failed: {err}"),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })?;
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("artwork DNS lookup failed: {err}"),
+                    )) as Box<dyn std::error::Error + Send + Sync>
+                })?;
             let safe = vibecast_sdk::filter_resolved_addrs(addrs, allow_loopback)
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
             let iter: reqwest::dns::Addrs = Box::new(safe.into_iter());
@@ -99,7 +101,9 @@ pub struct ArtworkHttpClient(reqwest::Client);
 /// Build an SSRF-hardened [`ArtworkHttpClient`] for artwork fetches (no system
 /// proxies, no HTTP redirects, bounded fetch timeout, and single-lookup SSRF DNS
 /// validation failing closed on DNS lookup failure or restricted IPs).
-pub fn build_artwork_http_client(allow_loopback: bool) -> Result<ArtworkHttpClient, std::io::Error> {
+pub fn build_artwork_http_client(
+    allow_loopback: bool,
+) -> Result<ArtworkHttpClient, std::io::Error> {
     reqwest::Client::builder()
         .no_proxy()
         .dns_resolver(std::sync::Arc::new(ArtworkSsrfResolver { allow_loopback }))
@@ -313,16 +317,7 @@ async fn encode_square_jpeg(
         args.push("-vf");
         args.push(filter);
     }
-    args.extend([
-        "-q:v",
-        "2",
-        "-fs",
-        fs_limit,
-        "-update",
-        "1",
-        "-y",
-        out_path,
-    ]);
+    args.extend(["-q:v", "2", "-fs", fs_limit, "-update", "1", "-y", out_path]);
     run_ffmpeg_bounded(ffmpeg, &args, timeout).await
 }
 
@@ -441,10 +436,14 @@ mod tests {
             }))
             .build()
             .unwrap();
-        let outcome =
-            prepare_square_artwork_with_client("http://localhost:9/art.png", &ssrf_client, &out, "ffmpeg")
-                .await
-                .unwrap();
+        let outcome = prepare_square_artwork_with_client(
+            "http://localhost:9/art.png",
+            &ssrf_client,
+            &out,
+            "ffmpeg",
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, ArtworkPrepOutcome::Rejected);
 
         // Unresolvable host via build_artwork_http_client must also fail closed as Rejected.

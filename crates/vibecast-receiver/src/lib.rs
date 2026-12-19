@@ -163,11 +163,16 @@ impl RotationHandle {
 
     /// Hot-swap using a `CertResolver`-updated pre-built TLS config so N
     /// receivers share one parsed `ServerConfig` on rotation.
-    pub fn update_auth_prevalidated(&self, tls_config: Arc<rustls::ServerConfig>, auth: AuthMaterial) {
+    pub fn update_auth_prevalidated(
+        &self,
+        tls_config: Arc<rustls::ServerConfig>,
+        auth: AuthMaterial,
+    ) {
         if let Err(error) = self.eureka.update_certificate(&auth.bundle) {
             tracing::warn!(%error, "failed to update eureka public key on rotation");
         }
-        self.cast_server.try_update_auth_with_config(tls_config, auth);
+        self.cast_server
+            .try_update_auth_with_config(tls_config, auth);
     }
 }
 
@@ -313,8 +318,10 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
     #[cfg(feature = "mdns")]
     let responder = if advertise_mdns {
         Some(
-            tokio::task::spawn_blocking(move || vibecast_discovery::MdnsResponder::start(&advertisement))
-                .await??,
+            tokio::task::spawn_blocking(move || {
+                vibecast_discovery::MdnsResponder::start(&advertisement)
+            })
+            .await??,
         )
     } else {
         let _ = advertisement;

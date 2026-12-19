@@ -321,10 +321,9 @@ impl SinkHandle {
                 ack: Some(ack_tx),
             })
             .is_ok()
+            && ack_rx.await.is_ok()
         {
-            if ack_rx.await.is_ok() {
-                return;
-            }
+            return;
         }
         self.bridge
             .release_inproc_player(&self.player_id, self.epoch);
@@ -663,8 +662,7 @@ fn merge_app_providers(
         .filter(|builtin| {
             let bm = builtin.manifest();
             !extra_manifests.iter().any(|em| {
-                em.app_key == bm.app_key
-                    || em.app_ids.iter().any(|id| bm.app_ids.contains(id))
+                em.app_key == bm.app_key || em.app_ids.iter().any(|id| bm.app_ids.contains(id))
             })
         })
         .collect();

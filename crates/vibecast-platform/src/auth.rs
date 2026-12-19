@@ -218,7 +218,8 @@ impl reqwest::dns::Resolve for LoopbackOnlyResolver {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "external auth target must resolve exclusively to loopback",
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
             Ok(iter)
@@ -313,7 +314,10 @@ impl IdentityProvider for ExternalIdentityProvider {
         .await?;
         // Validate ServerConfig construction before committing the rotated bundle.
         let _ = server_config_for_bundle(&next)?;
-        let mut guard = self.bundle.write().expect("identity bundle rwlock poisoned");
+        let mut guard = self
+            .bundle
+            .write()
+            .expect("identity bundle rwlock poisoned");
         if guard.peer_cert_der == next.peer_cert_der
             && guard.peer_key_pem == next.peer_key_pem
             && guard.crl == next.crl
@@ -360,7 +364,11 @@ impl DeviceAuthSigner for ExternalHttpSigner {
             };
             let response = match self
                 .auth
-                .request(reqwest::Method::POST, self.sign_url.clone(), token.as_deref())
+                .request(
+                    reqwest::Method::POST,
+                    self.sign_url.clone(),
+                    token.as_deref(),
+                )
                 .json(&request)
                 .send()
                 .await
@@ -432,7 +440,10 @@ async fn read_token_file(path: &Path) -> Result<String, PlatformError> {
             path.display()
         ))
     })?;
-    normalize_bearer_token(&raw, &format!("external auth token file {}", path.display()))
+    normalize_bearer_token(
+        &raw,
+        &format!("external auth token file {}", path.display()),
+    )
 }
 
 async fn resolve_bearer_token(
@@ -548,9 +559,9 @@ async fn fetch_external_bundle(
             "`{url}` returned HTTP {status}"
         )));
     }
-    let body: ExternalIdentityResponse = read_json_bounded(response).await.map_err(|err| {
-        PlatformError::AuthProvider(format!("invalid JSON from `{url}`: {err}"))
-    })?;
+    let body: ExternalIdentityResponse = read_json_bounded(response)
+        .await
+        .map_err(|err| PlatformError::AuthProvider(format!("invalid JSON from `{url}`: {err}")))?;
 
     let key_pem = match local_tls_key {
         Some(path) => tokio::fs::read(path).await.map_err(|err| {
@@ -568,8 +579,7 @@ async fn fetch_external_bundle(
             }
             body.tls_key_pem.map(String::into_bytes).ok_or_else(|| {
                 PlatformError::AuthProvider(
-                    "external auth requires local `tls_key` or `tls_key_pem` from /identity"
-                        .into(),
+                    "external auth requires local `tls_key` or `tls_key_pem` from /identity".into(),
                 )
             })?
         }
@@ -614,15 +624,21 @@ mod tests {
     #[test]
     fn validates_loopback_base_urls() {
         assert_eq!(
-            normalize_loopback_base_url("http://127.0.0.1:8011/").unwrap().as_str(),
+            normalize_loopback_base_url("http://127.0.0.1:8011/")
+                .unwrap()
+                .as_str(),
             "http://127.0.0.1:8011/"
         );
         assert_eq!(
-            normalize_loopback_base_url("  http://localhost:9000  ").unwrap().as_str(),
+            normalize_loopback_base_url("  http://localhost:9000  ")
+                .unwrap()
+                .as_str(),
             "http://localhost:9000/"
         );
         assert_eq!(
-            normalize_loopback_base_url("http://[::1]:8011").unwrap().as_str(),
+            normalize_loopback_base_url("http://[::1]:8011")
+                .unwrap()
+                .as_str(),
             "http://[::1]:8011/"
         );
         for bad in [
@@ -633,7 +649,10 @@ mod tests {
             "http://user:pass@127.0.0.1:8011",
             "http://127.0.0.1:8011/subpath",
         ] {
-            assert!(normalize_loopback_base_url(bad).is_err(), "expected err for {bad}");
+            assert!(
+                normalize_loopback_base_url(bad).is_err(),
+                "expected err for {bad}"
+            );
         }
     }
 
@@ -693,9 +712,7 @@ mod tests {
             );
         }
         let active = state.active_sha256.read().unwrap().clone();
-        let expected = req
-            .get("expected_tls_cert_sha256")
-            .and_then(|v| v.as_str());
+        let expected = req.get("expected_tls_cert_sha256").and_then(|v| v.as_str());
         if let Some(exp) = expected {
             if exp != active {
                 return (
@@ -814,14 +831,15 @@ mod tests {
         assert!(matches!(err, AuthErrorType::InternalError));
         notified.await;
 
-        let rotated = provider.refresh().await.unwrap().expect("expected rotated bundle");
+        let rotated = provider
+            .refresh()
+            .await
+            .unwrap()
+            .expect("expected rotated bundle");
         assert_eq!(rotated.peer_cert_der, cert2_der);
         assert_eq!(provider.active_bundle().peer_cert_der, cert2_der);
 
-        let signed_after = signer
-            .sign(b"challenge".to_vec(), cert2_der)
-            .await
-            .unwrap();
+        let signed_after = signer.sign(b"challenge".to_vec(), cert2_der).await.unwrap();
         assert_eq!(signed_after, b"signed-reply");
 
         // Mismatched key must be rejected immediately on connect.

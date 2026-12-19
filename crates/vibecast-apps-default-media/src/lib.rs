@@ -68,8 +68,8 @@ async fn validate_media_url(
     raw: &str,
     allow_loopback: bool,
 ) -> Result<(String, String), MediaResolveError> {
-    let parsed = validate_outbound_url(raw, allow_loopback)
-        .map_err(MediaResolveError::invalid_request)?;
+    let parsed =
+        validate_outbound_url(raw, allow_loopback).map_err(MediaResolveError::invalid_request)?;
     validate_outbound_dns(&parsed, allow_loopback)
         .await
         .map_err(MediaResolveError::invalid_request)?;
@@ -120,7 +120,8 @@ impl AppSession for DefaultMediaSession {
             ));
         }
 
-        let (validated_url, validated_path) = validate_media_url(raw_url, self.allow_loopback).await?;
+        let (validated_url, validated_path) =
+            validate_media_url(raw_url, self.allow_loopback).await?;
 
         let content_type = if request.media.content_type.trim().is_empty() {
             infer_mime_from_path(&validated_path)
@@ -221,7 +222,10 @@ mod tests {
         let app = DefaultMedia::new();
         assert_eq!(app.manifest().app_ids, &["CC1AD845"]);
         let ctx = test_ctx();
-        let session = app.launch(&ctx, LaunchCredentials::default()).await.unwrap();
+        let session = app
+            .launch(&ctx, LaunchCredentials::default())
+            .await
+            .unwrap();
 
         let request = LoadRequest {
             request_id: 1,

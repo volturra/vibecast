@@ -1661,13 +1661,8 @@ mod tests {
     fn audio_only_sink_builds_audio_dash_manifest_without_video_set() {
         let mut audio_caps = caps(&[], &["opus", "aac"], &[], (0, 0));
         audio_caps.sink_kind = vibecast_sdk::SinkKind::Audio;
-        let (mpd, duration) = build_dash_manifest(
-            &formats(),
-            &[],
-            &audio_caps,
-            PreferredVideoCodec::Auto,
-        )
-        .unwrap();
+        let (mpd, duration) =
+            build_dash_manifest(&formats(), &[], &audio_caps, PreferredVideoCodec::Auto).unwrap();
 
         assert!(!mpd.contains("contentType=\"video\""));
         assert!(mpd.contains("contentType=\"audio\""));

@@ -15,9 +15,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use vibecast_messages::{IdleReason, PlayerState};
-use vibecast_player_api::{
-    PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload,
-};
+use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload};
 
 use vibecast_audio_common::strip_proxy_env;
 
@@ -104,6 +102,9 @@ impl Drop for PreparingLoadGuard<'_> {
     }
 }
 
+/// In-flight mpv IPC requests, keyed by request id.
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
 pub struct MpvSink {
     mpv_bin: String,
     extra_args: Vec<String>,
@@ -113,7 +114,7 @@ pub struct MpvSink {
     op_lock: AsyncMutex<()>,
     state: Arc<Mutex<MpvState>>,
     runtime: Arc<AsyncMutex<MpvRuntime>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    pending: PendingMap,
 }
 
 impl MpvSink {
@@ -232,7 +233,7 @@ impl MpvSink {
             let child_ok = rt
                 .child
                 .as_mut()
-                .map_or(true, |c| c.try_wait().ok().flatten().is_none());
+                .is_none_or(|c| c.try_wait().ok().flatten().is_none());
             if writer_ok && reader_ok && child_ok {
                 return Ok(());
             }
@@ -251,9 +252,7 @@ impl MpvSink {
             (st.volume, st.muted)
         };
         let temp_dir = tokio::task::spawn_blocking(|| {
-            tempfile::Builder::new()
-                .prefix("vibecast-mpv-")
-                .tempdir()
+            tempfile::Builder::new().prefix("vibecast-mpv-").tempdir()
         })
         .await
         .map_err(|e| format!("failed spawning mpv temp dir task: {e}"))?
@@ -490,7 +489,12 @@ impl MpvSink {
     ) -> Result<(), String> {
         let (resolved_url, effective_headers) = match self
             .proxy
-            .prepare_url(url, headers, self.allow_loopback, &self.allowed_loopback_origins)
+            .prepare_url(
+                url,
+                headers,
+                self.allow_loopback,
+                &self.allowed_loopback_origins,
+            )
             .await
         {
             Ok(v) => v,
@@ -533,7 +537,11 @@ impl MpvSink {
             .map(|(k, v)| format!("{k}: {v}"))
             .collect();
         if let Err(err) = self
-            .send_ipc(&[json!("set_property"), json!("http-header-fields"), json!(header_fields)])
+            .send_ipc(&[
+                json!("set_property"),
+                json!("http-header-fields"),
+                json!(header_fields),
+            ])
             .await
         {
             return self.fail_load(err);
@@ -568,7 +576,12 @@ impl MpvSink {
                 // mpv < 0.38 omits insertion index parameter.
                 if let Err(e2) = self
                     .send_ipc_inner(
-                        &[json!("loadfile"), json!(resolved_url), json!("replace"), options_val],
+                        &[
+                            json!("loadfile"),
+                            json!(resolved_url),
+                            json!("replace"),
+                            options_val,
+                        ],
                         true,
                     )
                     .await
@@ -598,11 +611,7 @@ impl MpvSink {
     }
 }
 
-fn dispatch_ipc_line(
-    line: &str,
-    state_ref: &Arc<Mutex<MpvState>>,
-    pending_ref: &Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
-) {
+fn dispatch_ipc_line(line: &str, state_ref: &Arc<Mutex<MpvState>>, pending_ref: &PendingMap) {
     let Ok(msg) = serde_json::from_str::<Value>(line) else {
         tracing::debug!("ignoring non-JSON mpv IPC line");
         return;
@@ -784,7 +793,11 @@ impl AudioBackend for MpvSink {
         self.ensure_started().await?;
         let clamped = crate::state::clamp_volume(level);
         if let Err(err) = self
-            .send_ipc(&[json!("set_property"), json!("volume"), json!(clamped * 100.0)])
+            .send_ipc(&[
+                json!("set_property"),
+                json!("volume"),
+                json!(clamped * 100.0),
+            ])
             .await
         {
             self.dispose_runtime().await;
@@ -1047,7 +1060,9 @@ mod tests {
             rt.temp_dir = Some(temp);
         }
 
-        let res = sink.send_ipc(&[json!("get_property"), json!("volume")]).await;
+        let res = sink
+            .send_ipc(&[json!("get_property"), json!("volume")])
+            .await;
         assert_eq!(res.unwrap(), json!(99));
 
         // Verify rapid load superseding guard (`pending_start_files > 0` ignores stale events)
@@ -1072,7 +1087,10 @@ mod tests {
         }
         handle_mpv_event(&sink.state, &json!({"event": "file-loaded"}));
         assert_eq!(sink.status().state, PlayerState::Buffering);
-        handle_mpv_event(&sink.state, &json!({"event": "start-file", "playlist_entry_id": 2}));
+        handle_mpv_event(
+            &sink.state,
+            &json!({"event": "start-file", "playlist_entry_id": 2}),
+        );
         handle_mpv_event(&sink.state, &json!({"event": "file-loaded"}));
         assert_eq!(sink.status().state, PlayerState::Playing);
 
@@ -1146,8 +1164,8 @@ mod tests {
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let req_id = req["request_id"].as_u64().unwrap();
                 let cmd = req["command"].as_array().unwrap();
-                let is_legacy_reject = cmd.first().and_then(|v| v.as_str()) == Some("loadfile")
-                    && cmd.len() == 5;
+                let is_legacy_reject =
+                    cmd.first().and_then(|v| v.as_str()) == Some("loadfile") && cmd.len() == 5;
                 let resp = if is_legacy_reject {
                     json!({"request_id": req_id, "error": "invalid parameter"})
                 } else {
@@ -1266,10 +1284,16 @@ mod tests {
         assert!(args.iter().any(|a| a == "--load-unsafe-playlists=no"));
         assert!(args.iter().any(|a| a == "--autoload-files=no"));
         assert!(args.iter().any(|a| a == "--volume=50"));
-        assert_eq!(args.last().map(String::as_str), Some("--input-ipc-server=/tmp/sock"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("--input-ipc-server=/tmp/sock")
+        );
 
         // Hardening options must come AFTER extra_args so operator flags cannot drop protocol_whitelist.
-        let extra_idx = args.iter().position(|a| a == "--demuxer-lavf-o=reconnect=1").unwrap();
+        let extra_idx = args
+            .iter()
+            .position(|a| a == "--demuxer-lavf-o=reconnect=1")
+            .unwrap();
         let wl_idx = args
             .iter()
             .position(|a| a == r#"--demuxer-lavf-o=protocol_whitelist="http,tcp,crypto""#)

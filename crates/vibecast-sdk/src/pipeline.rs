@@ -158,8 +158,7 @@ pub fn base_mime(content_type: &str) -> &str {
 #[must_use]
 pub fn is_audio_mime(content_type: &str) -> bool {
     let base = base_mime(content_type);
-    starts_with_ascii_ignore_case(base, "audio/")
-        || base.eq_ignore_ascii_case("application/ogg")
+    starts_with_ascii_ignore_case(base, "audio/") || base.eq_ignore_ascii_case("application/ogg")
 }
 
 /// Whether a MIME `Content-Type` denotes a pure video stream container.
@@ -235,9 +234,7 @@ impl MediaProcessor for ProfileNegotiator {
 
         let has_containers = ctx.capabilities.has_container_preferences();
         media.streams.sort_by_key(|stream| {
-            let audio_tier = if !audio_only {
-                0_u8
-            } else if is_audio_mime(&stream.content_type) {
+            let audio_tier = if !audio_only || is_audio_mime(&stream.content_type) {
                 0_u8
             } else if matches!(infer_container(&stream.content_type), Some("dash" | "hls")) {
                 1_u8
@@ -332,8 +329,10 @@ mod tests {
             Err(MediaProcessError::IncompatibleMedia(_))
         ));
 
-        let mut video_caps = PlayerCapabilities::default();
-        video_caps.max_resolution = Resolution::new(1920, 1080);
+        let video_caps = PlayerCapabilities {
+            max_resolution: Resolution::new(1920, 1080),
+            ..PlayerCapabilities::default()
+        };
         let _ = ReceiverContext::new("n", "m", "d", std::path::PathBuf::new());
         let _ = NoopSenderChannel;
         assert!(video_caps.supports_video());

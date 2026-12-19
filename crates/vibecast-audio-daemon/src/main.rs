@@ -484,7 +484,11 @@ async fn register_configured_sink(
                 id,
                 data_dir,
                 [
-                    ("credentials", credentials.as_deref(), credentials_file.as_deref()),
+                    (
+                        "credentials",
+                        credentials.as_deref(),
+                        credentials_file.as_deref(),
+                    ),
                     (
                         "legacy_secret",
                         legacy_secret.as_deref(),
@@ -566,8 +570,7 @@ async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm =
-            signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
+        let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
         tokio::select! {
             res = tokio::signal::ctrl_c() => {
                 res.context("waiting for SIGINT")?;
@@ -578,9 +581,7 @@ async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        tokio::signal::ctrl_c()
-            .await
-            .context("waiting for Ctrl-C")
+        tokio::signal::ctrl_c().await.context("waiting for Ctrl-C")
     }
 }
 
@@ -659,24 +660,12 @@ pub fn render_discovery_toml(
     let mut used = HashSet::new();
     for dev in sonos {
         let id = next_unique_id("sonos", &dev.name, "sonos-speaker", &mut used);
-        push_sink_header(
-            &mut out,
-            "sonos",
-            &id,
-            &dev.name,
-            dev.model_name.as_deref(),
-        );
+        push_sink_header(&mut out, "sonos", &id, &dev.name, dev.model_name.as_deref());
         out.push_str(&format!("host = {}\n\n", toml_quote(&dev.host)));
     }
     for dev in dlna {
         let id = next_unique_id("dlna", &dev.name, "dlna-renderer", &mut used);
-        push_sink_header(
-            &mut out,
-            "dlna",
-            &id,
-            &dev.name,
-            dev.model_name.as_deref(),
-        );
+        push_sink_header(&mut out, "dlna", &id, &dev.name, dev.model_name.as_deref());
         out.push_str(&format!(
             "description_url = {}\n\n",
             toml_quote(&dev.description_url)

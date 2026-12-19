@@ -19,8 +19,8 @@ pub use http::{
 };
 pub use net::{
     constant_time_eq, hosts_match_normalized, is_trusted_origin, is_trusted_parsed_origin,
-    local_address_for, normalize_ip, parse_ip_ignoring_zone, same_origin_url,
-    strip_host_brackets, GuardedListener, GuardedStream,
+    local_address_for, normalize_ip, parse_ip_ignoring_zone, same_origin_url, strip_host_brackets,
+    GuardedListener, GuardedStream,
 };
 pub use process::{collect_stderr, drain_capped, strip_proxy_env};
 pub use proxy::{ProxyGrantGuard, SsrfSafeProxy};

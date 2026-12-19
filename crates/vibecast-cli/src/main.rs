@@ -242,10 +242,7 @@ mod tests {
         let mut config = Config::default();
         apply_cli_overrides(&args, &mut config).unwrap();
         assert_eq!(config.auth.provider, AuthProviderKind::External);
-        assert_eq!(
-            config.auth.url.as_deref(),
-            Some("http://127.0.0.1:18130")
-        );
+        assert_eq!(config.auth.url.as_deref(), Some("http://127.0.0.1:18130"));
         assert_eq!(config.auth.tls_key.as_deref(), Some("/tmp/key.pem"));
         assert_eq!(config.auth.token_file.as_deref(), Some("/tmp/signer.token"));
         assert!(config.auth.allow_cert_mismatch);

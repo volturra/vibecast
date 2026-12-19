@@ -129,7 +129,13 @@ impl SinkProxySlot {
             }
         };
         let (grant_guard, proxy_url) = proxy
-            .register_guarded(&valid_url, headers, None, allow_loopback, allowed_loopback_origins)
+            .register_guarded(
+                &valid_url,
+                headers,
+                None,
+                allow_loopback,
+                allowed_loopback_origins,
+            )
             .await;
         *self.active_grant.lock().unwrap() = Some(grant_guard);
         Ok((proxy_url, HashMap::new()))
@@ -155,7 +161,7 @@ impl SinkMetadata {
             .custom_data
             .get("artist")
             .and_then(|v| v.as_str())
-            .or_else(|| media.subtitle.as_deref())
+            .or(media.subtitle.as_deref())
             .unwrap_or("")
             .to_string();
         let album = media
@@ -261,7 +267,9 @@ pub trait AudioBackend: Send + Sync {
 
 /// Shared default volume initialization helper (`read_volume` with 10s
 /// timeout and `0.25` unmuted fallback when invalid/muted).
-pub async fn default_initialize_volume<B: AudioBackend + ?Sized>(backend: &B) -> Result<(), String> {
+pub async fn default_initialize_volume<B: AudioBackend + ?Sized>(
+    backend: &B,
+) -> Result<(), String> {
     if !backend.supports_volume() {
         return Ok(());
     }
@@ -359,7 +367,7 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.tick().await;
             let mut load_task: Option<JoinHandle<()>> = None;
-            let mut ctrl_queue = Arc::new(Mutex::new(CtrlQueue::default()));
+            let ctrl_queue = Arc::new(Mutex::new(CtrlQueue::default()));
             let mut ctrl_task: Option<JoinHandle<()>> = None;
             let mut vol_task: Option<JoinHandle<()>> = None;
             let mut cb_open = true;
@@ -378,7 +386,7 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                             &worker_reports,
                             &worker_session,
                             &mut load_task,
-                            &mut ctrl_queue,
+                            &ctrl_queue,
                             &mut ctrl_task,
                             &mut vol_task,
                             command,
@@ -823,7 +831,10 @@ struct CtrlQueue {
     running: bool,
 }
 
-async fn abort_ctrl_queue(ctrl_queue: &Arc<Mutex<CtrlQueue>>, ctrl_task: &mut Option<JoinHandle<()>>) {
+async fn abort_ctrl_queue(
+    ctrl_queue: &Arc<Mutex<CtrlQueue>>,
+    ctrl_task: &mut Option<JoinHandle<()>>,
+) {
     {
         let mut q = ctrl_queue.lock().unwrap();
         q.jobs.clear();
@@ -926,10 +937,7 @@ fn enqueue_ctrl_op<B: AudioBackend + 'static>(
     }
 }
 
-fn current_session_load_gen(
-    session: &Arc<Mutex<DriverSession>>,
-    session_id: &str,
-) -> Option<u64> {
+fn current_session_load_gen(session: &Arc<Mutex<DriverSession>>, session_id: &str) -> Option<u64> {
     let guard = session.lock().unwrap();
     (guard.active_session_id.as_deref() == Some(session_id)).then_some(guard.load_gen)
 }
@@ -942,8 +950,7 @@ async fn await_load_ready(
     loop {
         let notify = {
             let guard = session.lock().unwrap();
-            if guard.active_session_id.as_deref() != Some(session_id) || guard.load_gen != cmd_gen
-            {
+            if guard.active_session_id.as_deref() != Some(session_id) || guard.load_gen != cmd_gen {
                 return false;
             }
             if !guard.preparing_load {
@@ -956,8 +963,7 @@ async fn await_load_ready(
         notified.as_mut().enable();
         {
             let guard = session.lock().unwrap();
-            if guard.active_session_id.as_deref() != Some(session_id) || guard.load_gen != cmd_gen
-            {
+            if guard.active_session_id.as_deref() != Some(session_id) || guard.load_gen != cmd_gen {
                 return false;
             }
             if !guard.preparing_load {
@@ -994,7 +1000,11 @@ async fn report_backend_status<B: AudioBackend>(
     cmd_gen: u64,
     session: &Arc<Mutex<DriverSession>>,
 ) {
-    if !session.lock().unwrap().matches_ready_gen(session_id, cmd_gen) {
+    if !session
+        .lock()
+        .unwrap()
+        .matches_ready_gen(session_id, cmd_gen)
+    {
         return;
     }
     let snap = backend.status();
@@ -1258,7 +1268,8 @@ mod tests {
             .await;
         let mut saw_playing = false;
         for _ in 0..4 {
-            if let Ok(Some(rep)) = tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await
+            if let Ok(Some(rep)) =
+                tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await
             {
                 match rep {
                     PlayerReport::Error { code, .. } => panic!("unexpected error: {code}"),
@@ -1899,9 +1910,7 @@ mod tests {
         fail_backend.seek_gate.notify_waiters();
         loop {
             match tokio::time::timeout(Duration::from_secs(2), frx.recv()).await {
-                Ok(Some(PlayerReport::Error { code, .. }))
-                    if code == "PLAYBACK_COMMAND_FAILED" =>
-                {
+                Ok(Some(PlayerReport::Error { code, .. })) if code == "PLAYBACK_COMMAND_FAILED" => {
                     break;
                 }
                 Ok(Some(_)) => continue,

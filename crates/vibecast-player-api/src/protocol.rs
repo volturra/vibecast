@@ -425,7 +425,7 @@ pub struct AppSettingsPayload {
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum ClientMessage {
     #[serde(rename = "register")]
-    Register { player: PlayerRegistration },
+    Register { player: Box<PlayerRegistration> },
     #[serde(rename = "state")]
     State {
         session_id: String,

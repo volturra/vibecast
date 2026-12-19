@@ -24,8 +24,8 @@ use tokio::sync::watch;
 use vibecast_audio_common::{send_validated_request, ProbeMode, SsrfSafeProxy};
 use vibecast_sdk::{
     base_mime, infer_container, is_loopback_host_str, is_video_mime, validate_outbound_dns,
-    validate_outbound_url, MediaProcessError, MediaProcessor, PlaybackMedia, PlaybackStream,
-    Platform, PlayerCapabilities, ProcessingContext, StreamSource, StreamType,
+    validate_outbound_url, MediaProcessError, MediaProcessor, Platform, PlaybackMedia,
+    PlaybackStream, PlayerCapabilities, ProcessingContext, StreamSource, StreamType,
 };
 
 pub use dash::{extract_audio_from_inline_mpd, extract_audio_from_inline_mpd_with_policy};
@@ -80,7 +80,16 @@ impl AudioTranscodeProfile {
     fn codec_args(&self) -> &'static [&'static str] {
         match self {
             Self::Copy { .. } => &["-c:a", "copy"],
-            Self::Mp3 => &["-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2"],
+            Self::Mp3 => &[
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "192k",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+            ],
         }
     }
 }
@@ -134,7 +143,10 @@ fn copy_format_for(mime: &str) -> Option<(&'static str, &'static str, &'static s
 /// Select `-c:a copy` if the container is copyable and accepted by `capabilities`,
 /// otherwise transcode to MP3.
 #[must_use]
-pub fn select_encoding(mime_type: &str, capabilities: &PlayerCapabilities) -> AudioTranscodeProfile {
+pub fn select_encoding(
+    mime_type: &str,
+    capabilities: &PlayerCapabilities,
+) -> AudioTranscodeProfile {
     let base = base_mime(mime_type).to_ascii_lowercase();
     if let Some((muxer, suffix, container_token)) = copy_format_for(&base) {
         if capabilities.supports_container(container_token) {
@@ -248,8 +260,11 @@ impl Drop for TempFileCleanup {
     }
 }
 
+/// Per-session cancel senders, keyed by session id and tagged with the job id.
+type CancelMap = Arc<Mutex<HashMap<String, (u64, watch::Sender<bool>)>>>;
+
 struct CancelGuard {
-    map: Arc<Mutex<HashMap<String, (u64, watch::Sender<bool>)>>>,
+    map: CancelMap,
     session_id: String,
     job_id: u64,
 }
@@ -275,7 +290,7 @@ pub struct FfmpegAudioProcessor {
     artwork_client: ArtworkHttpClient,
     remote_pull_platforms: Vec<String>,
     next_job_id: AtomicU64,
-    active_cancels: Arc<Mutex<HashMap<String, (u64, watch::Sender<bool>)>>>,
+    active_cancels: CancelMap,
 }
 
 impl std::fmt::Debug for FfmpegAudioProcessor {
@@ -291,9 +306,12 @@ impl FfmpegAudioProcessor {
     /// Start the internal [`MediaRelayServer`] and [`SsrfSafeProxy`] and build the processor.
     pub async fn start(config: FfmpegProcessorConfig) -> std::io::Result<Self> {
         let artwork_client = build_artwork_http_client(config.allow_loopback_sources)?;
-        let relay =
-            MediaRelayServer::start(&config.bind_host, config.relay_port, config.public_host.clone())
-                .await?;
+        let relay = MediaRelayServer::start(
+            &config.bind_host,
+            config.relay_port,
+            config.public_host.clone(),
+        )
+        .await?;
         let proxy = match SsrfSafeProxy::start().await {
             Ok(p) => p,
             Err(err) => {
@@ -424,7 +442,7 @@ impl FfmpegAudioProcessor {
                 self.config.prepare_timeout,
                 max_src_bytes,
                 &src_path,
-                &cancel_rx,
+                cancel_rx,
             )
             .await?;
             let path_str = src_path.to_string_lossy().into_owned();
@@ -444,12 +462,7 @@ impl FfmpegAudioProcessor {
         if use_file_only {
             cmd.args(["-protocol_whitelist", "file"]);
         } else {
-            cmd.args([
-                "-protocol_whitelist",
-                "http,tcp",
-                "-rw_timeout",
-                "15000000",
-            ]);
+            cmd.args(["-protocol_whitelist", "http,tcp", "-rw_timeout", "15000000"]);
         }
         cmd.args(["-i", &ffmpeg_input, "-map", "0:a:0", "-vn"]);
         cmd.args(profile.codec_args());
@@ -577,13 +590,10 @@ impl FfmpegAudioProcessor {
         if !self.is_remote_pull(&ctx.capabilities) || *cancel_rx.borrow() {
             return None;
         }
-        let Some(raw_url) = images
+        let raw_url = images
             .first()
             .map(|img| img.url.trim().to_string())
-            .filter(|u| !u.is_empty())
-        else {
-            return None;
-        };
+            .filter(|u| !u.is_empty())?;
         let relay_prefix = format!("{}/media/", self.relay.base_url());
         if raw_url.starts_with(&relay_prefix) {
             return None;
@@ -679,7 +689,9 @@ async fn download_validated_audio(
         allow_loopback,
         &[],
         timeout,
-        ProbeMode::Get { allow_non_2xx: false },
+        ProbeMode::Get {
+            allow_non_2xx: false,
+        },
         None,
         false,
     )
@@ -792,9 +804,11 @@ impl MediaProcessor for FfmpegAudioProcessor {
         for stream in media.streams {
             match stream.source {
                 StreamSource::InlineManifest(ref xml) => {
-                    if let Some((url, mime)) =
-                        extract_audio_from_inline_mpd_with_policy(xml, &ctx.capabilities, allow_loopback)
-                    {
+                    if let Some((url, mime)) = extract_audio_from_inline_mpd_with_policy(
+                        xml,
+                        &ctx.capabilities,
+                        allow_loopback,
+                    ) {
                         let mut extracted = PlaybackStream::url(url, mime);
                         extracted.drm = stream.drm;
                         extracted.request_headers = stream.request_headers;
@@ -813,11 +827,13 @@ impl MediaProcessor for FfmpegAudioProcessor {
         }
 
         if expanded.is_empty() {
-            return Err(MediaProcessError::IncompatibleMedia(if had_audio_or_mpd_video_only {
-                "inline manifest has no extractable HTTP audio rendition".into()
-            } else {
-                "media contains no playable streams".into()
-            }));
+            return Err(MediaProcessError::IncompatibleMedia(
+                if had_audio_or_mpd_video_only {
+                    "inline manifest has no extractable HTTP audio rendition".into()
+                } else {
+                    "media contains no playable streams".into()
+                },
+            ));
         }
 
         // 2. Preserve standard ProfileNegotiator rejection for pure video-only media:
@@ -948,7 +964,13 @@ mod tests {
             sink_kind: SinkKind::Audio,
             platform: Platform::Other("sonos".to_string()),
             video_codecs: Vec::new(),
-            audio_codecs: vec!["flac".into(), "mp3".into(), "aac".into(), "alac".into(), "wav".into()],
+            audio_codecs: vec![
+                "flac".into(),
+                "mp3".into(),
+                "aac".into(),
+                "alac".into(),
+                "wav".into(),
+            ],
             containers: vec!["flac".into(), "mp3".into(), "mp4".into(), "wav".into()],
             ..PlayerCapabilities::default()
         }
@@ -986,10 +1008,30 @@ mod tests {
     #[test]
     fn relay_policy_and_encoding_selection() {
         let sonos = sonos_caps();
-        assert!(!needs_relay("http://radio.example/stream.mp3", "audio/mpeg", false, &sonos));
-        assert!(needs_relay("http://127.0.0.1:8010/x.mp3", "audio/mpeg", false, &sonos));
-        assert!(needs_relay("https://cdn.example/audio.webm", "audio/webm", false, &sonos));
-        assert!(needs_relay("https://cdn.example/song.m4a", "audio/mp4", true, &sonos));
+        assert!(!needs_relay(
+            "http://radio.example/stream.mp3",
+            "audio/mpeg",
+            false,
+            &sonos
+        ));
+        assert!(needs_relay(
+            "http://127.0.0.1:8010/x.mp3",
+            "audio/mpeg",
+            false,
+            &sonos
+        ));
+        assert!(needs_relay(
+            "https://cdn.example/audio.webm",
+            "audio/webm",
+            false,
+            &sonos
+        ));
+        assert!(needs_relay(
+            "https://cdn.example/song.m4a",
+            "audio/mp4",
+            true,
+            &sonos
+        ));
 
         assert!(matches!(
             select_encoding("audio/mpeg", &sonos),
@@ -999,7 +1041,10 @@ mod tests {
             select_encoding("audio/mp3", &sonos),
             AudioTranscodeProfile::Copy { muxer: "mp3", .. }
         ));
-        assert_eq!(select_encoding("audio/webm", &sonos), AudioTranscodeProfile::Mp3);
+        assert_eq!(
+            select_encoding("audio/webm", &sonos),
+            AudioTranscodeProfile::Mp3
+        );
     }
 
     #[tokio::test]
@@ -1047,7 +1092,10 @@ mod tests {
         assert!(drm_res.streams[0].drm.is_some());
 
         // Live incompatible stream is rejected cleanly instead of capturing 64 MiB.
-        media.streams = vec![PlaybackStream::url("https://cdn.example/live.webm", "audio/webm")];
+        media.streams = vec![PlaybackStream::url(
+            "https://cdn.example/live.webm",
+            "audio/webm",
+        )];
         media.stream_type = StreamType::Live;
         assert!(matches!(
             proc.process(&ctx, media).await,
@@ -1057,7 +1105,10 @@ mod tests {
         // Video-only passes through unchanged for ProfileNegotiator rejection.
         let video_only = PlaybackMedia::new(
             "s1",
-            vec![PlaybackStream::url("https://cdn.example/v.webm", "video/webm")],
+            vec![PlaybackStream::url(
+                "https://cdn.example/v.webm",
+                "video/webm",
+            )],
             StreamType::Buffered,
         );
         let v_res = proc.process(&ctx, video_only).await.unwrap();
@@ -1104,7 +1155,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(range.status(), 206);
-        assert_eq!(range.headers().get("content-range").unwrap(), "bytes 4-7/16");
+        assert_eq!(
+            range.headers().get("content-range").unwrap(),
+            "bytes 4-7/16"
+        );
         assert_eq!(range.bytes().await.unwrap().as_ref(), b"4567");
 
         let bad_range = client
@@ -1277,31 +1331,66 @@ mod tests {
         let mode = ProbeMode::Get {
             allow_non_2xx: false,
         };
-        assert!(
-            send_validated_request(&target, &HashMap::new(), false, &[], Duration::from_secs(2), mode, None, false)
-                .await
-                .is_err()
-        );
-        assert!(
-            send_validated_request(&target, &HashMap::new(), true, &[], Duration::from_secs(2), mode, None, false)
-                .await
-                .is_err()
-        );
-        assert!(
-            send_validated_request(&target, &HashMap::new(), true, &[], Duration::from_secs(2), mode, None, false)
-                .await
-                .is_err()
-        );
-        assert!(
-            send_validated_request(&target, &HashMap::new(), true, &[], Duration::from_secs(2), mode, None, false)
-                .await
-                .is_ok()
-        );
-        assert!(
-            send_validated_request(&target, &HashMap::new(), true, &[], Duration::from_secs(2), mode, None, false)
-                .await
-                .is_err()
-        );
+        assert!(send_validated_request(
+            &target,
+            &HashMap::new(),
+            false,
+            &[],
+            Duration::from_secs(2),
+            mode,
+            None,
+            false
+        )
+        .await
+        .is_err());
+        assert!(send_validated_request(
+            &target,
+            &HashMap::new(),
+            true,
+            &[],
+            Duration::from_secs(2),
+            mode,
+            None,
+            false
+        )
+        .await
+        .is_err());
+        assert!(send_validated_request(
+            &target,
+            &HashMap::new(),
+            true,
+            &[],
+            Duration::from_secs(2),
+            mode,
+            None,
+            false
+        )
+        .await
+        .is_err());
+        assert!(send_validated_request(
+            &target,
+            &HashMap::new(),
+            true,
+            &[],
+            Duration::from_secs(2),
+            mode,
+            None,
+            false
+        )
+        .await
+        .is_ok());
+        assert!(send_validated_request(
+            &target,
+            &HashMap::new(),
+            true,
+            &[],
+            Duration::from_secs(2),
+            mode,
+            None,
+            false
+        )
+        .await
+        .is_err());
 
         server.abort();
     }
@@ -1373,7 +1462,10 @@ mod tests {
         );
         let res_open = proc.process(&ctx_open, mpd_tmpl).await.unwrap();
         assert_eq!(res_open.streams.len(), 1);
-        assert!(matches!(res_open.streams[0].source, StreamSource::InlineManifest(_)));
+        assert!(matches!(
+            res_open.streams[0].source,
+            StreamSource::InlineManifest(_)
+        ));
 
         proc.shutdown().await;
     }
@@ -1435,7 +1527,10 @@ mod tests {
             .route(
                 "/cover.bmp",
                 get(|| async {
-                    ([(axum::http::header::CONTENT_TYPE, "image/bmp")], minimal_bmp_4x2())
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "image/bmp")],
+                        minimal_bmp_4x2(),
+                    )
                 }),
             )
             .route(
@@ -1462,7 +1557,10 @@ mod tests {
             .route(
                 "/track.wav",
                 get(|| async {
-                    ([(axum::http::header::CONTENT_TYPE, "audio/wav")], minimal_wav_pcm())
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "audio/wav")],
+                        minimal_wav_pcm(),
+                    )
                 }),
             )
             .route(
@@ -1528,13 +1626,19 @@ mod tests {
         };
         let out_direct = proc.process(&ctx_sonos, media_direct).await.unwrap();
         assert_eq!(out_direct.streams[0].source, StreamSource::Url(direct_url));
-        assert!(out_direct.images[0].url.starts_with(&proc.relay().base_url()));
+        assert!(out_direct.images[0]
+            .url
+            .starts_with(&proc.relay().base_url()));
         assert_eq!(out_direct.images[0].width, None);
         assert_eq!(out_direct.images[0].height, None);
         let art_resp = reqwest::get(&out_direct.images[0].url).await.unwrap();
         assert_eq!(art_resp.status(), reqwest::StatusCode::OK);
         assert_eq!(art_resp.headers()["content-type"], "image/jpeg");
-        assert!(art_resp.bytes().await.unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(art_resp
+            .bytes()
+            .await
+            .unwrap()
+            .starts_with(&[0xFF, 0xD8, 0xFF]));
 
         // 2. Relayed WAV->MP3 on DLNA serves both transcoded audio and normalized JPEG artwork.
         let mut media_relay = PlaybackMedia::new(
@@ -1561,7 +1665,9 @@ mod tests {
             panic!("expected relayed url");
         };
         assert!(relayed_audio_url.starts_with(&proc.relay().base_url()));
-        assert!(out_relay.images[0].url.starts_with(&proc.relay().base_url()));
+        assert!(out_relay.images[0]
+            .url
+            .starts_with(&proc.relay().base_url()));
         let audio_resp = reqwest::get(relayed_audio_url).await.unwrap();
         assert_eq!(audio_resp.status(), reqwest::StatusCode::OK);
         assert_eq!(audio_resp.headers()["content-type"], "audio/mpeg");
@@ -1709,9 +1815,7 @@ mod tests {
         std::fs::write(&f1, b"old-job-bytes").unwrap();
         std::fs::write(&f2, b"new-job-bytes").unwrap();
 
-        let relay = MediaRelayServer::start("127.0.0.1", 0, None)
-            .await
-            .unwrap();
+        let relay = MediaRelayServer::start("127.0.0.1", 0, None).await.unwrap();
         let url1 = relay
             .register_file("same-sess", f1, "audio/mpeg".into(), 13, false)
             .await;
@@ -1754,7 +1858,10 @@ mod tests {
             .route(
                 "/cover.bmp",
                 get(|| async {
-                    ([(axum::http::header::CONTENT_TYPE, "image/bmp")], minimal_bmp_4x2())
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "image/bmp")],
+                        minimal_bmp_4x2(),
+                    )
                 }),
             )
             .route(
@@ -1763,7 +1870,10 @@ mod tests {
                     let g = Arc::clone(&art_gate_srv);
                     async move {
                         let _ = tokio::time::timeout(Duration::from_secs(5), g.notified()).await;
-                        ([(axum::http::header::CONTENT_TYPE, "image/bmp")], minimal_bmp_4x2())
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "image/bmp")],
+                            minimal_bmp_4x2(),
+                        )
                     }
                 }),
             )
@@ -1776,11 +1886,9 @@ mod tests {
                         while tokio::time::Instant::now() < deadline {
                             let registered = std::fs::read_dir(p.relay().temp_root())
                                 .map(|d| {
-                                    d.filter_map(Result::ok)
-                                        .any(|e| {
-                                            e.path().extension().and_then(|s| s.to_str())
-                                                == Some("jpg")
-                                        })
+                                    d.filter_map(Result::ok).any(|e| {
+                                        e.path().extension().and_then(|s| s.to_str()) == Some("jpg")
+                                    })
                                 })
                                 .unwrap_or(false);
                             if registered {
@@ -1876,14 +1984,20 @@ mod tests {
                     async move {
                         e.notify_one();
                         let _ = tokio::time::timeout(Duration::from_secs(5), g.notified()).await;
-                        ([(axum::http::header::CONTENT_TYPE, "audio/wav")], minimal_wav_pcm())
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "audio/wav")],
+                            minimal_wav_pcm(),
+                        )
                     }
                 }),
             )
             .route(
                 "/track.wav",
                 get(|| async {
-                    ([(axum::http::header::CONTENT_TYPE, "audio/wav")], minimal_wav_pcm())
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "audio/wav")],
+                        minimal_wav_pcm(),
+                    )
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2003,7 +2117,10 @@ mod tests {
             .route(
                 "/cover.bmp",
                 get(|| async {
-                    ([(axum::http::header::CONTENT_TYPE, "image/bmp")], minimal_bmp_4x2())
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "image/bmp")],
+                        minimal_bmp_4x2(),
+                    )
                 }),
             )
             .route(
@@ -2014,7 +2131,10 @@ mod tests {
                     async move {
                         e.notify_one();
                         let _ = tokio::time::timeout(Duration::from_secs(5), g.notified()).await;
-                        ([(axum::http::header::CONTENT_TYPE, "image/bmp")], minimal_bmp_4x2())
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "image/bmp")],
+                            minimal_bmp_4x2(),
+                        )
                     }
                 }),
             );

@@ -1180,7 +1180,8 @@ impl DeviceHub {
             }
         };
 
-        self.start_resolved_media(&session_id, request_id, media).await;
+        self.start_resolved_media(&session_id, request_id, media)
+            .await;
     }
 
     async fn on_app_playback(&mut self, event: AppPlaybackEvent) {

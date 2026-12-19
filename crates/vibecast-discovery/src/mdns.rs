@@ -60,11 +60,7 @@ pub struct CastServiceTxt {
 }
 
 fn sanitize_txt_value(raw: &str, max_bytes: usize) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .collect();
+    let cleaned: String = raw.trim().chars().filter(|ch| !ch.is_control()).collect();
     if cleaned.len() <= max_bytes {
         return cleaned;
     }

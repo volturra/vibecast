@@ -333,8 +333,8 @@ pub fn start_upnp_polling(
                     failures = 0;
                     let tr_state =
                         xml_first_text(&tr_xml, "CurrentTransportState").unwrap_or_default();
-                    let rel_time = xml_first_text(&pos_xml, "RelTime")
-                        .and_then(|s| parse_upnp_timestamp(&s));
+                    let rel_time =
+                        xml_first_text(&pos_xml, "RelTime").and_then(|s| parse_upnp_timestamp(&s));
                     let track_dur = xml_first_text(&pos_xml, "TrackDuration")
                         .and_then(|s| parse_upnp_timestamp(&s));
 
@@ -605,7 +605,10 @@ pub async fn upnp_load_common(
             None
         };
         st.load_started = Some(Instant::now());
-        st.pos.reset(clamped_start, autoplay && !profile.enforce_buffering_timeout);
+        st.pos.reset(
+            clamped_start,
+            autoplay && !profile.enforce_buffering_timeout,
+        );
         st.playback = PlaybackSnapshot {
             state: initial_state,
             current_time: clamped_start,
@@ -678,7 +681,13 @@ pub async fn upnp_play_common(
         st.playback.state = next_state;
         st.playback.idle_reason = None;
     }
-    start_upnp_polling(http.clone(), av_url.to_string(), Arc::clone(state), poll_task, profile);
+    start_upnp_polling(
+        http.clone(),
+        av_url.to_string(),
+        Arc::clone(state),
+        poll_task,
+        profile,
+    );
     emit_upnp_status(state, current_upnp_snapshot(state));
     Ok(())
 }
@@ -694,7 +703,14 @@ pub async fn upnp_pause_common(
             return Ok(());
         }
     }
-    soap_action(http, av_url, AV_TRANSPORT_URN, "Pause", &[("InstanceID", "0")]).await?;
+    soap_action(
+        http,
+        av_url,
+        AV_TRANSPORT_URN,
+        "Pause",
+        &[("InstanceID", "0")],
+    )
+    .await?;
     {
         let mut st = state.lock().unwrap();
         if !st.active || st.playback.state == PlayerState::Idle {
@@ -908,7 +924,10 @@ mod tests {
         let client = reqwest::Client::new();
         let av_url = format!("http://127.0.0.1:{}/av", addr.port());
         let state = Arc::new(Mutex::new(UpnpState::default()));
-        for bad_art in ["file:///etc/passwd", "http://169.254.169.254/latest/meta-data/"] {
+        for bad_art in [
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
             upnp_load_common(
                 &client,
                 &av_url,
@@ -933,7 +952,10 @@ mod tests {
             .unwrap();
         }
         let bodies = captured.lock().unwrap();
-        assert!(bodies.iter().all(|b| !b.contains("albumArtURI")), "{bodies:?}");
+        assert!(
+            bodies.iter().all(|b| !b.contains("albumArtURI")),
+            "{bodies:?}"
+        );
         server.abort();
     }
 }
