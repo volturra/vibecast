@@ -10,7 +10,7 @@
 mod dash;
 mod relay;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -467,6 +467,10 @@ impl FfmpegAudioProcessor {
         cmd.args(["-i", &ffmpeg_input, "-map", "0:a:0", "-vn"]);
         cmd.args(profile.codec_args());
         cmd.args(["-threads", "1", "-fs", &max_bytes_arg, "-f", muxer]);
+        if muxer == "ipod" {
+            // Index at the front, as renderers expect of a progressive m4a.
+            cmd.args(["-movflags", "+faststart"]);
+        }
         cmd.arg(&output_path);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -692,7 +696,10 @@ async fn download_validated_audio(
         ProbeMode::Get {
             allow_non_2xx: false,
         },
-        None,
+        // googlevideo throttles range-less requests to about twice real time,
+        // which can outlast `prepare_timeout`; an open range is served at full
+        // speed, and servers without range support answer 200 with everything.
+        Some("bytes=0-"),
         false,
     )
     .await
@@ -800,6 +807,11 @@ impl MediaProcessor for FfmpegAudioProcessor {
 
         // 1. Expand inline DASH MPDs while preserving alternatives, DRM flags, and `segment_query`.
         let mut expanded = Vec::with_capacity(media.streams.len());
+        // URLs pulled out of an inline DASH manifest (e.g. YouTube's googlevideo
+        // renditions). Sonos never starts playing these when handed them directly,
+        // while the same audio served over LAN HTTP plays, so remote-pull sinks
+        // always get them through the relay.
+        let mut manifest_extracted = HashSet::new();
         let mut had_audio_or_mpd_video_only = false;
         for stream in media.streams {
             match stream.source {
@@ -809,6 +821,7 @@ impl MediaProcessor for FfmpegAudioProcessor {
                         &ctx.capabilities,
                         allow_loopback,
                     ) {
+                        manifest_extracted.insert(url.clone());
                         let mut extracted = PlaybackStream::url(url, mime);
                         extracted.drm = stream.drm;
                         extracted.request_headers = stream.request_headers;
@@ -846,14 +859,15 @@ impl MediaProcessor for FfmpegAudioProcessor {
         // 3. If any non-DRM audio stream plays directly without relay, filter out
         // relay-requiring streams so ProfileNegotiator + SinkDriver.first() never
         // pick an unplayable URL at index 0.
-        if expanded.iter().any(|s| {
+        let remote_pull = self.is_remote_pull(&ctx.capabilities);
+        let plays_direct = |s: &PlaybackStream| {
             s.drm.is_none()
                 && stream_direct_compatible(s, &ctx.capabilities, &self.remote_pull_platforms)
-        }) {
-            expanded.retain(|s| {
-                s.drm.is_none()
-                    && stream_direct_compatible(s, &ctx.capabilities, &self.remote_pull_platforms)
-            });
+                && !(remote_pull
+                    && matches!(&s.source, StreamSource::Url(url) if manifest_extracted.contains(url)))
+        };
+        if expanded.iter().any(plays_direct) {
+            expanded.retain(plays_direct);
             media.streams = expanded;
             if self.is_remote_pull(&ctx.capabilities) && !media.images.is_empty() {
                 let (cancel_rx, _cancel_guard) = self.register_session_cancel(&ctx.session_id);
@@ -2220,5 +2234,211 @@ mod tests {
 
         proc.shutdown().await;
         srv_handle.abort();
+    }
+
+    /// A one-second fragmented-MP4 AAC file, like YouTube's DASH audio.
+    async fn fragmented_m4a() -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("frag.m4a");
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=1",
+            ])
+            .args([
+                "-c:a",
+                "aac",
+                "-f",
+                "mp4",
+                "-movflags",
+                "frag_keyframe+empty_moov",
+            ])
+            .arg(&out)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        tokio::fs::read(&out).await.unwrap()
+    }
+
+    /// Serves `body` like googlevideo: only to requests that carry a `Range`.
+    async fn spawn_range_only_server(body: Vec<u8>) -> (u16, tokio::task::JoinHandle<()>) {
+        use axum::http::{header, HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        let app = axum::Router::new().route(
+            "/videoplayback",
+            get(move |headers: HeaderMap| {
+                let body = body.clone();
+                async move {
+                    if !headers.contains_key(header::RANGE) {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    let range = format!("bytes 0-{}/{}", body.len() - 1, body.len());
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (header::CONTENT_TYPE, "audio/mp4".to_string()),
+                            (header::CONTENT_RANGE, range),
+                        ],
+                        body,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, handle)
+    }
+
+    fn youtube_style_audio_mpd(base_url: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011">
+  <Period>
+    <AdaptationSet id="audio" contentType="audio" mimeType="audio/mp4">
+      <Representation id="140" codecs="mp4a.40.2" bandwidth="128000">
+        <BaseURL>{base_url}</BaseURL>
+        <SegmentBase indexRange="0-1"><Initialization range="0-1"/></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+        )
+    }
+
+    #[tokio::test]
+    async fn relay_fetches_dash_audio_with_a_range_and_serves_a_progressive_m4a() {
+        let (port, server) = spawn_range_only_server(fragmented_m4a().await).await;
+        let proc = FfmpegAudioProcessor::start(FfmpegProcessorConfig {
+            bind_host: "127.0.0.1".into(),
+            allow_loopback_sources: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let media = PlaybackMedia::new(
+            "yt",
+            vec![PlaybackStream::inline_manifest(
+                youtube_style_audio_mpd(&format!("http://127.0.0.1:{port}/videoplayback?itag=140")),
+                "application/dash+xml",
+            )],
+            StreamType::Buffered,
+        );
+        let ctx = ProcessingContext {
+            session_id: "sess-yt".into(),
+            app_id: "youtube".into(),
+            capabilities: sonos_caps(),
+            http: reqwest::Client::new(),
+        };
+
+        let out = proc.process(&ctx, media).await.unwrap();
+        let StreamSource::Url(relay_url) = &out.streams[0].source else {
+            panic!("expected a relay URL");
+        };
+        assert!(
+            relay_url.starts_with(&proc.relay().base_url()),
+            "{relay_url}"
+        );
+        assert_eq!(out.streams[0].content_type, "audio/mp4");
+
+        // A progressive m4a with its index first, as Sonos plays it.
+        let body = reqwest::get(relay_url)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let find = |tag: &[u8]| body.windows(4).position(|w| w == tag);
+        assert_eq!(find(b"moof"), None, "still fragmented");
+        assert!(
+            find(b"moov").unwrap() < find(b"mdat").unwrap(),
+            "index not at front"
+        );
+
+        proc.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_pull_sinks_never_get_dash_extracted_audio_directly() {
+        // A public googlevideo-style URL the relay cannot reach here (`.invalid`
+        // never resolves): handing it to Sonos directly would succeed, relaying
+        // it fails.
+        let proc = FfmpegAudioProcessor::start(FfmpegProcessorConfig {
+            bind_host: "127.0.0.1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let media = PlaybackMedia::new(
+            "yt",
+            vec![PlaybackStream::inline_manifest(
+                youtube_style_audio_mpd("https://media.invalid/videoplayback?itag=140"),
+                "application/dash+xml",
+            )],
+            StreamType::Buffered,
+        );
+        let ctx = ProcessingContext {
+            session_id: "sess-sonos".into(),
+            app_id: "youtube".into(),
+            capabilities: sonos_caps(),
+            http: reqwest::Client::new(),
+        };
+
+        let result = proc.process(&ctx, media).await;
+        assert!(
+            result.is_err(),
+            "handed the sink the source URL: {:?}",
+            result.map(|media| media.streams)
+        );
+        proc.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn other_sinks_still_get_dash_extracted_audio_directly() {
+        let proc = FfmpegAudioProcessor::start(FfmpegProcessorConfig {
+            bind_host: "127.0.0.1".into(),
+            allow_loopback_sources: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let media = PlaybackMedia::new(
+            "yt",
+            vec![PlaybackStream::inline_manifest(
+                youtube_style_audio_mpd("https://media.invalid/videoplayback?itag=140"),
+                "application/dash+xml",
+            )],
+            StreamType::Buffered,
+        );
+        let ctx = ProcessingContext {
+            session_id: "sess-mpv".into(),
+            app_id: "youtube".into(),
+            capabilities: PlayerCapabilities {
+                sink_kind: SinkKind::Audio,
+                platform: Platform::Other("mpv".to_string()),
+                audio_codecs: vec!["aac".into()],
+                ..PlayerCapabilities::default()
+            },
+            http: reqwest::Client::new(),
+        };
+
+        let out = proc.process(&ctx, media).await.unwrap();
+        assert!(matches!(
+            &out.streams[0].source,
+            StreamSource::Url(url) if url == "https://media.invalid/videoplayback?itag=140"
+        ));
+        proc.shutdown().await;
     }
 }
