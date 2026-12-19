@@ -2,22 +2,26 @@
 
 #![forbid(unsafe_code)]
 
+mod challenge;
 mod lounge;
+mod player;
 mod resolver;
 mod sponsorblock;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 use vibecast_sdk::{
     AppContext, AppManifest, AppProvider, AppSession, AppSettingsReader, AppSettingsSchema,
-    ChoiceOption, LaunchCredentials, LaunchError, LoadRequest, MediaResolveError,
+    ChoiceOption, LaunchCredentials, LaunchError, LoadRequest, MediaResolveCode, MediaResolveError,
     MessageDisposition, PlaybackController, PlaybackMedia, PlaybackState, SettingDescriptor,
     SettingScope,
 };
 
 use lounge::{LoungeCommand, LoungeConnection, LoungeIdentity};
+use player::PlayerCache;
 use resolver::{PreferredVideoCodec, ResolveError, Resolver, PREFERRED_VIDEO_CODEC_KEY};
 use sponsorblock::SponsorBlock;
 
@@ -31,12 +35,15 @@ const ICON_URL: &str = "https://www.gstatic.com/youtube/img/branding/favicon/fav
 
 /// YouTube app provider.
 #[derive(Debug, Default)]
-pub struct YouTube;
+pub struct YouTube {
+    /// Shared by all sessions: loading a player version takes seconds.
+    players: Arc<PlayerCache>,
+}
 
 impl YouTube {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -71,7 +78,8 @@ impl AppProvider for YouTube {
         ctx: &AppContext,
         _credentials: LaunchCredentials,
     ) -> Result<Arc<dyn AppSession>, LaunchError> {
-        let resolver = Resolver::new(ctx.http.clone());
+        let resolver = Resolver::new(ctx.http.clone(), self.players.clone());
+        resolver.prewarm();
         let playback = ctx.playback_controller();
         let capabilities = ctx.receiver.capabilities.clone();
         let sponsorblock = SponsorBlock::new(ctx.http.clone());
@@ -82,7 +90,7 @@ impl AppProvider for YouTube {
         let (cancel, _) = watch::channel(false);
         tokio::spawn(run_commands(
             command_rx,
-            resolver,
+            resolver.clone(),
             playback.clone(),
             capabilities,
             ctx.settings.clone(),
@@ -99,7 +107,7 @@ impl AppProvider for YouTube {
         ));
 
         Ok(Arc::new(YouTubeSession {
-            resolver: Resolver::new(ctx.http.clone()),
+            resolver: resolver.clone(),
             capabilities: ctx.receiver.capabilities.clone(),
             identity,
             playback_tx,
@@ -136,6 +144,8 @@ impl AppSession for YouTubeSession {
             request.current_time,
             &self.capabilities,
             preferred_video_codec,
+            // A plain Cast LOAD carries no credential: resolve anonymously.
+            None,
         );
         let prepare = self.sponsorblock.prepare(&video_id, &settings);
         let (media, prepared) = tokio::join!(resolve, prepare);
@@ -284,12 +294,86 @@ async fn run_lounge(
         .await;
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct QueueState {
     video_ids: Vec<String>,
     current_index: usize,
     list_id: Option<String>,
     next_pending: bool,
+    /// The sender's credential transfer token (`ctt`) and the video its
+    /// `setPlaylist` picked. It vouches for that video only.
+    credential: Option<(String, String)>,
+}
+
+impl QueueState {
+    /// Moves the queue for a playlist command, returning the video to load
+    /// (and where to start) when the command picks one.
+    fn advance(&mut self, command: &LoungeCommand) -> Option<(String, f64)> {
+        match command {
+            LoungeCommand::SetPlaylist {
+                video_ids,
+                current_index,
+                current_time,
+                list_id,
+                ctt,
+                ..
+            } => {
+                self.video_ids.clone_from(video_ids);
+                self.current_index = (*current_index).min(self.video_ids.len().saturating_sub(1));
+                self.list_id.clone_from(list_id);
+                self.next_pending = false;
+                let video = self.video_ids.get(self.current_index).cloned();
+                self.credential = video.clone().zip(ctt.clone().filter(|ctt| !ctt.is_empty()));
+                video.map(|video_id| (video_id, *current_time))
+            }
+            LoungeCommand::UpdatePlaylist { video_ids, list_id } => {
+                self.video_ids.clone_from(video_ids);
+                self.list_id.clone_from(list_id);
+                if self.next_pending && self.current_index + 1 < self.video_ids.len() {
+                    self.current_index += 1;
+                    self.next_pending = false;
+                    self.video_ids
+                        .get(self.current_index)
+                        .cloned()
+                        .map(|video_id| (video_id, 0.0))
+                } else {
+                    None
+                }
+            }
+            LoungeCommand::Next => {
+                if self.current_index + 1 < self.video_ids.len() {
+                    self.current_index += 1;
+                    self.video_ids
+                        .get(self.current_index)
+                        .cloned()
+                        .map(|video_id| (video_id, 0.0))
+                } else {
+                    self.next_pending = true;
+                    None
+                }
+            }
+            LoungeCommand::Previous => {
+                if self.current_index > 0 {
+                    self.current_index -= 1;
+                    self.video_ids
+                        .get(self.current_index)
+                        .cloned()
+                        .map(|video_id| (video_id, 0.0))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The sender's credential for `video_id`, if its `setPlaylist` gave one.
+    fn credential(&self, video_id: &str) -> Option<&str> {
+        self.credential
+            .as_ref()
+            .filter(|(video, _)| video == video_id)
+            .map(|(_, ctt)| ctt.as_str())
+    }
 }
 
 async fn run_commands(
@@ -302,8 +386,13 @@ async fn run_commands(
     mut cancel: watch::Receiver<bool>,
 ) {
     let mut queue = QueueState::default();
+    // Commands that arrived while a video was resolving, in order.
+    let mut backlog = VecDeque::new();
     loop {
-        let command = tokio::select! {
+        let command = if let Some(command) = backlog.pop_front() {
+            command
+        } else {
+            tokio::select! {
             result = cancel.changed() => {
                 if result.is_err() || *cancel.borrow() {
                     return;
@@ -314,66 +403,10 @@ async fn run_commands(
                 let Some(command) = command else { return; };
                 command
             }
+            }
         };
 
         let load = match command {
-            LoungeCommand::SetPlaylist {
-                video_ids,
-                current_index,
-                current_time,
-                list_id,
-                ..
-            } => {
-                queue.video_ids = video_ids;
-                queue.current_index = current_index.min(queue.video_ids.len().saturating_sub(1));
-                queue.list_id = list_id;
-                queue.next_pending = false;
-                queue
-                    .video_ids
-                    .get(queue.current_index)
-                    .cloned()
-                    .map(|video_id| (video_id, current_time))
-            }
-            LoungeCommand::UpdatePlaylist { video_ids, list_id } => {
-                queue.video_ids = video_ids;
-                queue.list_id = list_id;
-                if queue.next_pending && queue.current_index + 1 < queue.video_ids.len() {
-                    queue.current_index += 1;
-                    queue.next_pending = false;
-                    queue
-                        .video_ids
-                        .get(queue.current_index)
-                        .cloned()
-                        .map(|video_id| (video_id, 0.0))
-                } else {
-                    None
-                }
-            }
-            LoungeCommand::Next => {
-                if queue.current_index + 1 < queue.video_ids.len() {
-                    queue.current_index += 1;
-                    queue
-                        .video_ids
-                        .get(queue.current_index)
-                        .cloned()
-                        .map(|video_id| (video_id, 0.0))
-                } else {
-                    queue.next_pending = true;
-                    None
-                }
-            }
-            LoungeCommand::Previous => {
-                if queue.current_index > 0 {
-                    queue.current_index -= 1;
-                    queue
-                        .video_ids
-                        .get(queue.current_index)
-                        .cloned()
-                        .map(|video_id| (video_id, 0.0))
-                } else {
-                    None
-                }
-            }
             LoungeCommand::Stop => {
                 playback.stop().await;
                 None
@@ -390,15 +423,52 @@ async fn run_commands(
                 playback.seek(position).await;
                 None
             }
+            command => queue.advance(&command),
         };
 
         if let Some((video_id, start_time)) = load {
             let snapshot = settings.snapshot();
             let preferred_video_codec = PreferredVideoCodec::from_snapshot(&snapshot);
-            let resolve =
-                resolver.resolve(&video_id, start_time, &capabilities, preferred_video_codec);
+            let resolve = resolver.resolve(
+                &video_id,
+                start_time,
+                &capabilities,
+                preferred_video_codec,
+                queue.credential(&video_id),
+            );
             let prepare = sponsorblock.prepare(&video_id, &snapshot);
-            let (media, prepared) = tokio::join!(resolve, prepare);
+            let resolved = async { tokio::join!(resolve, prepare) };
+            tokio::pin!(resolved);
+            // The queue as the commands that arrive meanwhile will leave it.
+            let mut upcoming = queue.clone();
+            let mut listening = true;
+            // Resolving can wait out a pre-roll ad or a first player load. A
+            // command that picks another video or stops playback supersedes
+            // it; others run, in order, once the resolve ends or is
+            // superseded.
+            let resolved = loop {
+                tokio::select! {
+                    resolved = &mut resolved => break Some(resolved),
+                    () = cancelled(&mut cancel) => return,
+                    command = commands.recv(), if listening => {
+                        // A closed channel ends the session once this video
+                        // and the commands before it are done.
+                        let Some(command) = command else {
+                            listening = false;
+                            continue;
+                        };
+                        let supersedes = upcoming.advance(&command).is_some()
+                            || matches!(command, LoungeCommand::Stop);
+                        backlog.push_back(command);
+                        if supersedes {
+                            break None;
+                        }
+                    }
+                }
+            };
+            let Some((media, prepared)) = resolved else {
+                continue;
+            };
             match media {
                 Ok(media) => {
                     sponsorblock.activate(prepared, start_time).await;
@@ -413,6 +483,21 @@ async fn run_commands(
     }
 }
 
+/// Resolves once the session is cancelled, or its cancel sender is gone.
+async fn cancelled(cancel: &mut watch::Receiver<bool>) {
+    let _ = cancel.wait_for(|cancelled| *cancelled).await;
+}
+
+/// A download the player cache is waiting to retry. After a transient failure
+/// it retries soon, so the sender may too.
+fn unavailable(detail_code: &str, transient: bool) -> MediaResolveError {
+    if transient {
+        MediaResolveError::new(MediaResolveCode::UpstreamFailure, detail_code)
+    } else {
+        MediaResolveError::internal(detail_code)
+    }
+}
+
 fn map_resolve_error(error: ResolveError) -> MediaResolveError {
     match error {
         ResolveError::Http(error) => error.into(),
@@ -421,6 +506,15 @@ fn map_resolve_error(error: ResolveError) -> MediaResolveError {
         }
         ResolveError::NoCompatibleStream => {
             MediaResolveError::content_unavailable("NO_COMPATIBLE_STREAM")
+        }
+        ResolveError::Challenge(error) => {
+            MediaResolveError::internal("YOUTUBE_CHALLENGE").with_message(error.to_string())
+        }
+        ResolveError::PlayerUnavailable { transient } => {
+            unavailable("YOUTUBE_PLAYER_UNAVAILABLE", transient)
+        }
+        ResolveError::ConfigUnavailable { transient } => {
+            unavailable("YOUTUBE_CONFIG_UNAVAILABLE", transient)
         }
         ResolveError::Protocol(message) => {
             MediaResolveError::internal("YOUTUBE_PROTOCOL").with_message(message)
@@ -521,15 +615,20 @@ mod tests {
         )));
     }
 
-    #[tokio::test]
-    async fn lounge_controls_are_forwarded_without_media_resolution() {
-        let playback = Arc::new(RecordingPlayback::default());
+    fn spawn_commands(
+        resolver: Resolver,
+        playback: Arc<RecordingPlayback>,
+    ) -> (
+        mpsc::Sender<LoungeCommand>,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (tx, rx) = mpsc::channel(8);
-        let (_cancel, cancel_rx) = watch::channel(false);
+        let (cancel, cancel_rx) = watch::channel(false);
         let worker = tokio::spawn(run_commands(
             rx,
-            Resolver::new(reqwest::Client::new()),
-            playback.clone(),
+            resolver,
+            playback,
             vibecast_sdk::PlayerCapabilities::default(),
             vibecast_sdk::AppContext::new(
                 "session",
@@ -548,6 +647,78 @@ mod tests {
             SponsorBlock::new(reqwest::Client::new()),
             cancel_rx,
         ));
+        (tx, cancel, worker)
+    }
+
+    /// A resolver whose TV page takes far longer than any test runs.
+    async fn stalled_resolver() -> (wiremock::MockServer, Resolver) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/tv"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(600)),
+            )
+            .mount(&server)
+            .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        (server, resolver)
+    }
+
+    fn play_video(video_id: &str) -> LoungeCommand {
+        LoungeCommand::SetPlaylist {
+            video_ids: vec![video_id.to_owned()],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: None,
+            ctt: None,
+            player_params: None,
+        }
+    }
+
+    #[test]
+    fn a_senders_credential_vouches_only_for_the_video_it_came_with() {
+        let mut queue = QueueState::default();
+        queue.advance(&LoungeCommand::SetPlaylist {
+            video_ids: vec!["first".to_owned(), "second".to_owned()],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("sender-ctt".to_owned()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential("first"), Some("sender-ctt"));
+        assert_eq!(
+            queue.advance(&LoungeCommand::Next),
+            Some(("second".to_owned(), 0.0))
+        );
+        assert_eq!(queue.credential("second"), None);
+
+        queue.advance(&play_video("first"));
+        assert_eq!(queue.credential("first"), None);
+    }
+
+    #[test]
+    fn a_download_the_cache_retries_soon_is_reported_as_retryable() {
+        for error in [
+            ResolveError::PlayerUnavailable { transient: true },
+            ResolveError::ConfigUnavailable { transient: true },
+        ] {
+            assert!(map_resolve_error(error).retryable);
+        }
+        for error in [
+            ResolveError::PlayerUnavailable { transient: false },
+            ResolveError::ConfigUnavailable { transient: false },
+        ] {
+            assert!(!map_resolve_error(error).retryable);
+        }
+    }
+
+    #[tokio::test]
+    async fn lounge_controls_are_forwarded_without_media_resolution() {
+        let playback = Arc::new(RecordingPlayback::default());
+        let (tx, _cancel, worker) = spawn_commands(
+            Resolver::new(reqwest::Client::new(), Arc::default()),
+            playback.clone(),
+        );
 
         tx.send(LoungeCommand::Pause).await.unwrap();
         tx.send(LoungeCommand::Seek(42.0)).await.unwrap();
@@ -560,6 +731,77 @@ mod tests {
             *playback.operations.lock().unwrap(),
             ["pause", "seek:42", "play", "stop"]
         );
+    }
+
+    #[tokio::test]
+    async fn stop_supersedes_a_video_still_resolving() {
+        let (_server, resolver) = stalled_resolver().await;
+        let playback = Arc::new(RecordingPlayback::default());
+        let (tx, _cancel, worker) = spawn_commands(resolver, playback.clone());
+
+        tx.send(play_video("dQw4w9WgXcQ")).await.unwrap();
+        // Pause waits for the video; Stop abandons it, then both run.
+        tx.send(LoungeCommand::Pause).await.unwrap();
+        tx.send(LoungeCommand::Stop).await.unwrap();
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .expect("the stalled resolve was abandoned")
+            .unwrap();
+
+        assert_eq!(*playback.operations.lock().unwrap(), ["pause", "stop"]);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_picks_no_video_does_not_abandon_the_resolve() {
+        // The resolve fails after a moment, which stops playback.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/tv"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(500)
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        let playback = Arc::new(RecordingPlayback::default());
+        let (tx, _cancel, worker) = spawn_commands(resolver, playback.clone());
+
+        tx.send(play_video("dQw4w9WgXcQ")).await.unwrap();
+        // Already at the first video: Previous moves nowhere.
+        tx.send(LoungeCommand::Previous).await.unwrap();
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(*playback.operations.lock().unwrap(), ["stop"]);
+    }
+
+    #[tokio::test]
+    async fn ending_the_session_abandons_a_video_still_resolving() {
+        let (server, resolver) = stalled_resolver().await;
+        let playback = Arc::new(RecordingPlayback::default());
+        let (tx, cancel, worker) = spawn_commands(resolver, playback.clone());
+
+        tx.send(play_video("dQw4w9WgXcQ")).await.unwrap();
+        // Cancel only once the resolve is under way.
+        while server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        cancel.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .expect("the session ended during the resolve")
+            .unwrap();
+
+        assert!(playback.operations.lock().unwrap().is_empty());
     }
 
     struct RecordingSender(mpsc::UnboundedSender<serde_json::Value>);
@@ -580,7 +822,7 @@ mod tests {
         let (playback_tx, _playback_rx) = mpsc::channel(1);
         let (cancel, _) = watch::channel(false);
         let session = YouTubeSession {
-            resolver: Resolver::new(reqwest::Client::new()),
+            resolver: Resolver::new(reqwest::Client::new(), Arc::default()),
             capabilities: vibecast_sdk::PlayerCapabilities::default(),
             identity,
             playback_tx,
@@ -661,7 +903,7 @@ mod tests {
         let (playback_tx, mut playback_rx) = mpsc::channel(4);
         let (cancel, _) = watch::channel(false);
         let session = YouTubeSession {
-            resolver: Resolver::new(reqwest::Client::new()),
+            resolver: Resolver::new(reqwest::Client::new(), Arc::default()),
             capabilities: vibecast_sdk::PlayerCapabilities::default(),
             identity,
             playback_tx,
