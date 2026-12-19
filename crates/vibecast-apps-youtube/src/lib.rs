@@ -144,6 +144,8 @@ impl AppSession for YouTubeSession {
             request.current_time,
             &self.capabilities,
             preferred_video_codec,
+            // A plain Cast LOAD carries no credential: resolve anonymously.
+            None,
         );
         let prepare = self.sponsorblock.prepare(&video_id, &settings);
         let (media, prepared) = tokio::join!(resolve, prepare);
@@ -298,6 +300,9 @@ struct QueueState {
     current_index: usize,
     list_id: Option<String>,
     next_pending: bool,
+    /// The sender's credential transfer token (`ctt`) and the video its
+    /// `setPlaylist` picked. It vouches for that video only.
+    credential: Option<(String, String)>,
 }
 
 impl QueueState {
@@ -310,16 +315,16 @@ impl QueueState {
                 current_index,
                 current_time,
                 list_id,
+                ctt,
                 ..
             } => {
                 self.video_ids.clone_from(video_ids);
                 self.current_index = (*current_index).min(self.video_ids.len().saturating_sub(1));
                 self.list_id.clone_from(list_id);
                 self.next_pending = false;
-                self.video_ids
-                    .get(self.current_index)
-                    .cloned()
-                    .map(|video_id| (video_id, *current_time))
+                let video = self.video_ids.get(self.current_index).cloned();
+                self.credential = video.clone().zip(ctt.clone().filter(|ctt| !ctt.is_empty()));
+                video.map(|video_id| (video_id, *current_time))
             }
             LoungeCommand::UpdatePlaylist { video_ids, list_id } => {
                 self.video_ids.clone_from(video_ids);
@@ -360,6 +365,14 @@ impl QueueState {
             }
             _ => None,
         }
+    }
+
+    /// The sender's credential for `video_id`, if its `setPlaylist` gave one.
+    fn credential(&self, video_id: &str) -> Option<&str> {
+        self.credential
+            .as_ref()
+            .filter(|(video, _)| video == video_id)
+            .map(|(_, ctt)| ctt.as_str())
     }
 }
 
@@ -416,8 +429,13 @@ async fn run_commands(
         if let Some((video_id, start_time)) = load {
             let snapshot = settings.snapshot();
             let preferred_video_codec = PreferredVideoCodec::from_snapshot(&snapshot);
-            let resolve =
-                resolver.resolve(&video_id, start_time, &capabilities, preferred_video_codec);
+            let resolve = resolver.resolve(
+                &video_id,
+                start_time,
+                &capabilities,
+                preferred_video_codec,
+                queue.credential(&video_id),
+            );
             let prepare = sponsorblock.prepare(&video_id, &snapshot);
             let resolved = async { tokio::join!(resolve, prepare) };
             tokio::pin!(resolved);
@@ -654,6 +672,28 @@ mod tests {
             ctt: None,
             player_params: None,
         }
+    }
+
+    #[test]
+    fn a_senders_credential_vouches_only_for_the_video_it_came_with() {
+        let mut queue = QueueState::default();
+        queue.advance(&LoungeCommand::SetPlaylist {
+            video_ids: vec!["first".to_owned(), "second".to_owned()],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("sender-ctt".to_owned()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential("first"), Some("sender-ctt"));
+        assert_eq!(
+            queue.advance(&LoungeCommand::Next),
+            Some(("second".to_owned(), 0.0))
+        );
+        assert_eq!(queue.credential("second"), None);
+
+        queue.advance(&play_video("first"));
+        assert_eq!(queue.credential("first"), None);
     }
 
     #[test]

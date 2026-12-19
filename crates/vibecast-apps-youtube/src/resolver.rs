@@ -129,26 +129,21 @@ impl Resolver {
         start_time: f64,
         capabilities: &PlayerCapabilities,
         preferred_video_codec: PreferredVideoCodec,
+        credential: Option<&str>,
     ) -> Result<PlaybackMedia, ResolveError> {
         let session = self
             .players
             .session(&self.http, &self.endpoints.player_js)
             .await?;
-        let mut response = self
-            .player(video_id, &session, session.visitor_data.as_deref())
-            .await?;
-        // A bot-checked response hands out a visitor identity of its own;
-        // retrying with it, when it differs from the TV page's, passes the check.
-        if response.playability_status.status == "LOGIN_REQUIRED" {
-            if let Some(visitor_data) = response
-                .response_context
-                .as_ref()
-                .and_then(|context| context.visitor_data.clone())
-                .filter(|issued| Some(issued.as_str()) != session.visitor_data.as_deref())
-            {
-                response = self.player(video_id, &session, Some(&visitor_data)).await?;
-            }
-        }
+        let vouched = match credential {
+            Some(credential) => self.vouched(video_id, &session, credential).await,
+            None => None,
+        };
+        let used_credential = vouched.is_some();
+        let mut response = match vouched {
+            Some(response) => response,
+            None => self.anonymous(video_id, &session).await?,
+        };
 
         if response.playability_status.status != "OK" {
             return Err(ResolveError::Unplayable(
@@ -159,6 +154,11 @@ impl Resolver {
             ));
         }
 
+        tracing::debug!(
+            used_credential,
+            ad_placements = !response.ad_placements.is_empty() || !response.ad_slots.is_empty(),
+            "YouTube player response"
+        );
         let available_at = tokio::time::Instant::now() + preroll_wait(&response);
         decode_stream_urls(&mut response, &session.player).await?;
         let media = playback_media(response, start_time, capabilities, preferred_video_codec)?;
@@ -173,11 +173,74 @@ impl Resolver {
         Ok(media)
     }
 
+    /// The player response for the account that cast the video, vouched for
+    /// by the sender's credential transfer token, as a real receiver plays a
+    /// Lounge cast: account entitlements such as Premium's ad-free playback
+    /// apply. `None` when YouTube does not make the video playable that way;
+    /// the caller then resolves anonymously.
+    async fn vouched(
+        &self,
+        video_id: &str,
+        session: &TvSession,
+        credential: &str,
+    ) -> Option<PlayerResponse> {
+        // Neither the token nor the request body is logged: the token is a
+        // credential.
+        match self
+            .player(
+                video_id,
+                session,
+                session.visitor_data.as_deref(),
+                Some(credential),
+            )
+            .await
+        {
+            Ok(response) if response.playability_status.status == "OK" => Some(response),
+            Ok(response) => {
+                tracing::debug!(
+                    status = %response.playability_status.status,
+                    "the sender's credential did not make the video playable; resolving anonymously"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::debug!(%error, "the request with the sender's credential failed; resolving anonymously");
+                None
+            }
+        }
+    }
+
+    async fn anonymous(
+        &self,
+        video_id: &str,
+        session: &TvSession,
+    ) -> Result<PlayerResponse, ResolveError> {
+        let mut response = self
+            .player(video_id, session, session.visitor_data.as_deref(), None)
+            .await?;
+        // A bot-checked response hands out a visitor identity of its own;
+        // retrying with it, when it differs from the TV page's, passes the check.
+        if response.playability_status.status == "LOGIN_REQUIRED" {
+            if let Some(visitor_data) = response
+                .response_context
+                .as_ref()
+                .and_then(|context| context.visitor_data.clone())
+                .filter(|issued| Some(issued.as_str()) != session.visitor_data.as_deref())
+            {
+                response = self
+                    .player(video_id, session, Some(&visitor_data), None)
+                    .await?;
+            }
+        }
+        Ok(response)
+    }
+
     async fn player(
         &self,
         video_id: &str,
         session: &TvSession,
         visitor_data: Option<&str>,
+        credential: Option<&str>,
     ) -> Result<PlayerResponse, ResolveError> {
         let mut player_url = Url::parse(&self.endpoints.player)
             .map_err(|_| ResolveError::Protocol("invalid player endpoint"))?;
@@ -198,6 +261,7 @@ impl Resolver {
             .json(&PlayerRequest::new(
                 video_id,
                 visitor_data,
+                credential,
                 session.player.signature_timestamp,
             ))
             .send()
@@ -346,10 +410,21 @@ struct PlayerRequest<'a> {
 }
 
 impl<'a> PlayerRequest<'a> {
-    fn new(video_id: &'a str, visitor_data: Option<&'a str>, signature_timestamp: u32) -> Self {
+    fn new(
+        video_id: &'a str,
+        visitor_data: Option<&'a str>,
+        credential: Option<&'a str>,
+        signature_timestamp: u32,
+    ) -> Self {
         Self {
             video_id,
             context: RequestContext {
+                user: credential.map(|token| UserContext {
+                    credential_transfer_tokens: [CredentialTransferToken {
+                        scope: "VIDEO",
+                        token,
+                    }],
+                }),
                 client: ClientContext {
                     client_name: CLIENT_NAME,
                     client_version: CLIENT_VERSION,
@@ -391,12 +466,28 @@ struct ContentPlaybackContext {
     signature_timestamp: u32,
 }
 
-/// Deliberately anonymous: vouching with the sender's `ctt` binds the stream
-/// URLs to the account (`pcm2`), which then 403 after about a minute without a
-/// GVS PO token.
+/// With `user`, the request is vouched for by the sender's credential transfer
+/// token (`ctt`), as a real receiver sends it for a Lounge cast. Without it
+/// the request is anonymous. (An earlier VISIONOS client got account-bound
+/// URLs that 403 after a minute; that was not re-measured for this client,
+/// which is why an anonymous resolve remains the fallback.)
 #[derive(Serialize)]
 struct RequestContext<'a> {
     client: ClientContext<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<UserContext<'a>>,
+}
+
+#[derive(Serialize)]
+struct UserContext<'a> {
+    #[serde(rename = "credentialTransferTokens")]
+    credential_transfer_tokens: [CredentialTransferToken<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct CredentialTransferToken<'a> {
+    scope: &'static str,
+    token: &'a str,
 }
 
 #[derive(Serialize)]
@@ -1449,7 +1540,13 @@ mod tests {
 
     async fn resolve_audio(resolver: &Resolver) -> Result<PlaybackMedia, ResolveError> {
         resolver
-            .resolve("dQw4w9WgXcQ", 0.0, &audio_caps(), PreferredVideoCodec::Auto)
+            .resolve(
+                "dQw4w9WgXcQ",
+                0.0,
+                &audio_caps(),
+                PreferredVideoCodec::Auto,
+                None,
+            )
             .await
     }
 
@@ -1995,7 +2092,13 @@ mod tests {
         let mut capabilities = caps(&["av1", "vp9", "h264"], &["opus", "aac"], &[], (3840, 2160));
         capabilities.subtitle_formats = vec!["vtt".into()];
         let media = resolver
-            .resolve("dQw4w9WgXcQ", 12.5, &capabilities, PreferredVideoCodec::Vp9)
+            .resolve(
+                "dQw4w9WgXcQ",
+                12.5,
+                &capabilities,
+                PreferredVideoCodec::Vp9,
+                None,
+            )
             .await
             .unwrap();
 
@@ -2040,6 +2143,7 @@ mod tests {
                 0.0,
                 &PlayerCapabilities::default(),
                 PreferredVideoCodec::Auto,
+                None,
             )
             .await
             .unwrap_err();
@@ -2080,7 +2184,13 @@ mod tests {
         let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
         let capabilities = caps(&["vp9"], &["opus"], &[], (1920, 1080));
         resolver
-            .resolve("dQw4w9WgXcQ", 0.0, &capabilities, PreferredVideoCodec::Auto)
+            .resolve(
+                "dQw4w9WgXcQ",
+                0.0,
+                &capabilities,
+                PreferredVideoCodec::Auto,
+                None,
+            )
             .await
             .unwrap();
     }
@@ -2142,7 +2252,13 @@ mod tests {
         // mocks expect a single fetch of each.
         for _ in 0..2 {
             let media = resolver
-                .resolve("dQw4w9WgXcQ", 0.0, &audio_caps, PreferredVideoCodec::Auto)
+                .resolve(
+                    "dQw4w9WgXcQ",
+                    0.0,
+                    &audio_caps,
+                    PreferredVideoCodec::Auto,
+                    None,
+                )
                 .await
                 .unwrap();
             let StreamSource::InlineManifest(manifest) = &media.streams[0].source else {
@@ -2172,6 +2288,7 @@ mod tests {
                 0.0,
                 &PlayerCapabilities::default(),
                 PreferredVideoCodec::Auto,
+                None,
             )
             .await
             .unwrap_err();
@@ -2233,6 +2350,103 @@ mod tests {
             .await
             .expect("the refresh held up the resolve")
             .unwrap();
+    }
+
+    /// The `credentialTransferTokens` a recorded player request carried.
+    fn sent_credentials(request: &wiremock::Request) -> Option<serde_json::Value> {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        body.pointer("/context/user/credentialTransferTokens")
+            .cloned()
+    }
+
+    async fn player_requests(server: &MockServer) -> Vec<wiremock::Request> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.url.path() == "/youtubei/v1/player")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_lounge_cast_is_vouched_for_by_the_senders_credential() {
+        let server = MockServer::start().await;
+        mount_tv(&server, None).await;
+        mount_playable(&server, serde_json::json!({})).await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+        resolver
+            .resolve(
+                "dQw4w9WgXcQ",
+                0.0,
+                &audio_caps(),
+                PreferredVideoCodec::Auto,
+                Some("sender-ctt"),
+            )
+            .await
+            .unwrap();
+        let requests = player_requests(&server).await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            sent_credentials(&requests[0]),
+            Some(serde_json::json!([{"scope": "VIDEO", "token": "sender-ctt"}]))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resolve_without_a_credential_is_anonymous() {
+        let server = MockServer::start().await;
+        mount_tv(&server, None).await;
+        mount_playable(&server, serde_json::json!({})).await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+        resolve_audio(&resolver).await.unwrap();
+        let requests = player_requests(&server).await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(sent_credentials(&requests[0]), None);
+    }
+
+    #[tokio::test]
+    async fn an_unplayable_vouched_response_falls_back_to_anonymous() {
+        for vouched in [
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in"}
+            })),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "playabilityStatus": {"status": "UNPLAYABLE"}
+            })),
+            ResponseTemplate::new(500),
+        ] {
+            let server = MockServer::start().await;
+            mount_tv(&server, None).await;
+            Mock::given(method("POST"))
+                .and(path("/youtubei/v1/player"))
+                .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                    "context": {"user": {"credentialTransferTokens": [{"token": "sender-ctt"}]}}
+                })))
+                .respond_with(vouched)
+                .with_priority(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            mount_playable(&server, serde_json::json!({})).await;
+            let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+            resolver
+                .resolve(
+                    "dQw4w9WgXcQ",
+                    0.0,
+                    &audio_caps(),
+                    PreferredVideoCodec::Auto,
+                    Some("sender-ctt"),
+                )
+                .await
+                .unwrap();
+            let requests = player_requests(&server).await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(sent_credentials(&requests[1]), None);
+        }
     }
 
     #[test]
@@ -2472,7 +2686,7 @@ mod tests {
             for video in videos.split(',') {
                 let started = std::time::Instant::now();
                 let media = resolver
-                    .resolve(video, 0.0, &audio_caps, PreferredVideoCodec::Auto)
+                    .resolve(video, 0.0, &audio_caps, PreferredVideoCodec::Auto, None)
                     .await
                     .unwrap_or_else(|error| panic!("{video}: {error}"));
                 resolves += 1;
