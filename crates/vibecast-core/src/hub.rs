@@ -1237,7 +1237,10 @@ impl DeviceHub {
             AppPlaybackCommand::Play => self.play(&session_id, 0).await,
             AppPlaybackCommand::Pause => self.pause(&session_id, 0).await,
             AppPlaybackCommand::Seek(position) => self.seek(&session_id, 0, position).await,
-            AppPlaybackCommand::Stop => self.stop_playback(&session_id, 0).await,
+            AppPlaybackCommand::Stop => {
+                tracing::debug!(session_id = %session_id, "app requested STOP");
+                self.stop_playback(&session_id, 0).await;
+            }
         }
     }
 
