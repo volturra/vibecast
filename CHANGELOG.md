@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.1](https://github.com/volturra/vibecast/compare/v0.3.0...v0.3.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **core:** enable tokio fs feature used by the hub ([4381657](https://github.com/volturra/vibecast/commit/43816576d32eebde3049b78062fae8326ec823da))
+* **youtube:** route YouTube Music casts to the YouTube provider ([629bc2a](https://github.com/volturra/vibecast/commit/629bc2af28bc3956522485dbad58c346455b08b2))
+* **youtube:** route YouTube Music casts to the YouTube provider ([88dcd9e](https://github.com/volturra/vibecast/commit/88dcd9e973630c779f49ceeed5f3516ab52b2741))
+
+
+### Documentation
+
+* **youtube:** note the source of the YouTube Music app id ([584d6ca](https://github.com/volturra/vibecast/commit/584d6cad7b4014b84189032b5ee2c0eff56d63a4))
+
 ## [0.3.0](https://github.com/volturra/vibecast/compare/v0.2.1...v0.3.0) (2026-12-16)
 
 
