@@ -15,7 +15,7 @@ vibecast-messages = { path = "../vibecast-messages" }
 vibecast-player-api = { path = "../vibecast-player-api" }
 vibecast-sdk = { path = "../vibecast-sdk" }
 vibecast-settings = { path = "../vibecast-settings" }
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
