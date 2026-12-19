@@ -180,12 +180,20 @@ pub struct AppAvailabilityResponse {
 }
 
 impl AppAvailabilityResponse {
-    /// Build a response marking all `app_ids` as `APP_AVAILABLE`.
+    /// Build a response marking each of `app_ids` `APP_AVAILABLE` when
+    /// `is_available` accepts it and `APP_UNAVAILABLE` otherwise.
     #[must_use]
-    pub fn available(request_id: i64, app_ids: &[String]) -> Self {
+    pub fn new(request_id: i64, app_ids: &[String], is_available: impl Fn(&str) -> bool) -> Self {
         let availability = app_ids
             .iter()
-            .map(|id| (id.clone(), "APP_AVAILABLE".to_string()))
+            .map(|id| {
+                let state = if is_available(id) {
+                    "APP_AVAILABLE"
+                } else {
+                    "APP_UNAVAILABLE"
+                };
+                (id.clone(), state.to_string())
+            })
             .collect();
         Self {
             kind: "GET_APP_AVAILABILITY",
