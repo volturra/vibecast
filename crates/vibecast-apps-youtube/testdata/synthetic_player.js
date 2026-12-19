@@ -3,7 +3,8 @@
 // `(function (g) { var window = this; ... })(_yt_player)` wrapper whose body
 // defines a stream-URL builder that calls `x.y("alr", "yes")`. The builder
 // takes `(url, "s", signature)`, its object answers `set`/`get`, and its first
-// other prototype method applies both transforms.
+// prototype method other than `constructor`, `set`, `get` and `clone` applies
+// both transforms.
 //
 // Signature transform: reverse the string, then swap the first and last
 // characters back. n transform: reverse, then append its length.

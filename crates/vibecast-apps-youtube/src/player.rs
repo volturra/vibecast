@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use url::Url;
 
 use crate::challenge::{ChallengeError, ChallengeKind, ChallengeSolver};
@@ -15,9 +15,9 @@ use crate::resolver::ResolveError;
 
 /// The YouTube TV app on a Samsung Tizen TV, as yt-dlp's default
 /// `tv_samsung` client presents it. Its stream URLs carry player-JS challenges
-/// but need no GVS PO token. The device fields matter: without `deviceMake`
-/// YouTube serves the TV client SABR-only formats with no URLs. The current
-/// `7.x` TV app version gets SABR-only formats for some videos too.
+/// but need no GVS PO token. Without `deviceMake`, YouTube serves the TV
+/// client SABR-only formats with no URLs. The current `7.x` TV app version
+/// gets SABR-only formats for some videos too.
 pub(crate) const CLIENT_NAME: &str = "TVHTML5";
 pub(crate) const CLIENT_NAME_HEADER: &str = "7";
 pub(crate) const CLIENT_VERSION: &str = "5.20260707";
@@ -27,11 +27,15 @@ pub(crate) const OS_NAME: &str = "Tizen";
 pub(crate) const OS_VERSION: &str = "2.4.0";
 pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) \
      AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
-/// How long one fetched TV config stays in use before the next resolve
-/// fetches it again, picking up a newer player.
+/// How long one fetched TV config stays current; the next resolve after that
+/// refreshes it in the background, picking up a newer player.
 const CONFIG_TTL: Duration = Duration::from_secs(60 * 60);
-/// How long to keep using the current player after a newer one failed to load.
+/// How long a player that failed to load, or a failed TV config refresh,
+/// waits before the next attempt.
 const FAILED_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+/// The shorter wait after a player or first TV config download failed
+/// transiently (see `is_transient`).
+const DOWNLOAD_RETRY_AFTER: Duration = Duration::from_secs(15);
 
 /// A player path as the TV page gives it, e.g.
 /// `/s/player/e03ac44d/tv-player-ias.vflset/tv-player-ias.js`. The id names
@@ -82,17 +86,26 @@ pub(crate) struct LoadedPlayer {
     solver: ChallengeSolver,
 }
 
+#[derive(Clone)]
 struct TvConfig {
     player_path: String,
     visitor_data: Option<String>,
-    fetched_at: Instant,
+    /// When to fetch the TV page again.
+    refresh_at: Instant,
 }
 
-/// Process-wide cache of the TV config and the current player. YouTube
-/// rotates players every few days, so holding one at a time is enough.
+/// The TV page and player JavaScript are a few megabytes at most; a larger
+/// body is refused once it passes this size.
+const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+/// Cache of the TV config and the current player, shared by every session of
+/// the YouTube app. YouTube rotates players every few days, so holding one at
+/// a time is enough.
 #[derive(Default)]
 pub(crate) struct PlayerCache {
     state: Mutex<CacheState>,
+    /// `fetch_config` and `load` bump it each time they finish.
+    changes: watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for PlayerCache {
@@ -104,84 +117,201 @@ impl std::fmt::Debug for PlayerCache {
 #[derive(Default)]
 struct CacheState {
     config: Option<TvConfig>,
+    /// A TV config fetch is under way.
+    fetching: bool,
+    /// With no config yet: until when the last failed fetch stands, and its
+    /// protocol error (an unrecognized or oversized page), if it had one,
+    /// and whether the failure was transient (see `is_transient`).
+    config_failed: Option<(Instant, Option<&'static str>, bool)>,
+    /// The player in use. After a rotation it keeps serving until the newer
+    /// one is ready: YouTube keeps accepting older players' ciphers for the
+    /// signature timestamp they report.
     player: Option<Arc<LoadedPlayer>>,
-    /// A newer player loading in the background. The current player stays in
-    /// use until it is ready: YouTube keeps serving older players' ciphers
-    /// for the signature timestamp they report.
+    /// The player being loaded.
     loading: Option<String>,
-    /// The last player that failed to load in the background, and when.
-    failed: Option<(String, Instant)>,
+    /// The last player that failed to load, when to try it again, and whether
+    /// the failure was transient (see `is_transient`).
+    failed: Option<(String, Instant, bool)>,
 }
 
 impl PlayerCache {
-    /// The current TV session. The first call fetches the config and loads
-    /// the player; concurrent callers wait for that one load. Later calls
-    /// refresh the config hourly and load a rotated player in the background.
+    /// Makes the next session refresh the TV config.
+    #[cfg(test)]
+    pub(crate) async fn expire_config(&self) {
+        if let Some(config) = self.state.lock().await.config.as_mut() {
+            config.refresh_at = Instant::now();
+        }
+    }
+
+    /// The current TV session. The TV config and players load in tasks of
+    /// their own, outside the lock: a cancelled resolve never abandons one
+    /// half done, and a slow refresh holds up no one while a config is in
+    /// use. Callers with no config or player yet wait for it, unless its last
+    /// attempt failed within its retry window.
     pub(crate) async fn session(
         self: &Arc<Self>,
         http: &reqwest::Client,
         endpoints: &PlayerEndpoints,
     ) -> Result<TvSession, ResolveError> {
-        let mut state = self.state.lock().await;
-        let stale = state
-            .config
-            .as_ref()
-            .is_none_or(|config| config.fetched_at.elapsed() >= CONFIG_TTL);
-        if stale {
-            state.config = Some(fetch_tv_config(http, endpoints).await?);
-        }
-        let Some(config) = state.config.as_ref() else {
-            return Err(ResolveError::Protocol("missing TV config"));
-        };
-        let wanted = config.player_path.clone();
-        let session = |player: Arc<LoadedPlayer>| TvSession {
-            visitor_data: config.visitor_data.clone(),
-            player,
-        };
-
-        match state.player.clone() {
-            Some(player) if player.path == wanted => Ok(session(player)),
-            Some(current) => {
-                let session = session(current);
-                let recently_failed = state
-                    .failed
-                    .as_ref()
-                    .is_some_and(|(id, at)| *id == wanted && at.elapsed() < FAILED_RETRY_AFTER);
-                if state.loading.as_deref() != Some(wanted.as_str()) && !recently_failed {
-                    state.loading = Some(wanted.clone());
-                    tokio::spawn(self.clone().load_in_background(
-                        http.clone(),
-                        endpoints.clone(),
-                        wanted,
+        loop {
+            // Subscribed before the state is read, so a fetch or load
+            // finishing in between still wakes the wait below.
+            let mut changes = self.changes.subscribe();
+            let mut state = self.state.lock().await;
+            let now = Instant::now();
+            let config_failed = state
+                .config_failed
+                .filter(|(until, ..)| state.config.is_none() && now < *until);
+            let config_due = state
+                .config
+                .as_ref()
+                .is_none_or(|config| now >= config.refresh_at);
+            if config_due && config_failed.is_none() && !state.fetching {
+                state.fetching = true;
+                tokio::spawn(self.clone().fetch_config(http.clone(), endpoints.clone()));
+            }
+            let Some(config) = state.config.clone() else {
+                if let Some((_, protocol, transient)) = config_failed {
+                    return Err(protocol.map_or(
+                        ResolveError::ConfigUnavailable { transient },
+                        ResolveError::Protocol,
                     ));
                 }
-                Ok(session)
+                drop(state);
+                let _ = changes.changed().await;
+                continue;
+            };
+
+            let wanted = config.player_path;
+            let current = state
+                .player
+                .as_ref()
+                .is_some_and(|player| player.path == wanted);
+            let player_failed = state
+                .failed
+                .as_ref()
+                .filter(|(path, retry_at, _)| *path == wanted && now < *retry_at)
+                .map(|(.., transient)| *transient);
+            if !current
+                && player_failed.is_none()
+                && state.loading.as_deref() != Some(wanted.as_str())
+            {
+                state.loading = Some(wanted.clone());
+                tokio::spawn(self.clone().load(http.clone(), endpoints.clone(), wanted));
             }
-            None => {
-                let player = Arc::new(load_player(http, endpoints, &wanted).await?);
-                let session = session(player.clone());
-                state.player = Some(player);
-                Ok(session)
+            if let Some(player) = state.player.clone() {
+                return Ok(TvSession {
+                    visitor_data: config.visitor_data,
+                    player,
+                });
             }
+            if let Some(transient) = player_failed {
+                return Err(ResolveError::PlayerUnavailable { transient });
+            }
+            drop(state);
+            // The cache owns the sender, so this only returns once a fetch or
+            // load finishes; the next pass reads its outcome.
+            let _ = changes.changed().await;
         }
     }
 
-    async fn load_in_background(
+    /// Fetches the TV config. A failed refresh keeps the config in use, and
+    /// its player, until the next attempt.
+    async fn fetch_config(self: Arc<Self>, http: reqwest::Client, endpoints: PlayerEndpoints) {
+        let fetched = tokio::spawn(async move { fetch_tv_config(&http, &endpoints).await })
+            .await
+            .unwrap_or(Err(ResolveError::ConfigUnavailable { transient: false }));
+        let mut state = self.state.lock().await;
+        state.fetching = false;
+        match fetched {
+            Ok(config) => {
+                state.config = Some(config);
+                state.config_failed = None;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not fetch the YouTube TV config");
+                match state.config.as_mut() {
+                    Some(stale) => stale.refresh_at = Instant::now() + FAILED_RETRY_AFTER,
+                    // Report an unrecognized page as a protocol error, not an
+                    // outage.
+                    None => {
+                        let protocol = match error {
+                            ResolveError::Protocol(message) => Some(message),
+                            _ => None,
+                        };
+                        let transient = is_transient(&error);
+                        state.config_failed =
+                            Some((Instant::now() + retry_after(transient), protocol, transient));
+                    }
+                }
+            }
+        }
+        drop(state);
+        self.changes
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    async fn load(
         self: Arc<Self>,
         http: reqwest::Client,
         endpoints: PlayerEndpoints,
-        player_path: String,
+        path: String,
     ) {
-        let loaded = load_player(&http, &endpoints, &player_path).await;
+        // Run in a task of its own so that even a panic ends in an outcome
+        // that wakes the waiting sessions.
+        let loaded = tokio::spawn({
+            let path = path.clone();
+            async move { load_player(&http, &endpoints, &path).await }
+        })
+        .await
+        .unwrap_or(Err(ResolveError::PlayerUnavailable { transient: false }));
         let mut state = self.state.lock().await;
-        state.loading = None;
+        if state.loading.as_deref() == Some(path.as_str()) {
+            state.loading = None;
+        }
         match loaded {
-            Ok(player) => state.player = Some(Arc::new(player)),
+            Ok(player) => {
+                // A load that finishes after a newer config named another
+                // player only stands in until that one is ready.
+                let wanted = state
+                    .config
+                    .as_ref()
+                    .is_none_or(|config| config.player_path == path);
+                if wanted || state.player.is_none() {
+                    state.player = Some(Arc::new(player));
+                }
+            }
             Err(error) => {
-                tracing::warn!(player = %player_path, %error, "could not load the new YouTube player");
-                state.failed = Some((player_path, Instant::now()));
+                tracing::warn!(player = %path, %error, "could not load the YouTube player");
+                let transient = is_transient(&error);
+                state.failed = Some((path, Instant::now() + retry_after(transient), transient));
             }
         }
+        drop(state);
+        self.changes
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+}
+
+/// Whether a failed download is a network or server failure, a timeout or
+/// rate limiting, which the next attempt likely gets past.
+fn is_transient(error: &ResolveError) -> bool {
+    let ResolveError::Http(error) = error else {
+        return false;
+    };
+    error.status().is_none_or(|status| {
+        !status.is_client_error()
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    })
+}
+
+/// How long a failed download waits before the next attempt.
+fn retry_after(transient: bool) -> Duration {
+    if transient {
+        DOWNLOAD_RETRY_AFTER
+    } else {
+        FAILED_RETRY_AFTER
     }
 }
 
@@ -189,15 +319,26 @@ async fn fetch_tv_config(
     http: &reqwest::Client,
     endpoints: &PlayerEndpoints,
 ) -> Result<TvConfig, ResolveError> {
-    let page = http
-        .get(&endpoints.tv_page)
+    let page = fetch_text(http, &endpoints.tv_page).await?;
+    parse_tv_config(&page)
+}
+
+/// GETs a text body as the TV app, refusing one over [`MAX_DOWNLOAD_BYTES`].
+async fn fetch_text(http: &reqwest::Client, url: &str) -> Result<String, ResolveError> {
+    let mut response = http
+        .get(url)
         .header("User-Agent", USER_AGENT)
         .send()
         .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    parse_tv_config(&page)
+        .error_for_status()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_DOWNLOAD_BYTES {
+            return Err(ResolveError::Protocol("YouTube sent an oversized page"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 fn parse_tv_config(page: &str) -> Result<TvConfig, ResolveError> {
@@ -207,7 +348,7 @@ fn parse_tv_config(page: &str) -> Result<TvConfig, ResolveError> {
     Ok(TvConfig {
         player_path: player_path.to_owned(),
         visitor_data: capture(&VISITOR_DATA, page).map(str::to_owned),
-        fetched_at: Instant::now(),
+        refresh_at: Instant::now() + CONFIG_TTL,
     })
 }
 
@@ -216,15 +357,7 @@ async fn load_player(
     endpoints: &PlayerEndpoints,
     player_path: &str,
 ) -> Result<LoadedPlayer, ResolveError> {
-    let url = format!("{}{player_path}", endpoints.origin);
-    let code = http
-        .get(url)
-        .header("User-Agent", USER_AGENT)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let code = fetch_text(http, &format!("{}{player_path}", endpoints.origin)).await?;
     let signature_timestamp = capture(&SIGNATURE_TIMESTAMP, &code)
         .and_then(|sts| sts.parse().ok())
         .ok_or(ResolveError::Protocol(
@@ -333,7 +466,8 @@ fn query_n(url: &Url) -> Option<String> {
 impl LoadedPlayer {
     /// Decodes each URL with the player's challenge functions. A URL whose
     /// challenge cannot be solved becomes `None`: googlevideo would reject
-    /// or throttle it.
+    /// or throttle it. When no URL decodes at all, the player's functions are
+    /// broken rather than the stream missing, which is an error.
     pub(crate) async fn decode(
         &self,
         urls: Vec<Option<EncodedUrl>>,
@@ -352,10 +486,15 @@ impl LoadedPlayer {
                     .filter_map(|url| url.signature.as_ref().map(|(s, _)| s.clone())),
             )
             .await?;
-        Ok(urls
+        let encoded = urls.iter().flatten().count();
+        let decoded: Vec<Option<String>> = urls
             .into_iter()
             .map(|url| url?.decoded(&n_solutions, &sig_solutions))
-            .collect())
+            .collect();
+        if encoded > 0 && decoded.iter().all(Option::is_none) {
+            return Err(ChallengeError::Unsolved);
+        }
+        Ok(decoded)
     }
 
     async fn solve_all(
@@ -369,6 +508,9 @@ impl LoadedPlayer {
         let mut failed = 0usize;
         for (challenge, solution) in challenges.into_iter().zip(solutions) {
             match solution {
+                // An n function that hits its own exception handler returns
+                // a string ending in the challenge (yt-dlp rejects it too).
+                Ok(value) if kind == ChallengeKind::N && value.ends_with(&challenge) => failed += 1,
                 Ok(value) => {
                     solved.insert(challenge, value);
                 }
@@ -388,13 +530,14 @@ impl LoadedPlayer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::challenge::tests::SYNTHETIC_PLAYER;
 
-    const PLAYER_PATH: &str = "/s/player/deadbeef/tv-player-ias.vflset/tv-player-ias.js";
+    pub(crate) const PLAYER_PATH: &str = "/s/player/deadbeef/tv-player-ias.vflset/tv-player-ias.js";
 
-    fn tv_page(visitor_data: Option<&str>) -> String {
+    /// A TV page whose config names [`PLAYER_PATH`].
+    pub(crate) fn tv_page(visitor_data: Option<&str>) -> String {
         let visitor = visitor_data
             .map(|value| format!(r#""visitorData":"{value}","#))
             .unwrap_or_default();
@@ -485,9 +628,142 @@ mod tests {
         );
         assert_eq!(decoded[3], None);
 
-        // A challenge without a solution drops its URL rather than passing
-        // on one googlevideo would reject.
+        // An unsolved challenge drops its URL: googlevideo would reject it.
         let url = EncodedUrl::parse(Some("https://media.example/b?n=xyz"), None).unwrap();
         assert_eq!(url.decoded(&HashMap::new(), &HashMap::new()), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_player_download_is_retried_soon() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/tv"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(tv_page(None)))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path(PLAYER_PATH))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let endpoints = PlayerEndpoints {
+            tv_page: format!("{}/tv", server.uri()),
+            origin: server.uri(),
+        };
+        let cache = Arc::new(PlayerCache::default());
+
+        let session = cache.session(&reqwest::Client::new(), &endpoints).await;
+        // Reported as worth retrying, as the cache itself retries soon.
+        assert!(matches!(
+            session,
+            Err(ResolveError::PlayerUnavailable { transient: true })
+        ));
+        // A server error or network failure is not the player's fault: no
+        // ten-minute wait.
+        let (_, retry_at, _) = cache.state.lock().await.failed.clone().unwrap();
+        assert!(retry_at <= Instant::now() + DOWNLOAD_RETRY_AFTER);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_player_download_is_retried_soon() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/tv"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(tv_page(None)))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path(PLAYER_PATH))
+            .respond_with(wiremock::ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        let endpoints = PlayerEndpoints {
+            tv_page: format!("{}/tv", server.uri()),
+            origin: server.uri(),
+        };
+        let cache = Arc::new(PlayerCache::default());
+
+        let session = cache.session(&reqwest::Client::new(), &endpoints).await;
+        assert!(matches!(
+            session,
+            Err(ResolveError::PlayerUnavailable { transient: true })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_config_fetch_waits_by_its_cause() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/down"))
+            .respond_with(wiremock::ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/changed"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("<html></html>"))
+            .mount(&server)
+            .await;
+        for (page, longest) in [
+            ("/down", DOWNLOAD_RETRY_AFTER),
+            ("/changed", FAILED_RETRY_AFTER),
+        ] {
+            let endpoints = PlayerEndpoints {
+                tv_page: format!("{}{page}", server.uri()),
+                origin: server.uri(),
+            };
+            let cache = Arc::new(PlayerCache::default());
+            let _ = cache.session(&reqwest::Client::new(), &endpoints).await;
+            let (retry_at, ..) = cache.state.lock().await.config_failed.unwrap();
+            let wait = retry_at - Instant::now();
+            assert!(wait <= longest && wait > longest / 2, "{page}: {wait:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_a_player_whose_functions_fail_on_every_stream() {
+        // Passes the load-time probe, then throws on the streams' challenges.
+        let code = SYNTHETIC_PLAYER.replace(
+            "var unthrottle = function (value) {",
+            "var unthrottle = function (value) { if (value === \"bad\") throw new Error(\"x\");",
+        );
+        let player = LoadedPlayer {
+            path: PLAYER_PATH.to_owned(),
+            signature_timestamp: 20802001,
+            solver: ChallengeSolver::load(code).await.unwrap(),
+        };
+        let url =
+            |n: &str| EncodedUrl::parse(Some(&format!("https://media.example/a?n={n}")), None);
+
+        let partly = player.decode(vec![url("bad"), url("xyz")]).await.unwrap();
+        assert_eq!(partly[0], None);
+        assert_eq!(
+            partly[1].as_deref(),
+            Some("https://media.example/a?n=zyx_3")
+        );
+
+        assert!(matches!(
+            player.decode(vec![url("bad"), None]).await,
+            Err(ChallengeError::Unsolved)
+        ));
+        // A response without stream URLs is not a solver failure.
+        assert_eq!(player.decode(vec![None]).await.unwrap(), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn rejects_an_n_result_that_echoes_its_challenge() {
+        // The player's n function catches its own exception and returns a
+        // string ending in the challenge; that n is throttled, not solved.
+        let code = SYNTHETIC_PLAYER.replace(
+            "var unthrottle = function (value) {",
+            "var unthrottle = function (value) { if (value === \"bad\") return \"enhanced_except_\" + value;",
+        );
+        let player = LoadedPlayer {
+            path: PLAYER_PATH.to_owned(),
+            signature_timestamp: 20802001,
+            solver: ChallengeSolver::load(code).await.unwrap(),
+        };
+        let url =
+            |n: &str| EncodedUrl::parse(Some(&format!("https://media.example/a?n={n}")), None);
+
+        let decoded = player.decode(vec![url("bad"), url("xyz")]).await.unwrap();
+        assert_eq!(decoded[0], None);
+        assert_eq!(
+            decoded[1].as_deref(),
+            Some("https://media.example/a?n=zyx_3")
+        );
     }
 }

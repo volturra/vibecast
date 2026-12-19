@@ -20,11 +20,7 @@ use crate::player::{
     CLIENT_NAME_HEADER, CLIENT_VERSION, DEVICE_MAKE, DEVICE_MODEL, OS_NAME, OS_VERSION, USER_AGENT,
 };
 
-/// Resolves as the YouTube TV app does. Its stream URLs download in full
-/// without a GVS PO token once their signature and `n` challenges are solved
-/// with the player JavaScript. Clients that skip the player JavaScript, such
-/// as VISIONOS or IOS, are served URLs that googlevideo cuts off with 403
-/// after about the first minute.
+/// The `Origin` header the TV app sends with player requests.
 const ORIGIN: &str = "https://www.youtube.com";
 
 pub(crate) const PREFERRED_VIDEO_CODEC_KEY: SettingKey<String> =
@@ -60,6 +56,12 @@ impl PreferredVideoCodec {
     }
 }
 
+/// Resolves as the YouTube TV app does. Its stream URLs download in full
+/// without a GVS PO token once their signature and `n` challenges are solved
+/// with the player JavaScript. Clients that skip the player JavaScript, such
+/// as VISIONOS or IOS, are served URLs that googlevideo cuts off with 403
+/// after about the first minute once YouTube puts them in its PO-token
+/// experiment (`fexp` 52227522).
 #[derive(Clone)]
 pub(crate) struct Resolver {
     http: reqwest::Client,
@@ -135,8 +137,8 @@ impl Resolver {
         let mut response = self
             .player(video_id, &session, session.visitor_data.as_deref())
             .await?;
-        // An anonymous request without a visitor identity is often bot-checked,
-        // but the response hands one out; retrying with it passes the check.
+        // A bot-checked response hands out a visitor identity of its own;
+        // retrying with it, when it differs from the TV page's, passes the check.
         if response.playability_status.status == "LOGIN_REQUIRED" {
             if let Some(visitor_data) = response
                 .response_context
@@ -209,7 +211,10 @@ impl Resolver {
 /// How long googlevideo withholds the content after the player response.
 /// When YouTube schedules a pre-roll ad for the TV client, the stream URLs
 /// answer 403 until a real TV would have shown the ad: its skip offset, or
-/// the whole ad when it cannot be skipped. yt-dlp waits the same way.
+/// the whole ad when it cannot be skipped. yt-dlp detects the same ads.
+/// `adPlacements` and `adSlots` are two encodings of the ad schedule; unlike
+/// yt-dlp, which adds them, this takes the longer of the two, so an ad both
+/// describe is not waited out twice.
 fn preroll_wait(response: &PlayerResponse) -> Duration {
     let placements = response
         .ad_placements
@@ -252,25 +257,28 @@ fn preroll_wait(response: &PlayerResponse) -> Duration {
                 .into_iter()
                 .chain(sequence)
         });
-    placements
-        .chain(slots)
-        .filter_map(|ad| {
-            if let Some(skip_ms) = ad
-                .get("skipOffsetMilliseconds")
-                .and_then(serde_json::Value::as_f64)
-            {
-                return Some(skip_ms / 1000.0);
-            }
-            let player_vars = ad.get("playerVars")?.as_str()?;
-            url::form_urlencoded::parse(player_vars.as_bytes())
-                .filter(|(key, _)| key == "length_seconds")
-                .last()
-                .and_then(|(_, value)| value.parse::<f64>().ok())
-        })
-        .filter(|secs| secs.is_finite() && *secs > 0.0)
-        .map(|secs| Duration::from_secs_f64(secs.min(MAX_PREROLL_WAIT_SECS)))
-        .sum::<Duration>()
-        .min(Duration::from_secs_f64(MAX_PREROLL_WAIT_SECS))
+    total_wait(placements).max(total_wait(slots))
+}
+
+/// The time a run of pre-roll ads holds back the content.
+fn total_wait<'a>(ads: impl Iterator<Item = &'a serde_json::Value>) -> Duration {
+    ads.filter_map(|ad| {
+        if let Some(skip_ms) = ad
+            .get("skipOffsetMilliseconds")
+            .and_then(serde_json::Value::as_f64)
+        {
+            return Some(skip_ms / 1000.0);
+        }
+        let player_vars = ad.get("playerVars")?.as_str()?;
+        url::form_urlencoded::parse(player_vars.as_bytes())
+            .filter(|(key, _)| key == "length_seconds")
+            .last()
+            .and_then(|(_, value)| value.parse::<f64>().ok())
+    })
+    .filter(|secs| secs.is_finite() && *secs > 0.0)
+    .map(|secs| Duration::from_secs_f64(secs.min(MAX_PREROLL_WAIT_SECS)))
+    .sum::<Duration>()
+    .min(Duration::from_secs_f64(MAX_PREROLL_WAIT_SECS))
 }
 
 /// Caps the pre-roll wait so a malformed response cannot stall a resolve.
@@ -278,7 +286,8 @@ const MAX_PREROLL_WAIT_SECS: f64 = 120.0;
 
 /// Replaces each adaptive format's URL with its decoded form: the signature
 /// cipher applied and the `n` challenge solved. Formats that cannot be
-/// decoded lose their URL and drop out of the manifest.
+/// decoded lose their URL and drop out of the manifest; when formats carry
+/// URLs but none decodes, the resolve fails with [`ResolveError::Challenge`].
 async fn decode_stream_urls(
     response: &mut PlayerResponse,
     player: &LoadedPlayer,
@@ -309,8 +318,18 @@ pub(crate) enum ResolveError {
     Unplayable(String),
     #[error("no compatible video stream is available")]
     NoCompatibleStream,
-    #[error("could not solve the YouTube player challenges")]
+    // Per-challenge errors, which can quote a challenge, never get here:
+    // `LoadedPlayer::solve_all` only counts them.
+    #[error("could not solve the YouTube player challenges: {0}")]
     Challenge(#[from] ChallengeError),
+    /// `transient`: a network or server failure, timeout or rate limit,
+    /// retried soon.
+    #[error("the YouTube player failed to load recently; try again later")]
+    PlayerUnavailable { transient: bool },
+    /// `transient`: a network or server failure, timeout or rate limit,
+    /// retried soon.
+    #[error("the YouTube TV config could not be fetched recently; try again later")]
+    ConfigUnavailable { transient: bool },
 }
 
 #[derive(Serialize)]
@@ -439,7 +458,7 @@ struct StreamingData {
 }
 
 /// One adaptive (video-only or audio-only) rendition: a stream URL plus byte
-/// ranges, which is exactly what a DASH `SegmentBase` manifest needs. The URL
+/// ranges, which a DASH `SegmentBase` manifest needs. The URL
 /// comes as `url` or, signature still scrambled, as `signatureCipher`; either
 /// way it is decoded with the player JavaScript before use.
 #[derive(Debug, Deserialize)]
@@ -1373,29 +1392,65 @@ mod tests {
     use wiremock::matchers::{body_partial_json, header, header_regex, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    const PLAYER_PATH: &str = "/s/player/deadbeef/tv-player-ias.vflset/tv-player-ias.js";
+    use crate::player::tests::{tv_page, PLAYER_PATH};
+
+    fn tv_page_mock(visitor_data: Option<&str>) -> Mock {
+        Mock::given(method("GET"))
+            .and(path("/tv"))
+            .and(header_regex("User-Agent", "SMART-TV; Linux; Tizen"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(tv_page(visitor_data)))
+    }
+
+    fn player_js_mock(response: ResponseTemplate) -> Mock {
+        Mock::given(method("GET"))
+            .and(path(PLAYER_PATH))
+            .respond_with(response)
+    }
 
     /// Serves the TV page and the synthetic player JavaScript, each expected
     /// to be fetched exactly once.
     async fn mount_tv(server: &MockServer, visitor_data: Option<&str>) {
-        let visitor = visitor_data
-            .map(|value| format!(r#""visitorData":"{value}","#))
-            .unwrap_or_default();
-        Mock::given(method("GET"))
-            .and(path("/tv"))
-            .and(header_regex("User-Agent", "SMART-TV; Linux; Tizen"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
-                r#"<script>ytcfg.set({{"INNERTUBE_CONTEXT":{{"client":{{{visitor}"clientName":"TVHTML5"}}}},"WEB_PLAYER_CONTEXT_CONFIGS":{{"WEB_PLAYER_CONTEXT_CONFIG_ID_LIVING_ROOM_WATCH":{{"jsUrl":"{PLAYER_PATH}"}}}}}});</script>"#
-            )))
+        tv_page_mock(visitor_data).expect(1).mount(server).await;
+        player_js_mock(ResponseTemplate::new(200).set_body_string(SYNTHETIC_PLAYER))
             .expect(1)
             .mount(server)
             .await;
-        Mock::given(method("GET"))
-            .and(path(PLAYER_PATH))
-            .respond_with(ResponseTemplate::new(200).set_body_string(SYNTHETIC_PLAYER))
-            .expect(1)
+    }
+
+    /// Answers player requests with one Opus stream, plus `extra` fields.
+    async fn mount_playable(server: &MockServer, extra: serde_json::Value) {
+        let mut response = serde_json::json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": [{
+                "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                "url": "https://media.example/opus?itag=251&n=xyz",
+                "bitrate": 130000,
+                "initRange": {"start": "0", "end": "258"},
+                "indexRange": {"start": "259", "end": "629"},
+                "audioSampleRate": "48000", "audioChannels": 2
+            }]}
+        });
+        response
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        Mock::given(method("POST"))
+            .and(path("/youtubei/v1/player"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
             .mount(server)
             .await;
+    }
+
+    fn audio_caps() -> PlayerCapabilities {
+        let mut capabilities = caps(&[], &["opus"], &[], (0, 0));
+        capabilities.sink_kind = vibecast_sdk::SinkKind::Audio;
+        capabilities
+    }
+
+    async fn resolve_audio(resolver: &Resolver) -> Result<PlaybackMedia, ResolveError> {
+        resolver
+            .resolve("dQw4w9WgXcQ", 0.0, &audio_caps(), PreferredVideoCodec::Auto)
+            .await
     }
 
     #[test]
@@ -2123,6 +2178,203 @@ mod tests {
         assert!(matches!(error, ResolveError::Protocol(_)), "{error:?}");
     }
 
+    #[tokio::test]
+    async fn a_failed_first_config_fetch_is_shared_by_the_resolves_waiting_on_it() {
+        let server = MockServer::start().await;
+        // Each resolve queued behind a slow failing fetch must not start its
+        // own: one fetch, and the failure stands for the retry window.
+        Mock::given(method("GET"))
+            .and(path("/tv"))
+            .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_millis(200)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+        let (first, second) = tokio::join!(resolve_audio(&resolver), resolve_audio(&resolver));
+        for result in [first, second, resolve_audio(&resolver).await] {
+            assert!(
+                matches!(
+                    result,
+                    Err(ResolveError::ConfigUnavailable { transient: true })
+                ),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_config_refresh_does_not_hold_up_resolves() {
+        let server = MockServer::start().await;
+        tv_page_mock(None)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/tv"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(tv_page(None))
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        player_js_mock(ResponseTemplate::new(200).set_body_string(SYNTHETIC_PLAYER))
+            .mount(&server)
+            .await;
+        mount_playable(&server, serde_json::json!({})).await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+        resolve_audio(&resolver).await.unwrap();
+        resolver.players.expire_config().await;
+        tokio::time::timeout(Duration::from_secs(5), resolve_audio(&resolver))
+            .await
+            .expect("the refresh held up the resolve")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_challenge_error_names_its_cause() {
+        // A time limit, a memory cap and a changed player each need a
+        // different fix; the logged text must tell them apart.
+        let message = ResolveError::from(ChallengeError::Timeout).to_string();
+        assert!(message.contains("time limit"), "{message}");
+        let message = ResolveError::from(ChallengeError::MissingFunction("n")).to_string();
+        assert!(message.contains("no working n challenge"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_player_download_is_refused() {
+        let server = MockServer::start().await;
+        tv_page_mock(None).mount(&server).await;
+        player_js_mock(ResponseTemplate::new(200).set_body_string(format!(
+            "{SYNTHETIC_PLAYER}{}",
+            " ".repeat(32 * 1024 * 1024)
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+        assert!(matches!(
+            resolve_audio(&resolver).await,
+            Err(ResolveError::PlayerUnavailable { transient: false })
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_waits_out_a_pre_roll_ad() {
+        let server = MockServer::start().await;
+        mount_tv(&server, None).await;
+        mount_playable(
+            &server,
+            serde_json::json!({"adPlacements": [{"adPlacementRenderer": {
+                "config": {"adPlacementConfig": {"kind": "AD_PLACEMENT_KIND_START"}},
+                "renderer": {"instreamVideoAdRenderer": {"skipOffsetMilliseconds": 400}}
+            }}]}),
+        )
+        .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        resolver
+            .players
+            .session(&resolver.http, &resolver.endpoints.player_js)
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        resolve_audio(&resolver).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn a_failed_config_refresh_keeps_the_cached_player() {
+        let server = MockServer::start().await;
+        tv_page_mock(None)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        // After the first fetch the TV page is down; with the backoff, the
+        // refresh is attempted once.
+        Mock::given(method("GET"))
+            .and(path("/tv"))
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(2)
+            .expect(1)
+            .mount(&server)
+            .await;
+        player_js_mock(ResponseTemplate::new(200).set_body_string(SYNTHETIC_PLAYER))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_playable(&server, serde_json::json!({})).await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+        resolve_audio(&resolver).await.unwrap();
+        resolver.players.expire_config().await;
+        resolve_audio(&resolver).await.unwrap();
+        // The refresh runs in the background: let it fail before resolving
+        // again inside its backoff.
+        while server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/tv")
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        resolve_audio(&resolver).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_player_that_fails_to_load_is_not_reloaded_by_every_resolve() {
+        let server = MockServer::start().await;
+        tv_page_mock(None).mount(&server).await;
+        // Has a signature timestamp but none of the challenge functions.
+        player_js_mock(
+            ResponseTemplate::new(200)
+                .set_body_string("var player = {signatureTimestamp: 20802}; var other = 1;"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+        for _ in 0..2 {
+            assert!(matches!(
+                resolve_audio(&resolver).await,
+                Err(ResolveError::PlayerUnavailable { transient: false })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_resolve_still_caches_its_player() {
+        let server = MockServer::start().await;
+        tv_page_mock(None).expect(1).mount(&server).await;
+        player_js_mock(
+            ResponseTemplate::new(200)
+                .set_body_string(SYNTHETIC_PLAYER)
+                .set_delay(Duration::from_millis(300)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        mount_playable(&server, serde_json::json!({})).await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+        // A resolve is dropped when the sender picks another video or stops.
+        let abandoned = tokio::time::timeout(Duration::from_millis(50), resolve_audio(&resolver));
+        assert!(abandoned.await.is_err());
+        resolve_audio(&resolver).await.unwrap();
+    }
+
     fn preroll(response: serde_json::Value) -> Duration {
         preroll_wait(&serde_json::from_value(response).unwrap())
     }
@@ -2174,6 +2426,15 @@ mod tests {
             preroll(serde_json::json!({"adSlots": [slot]})),
             Duration::from_millis(6500)
         );
+        // The same schedule in both encodings is waited out once.
+        let skippable_again = placement(
+            "AD_PLACEMENT_KIND_START",
+            serde_json::json!({"skipOffsetMilliseconds": 5000}),
+        );
+        assert_eq!(
+            preroll(serde_json::json!({"adPlacements": [skippable_again], "adSlots": [slot]})),
+            Duration::from_millis(6500)
+        );
 
         // A bogus duration cannot stall a resolve indefinitely.
         let endless = placement(
@@ -2188,7 +2449,8 @@ mod tests {
 
     /// Live check against YouTube: every audio URL must download in full,
     /// including URLs in the experiment (`fexp` 52227522) that cuts
-    /// undecoded clients off after about a minute. Prints counts only.
+    /// undecoded clients off after about a minute. Prints no URLs: per-URL
+    /// itag, status and byte counts, then totals.
     /// `VIBECAST_LIVE_VIDEOS` (comma-separated) and `VIBECAST_LIVE_ROUNDS`
     /// override the defaults.
     #[tokio::test(flavor = "multi_thread")]
@@ -2234,25 +2496,39 @@ mod tests {
                     let length: u64 = query("clen").unwrap().parse().unwrap();
                     let in_experiment = query("fexp")
                         .is_some_and(|fexp| fexp.split(',').any(|flag| flag == "52227522"));
+                    // A cut-off URL may refuse only requests past its first
+                    // minute, like a player's later segment requests, so also
+                    // fetch the tail.
+                    let tail = length.saturating_sub(64 * 1024);
+                    let tail_status = http
+                        .get(&url)
+                        .header("Range", format!("bytes={tail}-{}", length - 1))
+                        .send()
+                        .await
+                        .unwrap_or_else(|error| panic!("{video}: {}", error.without_url()))
+                        .status()
+                        .as_u16();
                     let mut response = http
                         .get(&url)
                         .header("Range", format!("bytes=0-{}", length - 1))
                         .send()
                         .await
-                        .unwrap();
+                        // The error's URL is signed: keep it out of the output.
+                        .unwrap_or_else(|error| panic!("{video}: {}", error.without_url()));
                     let status = response.status().as_u16();
                     let mut received = 0u64;
                     while let Ok(Some(chunk)) = response.chunk().await {
                         received += chunk.len() as u64;
                     }
-                    let complete = status == 206 && received == length;
+                    let complete = tail_status == 206 && status == 206 && received == length;
                     urls += 1;
                     full += u32::from(complete);
                     flagged += u32::from(in_experiment);
                     flagged_full += u32::from(in_experiment && complete);
                     eprintln!(
                         "round {round} {video} itag={} fexp52227522={in_experiment} \
-                         status={status} bytes={received}/{length} resolve_ms={resolve_ms}",
+                         tail_status={tail_status} status={status} bytes={received}/{length} \
+                         resolve_ms={resolve_ms}",
                         query("itag").unwrap_or_default()
                     );
                 }
@@ -2262,6 +2538,7 @@ mod tests {
             "resolves={resolves} audio_urls={urls} full={full} \
              in_experiment={flagged} in_experiment_full={flagged_full}"
         );
+        assert!(urls > 0, "the manifests had no audio URLs");
         assert_eq!(full, urls);
     }
 }

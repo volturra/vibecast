@@ -9,9 +9,9 @@
 //! yt-dlp's EJS solver (vendored in `js/`, see its README) finds those functions
 //! by AST shape and exposes them. Here it runs with the player in an embedded
 //! QuickJS engine. The engine runs on its own thread, one per loaded player,
-//! and keeps the solved functions, so each challenge after the first costs one
-//! function call. QuickJS has no I/O here: no filesystem, network or module
-//! loader. Memory and run time are capped.
+//! and keeps the solved functions, so once the player loads, each challenge
+//! costs one function call. QuickJS has no I/O here: no filesystem, network
+//! or module loader. Memory and run time are capped.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -30,9 +30,9 @@ const EJS_CORE: &str = include_str!("../js/yt.solver.core.js");
 /// yt-dlp's runtime harness does with meriyah and astring.
 const SHIM: &str = r#"
 // acorn checks every function body for a "use strict" directive by running an
-// anchored regex over `input.slice(start)`. QuickJS does not anchor `^`: when
-// the body does not open with a string literal, it retries the match at every
-// later offset, so each check scans the rest of the multi-MB player. A
+// anchored regex over `input.slice(start)`. QuickJS does not stop at a failed
+// `^`: when the body does not open with a string literal, it tries the match
+// at every later offset, so each check scans the rest of the multi-MB player. A
 // directive can only start with a quote. Answer `false` without the scan
 // otherwise.
 const directiveSpace = /(?:\s|\/\/.*|\/\*[^]*?\*\/)*/y;
@@ -152,6 +152,8 @@ pub(crate) enum ChallengeError {
     Timeout,
     #[error("JavaScript engine thread stopped")]
     WorkerStopped,
+    #[error("the player solved none of the stream challenges")]
+    Unsolved,
 }
 
 /// The per-challenge outcome. One bad challenge does not fail the others.
@@ -245,7 +247,6 @@ fn run_worker(
 }
 
 struct Engine {
-    // Field order matters: the context must drop before its runtime.
     context: Context,
     runtime: Runtime,
     deadline: Rc<Cell<Option<Instant>>>,
@@ -293,7 +294,7 @@ impl Engine {
         if found & 2 == 0 {
             return Err(ChallengeError::MissingFunction("sig"));
         }
-        // The parser's AST and the source copies are garbage now.
+        // Free the parser's AST and the source copies.
         engine.runtime.run_gc();
         Ok(engine)
     }
