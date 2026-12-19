@@ -20,6 +20,14 @@ const CLIENT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) 
      AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 /// InnerTube key accepted by the player endpoint; avoids scraping the watch page.
 const INNERTUBE_API_KEY: &str = "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w";
+/// YouTube experiment (in a stream URL's `fexp`) under which googlevideo
+/// serves only about the first minute of each file and answers 403 beyond
+/// it. Roughly 1 in 4 player responses get it; a fresh request usually
+/// doesn't.
+const CAPPED_STREAM_EXPERIMENT: &str = "52227522";
+/// Player requests made while the responses stay capped, before playing the
+/// last (capped) one anyway.
+const MAX_PLAYER_ATTEMPTS: usize = 5;
 
 pub(crate) const PREFERRED_VIDEO_CODEC_KEY: SettingKey<String> =
     SettingKey::new("preferred_video_codec");
@@ -98,6 +106,31 @@ impl Resolver {
         capabilities: &PlayerCapabilities,
         preferred_video_codec: PreferredVideoCodec,
     ) -> Result<PlaybackMedia, ResolveError> {
+        let mut response = self.playable_response(video_id).await?;
+        for attempt in 2..=MAX_PLAYER_ATTEMPTS {
+            if !response.has_capped_streams() {
+                break;
+            }
+            tracing::debug!(
+                video_id,
+                attempt,
+                "YouTube stream URLs are capped; re-requesting"
+            );
+            response = self.playable_response(video_id).await?;
+        }
+        if response.has_capped_streams() {
+            tracing::warn!(
+                video_id,
+                attempts = MAX_PLAYER_ATTEMPTS,
+                "YouTube stream URLs stayed capped; playback may stop after about a minute"
+            );
+        }
+        playback_media(response, start_time, capabilities, preferred_video_codec)
+    }
+
+    /// One player request, retried once with the issued visitor identity on a
+    /// bot check, that must come back playable.
+    async fn playable_response(&self, video_id: &str) -> Result<PlayerResponse, ResolveError> {
         let mut response = self.player(video_id, None).await?;
         // An anonymous request without a visitor identity is often bot-checked,
         // but the response hands one out; retrying with it passes the check.
@@ -119,8 +152,7 @@ impl Resolver {
                     .unwrap_or(response.playability_status.status),
             ));
         }
-
-        playback_media(response, start_time, capabilities, preferred_video_codec)
+        Ok(response)
     }
 
     async fn player(
@@ -231,6 +263,24 @@ struct PlayerResponse {
     #[serde(rename = "videoDetails")]
     video_details: Option<VideoDetails>,
     captions: Option<Captions>,
+}
+
+impl PlayerResponse {
+    /// Whether any stream URL is in [`CAPPED_STREAM_EXPERIMENT`].
+    fn has_capped_streams(&self) -> bool {
+        let Some(streaming_data) = &self.streaming_data else {
+            return false;
+        };
+        streaming_data
+            .adaptive_formats
+            .iter()
+            .filter_map(|format| Url::parse(format.url.as_deref()?).ok())
+            .any(|url| {
+                url.query_pairs().any(|(key, value)| {
+                    key == "fexp" && value.split(',').any(|id| id == CAPPED_STREAM_EXPERIMENT)
+                })
+            })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1810,5 +1860,85 @@ mod tests {
             .resolve("dQw4w9WgXcQ", 0.0, &capabilities, PreferredVideoCodec::Auto)
             .await
             .unwrap();
+    }
+
+    fn player_body(fexp: &str) -> serde_json::Value {
+        let mut formats = adaptive_formats();
+        for format in formats.as_array_mut().unwrap() {
+            let url = format["url"].as_str().unwrap().to_owned();
+            format["url"] = format!("{url}?itag=1&fexp={fexp}&clen=10").into();
+        }
+        serde_json::json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": formats}
+        })
+    }
+
+    fn manifest(media: &PlaybackMedia) -> &str {
+        match &media.streams[0].source {
+            vibecast_sdk::StreamSource::InlineManifest(xml) => xml,
+            other => panic!("expected an inline manifest, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_re_requests_capped_stream_urls() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/youtubei/v1/player"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(player_body("51565115,52227522")),
+            )
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/youtubei/v1/player"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(player_body("51565115,52227521")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        let capabilities = caps(&["vp9"], &["opus"], &[], (1920, 1080));
+        let media = resolver
+            .resolve("dQw4w9WgXcQ", 0.0, &capabilities, PreferredVideoCodec::Auto)
+            .await
+            .unwrap();
+        assert!(manifest(&media).contains("52227521"));
+        assert!(!manifest(&media).contains("52227522"));
+    }
+
+    #[tokio::test]
+    async fn resolve_plays_capped_urls_once_attempts_run_out() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/youtubei/v1/player"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(player_body("52227522")))
+            .expect(MAX_PLAYER_ATTEMPTS as u64)
+            .mount(&server)
+            .await;
+
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        let capabilities = caps(&["vp9"], &["opus"], &[], (1920, 1080));
+        let media = resolver
+            .resolve("dQw4w9WgXcQ", 0.0, &capabilities, PreferredVideoCodec::Auto)
+            .await
+            .unwrap();
+        assert!(manifest(&media).contains("52227522"));
+    }
+
+    #[test]
+    fn only_the_capping_experiment_counts_as_capped() {
+        let response =
+            |fexp: &str| -> PlayerResponse { serde_json::from_value(player_body(fexp)).unwrap() };
+        assert!(response("52227522").has_capped_streams());
+        assert!(response("51565115,52227522,52338434").has_capped_streams());
+        assert!(!response("51565115,52227521").has_capped_streams());
+        assert!(!response("152227522").has_capped_streams());
+        assert!(!response("").has_capped_streams());
     }
 }
