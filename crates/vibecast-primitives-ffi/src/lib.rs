@@ -28,16 +28,13 @@ use vibecast_discovery::{CastAdvertisement, MdnsResponder};
 use vibecast_proto::cast_channel::cast_message::PayloadType as ProtoPayloadType;
 use vibecast_proto::{
     decode_frame, encode_frame, CastMessage as ProtoCastMessage, DeviceAuthMessage, FramingError,
-    HashAlgorithm, SignatureAlgorithm,
+    HashAlgorithm, SignatureAlgorithm, DEVICE_AUTH_NAMESPACE as DEVICE_AUTH,
 };
 use vibecast_security::{
     build_auth_error, build_auth_response, AuthErrorType, CertificateBundle, CertificateStore,
 };
 
 uniffi::setup_scaffolding!();
-
-/// Transport-level Cast namespace for device authentication.
-const DEVICE_AUTH: &str = "urn:x-cast:com.google.cast.tp.deviceauth";
 
 // ---------------------------------------------------------------------------
 // Errors

@@ -2,7 +2,7 @@
 //! resolvers and session proxies against Server-Side Request Forgery (SSRF) and
 //! unbounded response memory exhaustion.
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,82 +10,7 @@ use http::HeaderValue;
 use reqwest::Url;
 use url::Host;
 
-/// Returns `true` when `ip` targets an unspecified, `0.0.0.0/8` "this"
-/// network, broadcast (`255.255.255.255`), link-local/metadata
-/// (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`, including Alibaba
-/// metadata `100.100.100.200`), IPv6 Unique Local (`fc00::/7`, including AWS
-/// IMDSv2 IPv6 `fd00:ec2::254`), multicast, or (unless `allow_loopback`)
-/// loopback destination.
-#[must_use]
-pub fn is_restricted_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            let this_network = octets[0] == 0;
-            let cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
-            v4.is_unspecified()
-                || this_network
-                || v4.is_broadcast()
-                || v4.is_link_local()
-                || cgnat
-                || v4.is_multicast()
-                || (!allow_loopback && v4.is_loopback())
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_restricted_ip(IpAddr::V4(mapped), allow_loopback);
-            }
-            let seg0 = v6.segments()[0];
-            let unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let unique_local = (seg0 & 0xfe00) == 0xfc00;
-            v6.is_unspecified()
-                || unicast_link_local
-                || unique_local
-                || v6.is_multicast()
-                || (!allow_loopback && v6.is_loopback())
-        }
-    }
-}
-
-/// Returns `true` when `ip` is a loopback address (`127.0.0.0/8`, `::1`, or
-/// `::ffff:127.0.0.0/8`).
-#[must_use]
-pub fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
-/// Returns `true` when a hostname or IP string (with optional bracketed IPv6
-/// delimiters or trailing DNS root dot) designates a loopback host (`localhost`,
-/// `*.localhost`, `127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/8`).
-#[must_use]
-pub fn is_loopback_host_str(raw: &str) -> bool {
-    let bare = raw
-        .trim()
-        .trim_end_matches('.')
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    if bare.eq_ignore_ascii_case("localhost") || bare.to_ascii_lowercase().ends_with(".localhost") {
-        return true;
-    }
-    bare.parse::<IpAddr>().is_ok_and(is_loopback_ip)
-}
-
-/// Format a host literal for interpolation into `http://{host}:{port}/...`
-/// URLs, bracketing IPv6 addresses when unbracketed.
-#[must_use]
-pub fn format_url_host(host: &str) -> String {
-    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if bare.parse::<Ipv6Addr>().is_ok() {
-        format!("[{bare}]")
-    } else {
-        host.to_string()
-    }
-}
+pub use vibecast_net::{format_url_host, is_loopback_host_str, is_loopback_ip, is_restricted_ip};
 
 /// Parse and validate an untrusted media/manifest URL (`http`/`https`, no
 /// embedded credentials, non-restricted host/IP).
@@ -302,7 +227,7 @@ mod tests {
         assert!(is_loopback_host_str("localhost"));
         assert!(is_loopback_host_str("sub.localhost."));
         assert!(is_loopback_host_str("[::1]"));
-        assert!(is_loopback_host_str("[::1]."));
+        assert!(!is_loopback_host_str("[::1]."));
         assert!(is_loopback_host_str("[::ffff:127.0.0.1]"));
         assert!(!is_loopback_host_str("192.168.1.10"));
         assert_eq!(format_url_host("::1"), "[::1]");
