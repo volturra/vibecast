@@ -47,6 +47,8 @@ use crate::registry::AppRegistry;
 use vibecast_player_api::ProxyRegistrar;
 
 const RECEIVER_0: &str = "receiver-0";
+/// Volume reports closer than this to the current level are echoes, not changes.
+const VOLUME_EPSILON: f64 = 1e-3;
 
 /// A per-callback [`SenderChannel`] that writes custom-namespace app messages
 /// directly to the relevant connection(s), never through the hub mailbox (which
@@ -546,9 +548,10 @@ impl DeviceHub {
                 self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
             }
             ReceiverRequest::SetVolume(r) => {
-                self.volume.apply_update(&r.volume);
-                let response = self.receiver_status(r.request_id);
-                self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
+                let mut volume = self.volume.clone();
+                volume.apply_update(&r.volume);
+                self.set_device_volume(volume, r.request_id, None).await;
+                self.command_player_volume().await;
             }
         }
     }
@@ -898,28 +901,14 @@ impl DeviceHub {
                 self.stop_playback(transport, r.request_id).await;
             }
             MediaRequest::SetVolume(r) => {
-                let (level, muted) = match self.sessions.get_mut(transport) {
-                    Some(session) => {
-                        session.coordinator.volume.apply_update(&r.volume);
-                        (
-                            session.coordinator.volume.level,
-                            session.coordinator.volume.muted,
-                        )
-                    }
+                let mut volume = match self.sessions.get(transport) {
+                    Some(session) => session.coordinator.volume.clone(),
                     None => return,
                 };
-                let response = match self.sessions.get(transport) {
-                    Some(session) => session.coordinator.status_response(r.request_id),
-                    None => return,
-                };
-                self.broadcast(transport, ns::MEDIA, &response).await;
-                self.player
-                    .send(PlayerCommand::Volume {
-                        session_id: transport.to_string(),
-                        level,
-                        muted,
-                    })
+                volume.apply_update(&r.volume);
+                self.set_device_volume(volume, 0, Some((transport, r.request_id)))
                     .await;
+                self.command_player_volume().await;
                 self.notify_app(transport).await;
             }
             MediaRequest::GetStatus(r) => {
@@ -1418,6 +1407,23 @@ impl DeviceHub {
                 )
                 .await;
             }
+            PlayerReport::Volume { level, muted, .. } => {
+                if !level.is_finite() {
+                    return;
+                }
+                let level = level.clamp(0.0, 1.0);
+                // The player is echoing what it already has (or a value we
+                // just commanded): nothing to tell the senders.
+                if (level - self.volume.level).abs() < VOLUME_EPSILON && muted == self.volume.muted
+                {
+                    return;
+                }
+                tracing::debug!(session_id = %session_id, level, muted, "player volume report");
+                let mut volume = self.volume.clone();
+                volume.level = level;
+                volume.muted = muted;
+                self.set_device_volume(volume, 0, None).await;
+            }
             PlayerReport::Error { code, message, .. } => {
                 tracing::warn!(session = %session_id, %code, %message, "player error");
                 let (current_time, duration) = match self.sessions.get(&session_id) {
@@ -1440,6 +1446,71 @@ impl DeviceHub {
                 )
                 .await;
             }
+        }
+    }
+
+    /// Adopt `volume` as the device volume and tell every sender.
+    ///
+    /// Volume model: a per-player receiver drives exactly one output, so there
+    /// is a single device volume. Receiver-level and media-level SET_VOLUME
+    /// both set it, and player volume reports overwrite it with the output's
+    /// real level. Every session's media volume mirrors it, so
+    /// RECEIVER_STATUS and MEDIA_STATUS never disagree.
+    ///
+    /// RECEIVER_STATUS is broadcast with `receiver_request_id`; each session
+    /// with media broadcasts MEDIA_STATUS, the session in `media_request`
+    /// with that request id and the rest unsolicited (`0`).
+    async fn set_device_volume(
+        &mut self,
+        mut volume: Volume,
+        receiver_request_id: i64,
+        media_request: Option<(&str, i64)>,
+    ) {
+        volume.level = if volume.level.is_finite() {
+            volume.level.clamp(0.0, 1.0)
+        } else {
+            self.volume.level
+        };
+        self.volume = volume;
+        for session in self.sessions.values_mut() {
+            session.coordinator.volume = self.volume.clone();
+        }
+
+        let response = self.receiver_status(receiver_request_id);
+        self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
+
+        let media_statuses: Vec<_> = self
+            .sessions
+            .iter()
+            .filter_map(|(session_id, session)| {
+                let request_id = match media_request {
+                    Some((transport, request_id)) if transport == session_id => request_id,
+                    _ if session.coordinator.current_media.is_none() => return None,
+                    _ => 0,
+                };
+                Some((
+                    session_id.clone(),
+                    session.coordinator.status_response(request_id),
+                ))
+            })
+            .collect();
+        for (session_id, response) in media_statuses {
+            self.broadcast(&session_id, ns::MEDIA, &response).await;
+        }
+    }
+
+    /// Push the device volume to the player, once per live session (each
+    /// per-player receiver has one player; commands are session-scoped).
+    async fn command_player_volume(&self) {
+        let (level, muted) = (self.volume.level, self.volume.muted);
+        for session_id in self.sessions.keys() {
+            self.player
+                .send(PlayerCommand::Volume {
+                    session_id: session_id.clone(),
+                    level,
+                    muted,
+                })
+                .await;
         }
     }
 

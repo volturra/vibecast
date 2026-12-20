@@ -210,6 +210,17 @@ pub enum PlayerReport {
         /// Human-readable message.
         message: String,
     },
+    /// The player's actual output volume (e.g. read back from the device or
+    /// changed on it out-of-band). Optional: players that never send it keep
+    /// the receiver's last commanded volume.
+    Volume {
+        /// Owning session id.
+        session_id: String,
+        /// Level in `[0.0, 1.0]`.
+        level: f64,
+        /// Mute state.
+        muted: bool,
+    },
 }
 
 impl PlayerReport {
@@ -217,9 +228,9 @@ impl PlayerReport {
     #[must_use]
     pub fn session_id(&self) -> &str {
         match self {
-            PlayerReport::State { session_id, .. } | PlayerReport::Error { session_id, .. } => {
-                session_id
-            }
+            PlayerReport::State { session_id, .. }
+            | PlayerReport::Error { session_id, .. }
+            | PlayerReport::Volume { session_id, .. } => session_id,
         }
     }
 }
@@ -443,6 +454,12 @@ pub enum ClientMessage {
         code: String,
         message: String,
     },
+    #[serde(rename = "volume")]
+    Volume {
+        session_id: String,
+        level: f64,
+        muted: bool,
+    },
     #[serde(rename = "settingsUpdate")]
     SettingsUpdate {
         request_id: String,
@@ -476,6 +493,15 @@ impl ClientMessage {
                 session_id,
                 code,
                 message,
+            }),
+            Self::Volume {
+                session_id,
+                level,
+                muted,
+            } => Some(PlayerReport::Volume {
+                session_id,
+                level,
+                muted,
             }),
             Self::Register { .. } | Self::SettingsUpdate { .. } => None,
         }
@@ -622,7 +648,7 @@ mod tests {
                 assert_eq!(player_state, PlayerState::Playing);
                 assert_eq!(current_time, 21.5);
             }
-            PlayerReport::Error { .. } => panic!("expected state report"),
+            other => panic!("expected state report, got {other:?}"),
         }
     }
 
@@ -678,6 +704,25 @@ mod tests {
         assert_eq!(audio.kind, SinkKindPayload::Audio);
         assert_eq!(audio.model.as_deref(), Some("Cast Audio"));
         assert_eq!(audio.capabilities.containers, ["mp4", "mp3"]);
+    }
+
+    #[test]
+    fn volume_frame_becomes_volume_report() {
+        let message: ClientMessage = serde_json::from_value(json!({
+            "type": "volume",
+            "sessionId": "s1",
+            "level": 0.35,
+            "muted": true
+        }))
+        .unwrap();
+        assert_eq!(
+            message.into_report(),
+            Some(PlayerReport::Volume {
+                session_id: "s1".into(),
+                level: 0.35,
+                muted: true,
+            })
+        );
     }
 
     #[test]

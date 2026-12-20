@@ -853,6 +853,185 @@ async fn platform_set_volume_broadcasts_receiver_status() {
     assert_eq!(reply["status"]["volume"]["muted"], false);
 }
 
+/// Launch, subscribe to the app transport and LOAD media, draining every
+/// status those steps broadcast.
+///
+/// The app channel uses its own sender id (as real senders do), so the
+/// receiver-0 subscription from [`launch`] stays live for RECEIVER_STATUS.
+async fn launch_and_load(client: &mut Framed<DuplexStream, CastCodec>) -> String {
+    let transport = launch(client).await;
+    client
+        .send(message::build_string(
+            "sender-app",
+            &transport,
+            ns::CONNECTION,
+            r#"{"type":"CONNECT"}"#.to_string(),
+        ))
+        .await
+        .unwrap();
+    let _ = next_json(client).await; // connect status
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"abc"}}"#,
+    )
+    .await;
+    for _ in 0..3 {
+        let _ = next_json(client).await;
+    }
+    transport
+}
+
+/// Round-trip a GET_STATUS so every earlier hub event has been processed.
+async fn hub_barrier(client: &mut Framed<DuplexStream, CastCodec>, request_id: i64) -> Value {
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        &format!(r#"{{"type":"GET_STATUS","requestId":{request_id}}}"#),
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "RECEIVER_STATUS");
+    assert_eq!(status["requestId"], request_id);
+    status
+}
+
+fn volume_commands(player: &FakePlayer) -> Vec<(String, f64, bool)> {
+    player
+        .commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            PlayerCommand::Volume {
+                session_id,
+                level,
+                muted,
+            } => Some((session_id, level, muted)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn receiver_set_volume_reaches_player_and_media_status() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch_and_load(client).await;
+
+    // Phone hardware volume keys send a receiver-namespace SET_VOLUME.
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"SET_VOLUME","requestId":6,"volume":{"level":0.3}}"#,
+    )
+    .await;
+    let receiver = next_json(client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["requestId"], 6);
+    assert_eq!(receiver["status"]["volume"]["level"], 0.3);
+    let media = next_json(client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["status"][0]["volume"]["level"], 0.3);
+
+    hub_barrier(client, 7).await;
+    assert_eq!(
+        volume_commands(&harness.player),
+        vec![(transport, 0.3, false)]
+    );
+}
+
+#[tokio::test]
+async fn media_set_volume_updates_receiver_status() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch_and_load(client).await;
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"SET_VOLUME","requestId":8,"mediaSessionId":1,"volume":{"muted":true}}"#,
+    )
+    .await;
+    let receiver = next_json(client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["muted"], true);
+    let media = next_json(client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["requestId"], 8);
+    assert_eq!(media["status"][0]["volume"]["muted"], true);
+
+    let status = hub_barrier(client, 9).await;
+    assert_eq!(status["status"]["volume"]["muted"], true);
+    assert_eq!(
+        volume_commands(&harness.player),
+        vec![(transport, 1.0, true)]
+    );
+}
+
+#[tokio::test]
+async fn player_volume_report_updates_senders_without_echoing_to_player() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+
+    // The output's real volume (e.g. read back from a Sonos) differs from the
+    // configured initial volume.
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: transport.clone(),
+            level: 0.42,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["requestId"], 0);
+    assert_eq!(receiver["status"]["volume"]["level"], 0.42);
+    // Other volume fields (control type) are preserved.
+    assert_eq!(receiver["status"]["volume"]["controlType"], "attenuation");
+    let media = next_json(&mut harness.client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["status"][0]["volume"]["level"], 0.42);
+
+    // Repeating the same level is an echo: nothing is broadcast, so the next
+    // message is the barrier's own reply.
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: transport,
+            level: 0.42,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    let status = hub_barrier(&mut harness.client, 11).await;
+    assert_eq!(status["status"]["volume"]["level"], 0.42);
+    // A report is never bounced back to the player as a command.
+    assert!(volume_commands(&harness.player).is_empty());
+}
+
+#[tokio::test]
+async fn player_volume_report_for_unknown_session_is_ignored() {
+    let mut harness = setup().await;
+    launch_and_load(&mut harness.client).await;
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: "not-a-session".into(),
+            level: 0.1,
+            muted: true,
+        })
+        .await
+        .unwrap();
+    let status = hub_barrier(&mut harness.client, 12).await;
+    assert_eq!(status["status"]["volume"]["level"], 1.0);
+    assert_eq!(status["status"]["volume"]["muted"], false);
+}
+
 #[derive(Debug)]
 struct TestRewriteProcessor;
 
