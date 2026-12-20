@@ -853,6 +853,308 @@ async fn platform_set_volume_broadcasts_receiver_status() {
     assert_eq!(reply["status"]["volume"]["muted"], false);
 }
 
+/// Launch, subscribe to the app transport and LOAD media, draining every
+/// status those steps broadcast.
+///
+/// The app channel uses its own sender id (as real senders do), so the
+/// receiver-0 subscription from [`launch`] stays live for RECEIVER_STATUS.
+async fn launch_and_load(client: &mut Framed<DuplexStream, CastCodec>) -> String {
+    let transport = launch(client).await;
+    client
+        .send(message::build_string(
+            "sender-app",
+            &transport,
+            ns::CONNECTION,
+            r#"{"type":"CONNECT"}"#.to_string(),
+        ))
+        .await
+        .unwrap();
+    let _ = next_json(client).await; // connect status
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"abc"}}"#,
+    )
+    .await;
+    for _ in 0..3 {
+        let _ = next_json(client).await;
+    }
+    transport
+}
+
+/// Round-trip a GET_STATUS so every earlier hub event has been processed.
+async fn hub_barrier(client: &mut Framed<DuplexStream, CastCodec>, request_id: i64) -> Value {
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        &format!(r#"{{"type":"GET_STATUS","requestId":{request_id}}}"#),
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "RECEIVER_STATUS");
+    assert_eq!(status["requestId"], request_id);
+    status
+}
+
+fn volume_commands(player: &FakePlayer) -> Vec<(String, f64, bool)> {
+    player
+        .commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            PlayerCommand::Volume {
+                session_id,
+                level,
+                muted,
+            } => Some((session_id, level, muted)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn receiver_set_volume_reaches_player_and_media_status() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch_and_load(client).await;
+    // The player reports its starting level (here equal to the hub's).
+    report_volume(&harness, &transport, 1.0).await;
+    let client = &mut harness.client;
+
+    // Phone hardware volume keys send a receiver-namespace SET_VOLUME.
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"SET_VOLUME","requestId":6,"volume":{"level":0.3}}"#,
+    )
+    .await;
+    let receiver = next_json(client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["requestId"], 6);
+    assert_eq!(receiver["status"]["volume"]["level"], 0.3);
+    let media = next_json(client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["status"][0]["volume"]["level"], 0.3);
+
+    hub_barrier(client, 7).await;
+    assert_eq!(
+        volume_commands(&harness.player),
+        vec![(transport, 0.3, false)]
+    );
+}
+
+#[tokio::test]
+async fn media_set_volume_updates_receiver_status() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch_and_load(client).await;
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"SET_VOLUME","requestId":8,"mediaSessionId":1,"volume":{"muted":true}}"#,
+    )
+    .await;
+    let receiver = next_json(client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["muted"], true);
+    let media = next_json(client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["requestId"], 8);
+    assert_eq!(media["status"][0]["volume"]["muted"], true);
+
+    let status = hub_barrier(client, 9).await;
+    assert_eq!(status["status"]["volume"]["muted"], true);
+    assert_eq!(
+        volume_commands(&harness.player),
+        vec![(transport, 1.0, true)]
+    );
+}
+
+#[tokio::test]
+async fn player_volume_report_updates_senders_without_echoing_to_player() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+
+    // The output's real volume (e.g. read back from a Sonos) differs from the
+    // configured initial volume.
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: transport.clone(),
+            level: 0.42,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["requestId"], 0);
+    assert_eq!(receiver["status"]["volume"]["level"], 0.42);
+    // Other volume fields (control type) are preserved.
+    assert_eq!(receiver["status"]["volume"]["controlType"], "attenuation");
+    let media = next_json(&mut harness.client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["status"][0]["volume"]["level"], 0.42);
+
+    // Repeating the same level is an echo: nothing is broadcast, so the next
+    // message is the barrier's own reply.
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: transport,
+            level: 0.42,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    let status = hub_barrier(&mut harness.client, 11).await;
+    assert_eq!(status["status"]["volume"]["level"], 0.42);
+    // A report is never bounced back to the player as a command.
+    assert!(volume_commands(&harness.player).is_empty());
+}
+
+#[tokio::test]
+async fn player_volume_report_for_unknown_session_is_ignored() {
+    let mut harness = setup().await;
+    launch_and_load(&mut harness.client).await;
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: "not-a-session".into(),
+            level: 0.1,
+            muted: true,
+        })
+        .await
+        .unwrap();
+    let status = hub_barrier(&mut harness.client, 12).await;
+    assert_eq!(status["status"]["volume"]["level"], 1.0);
+    assert_eq!(status["status"]["volume"]["muted"], false);
+}
+
+#[tokio::test]
+async fn receiver_set_volume_before_load_is_not_sent_to_player() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    launch(client).await;
+
+    // Until a LOAD the hub only knows the configured default (1.0), not the
+    // output's real level, so a volume-key press must not drive the output
+    // to a level derived from it.
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"SET_VOLUME","requestId":6,"volume":{"level":0.95}}"#,
+    )
+    .await;
+    let receiver = next_json(client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["level"], 0.95);
+
+    hub_barrier(client, 7).await;
+    assert!(volume_commands(&harness.player).is_empty());
+}
+
+#[tokio::test]
+async fn receiver_set_volume_waits_for_player_volume_report() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+
+    // A player that never reports its volume (e.g. Kodi at 30%): the hub's
+    // level is still the configured default, so a volume-key step computed
+    // from it must not reach the output.
+    set_receiver_volume(&mut harness.client, 0.95).await;
+    hub_barrier(&mut harness.client, 7).await;
+    assert!(volume_commands(&harness.player).is_empty());
+
+    // Once the player has reported its level, volume keys drive it.
+    report_volume(&harness, &transport, 0.3).await;
+    assert_eq!(
+        next_json(&mut harness.client).await["type"],
+        "RECEIVER_STATUS"
+    );
+    assert_eq!(next_json(&mut harness.client).await["type"], "MEDIA_STATUS");
+    set_receiver_volume(&mut harness.client, 0.25).await;
+    hub_barrier(&mut harness.client, 8).await;
+    assert_eq!(
+        volume_commands(&harness.player),
+        vec![(transport, 0.25, false)]
+    );
+}
+
+/// Send a receiver SET_VOLUME and drain the RECEIVER_STATUS and MEDIA_STATUS
+/// it broadcasts.
+async fn set_receiver_volume(client: &mut Framed<DuplexStream, CastCodec>, level: f64) {
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        &format!(r#"{{"type":"SET_VOLUME","requestId":6,"volume":{{"level":{level}}}}}"#),
+    )
+    .await;
+    assert_eq!(next_json(client).await["type"], "RECEIVER_STATUS");
+    assert_eq!(next_json(client).await["type"], "MEDIA_STATUS");
+}
+
+async fn report_volume(harness: &Harness, session_id: &str, level: f64) {
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: session_id.to_string(),
+            level,
+            muted: false,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_volume_report_after_set_volume_does_not_bounce_senders() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+    report_volume(&harness, &transport, 1.0).await;
+    set_receiver_volume(&mut harness.client, 0.8).await;
+
+    // A read-back of the old level that was in flight when the command went
+    // out, then the player's confirmation of the command.
+    report_volume(&harness, &transport, 0.4).await;
+    report_volume(&harness, &transport, 0.8).await;
+    // Nothing is broadcast: the barrier's reply is the next message.
+    let status = hub_barrier(&mut harness.client, 10).await;
+    assert_eq!(status["status"]["volume"]["level"], 0.8);
+
+    // The stale level is not applied when the settle window ends either.
+    tokio::time::sleep(crate::hub::VOLUME_SETTLE + std::time::Duration::from_secs(1)).await;
+    let status = hub_barrier(&mut harness.client, 11).await;
+    assert_eq!(status["status"]["volume"]["level"], 0.8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_volume_command_takes_reported_level_after_settle() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+    report_volume(&harness, &transport, 1.0).await;
+    set_receiver_volume(&mut harness.client, 0.8).await;
+
+    // The write failed: the player keeps reporting its real level.
+    report_volume(&harness, &transport, 0.5).await;
+    let status = hub_barrier(&mut harness.client, 10).await;
+    assert_eq!(status["status"]["volume"]["level"], 0.8);
+
+    tokio::time::sleep(crate::hub::VOLUME_SETTLE + std::time::Duration::from_secs(1)).await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["requestId"], 0);
+    assert_eq!(receiver["status"]["volume"]["level"], 0.5);
+    let media = next_json(&mut harness.client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["status"][0]["volume"]["level"], 0.5);
+}
+
 #[derive(Debug)]
 struct TestRewriteProcessor;
 

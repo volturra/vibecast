@@ -781,7 +781,8 @@ async fn handle_socket(socket: WebSocket, state: BridgeState, _permit: OwnedSema
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<ClientMessage>(text.as_str()) {
                             Ok(message @ ClientMessage::State { .. })
-                            | Ok(message @ ClientMessage::Error { .. }) => {
+                            | Ok(message @ ClientMessage::Error { .. })
+                            | Ok(message @ ClientMessage::Volume { .. }) => {
                                 if let Some(report) = message.into_report() {
                                     let _ = reports_tx.send(report).await;
                                 }
@@ -1232,7 +1233,7 @@ mod tests {
                 assert_eq!(session_id, "s1");
                 assert_eq!(player_state, PlayerState::Playing);
             }
-            PlayerReport::Error { .. } => panic!("expected state report"),
+            other => panic!("expected state report, got {other:?}"),
         }
 
         // Closing the socket emits Disconnected.

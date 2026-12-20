@@ -352,6 +352,9 @@ class VibecastMonitor(xbmc.Monitor):
         self._service = service
 
     def onNotification(self, sender: str, method: str, _data: str) -> None:  # noqa: N802
+        if method == "Application.OnVolumeChanged":
+            self._service.enqueue_volume_changed()
+            return
         if sender != ADDON_ID or method.rsplit(".", 1)[-1] != "open_app_settings":
             return
         self._service.enqueue_open_app_settings()
@@ -595,6 +598,9 @@ class VibecastService:
     def enqueue_open_app_settings(self) -> None:
         self._enqueue_internal_event("open_app_settings")
 
+    def enqueue_volume_changed(self) -> None:
+        self._enqueue_internal_event("volume_changed")
+
     def _handle_command(self, payload: dict[str, Any]) -> None:
         command_type = _coerce_str(payload.get("type"))
         if command_type is None:
@@ -649,6 +655,9 @@ class VibecastService:
             return
         if event_name == "open_app_settings":
             self._open_app_settings()
+            return
+        if event_name == "volume_changed":
+            self._report_current_volume()
             return
         if event_name == "ws_error" and self._config.debug_logging:
             error_text = _coerce_str(payload.get("error"))
@@ -940,6 +949,9 @@ class VibecastService:
         if isinstance(muted, bool):
             self._execute_json_rpc("Application.SetMute", {"mute": muted})
 
+        # Confirm the command with the level Kodi reached.
+        self._report_current_volume()
+
     def _play_next_stream_candidate(self, session_id: str) -> bool:
         while True:
             with self._state_lock:
@@ -1153,6 +1165,32 @@ class VibecastService:
         }
         self._send_payload(payload)
 
+    def _report_current_volume(self) -> None:
+        """Report Kodi's volume for the active session, so the receiver
+        shows the real level and forwards receiver-level volume changes
+        (phone keys, device slider) here."""
+        with self._state_lock:
+            session_id = self._active_session_id
+        if session_id is None:
+            return
+        result = self._query_json_rpc(
+            "Application.GetProperties", {"properties": ["volume", "muted"]}
+        )
+        if result is None:
+            return
+        volume = _coerce_float(result.get("volume"), default=None)
+        muted = result.get("muted")
+        if volume is None or not isinstance(muted, bool):
+            return
+        self._send_payload(
+            {
+                "type": "volume",
+                "sessionId": session_id,
+                "level": min(max(volume / 100.0, 0.0), 1.0),
+                "muted": muted,
+            }
+        )
+
     def _report_current_state(self, *, force: bool) -> None:
         with self._state_lock:
             session_id = self._active_session_id
@@ -1259,6 +1297,22 @@ class VibecastService:
             "params": params,
         }
         xbmc.executeJSONRPC(json.dumps(payload))
+
+    def _query_json_rpc(
+        self, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }
+        try:
+            response = json.loads(xbmc.executeJSONRPC(json.dumps(payload)))
+        except (TypeError, ValueError):
+            return None
+        result = response.get("result") if isinstance(response, dict) else None
+        return result if isinstance(result, dict) else None
 
     def _rewrite_if_loopback(self, url: str) -> str:
         if not self._config.rewrite_loopback_urls:
@@ -1415,9 +1469,12 @@ class VibecastService:
                 self._state_hint = PLAYER_STATE_PAUSED
                 self._is_paused = True
             self._report_state(session_id, PLAYER_STATE_PAUSED, force=True)
+            self.enqueue_volume_changed()
             return
 
         self._report_state(session_id, PLAYER_STATE_PLAYING, force=True)
+        # Queued so it is ordered with volume commands, not raced against them.
+        self.enqueue_volume_changed()
 
     def on_playback_paused(self) -> None:
         with self._state_lock:
