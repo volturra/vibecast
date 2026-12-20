@@ -305,6 +305,11 @@ struct DriverSession {
     /// default, and applying a level derived from that could jump the output
     /// (e.g. a speaker at 20% to 95%).
     volume_ready_session: Option<String>,
+    /// The latest volume command for the active session that arrived while
+    /// its LOAD was still running the volume step. The LOAD applies it once
+    /// the step is done. Only absolute sets reach the driver this early: the
+    /// receiver holds volume-key steps until this driver has reported a level.
+    pending_volume: Option<(f64, bool)>,
     /// Bumped on every accepted volume command. The driver discards any
     /// read-back scheduled before the bump instead of reporting the
     /// superseded level.
@@ -617,6 +622,9 @@ async fn handle_command<B: AudioBackend + 'static>(
                     guard.volume_ready_session = None;
                     abort_and_join_nonblocking(vol_task);
                 }
+                if guard.active_session_id.as_deref() != Some(&session_id) {
+                    guard.pending_volume = None;
+                }
                 guard.active_session_id = Some(session_id.clone());
                 guard.preparing_load = true;
                 let need_vol = backend.supports_volume()
@@ -662,10 +670,31 @@ async fn handle_command<B: AudioBackend + 'static>(
                     // set together: a LOAD that replaces this one before the
                     // read finishes runs the volume step again.
                     read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, vol_gen).await;
-                    let mut guard = s_ref.lock().unwrap();
-                    if guard.load_gen == my_gen {
-                        guard.volume_session_id = Some(session_id.clone());
-                        guard.volume_ready_session = Some(session_id.clone());
+                    // Apply the latest level set meanwhile (a command that
+                    // arrives during the write is picked up next round), then
+                    // confirm it with a read-back.
+                    loop {
+                        let pending = {
+                            let mut guard = s_ref.lock().unwrap();
+                            if guard.load_gen != my_gen {
+                                break;
+                            }
+                            match guard.pending_volume.take() {
+                                Some(pending) => Some((pending, guard.volume_gen)),
+                                None => {
+                                    guard.volume_session_id = Some(session_id.clone());
+                                    guard.volume_ready_session = Some(session_id.clone());
+                                    None
+                                }
+                            }
+                        };
+                        let Some(((level, muted), gen)) = pending else {
+                            break;
+                        };
+                        if let Err(err) = b_ref.set_volume(level, muted).await {
+                            tracing::warn!(%err, session_id = %session_id, "volume command failed");
+                        }
+                        read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, gen).await;
                     }
                 }
 
@@ -806,7 +835,17 @@ async fn handle_command<B: AudioBackend + 'static>(
             let gen = {
                 let mut guard = session.lock().unwrap();
                 if guard.volume_ready_session.as_deref() != Some(&session_id) {
-                    tracing::debug!(session_id = %session_id, "ignoring volume command before the output level was read");
+                    if guard.preparing_load
+                        && guard.active_session_id.as_deref() == Some(&session_id)
+                    {
+                        // The LOAD applies it once the starting level is read;
+                        // discard that read, it is superseded.
+                        guard.pending_volume = Some((clamped, muted));
+                        guard.volume_gen = guard.volume_gen.wrapping_add(1);
+                        guard.known_volume = None;
+                    } else {
+                        tracing::debug!(session_id = %session_id, "ignoring volume command before the output level was read");
+                    }
                     return;
                 }
                 guard.volume_session_id = Some(session_id.clone());
@@ -2406,7 +2445,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn volume_command_before_starting_level_is_read_is_dropped() {
+    async fn volume_set_during_starting_level_read_is_applied_after_it() {
         let backend = VolumeBackend::with_volume(0.2);
         backend
             .hold_reads
@@ -2416,27 +2455,32 @@ mod tests {
             .await
             .expect("LOAD reads the starting volume");
 
-        // A key press derived from the receiver's default level (1.0)
-        // arrives while the speaker's real level (0.2) is still being read.
-        driver
-            .send(PlayerCommand::Volume {
-                session_id: "s1".into(),
-                level: 0.95,
-                muted: false,
-            })
-            .await;
-        // Let the driver handle the command while the read is still held.
+        // The sender drags its slider while the speaker's real level (0.2)
+        // is still being read: only the latest level counts.
+        for level in [0.5, 0.6] {
+            driver
+                .send(PlayerCommand::Volume {
+                    session_id: "s1".into(),
+                    level,
+                    muted: false,
+                })
+                .await;
+        }
+        // Let the driver handle the commands while the read is still held.
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(backend.sets.lock().unwrap().is_empty());
         backend
             .hold_reads
             .store(false, std::sync::atomic::Ordering::SeqCst);
         backend.release_read.notify_waiters();
 
+        // The slider level reaches the speaker once the read is done, and the
+        // sender is told that level, not the speaker's old one.
         let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
-        assert_eq!(volumes, vec![(0.2, false)]);
-        assert!(backend.sets.lock().unwrap().is_empty());
+        assert_eq!(volumes, vec![(0.6, false)]);
+        assert_eq!(*backend.sets.lock().unwrap(), vec![(0.6, false)]);
 
-        // Once the real level is reported, commands reach the device.
+        // Later commands still reach the device.
         driver
             .send(PlayerCommand::Volume {
                 session_id: "s1".into(),
