@@ -152,7 +152,7 @@ pub async fn send_validated_request(
             }
             req.send()
                 .await
-                .map_err(|e| format!("http HEAD request failed: {e}"))?
+                .map_err(|e| format!("http HEAD request failed: {}", e.without_url()))?
         } else {
             match mode {
                 ProbeMode::Get { .. } | ProbeMode::StreamGet { .. } => {
@@ -167,7 +167,7 @@ pub async fn send_validated_request(
                     }
                     req.send()
                         .await
-                        .map_err(|e| format!("fetching URL failed: {e}"))?
+                        .map_err(|e| format!("fetching URL failed: {}", e.without_url()))?
                 }
             }
         };
@@ -266,5 +266,35 @@ mod tests {
         assert!(validate_target_host("169.254.169.254").is_err());
         assert!(validate_target_host("speaker@127.0.0.1").is_err());
         assert!(validate_target_host("speaker:8080").is_err());
+    }
+
+    #[tokio::test]
+    async fn request_errors_do_not_reveal_the_signed_url() {
+        // A closed port makes `send()` fail, and reqwest includes the request URL in that error.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/videoplayback?sig=SECRET123");
+        for head_only in [false, true] {
+            let Err(err) = send_validated_request(
+                &url,
+                &HashMap::new(),
+                true,
+                &[],
+                Duration::from_secs(5),
+                ProbeMode::Get {
+                    allow_non_2xx: false,
+                },
+                Some("bytes=0-"),
+                head_only,
+            )
+            .await
+            else {
+                panic!("request to a closed port succeeded");
+            };
+            assert!(!err.contains("SECRET123"), "error leaks the URL: {err}");
+        }
     }
 }

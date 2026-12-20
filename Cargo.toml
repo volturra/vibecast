@@ -93,6 +93,9 @@ futures-util = { version = "0.3", features = ["sink"] }
 # Regex for app manifest license-URL extraction
 regex = "1"
 
+# Embedded JavaScript engine (YouTube player-JS challenge solving)
+rquickjs = "0.15"
+
 # Errors / logging
 thiserror = "2"
 anyhow = "1"
