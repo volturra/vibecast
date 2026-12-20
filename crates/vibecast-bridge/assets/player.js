@@ -325,6 +325,18 @@
       idleReason === null ? playerState : playerState + " (" + idleReason + ")";
   }
 
+  // Report the element's volume, so the receiver shows the real level and
+  // forwards receiver-level volume changes (phone keys, device slider) here.
+  function sendVolumeReport() {
+    if (!canSend() || app.activeSessionId === null) return;
+    wsSend({
+      type: "volume",
+      sessionId: app.activeSessionId,
+      level: videoEl.volume,
+      muted: videoEl.muted,
+    });
+  }
+
   function sendCurrentState(force = false) {
     if (app.activeSessionId === null) return;
 
@@ -1001,11 +1013,13 @@
       if (media.autoplay === false) {
         videoEl.pause();
         sendStateReport(command.sessionId, "PAUSED", null, true);
+        sendVolumeReport();
         return;
       }
 
       const started = await safePlay({ allowMutedFallback: true });
       sendStateReport(command.sessionId, started ? "PLAYING" : "PAUSED", null, true);
+      sendVolumeReport();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       pushLog("err", "Load failed: " + message);
@@ -1092,6 +1106,8 @@
         videoEl.muted = Boolean(command.muted);
         if (!videoEl.muted) app.autoplayMuted = false;
         sendCurrentState(true);
+        // Confirm the command, even if nothing changed.
+        sendVolumeReport();
         break;
       default:
         pushLog("ws-recv", "<< " + command.type + " (unhandled)", command);
@@ -1154,6 +1170,7 @@
 
   function bindVideoEvents() {
     videoEl.addEventListener("playing", () => sendCurrentState(true));
+    videoEl.addEventListener("volumechange", sendVolumeReport);
     videoEl.addEventListener("pause", () => sendCurrentState(true));
     videoEl.addEventListener("waiting", () => sendCurrentState(true));
     videoEl.addEventListener("seeking", () => sendCurrentState(true));

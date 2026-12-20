@@ -918,6 +918,9 @@ async fn receiver_set_volume_reaches_player_and_media_status() {
     let mut harness = setup().await;
     let client = &mut harness.client;
     let transport = launch_and_load(client).await;
+    // The player reports its starting level (here equal to the hub's).
+    report_volume(&harness, &transport, 1.0).await;
+    let client = &mut harness.client;
 
     // Phone hardware volume keys send a receiver-namespace SET_VOLUME.
     send(
@@ -1056,6 +1059,33 @@ async fn receiver_set_volume_before_load_is_not_sent_to_player() {
     assert!(volume_commands(&harness.player).is_empty());
 }
 
+#[tokio::test]
+async fn receiver_set_volume_waits_for_player_volume_report() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+
+    // A player that never reports its volume (e.g. Kodi at 30%): the hub's
+    // level is still the configured default, so a volume-key step computed
+    // from it must not reach the output.
+    set_receiver_volume(&mut harness.client, 0.95).await;
+    hub_barrier(&mut harness.client, 7).await;
+    assert!(volume_commands(&harness.player).is_empty());
+
+    // Once the player has reported its level, volume keys drive it.
+    report_volume(&harness, &transport, 0.3).await;
+    assert_eq!(
+        next_json(&mut harness.client).await["type"],
+        "RECEIVER_STATUS"
+    );
+    assert_eq!(next_json(&mut harness.client).await["type"], "MEDIA_STATUS");
+    set_receiver_volume(&mut harness.client, 0.25).await;
+    hub_barrier(&mut harness.client, 8).await;
+    assert_eq!(
+        volume_commands(&harness.player),
+        vec![(transport, 0.25, false)]
+    );
+}
+
 /// Send a receiver SET_VOLUME and drain the RECEIVER_STATUS and MEDIA_STATUS
 /// it broadcasts.
 async fn set_receiver_volume(client: &mut Framed<DuplexStream, CastCodec>, level: f64) {
@@ -1086,6 +1116,7 @@ async fn report_volume(harness: &Harness, session_id: &str, level: f64) {
 async fn stale_volume_report_after_set_volume_does_not_bounce_senders() {
     let mut harness = setup().await;
     let transport = launch_and_load(&mut harness.client).await;
+    report_volume(&harness, &transport, 1.0).await;
     set_receiver_volume(&mut harness.client, 0.8).await;
 
     // A read-back of the old level that was in flight when the command went
@@ -1106,6 +1137,7 @@ async fn stale_volume_report_after_set_volume_does_not_bounce_senders() {
 async fn unconfirmed_volume_command_takes_reported_level_after_settle() {
     let mut harness = setup().await;
     let transport = launch_and_load(&mut harness.client).await;
+    report_volume(&harness, &transport, 1.0).await;
     set_receiver_volume(&mut harness.client, 0.8).await;
 
     // The write failed: the player keeps reporting its real level.

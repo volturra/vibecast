@@ -211,8 +211,18 @@ pub enum PlayerReport {
         message: String,
     },
     /// The player's actual output volume (e.g. read back from the device or
-    /// changed on it out-of-band). Optional: if a player never sends it, the
-    /// receiver keeps reporting its last commanded volume.
+    /// changed on it out-of-band).
+    ///
+    /// Optional. If a player never sends it, the receiver reports the last
+    /// level a sender set (initially the configured volume) and forwards only
+    /// media-level volume changes, not receiver-level SET_VOLUME (phone volume
+    /// keys, device volume slider), to the player.
+    ///
+    /// A player that sends it must report its starting level for each
+    /// session, and after applying a [`PlayerCommand::Volume`] report the
+    /// level it reached, even if it equals the commanded one (only the latest
+    /// command needs confirming): the receiver holds disagreeing reports for a
+    /// few seconds after a command and takes that report as the confirmation.
     Volume {
         /// Owning session id.
         session_id: String,
