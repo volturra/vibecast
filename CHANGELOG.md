@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.4.0](https://github.com/volturra/vibecast/compare/v0.3.1...v0.4.0) (2026-12-20)
+
+
+### Features
+
+* **signer:** add native Rust donor Cast signing bridge ([#17](https://github.com/volturra/vibecast/issues/17)) ([be6d051](https://github.com/volturra/vibecast/commit/be6d051d96b3b66bc2f0186bc6019db7614f34b0))
+
+
+### Bug Fixes
+
+* **audio:** relay DASH-extracted audio to Sonos and DLNA speakers (stacked on [#11](https://github.com/volturra/vibecast/issues/11)) ([#13](https://github.com/volturra/vibecast/issues/13)) ([337e78f](https://github.com/volturra/vibecast/commit/337e78f00a6e1658f43eb460431f4b79518e0722))
+* **core:** relay Cast volume between senders and players both ways ([#14](https://github.com/volturra/vibecast/issues/14)) ([09c0995](https://github.com/volturra/vibecast/commit/09c099556bde9424c707f52f8ff5883e66a68521))
+* **sinks-audio:** apply a slider level set during track start-up ([#16](https://github.com/volturra/vibecast/issues/16)) ([8e6499c](https://github.com/volturra/vibecast/commit/8e6499c12830540b4847e9e6ab88753fbb073a58))
+* **youtube:** report the loaded track extent to the Lounge remote ([#9](https://github.com/volturra/vibecast/issues/9)) ([c29c792](https://github.com/volturra/vibecast/commit/c29c7929d9fb9dbdabfb66b0dc84c07f92f4338b))
+
+
+### Refactors
+
+* **signer:** address 61 polish lows across shared crates, proto, donor, http, and tests ([#18](https://github.com/volturra/vibecast/issues/18)) ([6424359](https://github.com/volturra/vibecast/commit/64243598254a0946af2c9a21d4290e50b56ba9a2))
+
+
+### Miscellaneous
+
+* release 0.4.0 ([26fa2dd](https://github.com/volturra/vibecast/commit/26fa2dd88dc8a3f3459b71c0905f5009a28b6894))
+
 ## [0.3.1](https://github.com/volturra/vibecast/compare/v0.3.0...v0.3.1) (2026-12-19)
 
 
