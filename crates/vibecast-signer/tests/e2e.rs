@@ -30,7 +30,7 @@ use vibecast_proto::{
 use vibecast_security::sha256_hex;
 use vibecast_signer::donor::{sync_cert_pem_from_donor, RemoteDonorSigner};
 use vibecast_signer::error::SignerError;
-use vibecast_signer::http::{create_router, HttpAppConfig};
+use vibecast_signer::http::{create_router, CertSyncCoord, HttpAppConfig};
 use vibecast_signer::keys::{encode_pem, load_or_create_token_file};
 use vibecast_signer::proto::{
     build_device_auth_challenge, replace_auth_response_crl, verify_device_auth_response,
@@ -278,6 +278,7 @@ async fn spawn_signer_http(
         sync_cert_path,
         sync_key_path,
         auth_token,
+        cert_sync: Arc::new(CertSyncCoord::default()),
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -416,8 +417,8 @@ async fn full_external_identity_provider_rotation_and_key_mismatch() {
     let verified2 = verify_device_auth_response(&signed2, b"provider-nonce-1", &cert_v2).unwrap();
     assert!(verified2.signature_verified && verified2.chain_verified);
 
-    // Rotate donor TLS cert to a DIFFERENT key -> both /identity and /sign must
-    // return 503 tls_key_mismatch and MUST NOT overwrite cert_path.
+    // Rotate donor TLS cert to a DIFFERENT key -> /identity, /health, pinned /sign,
+    // and non-pinned /sign must ALL return 503 tls_key_mismatch and MUST NOT overwrite cert_path.
     let _cert_v3 = donor.rotate_new_key("donor-wrong-key");
     let client = reqwest::Client::new();
 
@@ -430,6 +431,30 @@ async fn full_external_identity_provider_rotation_and_key_mismatch() {
     assert_eq!(id_resp.status(), 503);
     let id_json: serde_json::Value = id_resp.json().await.unwrap();
     assert_eq!(id_json["error"], "tls_key_mismatch");
+
+    let health_resp = client
+        .get(format!("http://{http_addr}/health"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), 503);
+    let health_json: serde_json::Value = health_resp.json().await.unwrap();
+    assert_eq!(health_json["ready"], false);
+    assert_eq!(health_json["error"], "tls_key_mismatch");
+
+    let unpinned_sign_resp = client
+        .post(format!("http://{http_addr}/sign"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "nonce_b64": BASE64_STANDARD.encode(b"mismatch-unpinned"),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unpinned_sign_resp.status(), 503);
+    let unpinned_json: serde_json::Value = unpinned_sign_resp.json().await.unwrap();
+    assert_eq!(unpinned_json["error"], "tls_key_mismatch");
 
     let sign_resp = client
         .post(format!("http://{http_addr}/sign"))
@@ -518,6 +543,7 @@ async fn http_security_middleware_and_strict_body_validation() {
         json!({ "nonce_b64": BASE64_STANDARD.encode(b"n"), "extra": 1 }),
         json!({ "nonce_b64": BASE64_STANDARD.encode(b"n"), "expected_tls_cert_sha256": "abcd" }),
         json!({ "nonce_b64": BASE64_STANDARD.encode(b"n"), "signature_algorithm": true }),
+        json!({ "nonce_b64": BASE64_STANDARD.encode(b"n"), "signature_algorithm": 2, "hash_algorithm": 0 }),
         json!({
             "challenge_b64": BASE64_STANDARD.encode(build_device_auth_challenge(b"n", 1, 1).unwrap()),
             "hash_algorithm": 1
@@ -562,4 +588,168 @@ async fn http_security_middleware_and_strict_body_validation() {
 
     let _ = http_shutdown.send(());
     let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn rejects_algorithm_downgrade_non_ca_and_expired_certs() {
+    use vibecast_signer::proto::verify_device_auth_response_for_challenge;
+
+    let (tls_rsa, tls_rcgen) = rsa_key_pair_and_rcgen();
+    let _ = tls_rsa;
+    let valid_tls_der = make_tls_cert("donor-valid", &tls_rcgen);
+
+    let mut expired_params = CertificateParams::new(vec!["donor-expired".to_string()]).unwrap();
+    expired_params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+    expired_params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    let expired_tls_der = expired_params
+        .self_signed(&tls_rcgen)
+        .unwrap()
+        .der()
+        .to_vec();
+
+    // Chain with non-CA intermediate.
+    let (_, non_ca_ica_rcgen) = rsa_key_pair_and_rcgen();
+    let mut non_ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    non_ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Not A CA");
+    non_ca_params.is_ca = IsCa::NoCa;
+    non_ca_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    non_ca_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
+    let non_ca_ica_cert = non_ca_params.self_signed(&non_ca_ica_rcgen).unwrap();
+    let non_ca_issuer = Issuer::from_params(&non_ca_params, &non_ca_ica_rcgen);
+    let (dev_rsa, dev_rcgen) = rsa_key_pair_and_rcgen();
+    let mut dev_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    dev_params
+        .distinguished_name
+        .push(DnType::CommonName, "Leaf");
+    dev_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    dev_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
+    let dev_cert = dev_params.signed_by(&dev_rcgen, &non_ca_issuer).unwrap();
+
+    let nonce = b"downgrade-nonce!";
+    let mut signed_data = Vec::new();
+    signed_data.extend_from_slice(nonce);
+    signed_data.extend_from_slice(&valid_tls_der);
+    let sig = sign_with_donor(&dev_rsa, 1, 1, &signed_data);
+    let payload = DeviceAuthMessage {
+        challenge: None,
+        response: Some(AuthResponse {
+            signature: sig,
+            client_auth_certificate: dev_cert.der().to_vec(),
+            intermediate_certificate: vec![non_ca_ica_cert.der().to_vec()],
+            signature_algorithm: Some(1),
+            sender_nonce: Some(nonce.to_vec()),
+            hash_algorithm: Some(1),
+            crl: None,
+        }),
+        error: None,
+    }
+    .encode_to_vec();
+
+    // Non-CA intermediate -> chain_verified == false.
+    let s =
+        verify_device_auth_response_for_challenge(&payload, nonce, &valid_tls_der, Some((1, 1)))
+            .unwrap();
+    assert!(s.signature_verified);
+    assert!(!s.chain_verified);
+
+    // Algorithm mismatch (requested PSS-SHA256 (2,1), responded PKCS1-SHA256 (1,1)) -> signature_verified == false.
+    let s_alg =
+        verify_device_auth_response_for_challenge(&payload, nonce, &valid_tls_der, Some((2, 1)))
+            .unwrap();
+    assert!(!s_alg.signature_verified);
+
+    // Valid CA chain + expired TLS cert -> chain_verified == false.
+    let (ca_dev_rsa, ca_dev_der, ca_ica_der) = make_device_chain();
+    let mut exp_data = Vec::new();
+    exp_data.extend_from_slice(nonce);
+    exp_data.extend_from_slice(&expired_tls_der);
+    let exp_payload = DeviceAuthMessage {
+        challenge: None,
+        response: Some(AuthResponse {
+            signature: sign_with_donor(&ca_dev_rsa, 1, 1, &exp_data),
+            client_auth_certificate: ca_dev_der,
+            intermediate_certificate: vec![ca_ica_der],
+            signature_algorithm: Some(1),
+            sender_nonce: Some(nonce.to_vec()),
+            hash_algorithm: Some(1),
+            crl: None,
+        }),
+        error: None,
+    }
+    .encode_to_vec();
+    let s_exp = verify_device_auth_response_for_challenge(
+        &exp_payload,
+        nonce,
+        &expired_tls_der,
+        Some((1, 1)),
+    )
+    .unwrap();
+    assert!(s_exp.signature_verified);
+    assert!(!s_exp.chain_verified);
+}
+
+#[tokio::test]
+async fn pinned_sign_without_sync_cert_path_checks_sync_key_on_rotation() {
+    let (donor, cert_v1, tls_pkcs8) = FakeDonor::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("device.key.pem");
+    std::fs::write(&key_path, encode_pem("PRIVATE KEY", &tls_pkcs8)).unwrap();
+
+    // sync_cert_path is intentionally None while sync_key_path is set.
+    let (http_addr, http_shutdown) =
+        spawn_signer_http(donor.addr, None, Some(key_path), None).await;
+
+    let _cert_v2 = donor.rotate_new_key("donor-rotated-wrong-key");
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{http_addr}/sign"))
+        .json(&json!({
+            "nonce_b64": BASE64_STANDARD.encode(b"pinned-no-sync-path"),
+            "expected_tls_cert_sha256": sha256_hex(&cert_v1),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "tls_key_mismatch");
+
+    let _ = http_shutdown.send(());
+    let _ = donor.shutdown.send(());
+}
+
+#[test]
+fn bootstrap_adb_key_cert_out_requires_donor_host_before_writing_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_cfg = dir.path().join("empty.toml");
+    std::fs::write(&empty_cfg, "").unwrap();
+    let key_out = dir.path().join("device.key.pem");
+    let cert_out = dir.path().join("donor.cert.pem");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_vibecast-signer"))
+        .env_remove("CAST_SIGNER_DONOR_HOST")
+        .args([
+            "--config",
+            empty_cfg.to_str().unwrap(),
+            "--bootstrap-adb-key",
+            "--key-out",
+            key_out.to_str().unwrap(),
+            "--cert-out",
+            cert_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--cert-out with --bootstrap-adb-key requires --donor-host"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !key_out.exists(),
+        "key_out must not be written before validation"
+    );
 }

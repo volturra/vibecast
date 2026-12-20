@@ -6,7 +6,7 @@ use aws_lc_rs::signature;
 use prost::Message;
 use serde::Serialize;
 use vibecast_proto::{AuthChallenge, DeviceAuthMessage, HashAlgorithm, SignatureAlgorithm};
-use vibecast_security::sha256_hex;
+use vibecast_security::{now_unix, sha256_hex};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::{FromDer, X509Error};
 
@@ -70,6 +70,13 @@ pub fn build_device_auth_challenge(
             "hash_algorithm must be 0 (SHA1) or 1 (SHA256)".into(),
         ));
     }
+    if signature_algorithm == SignatureAlgorithm::RsassaPss as i32
+        && hash_algorithm == HashAlgorithm::Sha1 as i32
+    {
+        return Err(SignerError::BadRequest(
+            "RSASSA_PSS with SHA1 is not supported".into(),
+        ));
+    }
     let msg = DeviceAuthMessage {
         challenge: Some(AuthChallenge {
             signature_algorithm: Some(signature_algorithm),
@@ -108,6 +115,11 @@ pub fn parse_challenge(challenge_payload: &[u8]) -> Result<(Vec<u8>, i32, i32), 
     let hash_alg = challenge
         .hash_algorithm
         .unwrap_or(HashAlgorithm::Sha1 as i32);
+    if sig_alg == SignatureAlgorithm::RsassaPss as i32 && hash_alg == HashAlgorithm::Sha1 as i32 {
+        return Err(SignerError::BadRequest(
+            "RSASSA_PSS with SHA1 is not supported".into(),
+        ));
+    }
     Ok((nonce, sig_alg, hash_alg))
 }
 
@@ -127,7 +139,7 @@ pub fn replace_auth_response_crl(
 }
 
 /// Format a Unix timestamp (seconds since epoch) as UTC ISO-8601
-/// (`YYYY-MM-DDTHH:MM:SS+00:00`) using Howard Hinnant's `civil_from_days`.
+/// (`YYYY-MM-DDTHH:MM:SS+00:00`).
 #[must_use]
 pub fn format_unix_iso8601_utc(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
@@ -176,12 +188,40 @@ pub fn parse_x509_der<'a>(der: &'a [u8], label: &str) -> Result<X509Certificate<
     Ok(cert)
 }
 
-/// Verify nonce binding, RSA signature over `nonce || tls_cert_der`, and
-/// adjacent certificate chain links in a donor `DeviceAuthMessage`.
+/// Verify nonce binding, RSA signature over `nonce || tls_cert_der`,
+/// certificate validity windows, intermediate CA constraints, and adjacent
+/// certificate chain links in a donor `DeviceAuthMessage`.
+///
+/// Returns `Err` only for malformed protobufs, donor `AuthError`, missing
+/// `AuthResponse`, or unparseable DER. Verification failures (nonce mismatch,
+/// invalid signature, expired certs, non-CA intermediates, or broken chain links)
+/// return `Ok(VerificationSummary)` with `sender_nonce_matched`,
+/// `signature_verified`, and/or `chain_verified` set to `false`; callers must
+/// check all three flags before trusting the response.
+///
+/// Note: `aws-lc-rs` enforces digest-length salt (`hLen`) for `RSASSA_PSS`
+/// verification, and `vibecast-signer` bundles no Google Cast Root CA anchor;
+/// callers should pin the donor via `--sync-key-path` and/or
+/// `expected_tls_cert_sha256`.
 pub fn verify_device_auth_response(
     device_auth_payload: &[u8],
     nonce: &[u8],
     tls_cert_der: &[u8],
+) -> Result<VerificationSummary, SignerError> {
+    verify_device_auth_response_for_challenge(device_auth_payload, nonce, tls_cert_der, None)
+}
+
+/// Like [`verify_device_auth_response`], additionally requiring the donor
+/// response's `(signature_algorithm, hash_algorithm)` to match `expected_algs`
+/// when provided. A mismatch against `expected_algs` returns
+/// `Ok(VerificationSummary)` with `signature_verified` set to `false` (not
+/// `Err`), so callers must inspect all three verification flags before
+/// trusting the response.
+pub fn verify_device_auth_response_for_challenge(
+    device_auth_payload: &[u8],
+    nonce: &[u8],
+    tls_cert_der: &[u8],
+    expected_algs: Option<(i32, i32)>,
 ) -> Result<VerificationSummary, SignerError> {
     let msg = DeviceAuthMessage::decode(device_auth_payload)
         .map_err(|_| SignerError::Donor("malformed DeviceAuthMessage from donor".into()))?;
@@ -216,18 +256,27 @@ pub fn verify_device_auth_response(
     let hash_alg = response
         .hash_algorithm
         .unwrap_or(HashAlgorithm::Sha1 as i32);
+    let algs_matched =
+        expected_algs.is_none_or(|(req_sig, req_hash)| sig_alg == req_sig && hash_alg == req_hash);
 
     let mut signed_data = Vec::with_capacity(nonce.len() + tls_cert_der.len());
     signed_data.extend_from_slice(nonce);
     signed_data.extend_from_slice(tls_cert_der);
 
-    let signature_verified = verify_rsa_signature(
-        &response.signature,
-        &client_cert,
-        &signed_data,
-        sig_alg,
-        hash_alg,
-    );
+    let signature_verified = algs_matched
+        && verify_rsa_signature(
+            &response.signature,
+            &client_cert,
+            &signed_data,
+            sig_alg,
+            hash_alg,
+        );
+
+    let now = now_unix();
+    let validity_ok = is_cert_valid_at(&tls_cert, now)
+        && is_cert_valid_at(&client_cert, now)
+        && intermediates.iter().all(|c| is_cert_valid_at(c, now));
+    let intermediates_are_cas = intermediates.iter().all(is_valid_ca_cert);
 
     let mut chain: Vec<&X509Certificate<'_>> = Vec::with_capacity(1 + intermediates.len());
     chain.push(&client_cert);
@@ -235,6 +284,8 @@ pub fn verify_device_auth_response(
         chain.push(inter);
     }
     let chain_verified = !intermediates.is_empty()
+        && validity_ok
+        && intermediates_are_cas
         && chain
             .windows(2)
             .all(|pair| verify_issued_by(pair[0], pair[1]));
@@ -254,6 +305,25 @@ pub fn verify_device_auth_response(
         crl_present: !crl.is_empty(),
         crl_bytes: crl.len(),
     })
+}
+
+fn is_cert_valid_at(cert: &X509Certificate<'_>, unix_secs: i64) -> bool {
+    let validity = cert.validity();
+    validity.not_before.timestamp() <= unix_secs && unix_secs <= validity.not_after.timestamp()
+}
+
+fn is_valid_ca_cert(cert: &X509Certificate<'_>) -> bool {
+    let Ok(Some(bc)) = cert.basic_constraints() else {
+        return false;
+    };
+    if !bc.value.ca {
+        return false;
+    }
+    match cert.key_usage() {
+        Ok(Some(ku)) => ku.value.key_cert_sign(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
 }
 
 fn verify_rsa_signature(
@@ -398,6 +468,18 @@ mod tests {
         assert!(build_device_auth_challenge(b"", 1, 1).is_err());
         assert!(build_device_auth_challenge(b"ok", 99, 1).is_err());
         assert!(build_device_auth_challenge(b"ok", 1, 99).is_err());
+        assert!(build_device_auth_challenge(b"ok", 2, 0).is_err());
+        let pss_sha1 = DeviceAuthMessage {
+            challenge: Some(AuthChallenge {
+                signature_algorithm: Some(2),
+                sender_nonce: Some(b"ok".to_vec()),
+                hash_algorithm: Some(0),
+            }),
+            response: None,
+            error: None,
+        }
+        .encode_to_vec();
+        assert!(parse_challenge(&pss_sha1).is_err());
         assert!(parse_challenge(b"").is_err());
     }
 

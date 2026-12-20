@@ -4,11 +4,13 @@
 
 Instead of extracting a donor receiver's Widevine device key into a static `certs.json`, `vibecast-signer` forwards incoming Cast V2 `AuthChallenge` payloads over TLS port `8009` to a real donor Cast receiver you own (for example, an Android TV box on your LAN), verifies the returned nonce binding, RSA signature, and intermediate certificate chain, and hands the `AuthResponse` back to `vibecast` or `vibecast-audio-daemon`.
 
-Only the donor's rotating public TLS certificate is synced over the network; its matching local transport key (`Key_B`, `device.key.pem`) is provisioned once and checked against the synced certificate's SPKI SHA-256 on every refresh.
+Only the donor's rotating public TLS certificate syncs over the network; provision its matching local transport key (`Key_B`, `device.key.pem`) once, and `vibecast-signer` checks it against the synced certificate's SPKI SHA-256 on every refresh (when `--sync-key-path` is set).
+
+`aws-lc-rs` enforces digest-length salt (`hLen`, 32 bytes for SHA-256) when verifying `RSASSA_PSS` challenges, and `vibecast-signer` bundles no Google Cast Root CA anchor; pin the donor with `--sync-key-path` (and `expected_tls_cert_sha256` on `POST /sign`).
 
 ## Modes
 
-- **`--serve`** (default): Runs the loopback-only HTTP bridge (`127.0.0.1:8011`), optionally syncing `--sync-cert-path` on startup and on a background timer (`--cert-poll-seconds`, default `300` when `--sync-cert-path` is set), and enforcing `Authorization: Bearer` via `--token-file` (auto-created with mode `0600` if absent).
+- **`--serve`** (default): Runs the loopback-only HTTP bridge (`127.0.0.1:8011`), optionally syncing `--sync-cert-path` on startup and on a background timer (`--cert-poll-seconds`, default `300` when `--sync-cert-path` is set), and optionally enforcing `Authorization: Bearer` via `--token-file` (auto-created with mode `0600` if absent; logs a warning and serves unauthenticated on loopback when omitted).
 - **`--self-test`**: Runs sequential and concurrent signing checks, CRL rewrite/strip checks, rotation detection (`409`), and an ephemeral loopback HTTP API check against `--donor-host`.
 - **`--sync-tls`**: Fetches the donor's active TLS peer certificate and atomically writes it to `--cert-out` (validating SPKI against `--key-path` if given).
 - **`--bootstrap-adb-key`**: One-time helper that reads `cast_shell.conf.large` over ADB root and writes `pkcs8-rsa-private-key` as a `0600` PKCS#8 PEM to `--key-out` (optionally also syncing `--cert-out` when `--donor-host` is supplied).
@@ -25,7 +27,7 @@ All routes reject requests carrying an `Origin` header (`403`) or a non-loopback
 
 Precedence is: `CLI flags > CAST_SIGNER_* env vars > signer.toml > defaults`.
 
-If present, `~/.vibecast/signer.toml` is loaded automatically (override with `--config` or `CAST_SIGNER_CONFIG`). Relative paths in `signer.toml` resolve against the config file's directory:
+`vibecast-signer` loads `~/.vibecast/signer.toml` automatically when present (override with `--config` or `CAST_SIGNER_CONFIG`). Relative paths in `signer.toml` resolve against the config file's directory:
 
 ```toml
 donor_host = "10.0.30.40"

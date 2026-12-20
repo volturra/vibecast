@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use prost::Message;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::verify_tls12_signature;
 use rustls::crypto::verify_tls13_signature;
@@ -18,14 +19,14 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use tokio_util::codec::Framed;
 use vibecast_proto::cast_channel::cast_message::{PayloadType, ProtocolVersion};
-use vibecast_proto::{CastCodec, CastMessage};
+use vibecast_proto::{CastCodec, CastMessage, DeviceAuthMessage};
 use vibecast_security::sha256_hex;
 
 use crate::error::SignerError;
 use crate::keys::{write_cert_pem_atomic, CertSyncReport};
 use crate::proto::{
     build_device_auth_challenge, cert_validity_iso, parse_challenge, parse_x509_der,
-    replace_auth_response_crl, verify_device_auth_response, VerificationSummary,
+    replace_auth_response_crl, verify_device_auth_response_for_challenge, VerificationSummary,
     DEVICE_AUTH_NAMESPACE,
 };
 
@@ -33,6 +34,7 @@ use crate::proto::{
 #[derive(Debug, Clone)]
 pub struct SignResult {
     pub device_auth_response: Vec<u8>,
+    pub tls_cert_der: Vec<u8>,
     pub elapsed_ms: f64,
     pub summary: VerificationSummary,
 }
@@ -98,13 +100,35 @@ fn build_donor_tls_config() -> ClientConfig {
         .with_no_client_auth()
 }
 
-fn donor_server_name(host: &str) -> Result<ServerName<'static>, SignerError> {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(ServerName::IpAddress(ip.into()));
+fn parse_donor_endpoint(host: &str) -> Result<(String, ServerName<'static>), SignerError> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err(SignerError::BadRequest(format!(
+            "invalid donor host: {host}"
+        )));
     }
-    ServerName::try_from(trimmed.to_string())
-        .map_err(|_| SignerError::BadRequest(format!("invalid donor host: {host}")))
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some(inner) = after_open.strip_suffix(']') else {
+            return Err(SignerError::BadRequest(format!(
+                "invalid donor host: {host}"
+            )));
+        };
+        let ip: IpAddr = inner
+            .parse()
+            .map_err(|_| SignerError::BadRequest(format!("invalid donor host: {host}")))?;
+        return Ok((inner.to_string(), ServerName::IpAddress(ip.into())));
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return Err(SignerError::BadRequest(format!(
+            "invalid donor host: {host}"
+        )));
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok((trimmed.to_string(), ServerName::IpAddress(ip.into())));
+    }
+    let server_name = ServerName::try_from(trimmed.to_string())
+        .map_err(|_| SignerError::BadRequest(format!("invalid donor host: {host}")))?;
+    Ok((trimmed.to_string(), server_name))
 }
 
 async fn connect_donor_tls(
@@ -112,11 +136,11 @@ async fn connect_donor_tls(
     port: u16,
     timeout: Duration,
 ) -> Result<(TlsStream<TcpStream>, Vec<u8>), SignerError> {
-    let server_name = donor_server_name(host)?;
+    let (connect_host, server_name) = parse_donor_endpoint(host)?;
     let connector = TlsConnector::from(Arc::new(build_donor_tls_config()));
 
     let connect_fut = async {
-        let tcp = TcpStream::connect((host, port)).await?;
+        let tcp = TcpStream::connect((connect_host.as_str(), port)).await?;
         let tls = connector.connect(server_name, tcp).await?;
         Ok::<_, std::io::Error>(tls)
     };
@@ -206,7 +230,7 @@ impl RemoteDonorSigner {
         challenge_payload: &[u8],
         expected_tls_cert_sha256: Option<&str>,
     ) -> Result<SignResult, SignerError> {
-        let (nonce, _, _) = parse_challenge(challenge_payload)?;
+        let (nonce, req_sig_alg, req_hash_alg) = parse_challenge(challenge_payload)?;
         let started = Instant::now();
 
         let (tls_stream, tls_cert_der) =
@@ -263,13 +287,33 @@ impl RemoteDonorSigner {
         }
 
         let mut payload = response_msg.payload_binary.unwrap_or_default();
-        if self.strip_crl {
-            payload = replace_auth_response_crl(&payload, None)?;
-        } else if let Some(crl) = self.override_crl.as_deref() {
-            payload = replace_auth_response_crl(&payload, Some(crl))?;
+        if self.strip_crl || self.override_crl.is_some() {
+            // Surface donor AuthError or malformed frames as SignerError::Donor (503)
+            // before rewriting CRL.
+            let decoded = DeviceAuthMessage::decode(payload.as_slice())
+                .map_err(|_| SignerError::Donor("malformed DeviceAuthMessage from donor".into()))?;
+            if let Some(err) = decoded.error {
+                return Err(SignerError::Donor(format!(
+                    "donor returned AuthError (error_type={})",
+                    err.error_type
+                )));
+            }
+            let crl = if self.strip_crl {
+                None
+            } else {
+                self.override_crl.as_deref()
+            };
+            payload = replace_auth_response_crl(&payload, crl).map_err(|e| {
+                SignerError::Donor(format!("rewriting donor AuthResponse CRL: {e}"))
+            })?;
         }
 
-        let summary = verify_device_auth_response(&payload, &nonce, &tls_cert_der)?;
+        let summary = verify_device_auth_response_for_challenge(
+            &payload,
+            &nonce,
+            &tls_cert_der,
+            Some((req_sig_alg, req_hash_alg)),
+        )?;
         if !(summary.sender_nonce_matched && summary.signature_verified && summary.chain_verified) {
             return Err(SignerError::Donor(format!(
                 "donor AuthResponse failed verification: nonce={} sig={} chain={}",
@@ -280,8 +324,28 @@ impl RemoteDonorSigner {
         let elapsed_ms = (started.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
         Ok(SignResult {
             device_auth_response: payload,
+            tls_cert_der,
             elapsed_ms,
             summary,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_donor_endpoint_handles_ipv6_brackets() {
+        let (host, _) = parse_donor_endpoint("[::1]").unwrap();
+        assert_eq!(host, "::1");
+        let (host, _) = parse_donor_endpoint("  [2001:db8::1]  ").unwrap();
+        assert_eq!(host, "2001:db8::1");
+        let (host, _) = parse_donor_endpoint("10.0.30.40").unwrap();
+        assert_eq!(host, "10.0.30.40");
+        assert!(parse_donor_endpoint("[::1").is_err());
+        assert!(parse_donor_endpoint("::1]").is_err());
+        assert!(parse_donor_endpoint("   ").is_err());
+        assert!(parse_donor_endpoint("[not-an-ip]").is_err());
     }
 }

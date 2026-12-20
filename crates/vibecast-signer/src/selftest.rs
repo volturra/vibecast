@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::donor::{fetch_donor_tls_cert_der, RemoteDonorSigner, SignResult};
 use crate::error::SignerError;
-use crate::http::{create_router, HttpAppConfig};
+use crate::http::{create_router, CertSyncCoord, HttpAppConfig};
 use crate::proto::{
     build_device_auth_challenge, replace_auth_response_crl, verify_device_auth_response,
 };
@@ -110,6 +110,7 @@ pub async fn run_self_test(
         sync_cert_path: None,
         sync_key_path: None,
         auth_token: None,
+        cert_sync: Arc::new(CertSyncCoord::default()),
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;

@@ -23,7 +23,7 @@ pub const DEFAULT_CAST_SHELL_CONF_PATH: &str =
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Summary returned by [`write_cert_pem_atomic`] and `sync_cert_pem_from_donor`.
+/// Summary returned by [`write_cert_pem_atomic`] and [`crate::donor::sync_cert_pem_from_donor`].
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CertSyncReport {
     pub tls_cert_sha256: String,
@@ -144,6 +144,24 @@ fn unique_temp_path(target: &Path) -> Result<PathBuf, SignerError> {
     Ok(target.with_file_name(tmp_name))
 }
 
+/// Verify that `cert_der`'s SPKI matches `key_path` when `key_path` is `Some`.
+pub fn ensure_key_matches_cert(
+    cert_der: &[u8],
+    key_path: Option<&Path>,
+) -> Result<(), SignerError> {
+    if let Some(kp) = key_path {
+        let actual_spki = cert_spki_sha256(cert_der)?;
+        let expected_spki = key_spki_sha256(kp)?;
+        if actual_spki != expected_spki {
+            return Err(SignerError::TlsKeyMismatch {
+                expected_spki,
+                actual_spki,
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn chmod_dir_private(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -152,6 +170,51 @@ fn chmod_dir_private(dir: &Path) {
 
 #[cfg(not(unix))]
 fn chmod_dir_private(_dir: &Path) {}
+
+/// Create missing parent directories for `path`, applying `0o700` only to
+/// directories created by this call (never modifying pre-existing directories).
+fn ensure_private_parent_dir(path: &Path) -> Result<(), SignerError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    let mut to_create = Vec::new();
+    let mut cur = parent;
+    while !cur.as_os_str().is_empty() && !cur.exists() {
+        to_create.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    fs::create_dir_all(parent)?;
+    for dir in to_create.into_iter().rev() {
+        chmod_dir_private(&dir);
+    }
+    Ok(())
+}
+
+fn normalize_bearer_token(raw: &str, source_label: &str) -> Result<String, SignerError> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(SignerError::BadRequest(format!("{source_label} is empty")));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(SignerError::BadRequest(format!(
+            "{source_label} contains invalid control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn read_token_file(path: &Path) -> Result<String, SignerError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        SignerError::Donor(format!("failed to read token file {}: {e}", path.display()))
+    })?;
+    normalize_bearer_token(&raw, &format!("token file {}", path.display()))
+}
 
 /// Validate a DER X.509 certificate (optionally asserting SPKI match against
 /// `key_path`) and atomically write it as PEM (`0o644`) if changed.
@@ -192,36 +255,60 @@ pub fn write_cert_pem_atomic(
     })
 }
 
-/// Load an existing bearer token from `path` or generate a fresh 32-byte
-/// base64url token and write it atomically with mode `0o600`.
+/// Load an existing bearer token from `path`, or atomically create a 32-byte
+/// base64url token file (mode `0o600`) without exposing partial writes or
+/// clobbering an existing file or dangling symlink.
 pub fn load_or_create_token_file(path: &Path) -> Result<String, SignerError> {
-    if path.exists() {
-        let raw = fs::read_to_string(path).map_err(|e| {
-            SignerError::Donor(format!("failed to read token file {}: {e}", path.display()))
-        })?;
-        let token = raw.trim();
-        if token.is_empty() {
-            return Err(SignerError::BadRequest(format!(
-                "token file {} is empty",
+    match fs::read_to_string(path) {
+        Ok(raw) => return normalize_bearer_token(&raw, &format!("token file {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(SignerError::Donor(format!(
+                "failed to read token file {}: {err}",
                 path.display()
             )));
         }
-        return Ok(token.to_string());
     }
+
+    ensure_private_parent_dir(path)?;
 
     let mut random_bytes = [0u8; 32];
     aws_lc_rs::rand::fill(&mut random_bytes)
         .map_err(|_| SignerError::Donor("CSPRNG failure generating bearer token".into()))?;
     let token = BASE64_URL_SAFE_NO_PAD.encode(random_bytes);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-            chmod_dir_private(parent);
-        }
-    }
     let contents = format!("{token}\n");
-    write_bytes_atomic(path, contents.as_bytes(), 0o600)?;
-    Ok(token)
+
+    let tmp_path = unique_temp_path(path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SignerError::Io(err));
+    }
+
+    let link_res = fs::hard_link(&tmp_path, path);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(token),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => read_token_file(path),
+        Err(err) => Err(SignerError::Io(err)),
+    }
 }
 
 /// Extract `pkcs8-rsa-private-key` from a donor `cast_shell.conf.large` JSON
@@ -271,12 +358,7 @@ pub fn extract_pkcs8_key_from_cast_shell_conf(
     let spki_sha256 = signing_key_spki_sha256(&private_key)?;
 
     let pkcs8_pem = encode_pem("PRIVATE KEY", pkcs8.secret_pkcs8_der());
-    if let Some(parent) = key_out.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-            chmod_dir_private(parent);
-        }
-    }
+    ensure_private_parent_dir(key_out)?;
     write_bytes_atomic(key_out, pkcs8_pem.as_bytes(), 0o600)?;
 
     Ok(KeyBootstrapReport {
@@ -287,6 +369,20 @@ pub fn extract_pkcs8_key_from_cast_shell_conf(
     })
 }
 
+fn validate_remote_conf_path(conf_path: &str) -> Result<(), SignerError> {
+    let valid_chars = conf_path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'));
+    if !conf_path.starts_with('/')
+        || conf_path.len() < 2
+        || !valid_chars
+        || conf_path.split('/').any(|seg| seg == "..")
+    {
+        return Err(SignerError::BadRequest("invalid donor conf_path".into()));
+    }
+    Ok(())
+}
+
 /// Read the donor's `cast_shell.conf.large` over ADB root and extract `Key_B`
 /// as a `0o600` PKCS#8 PEM file.
 pub async fn bootstrap_adb_key(
@@ -294,16 +390,7 @@ pub async fn bootstrap_adb_key(
     adb_serial: Option<&str>,
     conf_path: &str,
 ) -> Result<KeyBootstrapReport, SignerError> {
-    if !conf_path.starts_with('/')
-        || conf_path.chars().any(|c| {
-            matches!(
-                c,
-                ' ' | '\t' | '\r' | '\n' | '"' | '\'' | '$' | ';' | '|' | '&'
-            )
-        })
-    {
-        return Err(SignerError::BadRequest("invalid donor conf_path".into()));
-    }
+    validate_remote_conf_path(conf_path)?;
     let mut cmd = Command::new("adb");
     if let Some(serial) = adb_serial {
         cmd.arg("-s").arg(serial);
@@ -351,6 +438,74 @@ mod tests {
         let empty_path = dir.path().join("empty.token");
         fs::write(&empty_path, "   \n").unwrap();
         assert!(load_or_create_token_file(&empty_path).is_err());
+
+        // Leading UTF-8 BOM stripped to match ExternalIdentityProvider normalization.
+        let bom_path = dir.path().join("bom.token");
+        fs::write(&bom_path, "\u{feff}my-secret-token\r\n").unwrap();
+        assert_eq!(
+            load_or_create_token_file(&bom_path).unwrap(),
+            "my-secret-token"
+        );
+
+        // Embedded control characters rejected.
+        let ctrl_path = dir.path().join("ctrl.token");
+        fs::write(&ctrl_path, "bad\x00token\n").unwrap();
+        assert!(load_or_create_token_file(&ctrl_path).is_err());
+
+        // Pre-existing parent directory permissions must not be overwritten to 0o700.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shared_dir = dir.path().join("shared");
+            fs::create_dir(&shared_dir).unwrap();
+            fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let shared_token = shared_dir.join("signer.token");
+            let _ = load_or_create_token_file(&shared_token).unwrap();
+            let mode = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+
+            // Newly created nested directory is set to 0o700.
+            let nested_mode = fs::metadata(token_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(nested_mode, 0o700);
+        }
+
+        // Concurrent initial creation converges on one identical non-empty token.
+        let race_path = dir.path().join("race.token");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = race_path.clone();
+                std::thread::spawn(move || load_or_create_token_file(&p).unwrap())
+            })
+            .collect();
+        let results: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(results.iter().all(|t| t == &results[0] && t.len() >= 40));
+    }
+
+    #[test]
+    fn remote_conf_path_allowlist_rejects_injection_and_traversal() {
+        assert!(validate_remote_conf_path(DEFAULT_CAST_SHELL_CONF_PATH).is_ok());
+        for bad in [
+            "",
+            "relative/path",
+            "/",
+            "/`id`",
+            "/tmp/a\\`id\\`",
+            "/tmp/$(id)",
+            "/tmp/a;id",
+            "/tmp/a>out",
+            "/tmp/a b",
+            "/tmp/a\0b",
+            "/data/../etc/passwd",
+        ] {
+            assert!(
+                validate_remote_conf_path(bad).is_err(),
+                "expected reject: {bad:?}"
+            );
+        }
     }
 
     #[test]

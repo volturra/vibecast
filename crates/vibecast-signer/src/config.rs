@@ -21,7 +21,7 @@ pub enum RunMode {
     BootstrapAdbKey,
 }
 
-/// Command-line flags matching `remote_cast_signer.py` parity.
+/// Command-line flags matching `remote_cast_signer.py` (plus `--log-level`).
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "vibecast-signer",
@@ -76,7 +76,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub sync_key_path: Option<PathBuf>,
 
-    /// Bearer token file (0600, auto-created if missing) required by `--serve`.
+    /// Bearer token file (0600, auto-created if missing); optional — when omitted, `--serve` runs without bearer auth.
     #[arg(long)]
     pub token_file: Option<PathBuf>,
 
@@ -295,24 +295,31 @@ pub fn resolve_settings(
                 .map(str::to_string)
         });
 
-    let donor_port = args
-        .donor_port
-        .or(parse_env_u16(env, "CAST_SIGNER_DONOR_PORT")?)
-        .or(toml_cfg.donor_port)
-        .unwrap_or(8009);
+    let donor_port = match args.donor_port {
+        Some(v) => v,
+        None => parse_env_u16(env, "CAST_SIGNER_DONOR_PORT")?
+            .or(toml_cfg.donor_port)
+            .unwrap_or(8009),
+    };
     if donor_port == 0 {
         return Err(SignerError::BadRequest(
             "--donor-port must be between 1 and 65535".into(),
         ));
     }
 
-    let timeout = args
-        .timeout
-        .or(parse_env_f64(env, "CAST_SIGNER_TIMEOUT")?)
-        .or(toml_cfg.timeout)
-        .unwrap_or(5.0);
-    if !timeout.is_finite() || timeout <= 0.0 {
-        return Err(SignerError::BadRequest("--timeout must be > 0".into()));
+    let timeout = match args.timeout {
+        Some(v) => v,
+        None => parse_env_f64(env, "CAST_SIGNER_TIMEOUT")?
+            .or(toml_cfg.timeout)
+            .unwrap_or(5.0),
+    };
+    if !timeout.is_finite()
+        || !(0.001..=3600.0).contains(&timeout)
+        || std::time::Duration::try_from_secs_f64(timeout).is_err()
+    {
+        return Err(SignerError::BadRequest(
+            "--timeout must be between 0.001 and 3600 seconds".into(),
+        ));
     }
 
     let listen_host = args
@@ -332,11 +339,12 @@ pub fn resolve_settings(
         })
         .unwrap_or_else(|| "127.0.0.1".into());
 
-    let listen_port = args
-        .listen_port
-        .or(parse_env_u16(env, "CAST_SIGNER_LISTEN_PORT")?)
-        .or(toml_cfg.listen_port)
-        .unwrap_or(8011);
+    let listen_port = match args.listen_port {
+        Some(v) => v,
+        None => parse_env_u16(env, "CAST_SIGNER_LISTEN_PORT")?
+            .or(toml_cfg.listen_port)
+            .unwrap_or(8011),
+    };
     if listen_port == 0 {
         return Err(SignerError::BadRequest(
             "--listen-port must be between 1 and 65535".into(),
@@ -377,14 +385,18 @@ pub fn resolve_settings(
     };
 
     let default_poll = if sync_cert_path.is_some() { 300.0 } else { 0.0 };
-    let cert_poll_seconds = args
-        .cert_poll_seconds
-        .or(parse_env_f64(env, "CAST_SIGNER_CERT_POLL_SECONDS")?)
-        .or(toml_cfg.cert_poll_seconds)
-        .unwrap_or(default_poll);
-    if !cert_poll_seconds.is_finite() || cert_poll_seconds < 0.0 {
+    let cert_poll_seconds = match args.cert_poll_seconds {
+        Some(v) => v,
+        None => parse_env_f64(env, "CAST_SIGNER_CERT_POLL_SECONDS")?
+            .or(toml_cfg.cert_poll_seconds)
+            .unwrap_or(default_poll),
+    };
+    if !cert_poll_seconds.is_finite()
+        || (cert_poll_seconds != 0.0 && !(0.001..=86_400.0).contains(&cert_poll_seconds))
+        || std::time::Duration::try_from_secs_f64(cert_poll_seconds).is_err()
+    {
         return Err(SignerError::BadRequest(
-            "--cert-poll-seconds must be >= 0".into(),
+            "--cert-poll-seconds must be 0 or between 0.001 and 86400 seconds".into(),
         ));
     }
 
@@ -513,6 +525,59 @@ token_file = "signer.token"
         let cfg_path = dir.path().join("bad.toml");
         std::fs::write(&cfg_path, "donor_host = \"10.0.0.10\"\nextra = true\n").unwrap();
         let args = CliArgs::parse_from(["vibecast-signer", "--config", cfg_path.to_str().unwrap()]);
-        assert!(resolve_settings(&args, &BTreeMap::new(), None).is_err());
+        let err = resolve_settings(&args, &BTreeMap::new(), None).unwrap_err();
+        assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn rejects_overflow_and_submillisecond_durations() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.toml");
+        for bad_timeout in ["1e20", "1e-6", "0", "-1", "NaN"] {
+            let flag = format!("--timeout={bad_timeout}");
+            let args = CliArgs::parse_from(["vibecast-signer", "--donor-host", "10.0.0.10", &flag]);
+            assert!(
+                resolve_settings(&args, &BTreeMap::new(), Some(&missing)).is_err(),
+                "expected reject timeout={bad_timeout}"
+            );
+        }
+        for bad_poll in ["1e20", "1e-12", "-1", "inf"] {
+            let flag = format!("--cert-poll-seconds={bad_poll}");
+            let args = CliArgs::parse_from(["vibecast-signer", "--donor-host", "10.0.0.10", &flag]);
+            assert!(
+                resolve_settings(&args, &BTreeMap::new(), Some(&missing)).is_err(),
+                "expected reject cert_poll_seconds={bad_poll}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_overrides_malformed_numeric_env_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.toml");
+        let mut env = BTreeMap::new();
+        env.insert("CAST_SIGNER_DONOR_PORT".into(), "not-a-port".into());
+        env.insert("CAST_SIGNER_TIMEOUT".into(), "not-a-float".into());
+        env.insert("CAST_SIGNER_LISTEN_PORT".into(), "abc".into());
+        env.insert("CAST_SIGNER_CERT_POLL_SECONDS".into(), "xyz".into());
+
+        let args = CliArgs::parse_from([
+            "vibecast-signer",
+            "--donor-host",
+            "10.0.0.10",
+            "--donor-port",
+            "8009",
+            "--timeout",
+            "3.5",
+            "--listen-port",
+            "8012",
+            "--cert-poll-seconds",
+            "0",
+        ]);
+        let resolved = resolve_settings(&args, &env, Some(&missing)).unwrap();
+        assert_eq!(resolved.donor_port, 8009);
+        assert_eq!(resolved.timeout, 3.5);
+        assert_eq!(resolved.listen_port, 8012);
+        assert_eq!(resolved.cert_poll_seconds, 0.0);
     }
 }

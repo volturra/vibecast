@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use vibecast_signer::config::{current_signer_env, resolve_settings, CliArgs, RunMode};
 use vibecast_signer::donor::{sync_cert_pem_from_donor, RemoteDonorSigner};
-use vibecast_signer::http::{create_router, spawn_cert_poller, HttpAppConfig};
+use vibecast_signer::http::{create_router, spawn_cert_poller, CertSyncCoord, HttpAppConfig};
 use vibecast_signer::keys::{
     bootstrap_adb_key, load_or_create_token_file, DEFAULT_CAST_SHELL_CONF_PATH,
 };
@@ -25,7 +25,8 @@ async fn main() -> anyhow::Result<()> {
     init_tracing(settings.log_level.as_deref());
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let timeout = Duration::from_secs_f64(settings.timeout);
+    let timeout =
+        Duration::try_from_secs_f64(settings.timeout).context("invalid --timeout duration")?;
 
     match settings.mode {
         RunMode::BootstrapAdbKey => {
@@ -33,6 +34,16 @@ async fn main() -> anyhow::Result<()> {
                 .key_out
                 .as_deref()
                 .context("--bootstrap-adb-key requires --key-out")?;
+            let cert_sync_target = match settings.cert_out.as_deref() {
+                Some(cert_out) => Some((
+                    cert_out,
+                    settings
+                        .donor_host
+                        .as_deref()
+                        .context("--cert-out with --bootstrap-adb-key requires --donor-host")?,
+                )),
+                None => None,
+            };
             let key_report = bootstrap_adb_key(
                 key_out,
                 settings.adb_serial.as_deref(),
@@ -41,11 +52,7 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("bootstrap failed")?;
             let mut report = serde_json::json!({ "key": key_report });
-            if let Some(cert_out) = settings.cert_out.as_deref() {
-                let donor_host = settings
-                    .donor_host
-                    .as_deref()
-                    .context("--cert-out with --bootstrap-adb-key requires --donor-host")?;
+            if let Some((cert_out, donor_host)) = cert_sync_target {
                 let cert_report = sync_cert_pem_from_donor(
                     donor_host,
                     settings.donor_port,
@@ -120,7 +127,12 @@ async fn main() -> anyhow::Result<()> {
                 Some(path) => Some(
                     load_or_create_token_file(path).context("failed to initialize token file")?,
                 ),
-                None => None,
+                None => {
+                    tracing::warn!(
+                        "--token-file not configured; serving loopback HTTP without bearer authentication"
+                    );
+                    None
+                }
             };
 
             let signer = Arc::new(RemoteDonorSigner::new(
@@ -129,14 +141,18 @@ async fn main() -> anyhow::Result<()> {
                 timeout,
             ));
 
+            let cert_sync = Arc::new(CertSyncCoord::default());
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let poller_handle = if let Some(sync_cert_path) = settings.sync_cert_path.clone() {
                 if settings.cert_poll_seconds > 0.0 {
+                    let poll_interval = Duration::try_from_secs_f64(settings.cert_poll_seconds)
+                        .context("invalid --cert-poll-seconds duration")?;
                     Some(spawn_cert_poller(
                         Arc::clone(&signer),
                         sync_cert_path,
                         settings.sync_key_path.clone(),
-                        Duration::from_secs_f64(settings.cert_poll_seconds),
+                        poll_interval,
+                        Arc::clone(&cert_sync),
                         shutdown_rx,
                     ))
                 } else {
@@ -151,13 +167,32 @@ async fn main() -> anyhow::Result<()> {
                 sync_cert_path: settings.sync_cert_path,
                 sync_key_path: settings.sync_key_path,
                 auth_token,
+                cert_sync,
             }));
 
             let bind_host = settings.listen_host.as_str();
-            let listener = TcpListener::bind((bind_host, settings.listen_port))
+            let resolved_addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((bind_host, settings.listen_port))
+                    .await
+                    .with_context(|| format!("resolving {bind_host}:{}", settings.listen_port))?
+                    .collect();
+            if resolved_addrs.is_empty()
+                || resolved_addrs
+                    .iter()
+                    .any(|addr| !vibecast_sdk::is_loopback_ip(addr.ip()))
+            {
+                bail!(
+                    "refusing to bind {bind_host}:{}: must resolve exclusively to loopback addresses",
+                    settings.listen_port
+                );
+            }
+            let listener = TcpListener::bind(resolved_addrs.as_slice())
                 .await
                 .with_context(|| format!("binding {bind_host}:{}", settings.listen_port))?;
             let bound = listener.local_addr()?;
+            if !vibecast_sdk::is_loopback_ip(bound.ip()) {
+                bail!("refusing to serve on non-loopback address {bound}");
+            }
             tracing::info!(
                 listen = %bound,
                 donor = format_args!("{donor_host}:{}", settings.donor_port),

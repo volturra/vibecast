@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,14 +18,69 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use vibecast_sdk::is_loopback_ip;
-use vibecast_security::sha256_hex;
 
-use crate::donor::{fetch_donor_tls_cert_der, sync_cert_pem_from_donor, RemoteDonorSigner};
+use crate::donor::{fetch_donor_tls_cert_der, RemoteDonorSigner};
 use crate::error::SignerError;
-use crate::keys::{encode_pem, key_spki_sha256, write_cert_pem_atomic};
+use crate::keys::{cert_spki_sha256, encode_pem, ensure_key_matches_cert, write_cert_pem_atomic};
 use crate::proto::{cert_validity_iso, parse_x509_der, MAX_CHALLENGE_BYTES, MAX_NONCE_BYTES};
 
 const MAX_BODY_BYTES: usize = 65_536;
+
+/// Coordinates concurrent `sync_cert_path` writers using monotonic fetch
+/// sequence numbers without holding a lock across donor network I/O so stale
+/// snapshots can never overwrite a newer certificate.
+#[derive(Debug, Default)]
+pub struct CertSyncCoord {
+    next_seq: AtomicU64,
+    last_written_seq: std::sync::Mutex<u64>,
+}
+
+impl CertSyncCoord {
+    /// Allocate a sequence number before starting a donor TLS certificate fetch.
+    #[must_use]
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Write `cert_der` only if `seq` is strictly newer than the last committed
+    /// write. Returns `Ok(Some(updated))` when written, or `Ok(None)` if skipped
+    /// as stale.
+    pub fn write_if_newer(
+        &self,
+        seq: u64,
+        cert_der: &[u8],
+        cert_path: &std::path::Path,
+        key_path: Option<&std::path::Path>,
+    ) -> Result<Option<bool>, SignerError> {
+        let mut last = self
+            .last_written_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seq <= *last {
+            return Ok(None);
+        }
+        let report = write_cert_pem_atomic(cert_der, cert_path, key_path)?;
+        *last = seq;
+        Ok(Some(report.updated))
+    }
+
+    /// Run [`Self::write_if_newer`] on Tokio's blocking pool so disk I/O,
+    /// `fsync`, and lock contention never stall async worker threads.
+    pub async fn write_if_newer_async(
+        self: &Arc<Self>,
+        seq: u64,
+        cert_der: Vec<u8>,
+        cert_path: PathBuf,
+        key_path: Option<PathBuf>,
+    ) -> Result<Option<bool>, SignerError> {
+        let coord = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            coord.write_if_newer(seq, &cert_der, &cert_path, key_path.as_deref())
+        })
+        .await
+        .map_err(|err| SignerError::Donor(format!("cert sync worker failed: {err}")))?
+    }
+}
 
 /// Shared state for the loopback HTTP signing server.
 pub struct HttpAppConfig {
@@ -32,6 +88,7 @@ pub struct HttpAppConfig {
     pub sync_cert_path: Option<PathBuf>,
     pub sync_key_path: Option<PathBuf>,
     pub auth_token: Option<String>,
+    pub cert_sync: Arc<CertSyncCoord>,
 }
 
 impl std::fmt::Debug for HttpAppConfig {
@@ -62,33 +119,64 @@ pub fn create_router(state: Arc<HttpAppConfig>) -> Router {
 }
 
 /// Spawn a cancellable background task that periodically syncs the donor's
-/// live TLS certificate to `sync_cert_path`.
+/// live TLS certificate to `sync_cert_path`, using `cert_sync` to avoid stale
+/// overwrites without holding a lock across donor network I/O.
 pub fn spawn_cert_poller(
     signer: Arc<RemoteDonorSigner>,
     sync_cert_path: PathBuf,
     sync_key_path: Option<PathBuf>,
     interval: Duration,
+    cert_sync: Arc<CertSyncCoord>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if interval.is_zero() {
+            return;
+        }
         let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // First tick fires immediately; skip it because initial sync runs before bind.
         ticker.tick().await;
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
-                    if let Err(err) = sync_cert_pem_from_donor(
-                        &signer.donor_host,
-                        signer.donor_port,
-                        &sync_cert_path,
-                        sync_key_path.as_deref(),
-                        signer.timeout,
-                    ).await {
-                        tracing::warn!(%err, "background donor TLS cert sync failed");
-                    }
-                }
+                biased;
                 _ = async { let _ = shutdown_rx.wait_for(|&stopped| stopped).await; } => {
                     break;
+                }
+                _ = ticker.tick() => {
+                    let seq = cert_sync.next_seq();
+                    let fetch_result = tokio::select! {
+                        biased;
+                        _ = async { let _ = shutdown_rx.wait_for(|&stopped| stopped).await; } => {
+                            break;
+                        }
+                        res = fetch_donor_tls_cert_der(
+                            &signer.donor_host,
+                            signer.donor_port,
+                            signer.timeout,
+                        ) => res,
+                    };
+                    match fetch_result {
+                        Ok(cert_der) => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            if let Err(err) = cert_sync
+                                .write_if_newer_async(
+                                    seq,
+                                    cert_der,
+                                    sync_cert_path.clone(),
+                                    sync_key_path.clone(),
+                                )
+                                .await
+                            {
+                                tracing::warn!(%err, "background donor TLS cert sync failed");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "background donor TLS cert sync failed");
+                        }
+                    }
                 }
             }
         }
@@ -191,6 +279,28 @@ fn random_nonce_16() -> Result<[u8; 16], SignerError> {
     Ok(nonce)
 }
 
+fn tls_key_mismatch_response(err: &SignerError) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": "tls_key_mismatch",
+            "detail": err.to_string(),
+        })),
+    )
+        .into_response()
+}
+
+fn check_key_or_response(cert_der: &[u8], key_path: Option<&std::path::Path>) -> Option<Response> {
+    match ensure_key_matches_cert(cert_der, key_path) {
+        Ok(()) => None,
+        Err(err @ SignerError::TlsKeyMismatch { .. }) => Some(tls_key_mismatch_response(&err)),
+        Err(err) => Some(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &err.to_string(),
+        )),
+    }
+}
+
 async fn health_handler(State(state): State<Arc<HttpAppConfig>>) -> Response {
     let nonce = match random_nonce_16() {
         Ok(n) => n,
@@ -203,19 +313,32 @@ async fn health_handler(State(state): State<Arc<HttpAppConfig>>) -> Response {
         }
     };
     match state.signer.sign_nonce(&nonce, 1, 1, None).await {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(json!({
-                "ready": true,
-                "tls_cert_sha256": result.summary.tls_cert_sha256,
-                "tls_cert_not_after": result.summary.tls_cert_not_after,
-                "client_cert_subject": result.summary.client_cert_subject,
-                "chain_verified": result.summary.chain_verified,
-                "crl_present": result.summary.crl_present,
-                "elapsed_ms": result.elapsed_ms,
-            })),
-        )
-            .into_response(),
+        Ok(result) => {
+            if let Err(err) =
+                ensure_key_matches_cert(&result.tls_cert_der, state.sync_key_path.as_deref())
+            {
+                let body = match err {
+                    SignerError::TlsKeyMismatch { .. } => {
+                        json!({ "ready": false, "error": "tls_key_mismatch", "detail": err.to_string() })
+                    }
+                    other => json!({ "ready": false, "error": other.to_string() }),
+                };
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ready": true,
+                    "tls_cert_sha256": result.summary.tls_cert_sha256,
+                    "tls_cert_not_after": result.summary.tls_cert_not_after,
+                    "client_cert_subject": result.summary.client_cert_subject,
+                    "chain_verified": result.summary.chain_verified,
+                    "crl_present": result.summary.crl_present,
+                    "elapsed_ms": result.elapsed_ms,
+                })),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "ready": false, "error": err.to_string() })),
@@ -241,27 +364,15 @@ async fn identity_handler(State(state): State<Arc<HttpAppConfig>>) -> Response {
         Err(err) => return json_error(StatusCode::SERVICE_UNAVAILABLE, &err.to_string()),
     };
 
-    let cert_sha256 = sha256_hex(&tls_cert_der);
-    let spki_sha256 = sha256_hex(cert.public_key().raw);
+    let cert_sha256 = vibecast_security::sha256_hex(&tls_cert_der);
+    let spki_sha256 = match cert_spki_sha256(&tls_cert_der) {
+        Ok(s) => s,
+        Err(err) => return json_error(StatusCode::SERVICE_UNAVAILABLE, &err.to_string()),
+    };
     let (not_before, not_after) = cert_validity_iso(&cert);
 
-    if let Some(key_path) = state.sync_key_path.as_deref() {
-        let expected_spki = match key_spki_sha256(key_path) {
-            Ok(s) => s,
-            Err(err) => return json_error(StatusCode::SERVICE_UNAVAILABLE, &err.to_string()),
-        };
-        if spki_sha256 != expected_spki {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": "tls_key_mismatch",
-                    "detail": format!(
-                        "donor TLS cert public key ({spki_sha256}) does not match local key ({expected_spki})"
-                    ),
-                })),
-            )
-                .into_response();
-        }
+    if let Some(resp) = check_key_or_response(&tls_cert_der, state.sync_key_path.as_deref()) {
+        return resp;
     }
 
     let pem = encode_pem("CERTIFICATE", &tls_cert_der);
@@ -344,6 +455,7 @@ async fn sign_handler(State(state): State<Arc<HttpAppConfig>>, body: Bytes) -> R
         }
     };
 
+    let fetch_seq = state.cert_sync.next_seq();
     let sign_result = if has_challenge {
         if obj.contains_key("signature_algorithm") || obj.contains_key("hash_algorithm") {
             return json_error(
@@ -388,6 +500,11 @@ async fn sign_handler(State(state): State<Arc<HttpAppConfig>>, body: Bytes) -> R
 
     match sign_result {
         Ok(result) => {
+            if let Some(resp) =
+                check_key_or_response(&result.tls_cert_der, state.sync_key_path.as_deref())
+            {
+                return resp;
+            }
             let response_b64 = BASE64_STANDARD.encode(&result.device_auth_response);
             let s = result.summary;
             (
@@ -418,24 +535,27 @@ async fn sign_handler(State(state): State<Arc<HttpAppConfig>>, body: Bytes) -> R
             not_after,
             tls_cert_der,
         }) => {
+            if let Some(resp) = check_key_or_response(&tls_cert_der, state.sync_key_path.as_deref())
+            {
+                return resp;
+            }
             let mut cert_synced = false;
             if let Some(sync_cert_path) = state.sync_cert_path.as_deref() {
                 if !tls_cert_der.is_empty() {
-                    match write_cert_pem_atomic(
-                        &tls_cert_der,
-                        sync_cert_path,
-                        state.sync_key_path.as_deref(),
-                    ) {
-                        Ok(info) => cert_synced = info.updated,
+                    match state
+                        .cert_sync
+                        .write_if_newer_async(
+                            fetch_seq,
+                            tls_cert_der,
+                            sync_cert_path.to_path_buf(),
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(Some(updated)) => cert_synced = updated,
+                        Ok(None) => cert_synced = false,
                         Err(err @ SignerError::TlsKeyMismatch { .. }) => {
-                            return (
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                Json(json!({
-                                    "error": "tls_key_mismatch",
-                                    "detail": err.to_string(),
-                                })),
-                            )
-                                .into_response();
+                            return tls_key_mismatch_response(&err);
                         }
                         Err(err) => {
                             return json_error(StatusCode::SERVICE_UNAVAILABLE, &err.to_string());
@@ -501,5 +621,114 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secrex"));
         assert!(!constant_time_eq(b"secret", b"secret2"));
         assert!(!constant_time_eq(b"", b"a"));
+    }
+
+    #[test]
+    fn cert_sync_coord_skips_stale_writes_and_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("donor.cert.pem");
+        let make_der = |cn: &str| {
+            let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let params = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+            params.self_signed(&kp).unwrap().der().to_vec()
+        };
+        let cert_v1 = make_der("v1");
+        let cert_v2 = make_der("v2");
+
+        let coord = CertSyncCoord::default();
+        let s1 = coord.next_seq();
+        let s2 = coord.next_seq();
+        assert!(s2 > s1);
+
+        // Newer fetch commits first.
+        assert_eq!(
+            coord
+                .write_if_newer(s2, &cert_v2, &cert_path, None)
+                .unwrap(),
+            Some(true)
+        );
+        // Delayed older fetch is skipped without overwriting cert_v2.
+        assert_eq!(
+            coord
+                .write_if_newer(s1, &cert_v1, &cert_path, None)
+                .unwrap(),
+            None
+        );
+        let expected_v2 = encode_pem("CERTIFICATE", &cert_v2);
+        assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), expected_v2);
+    }
+
+    #[tokio::test]
+    async fn cert_sync_coord_write_if_newer_async_skips_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("donor.cert.pem");
+        let make_der = |cn: &str| {
+            let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let params = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+            params.self_signed(&kp).unwrap().der().to_vec()
+        };
+        let cert_v1 = make_der("async-v1");
+        let cert_v2 = make_der("async-v2");
+
+        let coord = Arc::new(CertSyncCoord::default());
+        let s1 = coord.next_seq();
+        let s2 = coord.next_seq();
+        assert_eq!(
+            coord
+                .write_if_newer_async(s2, cert_v2.clone(), cert_path.clone(), None)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            coord
+                .write_if_newer_async(s1, cert_v1, cert_path.clone(), None)
+                .await
+                .unwrap(),
+            None
+        );
+        let expected_v2 = encode_pem("CERTIFICATE", &cert_v2);
+        assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), expected_v2);
+    }
+
+    #[tokio::test]
+    async fn spawn_cert_poller_cancels_inflight_fetch_on_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let stall_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                // Hold socket open without replying so TLS handshake stalls.
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(RemoteDonorSigner::new(
+            addr.ip().to_string(),
+            addr.port(),
+            Duration::from_secs(30),
+        ));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let poller = spawn_cert_poller(
+            signer,
+            dir.path().join("donor.cert.pem"),
+            None,
+            Duration::from_millis(20),
+            Arc::new(CertSyncCoord::default()),
+            shutdown_rx,
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("poller connected to stalling donor")
+            .unwrap();
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), poller)
+            .await
+            .expect("poller exited promptly on shutdown")
+            .unwrap();
+        stall_task.abort();
     }
 }
