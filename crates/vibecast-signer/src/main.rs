@@ -220,6 +220,38 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+fn is_log_level_name(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "trace" | "debug" | "info" | "warn" | "error" | "off"
+    )
+}
+
+fn find_top_level_eq(dir: &str) -> Result<Option<usize>, ()> {
+    let mut bracket_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut found: Option<usize> = None;
+    for (idx, ch) in dir.char_indices() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.checked_sub(1).ok_or(())?,
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.checked_sub(1).ok_or(())?,
+            '=' if bracket_depth == 0 && brace_depth == 0 => {
+                if found.is_some() {
+                    return Err(());
+                }
+                found = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    if bracket_depth != 0 || brace_depth != 0 {
+        return Err(());
+    }
+    Ok(found)
+}
+
 fn build_env_filter(log_level: Option<&str>) -> anyhow::Result<EnvFilter> {
     match log_level {
         Some(level) => {
@@ -227,7 +259,33 @@ fn build_env_filter(log_level: Option<&str>) -> anyhow::Result<EnvFilter> {
             if trimmed.is_empty() {
                 bail!("invalid --log-level value: must not be empty or whitespace");
             }
-            EnvFilter::try_new(trimmed)
+            let mut normalized = Vec::new();
+            for raw_dir in trimmed.split(',') {
+                let dir = raw_dir.trim();
+                if dir.is_empty() {
+                    bail!("invalid --log-level value: {level:?}");
+                }
+                let eq_pos = find_top_level_eq(dir)
+                    .map_err(|()| anyhow::anyhow!("invalid --log-level value: {level:?}"))?;
+                if let Some(idx) = eq_pos {
+                    let target = dir[..idx].trim();
+                    let lvl = dir[idx + 1..].trim();
+                    if target.is_empty() || lvl.is_empty() {
+                        bail!("invalid --log-level value: {level:?}");
+                    }
+                    if !target.contains(['[', ']']) && !is_log_level_name(lvl) {
+                        bail!("invalid --log-level value: {level:?}");
+                    }
+                    normalized.push(format!("{target}={lvl}"));
+                } else {
+                    if !dir.contains(['[', ']']) && !is_log_level_name(dir) {
+                        bail!("invalid --log-level value: {level:?}");
+                    }
+                    normalized.push(dir.to_string());
+                }
+            }
+            let canonical = normalized.join(",");
+            EnvFilter::try_new(&canonical)
                 .with_context(|| format!("invalid --log-level value: {level:?}"))
         }
         None => Ok(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))),
@@ -267,10 +325,36 @@ mod tests {
     #[test]
     fn build_env_filter_accepts_valid_and_rejects_invalid_log_levels() {
         assert!(build_env_filter(Some("debug")).is_ok());
+        assert!(build_env_filter(Some("INFO")).is_ok());
+        assert!(build_env_filter(Some("off")).is_ok());
         assert!(build_env_filter(Some("vibecast_signer=trace,warn")).is_ok());
-        assert!(build_env_filter(Some("")).is_err());
-        assert!(build_env_filter(Some("   ")).is_err());
-        assert!(build_env_filter(Some("vibecast_signer=bogus")).is_err());
-        assert!(build_env_filter(Some("===")).is_err());
+        assert!(build_env_filter(Some("vibecast_signer=debug , warn")).is_ok());
+        assert!(build_env_filter(Some("hyper[request{method=GET}]=debug")).is_ok());
+        assert!(build_env_filter(Some("[req{id=1}]=info")).is_ok());
+        // Verify spaced global directive is normalized so it is not misparsed as a TRACE target.
+        let spaced = build_env_filter(Some("vibecast_signer=debug, warn")).unwrap();
+        assert_eq!(spaced.to_string(), "vibecast_signer=debug,warn");
+
+        for bad in [
+            "",
+            "   ",
+            "bogus",
+            ",",
+            ",,,",
+            "bogus,",
+            ",info",
+            "warn,debg",
+            "bogus=",
+            "=info",
+            "vibecast_signer=bogus",
+            "vibecast_signer=debug=trace",
+            "[unclosed=debug",
+            "===",
+        ] {
+            assert!(
+                build_env_filter(Some(bad)).is_err(),
+                "expected reject --log-level={bad:?}"
+            );
+        }
     }
 }

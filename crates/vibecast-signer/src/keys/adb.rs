@@ -8,7 +8,8 @@ use tokio::process::Command;
 
 use crate::error::SignerError;
 
-use super::spki::{extract_pkcs8_key_from_cast_shell_conf, KeyBootstrapReport};
+use super::spki::KeyBootstrapReport;
+use super::store::extract_pkcs8_key_from_cast_shell_conf;
 
 /// Default path of the donor's `cast_shell.conf.large` on Android TV.
 pub const DEFAULT_CAST_SHELL_CONF_PATH: &str =
@@ -31,7 +32,7 @@ fn validate_remote_conf_path(conf_path: &str) -> Result<(), SignerError> {
 /// Read the donor's Cast shell JSON configuration at `conf_path` over
 /// `adb shell su -c` and extract `Key_B` as a `0o600` PKCS#8 PEM file.
 ///
-/// Requires an `su` binary / root shell on the donor device. `conf_path` must
+/// Requires an `su` binary on the donor device. `conf_path` must
 /// start with `/`, contain only ASCII `[A-Za-z0-9/_.-]` characters, have
 /// length >= 2, and contain no `..` path segments. The `adb` call times out
 /// after 15 seconds and kills the child process on drop.

@@ -56,7 +56,7 @@ pub struct CliArgs {
     #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["self_test", "serve", "bootstrap_adb_key"])]
     pub sync_tls: bool,
 
-    /// Extract persistent Key_B via `adb shell su -c` (requires an `su` binary / root shell on the device) to 0600 PEM.
+    /// Extract persistent Key_B via `adb shell su -c` (requires an `su` binary on the donor device) to 0600 PEM.
     #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["self_test", "serve", "sync_tls"])]
     pub bootstrap_adb_key: bool,
 
@@ -193,7 +193,8 @@ fn normalize_cli_path(path: &Path, flag: &str) -> Result<PathBuf, SignerError> {
             "{flag} must be a non-empty path"
         )));
     }
-    Ok(expand_tilde(path))
+    // Preserve non-UTF-8 bytes verbatim instead of passing through lossy tilde expansion.
+    Ok(path.to_path_buf())
 }
 
 fn resolve_config_path(raw: &str, base_dir: &Path) -> Result<PathBuf, SignerError> {
@@ -265,15 +266,24 @@ pub fn validate_loopback_bind_host(raw: &str) -> Result<String, SignerError> {
     Ok(normalized.to_string())
 }
 
-fn env_non_empty(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
-    env.get(key)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+fn env_value_opt(env: &BTreeMap<String, String>, key: &str) -> Result<Option<String>, SignerError> {
+    let Some(raw) = env.get(key) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SignerError::BadRequest(format!(
+            "{key} must not be empty or whitespace"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn parse_env_u16(env: &BTreeMap<String, String>, key: &str) -> Result<Option<u16>, SignerError> {
-    match env_non_empty(env, key) {
+    match env_value_opt(env, key)? {
         Some(v) => v
             .parse::<u16>()
             .map(Some)
@@ -283,7 +293,7 @@ fn parse_env_u16(env: &BTreeMap<String, String>, key: &str) -> Result<Option<u16
 }
 
 fn parse_env_f64(env: &BTreeMap<String, String>, key: &str) -> Result<Option<f64>, SignerError> {
-    match env_non_empty(env, key) {
+    match env_value_opt(env, key)? {
         Some(v) => v
             .parse::<f64>()
             .map(Some)
@@ -303,7 +313,7 @@ fn resolve_string_option(
     if let Some(raw) = cli {
         return validate_non_empty_str(raw, cli_label).map(Some);
     }
-    if let Some(val) = env_non_empty(env, env_key) {
+    if let Some(val) = env_value_opt(env, env_key)? {
         return Ok(Some(val));
     }
     match toml {
@@ -323,7 +333,7 @@ fn resolve_path_option(
     if let Some(p) = cli {
         return normalize_cli_path(p, cli_flag).map(Some);
     }
-    if let Some(e) = env_non_empty(env, env_key) {
+    if let Some(e) = env_value_opt(env, env_key)? {
         return Ok(Some(expand_tilde(Path::new(&e))));
     }
     match toml {
@@ -348,10 +358,14 @@ pub fn resolve_settings(
         RunMode::Serve
     };
 
-    let explicit_config = match args.config.as_deref() {
-        Some(p) => Some(normalize_cli_path(p, "--config")?),
-        None => env_non_empty(env, "CAST_SIGNER_CONFIG").map(|p| expand_tilde(Path::new(&p))),
-    };
+    let explicit_config = resolve_path_option(
+        args.config.as_deref(),
+        "--config",
+        env,
+        "CAST_SIGNER_CONFIG",
+        None,
+        Path::new("."),
+    )?;
 
     let (toml_cfg, base_dir) = load_effective_toml_config(explicit_config, fallback_config_path)?;
 
@@ -504,6 +518,20 @@ pub fn resolve_settings(
     })
 }
 
+const KNOWN_SIGNER_ENV_VARS: &[&str] = &[
+    "CAST_SIGNER_CONFIG",
+    "CAST_SIGNER_DONOR_HOST",
+    "CAST_SIGNER_DONOR_PORT",
+    "CAST_SIGNER_TIMEOUT",
+    "CAST_SIGNER_LISTEN_HOST",
+    "CAST_SIGNER_LISTEN_PORT",
+    "CAST_SIGNER_SYNC_CERT_PATH",
+    "CAST_SIGNER_SYNC_KEY_PATH",
+    "CAST_SIGNER_TOKEN_FILE",
+    "CAST_SIGNER_CERT_POLL_SECONDS",
+    "CAST_SIGNER_ADB_SERIAL",
+];
+
 fn collect_signer_env<I>(vars: I) -> Result<BTreeMap<String, String>, SignerError>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
@@ -513,7 +541,7 @@ where
         let Ok(key) = raw_key.into_string() else {
             continue;
         };
-        if !key.starts_with("CAST_SIGNER_") {
+        if !KNOWN_SIGNER_ENV_VARS.contains(&key.as_str()) {
             continue;
         }
         let val = raw_val
@@ -524,7 +552,11 @@ where
     Ok(env)
 }
 
-/// Snapshot process environment variables whose names start with `CAST_SIGNER_`.
+/// Snapshot known `CAST_SIGNER_*` environment variables.
+///
+/// Skips unrelated and unknown non-UTF-8 environment entries, and returns
+/// `Err(SignerError::BadRequest)` if a known `CAST_SIGNER_*` variable contains
+/// non-UTF-8 bytes.
 pub fn current_signer_env() -> Result<BTreeMap<String, String>, SignerError> {
     collect_signer_env(std::env::vars_os())
 }
@@ -765,7 +797,22 @@ token_file = "signer.token"
     #[test]
     fn trims_and_rejects_empty_cli_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("absent.toml");
+        let cfg_path = dir.path().join("signer.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+sync_cert_path = "from-toml.cert.pem"
+sync_key_path = "from-toml.key.pem"
+token_file = "from-toml.token"
+"#,
+        )
+        .unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("CAST_SIGNER_CONFIG".into(), cfg_path.display().to_string());
+        env.insert("CAST_SIGNER_SYNC_CERT_PATH".into(), "/env/cert.pem".into());
+        env.insert("CAST_SIGNER_SYNC_KEY_PATH".into(), "/env/key.pem".into());
+        env.insert("CAST_SIGNER_TOKEN_FILE".into(), "/env/token".into());
+
         for flag in [
             "--config",
             "--sync-cert-path",
@@ -776,31 +823,115 @@ token_file = "signer.token"
             "--key-path",
         ] {
             for bad in ["", "   "] {
-                if let Ok(args) = CliArgs::try_parse_from(["vibecast-signer", flag, bad]) {
-                    assert!(
-                        resolve_settings(&args, &BTreeMap::new(), Some(&missing)).is_err(),
-                        "expected reject {flag}={bad:?}"
-                    );
-                }
+                let err_msg = match CliArgs::try_parse_from(["vibecast-signer", flag, bad]) {
+                    Err(e) => e.to_string(),
+                    Ok(args) => resolve_settings(&args, &env, Some(&cfg_path))
+                        .unwrap_err()
+                        .to_string(),
+                };
+                assert!(
+                    err_msg.contains(flag),
+                    "expected error for {flag}={bad:?} to name flag, got: {err_msg}"
+                );
             }
         }
 
+        let valid_cfg = dir.path().join("valid.toml");
+        std::fs::write(&valid_cfg, "donor_host = \"10.0.0.10\"\n").unwrap();
+        let cfg_arg = format!("  {}  ", valid_cfg.display());
         let args = CliArgs::parse_from([
             "vibecast-signer",
+            "--config",
+            &cfg_arg,
             "--sync-cert-path",
             "  /tmp/donor.cert.pem  ",
+            "--sync-key-path",
+            "  /tmp/device.key.pem  ",
             "--token-file",
             "  /tmp/signer.token  ",
+            "--key-out",
+            "  /tmp/out.key.pem  ",
+            "--cert-out",
+            "  /tmp/out.cert.pem  ",
+            "--key-path",
+            "  /tmp/check.key.pem  ",
         ]);
-        let resolved = resolve_settings(&args, &BTreeMap::new(), Some(&missing)).unwrap();
+        let resolved = resolve_settings(&args, &BTreeMap::new(), None).unwrap();
+        assert_eq!(resolved.donor_host.as_deref(), Some("10.0.0.10"));
         assert_eq!(
             resolved.sync_cert_path.as_deref(),
             Some(Path::new("/tmp/donor.cert.pem"))
         );
         assert_eq!(
+            resolved.sync_key_path.as_deref(),
+            Some(Path::new("/tmp/device.key.pem"))
+        );
+        assert_eq!(
             resolved.token_file.as_deref(),
             Some(Path::new("/tmp/signer.token"))
         );
+        assert_eq!(
+            resolved.key_out.as_deref(),
+            Some(Path::new("/tmp/out.key.pem"))
+        );
+        assert_eq!(
+            resolved.cert_out.as_deref(),
+            Some(Path::new("/tmp/out.cert.pem"))
+        );
+        assert_eq!(
+            resolved.key_path.as_deref(),
+            Some(Path::new("/tmp/check.key.pem"))
+        );
+    }
+
+    #[test]
+    fn rejects_whitespace_only_env_vars_while_empty_falls_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("signer.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+donor_host = "10.0.0.10"
+sync_cert_path = "from-toml.cert.pem"
+donor_port = 8123
+"#,
+        )
+        .unwrap();
+
+        let mut empty_env = BTreeMap::new();
+        empty_env.insert("CAST_SIGNER_DONOR_HOST".into(), "".into());
+        empty_env.insert("CAST_SIGNER_SYNC_CERT_PATH".into(), "".into());
+        empty_env.insert("CAST_SIGNER_DONOR_PORT".into(), "".into());
+        let args = CliArgs::parse_from(["vibecast-signer"]);
+        let resolved = resolve_settings(&args, &empty_env, Some(&cfg_path)).unwrap();
+        assert_eq!(resolved.donor_host.as_deref(), Some("10.0.0.10"));
+        assert_eq!(resolved.donor_port, 8123);
+        assert_eq!(
+            resolved.sync_cert_path.as_deref(),
+            Some(dir.path().join("from-toml.cert.pem").as_path())
+        );
+
+        for key in [
+            "CAST_SIGNER_CONFIG",
+            "CAST_SIGNER_DONOR_HOST",
+            "CAST_SIGNER_DONOR_PORT",
+            "CAST_SIGNER_TIMEOUT",
+            "CAST_SIGNER_LISTEN_HOST",
+            "CAST_SIGNER_LISTEN_PORT",
+            "CAST_SIGNER_SYNC_CERT_PATH",
+            "CAST_SIGNER_SYNC_KEY_PATH",
+            "CAST_SIGNER_TOKEN_FILE",
+            "CAST_SIGNER_CERT_POLL_SECONDS",
+            "CAST_SIGNER_ADB_SERIAL",
+        ] {
+            let mut ws_env = BTreeMap::new();
+            ws_env.insert(key.into(), "   ".into());
+            let err = resolve_settings(&args, &ws_env, Some(&cfg_path)).unwrap_err();
+            assert!(
+                err.to_string().contains(key),
+                "expected whitespace error for {key}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -855,6 +986,10 @@ token_file = "signer.token"
                 OsString::from_vec(vec![0xff, 0x01]),
             ),
             (
+                OsString::from("CAST_SIGNER_UNKNOWN_EXTRA"),
+                OsString::from_vec(vec![0xff, 0x02]),
+            ),
+            (
                 OsString::from("CAST_SIGNER_DONOR_HOST"),
                 OsString::from("10.0.0.5"),
             ),
@@ -873,5 +1008,17 @@ token_file = "signer.token"
         let err = collect_signer_env(bad_signer).unwrap_err();
         assert!(err.to_string().contains("CAST_SIGNER_DONOR_HOST"));
         assert!(err.to_string().contains("UTF-8"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_cli_path_preserves_non_utf8_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let raw = OsString::from_vec(vec![
+            b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'p', b'e', b'm',
+        ]);
+        let normalized = normalize_cli_path(Path::new(&raw), "--sync-cert-path").unwrap();
+        assert_eq!(normalized.as_os_str().as_bytes(), raw.as_bytes());
     }
 }

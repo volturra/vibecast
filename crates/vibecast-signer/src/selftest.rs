@@ -10,18 +10,18 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use vibecast_proto::{HashAlgorithm, SignatureAlgorithm};
 
-use crate::donor::{RemoteDonorSigner, SignResult};
+use crate::donor::{remaining_timeout, RemoteDonorSigner, SignResult};
 use crate::error::SignerError;
-use crate::http::{create_router, random_nonce_16, CertSyncCoord, HttpAppConfig};
+use crate::http::{create_router, CertSyncCoord, HttpAppConfig};
 use crate::proto::{
-    build_device_auth_challenge, replace_auth_response_crl, verify_device_auth_response,
-    VerificationSummary,
+    build_device_auth_challenge, random_nonce_16, replace_auth_response_crl,
+    verify_device_auth_response, VerificationSummary,
 };
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_HTTP_RAW_BYTES: usize = MAX_HTTP_HEADER_BYTES + MAX_HTTP_RESPONSE_BYTES + 64 * 1024;
-const MAX_HTTP_SELF_TEST_TIMEOUT: Duration = Duration::from_secs(30);
+const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn summary_fully_verified(summary: &VerificationSummary) -> bool {
     summary.sender_nonce_matched && summary.signature_verified && summary.chain_verified
@@ -92,7 +92,7 @@ pub async fn run_self_test(
         HashAlgorithm::Sha256 as i32,
     )?;
     let base_res = signer.sign_challenge(&crl_challenge, None).await?;
-    let tls_der = &sequential[0].tls_cert_der;
+    let tls_der = &base_res.tls_cert_der;
 
     let synthetic_crl = b"synthetic-crl-bytes";
     let replaced = replace_auth_response_crl(&base_res.device_auth_response, Some(synthetic_crl))?;
@@ -133,7 +133,6 @@ pub async fn run_self_test(
 
     // 5. Loopback HTTP API check using in-process Axum listener + HTTP/1.1 client.
     let ephemeral_token = hex::encode(random_nonce_16()?);
-    let http_timeout = timeout.min(MAX_HTTP_SELF_TEST_TIMEOUT);
     let app = create_router(Arc::new(HttpAppConfig {
         signer: Arc::clone(&signer),
         sync_cert_path: None,
@@ -144,7 +143,7 @@ pub async fn run_self_test(
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
+    let mut server = tokio::spawn(async move {
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
@@ -153,9 +152,14 @@ pub async fn run_self_test(
     });
 
     let http_check =
-        run_http_self_test(addr, &live_tls_sha, tls_der, &ephemeral_token, http_timeout).await;
+        run_http_self_test(addr, &live_tls_sha, tls_der, &ephemeral_token, timeout).await;
     let _ = shutdown_tx.send(());
-    let _ = server.await;
+    if tokio::time::timeout(SERVER_SHUTDOWN_TIMEOUT, &mut server)
+        .await
+        .is_err()
+    {
+        server.abort();
+    }
     let (health_ready, sign_verified, rotate_ok) = http_check?;
 
     let first = &sequential[0].summary;
@@ -271,16 +275,6 @@ async fn run_http_self_test(
     ))
 }
 
-fn remaining_timeout(deadline: tokio::time::Instant) -> Result<Duration, SignerError> {
-    let now = tokio::time::Instant::now();
-    if now >= deadline {
-        return Err(SignerError::Donor(
-            "HTTP request timed out in self-test".into(),
-        ));
-    }
-    Ok(deadline - now)
-}
-
 fn trim_ows_end(mut bytes: &[u8]) -> &[u8] {
     while let Some((&last, rest)) = bytes.split_last() {
         if last == b' ' || last == b'\t' {
@@ -290,6 +284,29 @@ fn trim_ows_end(mut bytes: &[u8]) -> &[u8] {
         }
     }
     bytes
+}
+
+fn validate_header_line<'a>(
+    line: &'a [u8],
+    kind: &str,
+) -> Result<(&'a [u8], &'a [u8]), SignerError> {
+    if line.iter().any(|&b| b == b'\r' || b == b'\n') {
+        return Err(SignerError::Donor(format!(
+            "invalid line terminator in {kind} in self-test"
+        )));
+    }
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        return Err(SignerError::Donor(format!(
+            "malformed {kind} line in self-test"
+        )));
+    };
+    let name = &line[..colon];
+    if name.is_empty() || name.iter().any(|b| b.is_ascii_whitespace()) {
+        return Err(SignerError::Donor(format!(
+            "malformed {kind} field name in self-test"
+        )));
+    }
+    Ok((name, &line[colon + 1..]))
 }
 
 fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, SignerError> {
@@ -319,8 +336,8 @@ fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, SignerEr
                 "invalid chunk size hex in self-test".into(),
             ));
         }
-        let size_str = std::str::from_utf8(size_bytes)
-            .map_err(|_| SignerError::Donor("invalid chunk size encoding in self-test".into()))?;
+        let size_str =
+            std::str::from_utf8(size_bytes).expect("ASCII hex digits are always valid UTF-8");
         let chunk_len = usize::from_str_radix(size_str, 16)
             .map_err(|_| SignerError::Donor("chunk size overflow in self-test".into()))?;
 
@@ -338,22 +355,7 @@ fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, SignerEr
                 if trailer_line.is_empty() {
                     break;
                 }
-                if trailer_line.iter().any(|&b| b == b'\r' || b == b'\n') {
-                    return Err(SignerError::Donor(
-                        "invalid line terminator in chunked trailer in self-test".into(),
-                    ));
-                }
-                let Some(colon) = trailer_line.iter().position(|&b| b == b':') else {
-                    return Err(SignerError::Donor(
-                        "malformed trailer line in chunked body in self-test".into(),
-                    ));
-                };
-                let name = &trailer_line[..colon];
-                if name.is_empty() || name.iter().any(|b| b.is_ascii_whitespace()) {
-                    return Err(SignerError::Donor(
-                        "malformed trailer field name in chunked body in self-test".into(),
-                    ));
-                }
+                let _ = validate_header_line(trailer_line, "chunked trailer")?;
             }
             if pos != raw.len() {
                 return Err(SignerError::Donor(
@@ -394,6 +396,8 @@ fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, SignerEr
     }
 }
 
+// Minimal zero-dependency HTTP/1.1 client for the loopback self-test server;
+// avoids pulling `reqwest` into `vibecast-signer`'s non-dev dependencies.
 async fn http_exchange(
     addr: std::net::SocketAddr,
     method: &str,
@@ -471,23 +475,16 @@ async fn http_exchange(
         .ok_or_else(|| SignerError::Donor("missing HTTP status in self-test".into()))?;
 
     let mut is_chunked = false;
-    let mut has_transfer_encoding = false;
     let mut content_length: Option<usize> = None;
 
     for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            return Err(SignerError::Donor(
-                "malformed HTTP header line in self-test".into(),
-            ));
-        };
-        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
-            return Err(SignerError::Donor(
-                "malformed HTTP header name in self-test".into(),
-            ));
-        }
-        let value = value.trim();
+        let (name_bytes, value_bytes) = validate_header_line(line.as_bytes(), "HTTP header")?;
+        let name =
+            std::str::from_utf8(name_bytes).expect("header slice originated from UTF-8 header_str");
+        let value = std::str::from_utf8(value_bytes)
+            .expect("header slice originated from UTF-8 header_str")
+            .trim();
         if name.eq_ignore_ascii_case("transfer-encoding") {
-            has_transfer_encoding = true;
             if is_chunked || !value.eq_ignore_ascii_case("chunked") {
                 return Err(SignerError::Donor(
                     "unsupported Transfer-Encoding in self-test".into(),
@@ -514,7 +511,7 @@ async fn http_exchange(
         }
     }
 
-    if has_transfer_encoding && content_length.is_some() {
+    if is_chunked && content_length.is_some() {
         return Err(SignerError::Donor(
             "conflicting Transfer-Encoding and Content-Length in self-test".into(),
         ));
@@ -523,21 +520,20 @@ async fn http_exchange(
     let raw_body = &raw[split + 4..];
     let body = if is_chunked {
         decode_chunked_body(raw_body, MAX_HTTP_RESPONSE_BYTES)?
-    } else if let Some(expected_len) = content_length {
-        if expected_len > MAX_HTTP_RESPONSE_BYTES {
-            return Err(SignerError::Donor(
-                "HTTP response body exceeded size limit in self-test".into(),
-            ));
-        }
-        if raw_body.len() != expected_len {
-            return Err(SignerError::Donor(format!(
-                "HTTP response body length mismatch in self-test: expected {expected_len}, got {}",
-                raw_body.len()
-            )));
-        }
-        raw_body.to_vec()
     } else {
-        if raw_body.len() > MAX_HTTP_RESPONSE_BYTES {
+        if let Some(expected_len) = content_length {
+            if expected_len > MAX_HTTP_RESPONSE_BYTES {
+                return Err(SignerError::Donor(
+                    "HTTP response body exceeded size limit in self-test".into(),
+                ));
+            }
+            if raw_body.len() != expected_len {
+                return Err(SignerError::Donor(format!(
+                    "HTTP response body length mismatch in self-test: expected {expected_len}, got {}",
+                    raw_body.len()
+                )));
+            }
+        } else if raw_body.len() > MAX_HTTP_RESPONSE_BYTES {
             return Err(SignerError::Donor(
                 "HTTP response body exceeded size limit in self-test".into(),
             ));
@@ -695,5 +691,58 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "expected fast timeout, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn http_exchange_rejects_invalid_headers_and_framing() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n{}",
+                "unsupported Transfer-Encoding",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                "unsupported Transfer-Encoding",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n",
+                "conflicting Transfer-Encoding and Content-Length",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
+                "conflicting Content-Length",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}",
+                "body length mismatch",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nX-Bad: a\nb\r\n\r\n",
+                "invalid line terminator",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nX-Bad: a\rb\r\n\r\n",
+                "invalid line terminator",
+            ),
+        ];
+
+        for &(raw_resp, expected_substr) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(raw_resp.as_bytes()).await;
+            });
+            let err = http_exchange(addr, "GET", "/health", None, None, Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            assert!(
+                matches!(err, SignerError::Donor(ref msg) if msg.contains(expected_substr)),
+                "expected error containing {expected_substr:?} for {raw_resp:?}, got {err:?}"
+            );
+        }
     }
 }

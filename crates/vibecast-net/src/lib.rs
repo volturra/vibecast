@@ -10,7 +10,8 @@ use std::net::{IpAddr, Ipv6Addr};
 /// (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`, including Alibaba
 /// metadata `100.100.100.200`), IPv6 Unique Local (`fc00::/7`, including AWS
 /// IMDSv2 IPv6 `fd00:ec2::254`), multicast, or (unless `allow_loopback`)
-/// loopback destination.
+/// loopback destination. Unwraps IPv4-mapped IPv6 addresses (`::ffff:0:0/96`)
+/// and checks them against the IPv4 rules.
 #[must_use]
 pub fn is_restricted_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
@@ -61,8 +62,9 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
 ///
 /// Rejects malformed syntax such as unbalanced or repeated brackets, bracketed
 /// non-IPv6 hosts (`[localhost]`, `[127.0.0.1]`), trailing dots on IP literals
-/// (`127.0.0.1.`, `[::1].`), repeated trailing dots (`localhost..`), empty DNS
-/// labels (`.localhost`, `foo..localhost`), and invalid RFC 1123 labels.
+/// (`127.0.0.1.`, `[::1].`), repeated trailing dots (`localhost..`), DNS names
+/// longer than 253 bytes (excluding an optional single trailing root dot), empty
+/// DNS labels (`.localhost`, `foo..localhost`), and invalid RFC 1123 labels.
 #[must_use]
 pub fn is_loopback_host_str(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -81,6 +83,9 @@ pub fn is_loopback_host_str(raw: &str) -> bool {
         return is_loopback_ip(ip);
     }
     let host = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if host.len() > 253 {
+        return false;
+    }
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -198,6 +203,18 @@ mod tests {
                 "expected {host:?} not to be loopback"
             );
         }
+
+        // RFC 1035 total DNS name length: 253 bytes allowed, 254 bytes rejected.
+        let label = "a".repeat(60);
+        let prefix_254 = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        let host_254 = format!("{prefix_254}.localhost");
+        assert_eq!(host_254.len(), 254);
+        assert!(!is_loopback_host_str(&host_254));
+        let prefix_253 = format!("{label}.{label}.{label}.{}", "b".repeat(60));
+        let host_253 = format!("{prefix_253}.localhost");
+        assert_eq!(host_253.len(), 253);
+        assert!(is_loopback_host_str(&host_253));
+        assert!(is_loopback_host_str(&format!("{host_253}.")));
     }
 
     #[test]

@@ -427,7 +427,7 @@ async fn read_token_file(path: &Path) -> Result<String, PlatformError> {
     })?;
     vibecast_security::normalize_bearer_token(
         &raw,
-        &format!("external auth token file {}", path.display()),
+        format_args!("external auth token file {}", path.display()),
     )
     .map_err(PlatformError::AuthProvider)
 }

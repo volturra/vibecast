@@ -25,7 +25,7 @@ use crate::error::SignerError;
 use crate::keys::{write_cert_pem_atomic, CertSyncReport};
 use crate::proto::{
     build_device_auth_challenge, cert_validity_iso, parse_challenge, parse_x509_der,
-    verify_device_auth_response_for_challenge, VerificationSummary, DEVICE_AUTH_NAMESPACE,
+    verify_device_auth_response_with_spki, VerificationSummary, DEVICE_AUTH_NAMESPACE,
 };
 
 /// Verified signing result produced by [`RemoteDonorSigner`].
@@ -35,6 +35,13 @@ pub struct SignResult {
     pub tls_cert_der: Vec<u8>,
     pub elapsed_ms: f64,
     pub summary: VerificationSummary,
+}
+
+/// Crate-internal pairing of [`SignResult`] with the already-computed donor TLS
+/// certificate SPKI SHA-256 hex digest.
+pub(crate) struct SignResultWithSpki {
+    pub result: SignResult,
+    pub tls_cert_spki_sha256: String,
 }
 
 /// TLS verifier accepting self-signed/Google-Cast donor peer certificates
@@ -108,7 +115,7 @@ fn donor_tls_connector() -> &'static TlsConnector {
     DONOR_TLS_CONNECTOR.get_or_init(|| TlsConnector::from(Arc::new(build_donor_tls_config())))
 }
 
-fn remaining_timeout(deadline: tokio::time::Instant) -> Result<Duration, SignerError> {
+pub(crate) fn remaining_timeout(deadline: tokio::time::Instant) -> Result<Duration, SignerError> {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
         return Err(SignerError::Donor("donor operation timed out".into()));
@@ -191,7 +198,9 @@ pub async fn fetch_donor_tls_cert_der(
     donor_port: u16,
     timeout: Duration,
 ) -> Result<Vec<u8>, SignerError> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| SignerError::BadRequest("timeout overflows instant".into()))?;
     let (_stream, cert_der) = connect_donor_tls(donor_host, donor_port, deadline).await?;
     Ok(cert_der)
 }
@@ -236,6 +245,23 @@ impl RemoteDonorSigner {
         hash_algorithm: i32,
         expected_tls_cert_sha256: Option<&str>,
     ) -> Result<SignResult, SignerError> {
+        self.sign_nonce_with_spki(
+            nonce,
+            signature_algorithm,
+            hash_algorithm,
+            expected_tls_cert_sha256,
+        )
+        .await
+        .map(|r| r.result)
+    }
+
+    pub(crate) async fn sign_nonce_with_spki(
+        &self,
+        nonce: &[u8],
+        signature_algorithm: i32,
+        hash_algorithm: i32,
+        expected_tls_cert_sha256: Option<&str>,
+    ) -> Result<SignResultWithSpki, SignerError> {
         let challenge = build_device_auth_challenge(nonce, signature_algorithm, hash_algorithm)?;
         self.sign_challenge_inner(
             challenge,
@@ -254,6 +280,16 @@ impl RemoteDonorSigner {
         challenge_payload: &[u8],
         expected_tls_cert_sha256: Option<&str>,
     ) -> Result<SignResult, SignerError> {
+        self.sign_challenge_with_spki(challenge_payload, expected_tls_cert_sha256)
+            .await
+            .map(|r| r.result)
+    }
+
+    pub(crate) async fn sign_challenge_with_spki(
+        &self,
+        challenge_payload: &[u8],
+        expected_tls_cert_sha256: Option<&str>,
+    ) -> Result<SignResultWithSpki, SignerError> {
         let (nonce, req_sig_alg, req_hash_alg) = parse_challenge(challenge_payload)?;
         self.sign_challenge_inner(
             challenge_payload.to_vec(),
@@ -272,14 +308,16 @@ impl RemoteDonorSigner {
         req_sig_alg: i32,
         req_hash_alg: i32,
         expected_tls_cert_sha256: Option<&str>,
-    ) -> Result<SignResult, SignerError> {
+    ) -> Result<SignResultWithSpki, SignerError> {
         let started = Instant::now();
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.timeout)
+            .ok_or_else(|| SignerError::BadRequest("timeout overflows instant".into()))?;
 
         let (tls_stream, tls_cert_der) =
             connect_donor_tls(&self.donor_host, self.donor_port, deadline).await?;
 
-        if let Some(expected) = expected_tls_cert_sha256 {
+        let precomputed_tls_sha256 = if let Some(expected) = expected_tls_cert_sha256 {
             let expected_norm = expected.trim().to_ascii_lowercase();
             let tls_sha256 = sha256_hex(&tls_cert_der);
             if expected_norm != tls_sha256 {
@@ -293,7 +331,10 @@ impl RemoteDonorSigner {
                     tls_cert_der,
                 });
             }
-        }
+            Some(tls_sha256)
+        } else {
+            None
+        };
 
         let msg = CastMessage {
             protocol_version: ProtocolVersion::Castv210 as i32,
@@ -333,10 +374,11 @@ impl RemoteDonorSigner {
 
         let payload = response_msg.payload_binary.unwrap_or_default();
 
-        let summary = verify_device_auth_response_for_challenge(
+        let (summary, tls_cert_spki_sha256) = verify_device_auth_response_with_spki(
             &payload,
             nonce,
             &tls_cert_der,
+            precomputed_tls_sha256.as_deref(),
             Some((req_sig_alg, req_hash_alg)),
         )?;
         if !(summary.sender_nonce_matched && summary.signature_verified && summary.chain_verified) {
@@ -347,11 +389,14 @@ impl RemoteDonorSigner {
         }
 
         let elapsed_ms = (started.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
-        Ok(SignResult {
-            device_auth_response: payload,
-            tls_cert_der,
-            elapsed_ms,
-            summary,
+        Ok(SignResultWithSpki {
+            result: SignResult {
+                device_auth_response: payload,
+                tls_cert_der,
+                elapsed_ms,
+                summary,
+            },
+            tls_cert_spki_sha256,
         })
     }
 }

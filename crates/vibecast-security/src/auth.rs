@@ -60,7 +60,10 @@ pub fn build_auth_error(error_type: ErrorType) -> Vec<u8> {
 /// Normalize a bearer token by trimming surrounding whitespace, stripping a
 /// leading UTF-8 BOM (`\u{feff}`), trimming again, and rejecting empty values
 /// or embedded control characters.
-pub fn normalize_bearer_token(raw: &str, source_label: &str) -> Result<String, String> {
+pub fn normalize_bearer_token(
+    raw: &str,
+    source_label: impl std::fmt::Display,
+) -> Result<String, String> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(format!("{source_label} is empty"));
