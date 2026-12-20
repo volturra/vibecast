@@ -306,6 +306,7 @@ pub fn start_upnp_polling(
     }
     *guard = Some(tokio::spawn(async move {
         let mut failures = 0u32;
+        let mut last_tr_state = String::new();
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if !state.lock().unwrap().active {
@@ -333,6 +334,14 @@ pub fn start_upnp_polling(
                     failures = 0;
                     let tr_state =
                         xml_first_text(&tr_xml, "CurrentTransportState").unwrap_or_default();
+                    if tr_state != last_tr_state {
+                        tracing::debug!(
+                            from = %last_tr_state,
+                            to = %tr_state,
+                            "UPnP transport state changed"
+                        );
+                        last_tr_state.clone_from(&tr_state);
+                    }
                     let rel_time =
                         xml_first_text(&pos_xml, "RelTime").and_then(|s| parse_upnp_timestamp(&s));
                     let track_dur = xml_first_text(&pos_xml, "TrackDuration")
@@ -438,9 +447,20 @@ pub fn start_upnp_polling(
                         break;
                     }
                 }
-                (Err(_), _) | (_, Err(_)) => {
+                (Err(err), _) | (_, Err(err)) => {
                     failures += 1;
+                    tracing::debug!(
+                        %err,
+                        failures,
+                        max = MAX_POLL_FAILURES,
+                        "UPnP status poll failed"
+                    );
                     if failures >= MAX_POLL_FAILURES {
+                        tracing::warn!(
+                            %err,
+                            failures,
+                            "UPnP output unreachable; ending playback with an error"
+                        );
                         let maybe_emit = {
                             let mut st = state.lock().unwrap();
                             st.active = false;

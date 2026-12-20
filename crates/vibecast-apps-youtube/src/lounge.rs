@@ -9,7 +9,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use url::Url;
-use vibecast_sdk::{IdleReason, PlaybackState, PlayerState, ReceiverContext};
+use vibecast_sdk::{IdleReason, PlaybackState, PlayerState, ReceiverContext, VolumeState};
 
 const LOUNGE_BASE: &str = "https://www.youtube.com/api/lounge";
 const USER_AGENT: &str =
@@ -58,6 +58,8 @@ pub(crate) struct LoungeConnection {
     discovery_device_id: String,
     current: CurrentMedia,
     pending_incoming: Vec<Incoming>,
+    /// The receiver's output volume, once the hub has reported it.
+    volume: Option<VolumeState>,
 }
 
 #[derive(Clone)]
@@ -201,6 +203,7 @@ impl LoungeConnection {
             discovery_device_id,
             current: CurrentMedia::default(),
             pending_incoming,
+            volume: None,
         })
     }
 
@@ -219,6 +222,7 @@ impl LoungeConnection {
         mut self,
         command_tx: mpsc::Sender<LoungeCommand>,
         mut playback_rx: mpsc::Receiver<PlaybackState>,
+        mut volume_rx: watch::Receiver<Option<VolumeState>>,
         identity_tx: watch::Sender<Option<LoungeIdentity>>,
         mut cancel: watch::Receiver<bool>,
     ) {
@@ -229,7 +233,13 @@ impl LoungeConnection {
             }
 
             match self
-                .run_bound(&command_tx, &mut playback_rx, &identity_tx, &mut cancel)
+                .run_bound(
+                    &command_tx,
+                    &mut playback_rx,
+                    &mut volume_rx,
+                    &identity_tx,
+                    &mut cancel,
+                )
                 .await
             {
                 Ok(()) => return,
@@ -261,9 +271,12 @@ impl LoungeConnection {
         &mut self,
         command_tx: &mpsc::Sender<LoungeCommand>,
         playback_rx: &mut mpsc::Receiver<PlaybackState>,
+        volume_rx: &mut watch::Receiver<Option<VolumeState>>,
         identity_tx: &watch::Sender<Option<LoungeIdentity>>,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<(), LoungeError> {
+        // Start from the latest level; a change while unbound is not lost.
+        self.volume = *volume_rx.borrow_and_update();
         // Same opening batch as the Shield.
         self.post(&[
             Outbound::AutoplayMode,
@@ -295,6 +308,16 @@ impl LoungeConnection {
                 state = playback_rx.recv() => {
                     let Some(state) = state else { return Ok(()); };
                     let outbound = self.handle_playback(state);
+                    if !outbound.is_empty() {
+                        self.post(&outbound).await?;
+                    }
+                }
+                result = volume_rx.changed() => {
+                    if result.is_err() {
+                        return Ok(());
+                    }
+                    let volume = *volume_rx.borrow_and_update();
+                    let outbound = self.handle_volume(volume);
                     if !outbound.is_empty() {
                         self.post(&outbound).await?;
                     }
@@ -409,7 +432,7 @@ impl LoungeConnection {
             }
             Incoming::GetNowPlaying => vec![Outbound::NowPlaying, Outbound::NowPlayingShorts],
             Incoming::GetPlaybackSpeed => vec![Outbound::PlaybackSpeed],
-            Incoming::GetVolume => vec![Outbound::Volume],
+            Incoming::GetVolume => vec![Outbound::Volume(self.volume)],
             Incoming::GetPartyGamesMode => vec![Outbound::PartyGamesMode],
             Incoming::SetDiscoveryDeviceId => vec![Outbound::DiscoveryDeviceId],
             // The Shield answers a remote joining with its queue state and
@@ -419,6 +442,19 @@ impl LoungeConnection {
             }
             Incoming::Command(_) | Incoming::Ignored => Vec::new(),
         }
+    }
+
+    /// Like the TV receiver, push `onVolumeChanged` when the output volume
+    /// changes, so the remote's volume control tracks the real level.
+    fn handle_volume(&mut self, volume: Option<VolumeState>) -> Vec<Outbound> {
+        let Some(volume) = volume else {
+            return Vec::new();
+        };
+        let previous = self.volume.replace(volume);
+        if previous.is_some_and(|previous| lounge_volume(previous) == lounge_volume(volume)) {
+            return Vec::new();
+        }
+        vec![Outbound::Volume(Some(volume))]
     }
 
     fn handle_playback(&mut self, state: PlaybackState) -> Vec<Outbound> {
@@ -499,7 +535,8 @@ enum Outbound {
     HasPreviousNext,
     CastMatchResolved,
     PlaybackSpeed,
-    Volume,
+    /// The output volume; `None` until the hub reports it.
+    Volume(Option<VolumeState>),
     PartyGamesMode,
     DiscoveryDeviceId,
 }
@@ -537,7 +574,7 @@ impl Outbound {
             Self::HasPreviousNext => "onHasPreviousNextChanged",
             Self::CastMatchResolved => "castMatchResolved",
             Self::PlaybackSpeed => "onPlaybackSpeedChanged",
-            Self::Volume => "onVolumeChanged",
+            Self::Volume(_) => "onVolumeChanged",
             Self::PartyGamesMode => "onPartyGamesModeChanged",
             Self::DiscoveryDeviceId => "setDiscoveryDeviceId",
         }
@@ -551,6 +588,10 @@ impl Outbound {
             Self::NowPlaying => current.state.as_ref(),
             _ => None,
         };
+        if let Self::Volume(volume) = self {
+            let (level, muted) = lounge_volume_fields(*volume);
+            return format!("{} volume={level} muted={muted}", self.name());
+        }
         match state {
             Some(state) => format!(
                 "{} state={} currentTime={} duration={} loadedTime={}",
@@ -626,10 +667,11 @@ impl Outbound {
                         r#"{"playbackSpeed":1,"isContentSupportVSP":false}"#,
                     );
             }
-            Self::Volume => {
+            Self::Volume(volume) => {
+                let (level, muted) = lounge_volume_fields(*volume);
                 form.append_pair(&key("_sc"), "onVolumeChanged")
-                    .append_pair(&key("volume"), "100")
-                    .append_pair(&key("muted"), "false");
+                    .append_pair(&key("volume"), &level.to_string())
+                    .append_pair(&key("muted"), bool_str(muted));
             }
             Self::PartyGamesMode => {
                 form.append_pair(&key("_sc"), "onPartyGamesModeChanged")
@@ -643,6 +685,24 @@ impl Outbound {
             }
         }
     }
+}
+
+/// The Lounge's volume: a whole percentage plus the mute flag.
+fn lounge_volume(volume: VolumeState) -> (u8, bool) {
+    let level = if volume.level.is_finite() {
+        volume.level.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    // Clamped to [0, 100] above, so the cast cannot truncate.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let percent = (level * 100.0).round() as u8;
+    (percent, volume.muted)
+}
+
+/// [`lounge_volume`], or full and unmuted before the hub reports a level.
+fn lounge_volume_fields(volume: Option<VolumeState>) -> (u8, bool) {
+    volume.map_or((100, false), lounge_volume)
 }
 
 fn bool_str(value: bool) -> &'static str {
@@ -1462,6 +1522,7 @@ mod tests {
             discovery_device_id: String::new(),
             current: CurrentMedia::default(),
             pending_incoming: Vec::new(),
+            volume: None,
         }
     }
 
@@ -1576,6 +1637,63 @@ mod tests {
         assert_eq!(values["req2__sc"], "nowPlayingShorts");
         assert_eq!(values["req3__sc"], "setDiscoveryDeviceId");
         assert_eq!(values["req3_castCloudDeviceId"], "CAST-ID");
+    }
+
+    fn volume_body(batch: &[Outbound]) -> std::collections::HashMap<String, String> {
+        form(&form_body(
+            batch,
+            0,
+            &CurrentMedia::default(),
+            "CAST-ID",
+            "lounge-id",
+        ))
+    }
+
+    #[test]
+    fn get_volume_reports_the_receiver_volume() {
+        let mut connection = test_connection();
+
+        // Before the hub reports a level, the TV receiver's default.
+        let values = volume_body(&connection.handle_internal(&Incoming::GetVolume));
+        assert_eq!(values["req0__sc"], "onVolumeChanged");
+        assert_eq!(values["req0_volume"], "100");
+        assert_eq!(values["req0_muted"], "false");
+
+        connection.handle_volume(Some(VolumeState {
+            level: 0.48,
+            muted: false,
+        }));
+        let values = volume_body(&connection.handle_internal(&Incoming::GetVolume));
+        assert_eq!(values["req0_volume"], "48");
+        assert_eq!(values["req0_muted"], "false");
+
+        connection.handle_volume(Some(VolumeState {
+            level: 0.48,
+            muted: true,
+        }));
+        let values = volume_body(&connection.handle_internal(&Incoming::GetVolume));
+        assert_eq!(values["req0_muted"], "true");
+    }
+
+    #[test]
+    fn volume_changes_are_pushed_once_per_whole_percent() {
+        let mut connection = test_connection();
+        let at = |level: f64, muted: bool| Some(VolumeState { level, muted });
+
+        let pushed = connection.handle_volume(at(0.48, false));
+        assert_eq!(volume_body(&pushed)["req0_volume"], "48");
+        // Rounds to the same percentage: nothing new for the remote.
+        assert!(connection.handle_volume(at(0.4810, false)).is_empty());
+        let pushed = connection.handle_volume(at(0.52, false));
+        assert_eq!(volume_body(&pushed)["req0_volume"], "52");
+        let pushed = connection.handle_volume(at(0.52, true));
+        assert_eq!(volume_body(&pushed)["req0_muted"], "true");
+        // Out-of-range and non-finite levels are clamped, never wrapped.
+        let pushed = connection.handle_volume(at(1.7, true));
+        assert_eq!(volume_body(&pushed)["req0_volume"], "100");
+        let pushed = connection.handle_volume(at(f64::NAN, false));
+        assert_eq!(volume_body(&pushed)["req0_volume"], "100");
+        assert!(connection.handle_volume(None).is_empty());
     }
 
     #[test]
@@ -1760,14 +1878,22 @@ mod tests {
             discovery_device_id: "CAST-ID".to_string(),
             current: CurrentMedia::default(),
             pending_incoming: Vec::new(),
+            volume: None,
         };
         let (command_tx, _command_rx) = mpsc::channel(1);
         let (_playback_tx, mut playback_rx) = mpsc::channel(1);
+        let (_volume_tx, mut volume_rx) = watch::channel(None);
         let (identity_tx, mut identity_rx) = watch::channel(None);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
             let result = connection
-                .run_bound(&command_tx, &mut playback_rx, &identity_tx, &mut cancel_rx)
+                .run_bound(
+                    &command_tx,
+                    &mut playback_rx,
+                    &mut volume_rx,
+                    &identity_tx,
+                    &mut cancel_rx,
+                )
                 .await;
             (result, connection)
         });
@@ -1840,14 +1966,22 @@ mod tests {
             discovery_device_id: "CAST-ID".to_string(),
             current: CurrentMedia::default(),
             pending_incoming: Vec::new(),
+            volume: None,
         };
         let (command_tx, _command_rx) = mpsc::channel(1);
         let (_playback_tx, mut playback_rx) = mpsc::channel(1);
+        let (_volume_tx, mut volume_rx) = watch::channel(None);
         let (identity_tx, _identity_rx) = watch::channel(None);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
             connection
-                .run_bound(&command_tx, &mut playback_rx, &identity_tx, &mut cancel_rx)
+                .run_bound(
+                    &command_tx,
+                    &mut playback_rx,
+                    &mut volume_rx,
+                    &identity_tx,
+                    &mut cancel_rx,
+                )
                 .await
         });
 

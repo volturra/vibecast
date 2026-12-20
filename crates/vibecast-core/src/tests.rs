@@ -17,7 +17,7 @@ use vibecast_proto::CastCodec;
 use vibecast_sdk::{
     AppContext, AppManifest, AppProvider, AppSession, AppSettingsSchema, LaunchCredentials,
     LaunchError, LoadRequest, MediaResolveError, PlaybackMedia, PlaybackStream, PlayerCapabilities,
-    ReceiverContext, SettingDescriptor, SettingKey, SettingScope, StreamType,
+    ReceiverContext, SettingDescriptor, SettingKey, SettingScope, StreamType, VolumeState,
 };
 use vibecast_security::CertificateBundle;
 use vibecast_settings::{
@@ -87,6 +87,7 @@ const FAKE_SETTING: SettingKey<String> = SettingKey::new("playerValue");
 
 struct FakeApp {
     launched_setting: Arc<Mutex<Option<String>>>,
+    volumes: mpsc::UnboundedSender<VolumeState>,
 }
 
 fn fake_manifest() -> AppManifest {
@@ -125,13 +126,18 @@ impl AppProvider for FakeApp {
             .snapshot()
             .get(FAKE_SETTING)
             .expect("fake setting has string type");
-        Ok(Arc::new(FakeSession))
+        Ok(Arc::new(FakeSession {
+            volumes: self.volumes.clone(),
+        }))
     }
 }
 
 const FAKE_NS: &str = "urn:x-cast:test.fake";
 
-struct FakeSession;
+struct FakeSession {
+    /// Every volume the hub reports to the app, in order.
+    volumes: mpsc::UnboundedSender<VolumeState>,
+}
 
 #[async_trait]
 impl AppSession for FakeSession {
@@ -155,6 +161,10 @@ impl AppSession for FakeSession {
         media.duration = Some(120.0);
         media.start_time = request.current_time;
         Ok(media)
+    }
+
+    async fn on_volume_update(&self, _ctx: &AppContext, volume: VolumeState) {
+        let _ = self.volumes.send(volume);
     }
 
     async fn on_message(
@@ -224,6 +234,7 @@ struct Harness {
     player: Arc<FakePlayer>,
     proxy: Arc<FakeProxy>,
     launched_setting: Arc<Mutex<Option<String>>>,
+    app_volumes: mpsc::UnboundedReceiver<VolumeState>,
 }
 
 fn attenuation_volume() -> Volume {
@@ -286,10 +297,12 @@ async fn setup_harness(
     let player = Arc::new(FakePlayer::default());
     let proxy = Arc::new(FakeProxy::default());
     let launched_setting = Arc::new(Mutex::new(None));
+    let (volumes, app_volumes) = mpsc::unbounded_channel();
     let hub = DeviceHub::new(HubConfig {
         identity: DeviceIdentity::new("Living Room".into(), "Chromecast".into(), "dev-1".into()),
         registry: AppRegistry::new(vec![Arc::new(FakeApp {
             launched_setting: launched_setting.clone(),
+            volumes,
         })])
         .expect("registry"),
         player: player.clone(),
@@ -322,6 +335,7 @@ async fn setup_harness(
         player,
         proxy,
         launched_setting,
+        app_volumes,
     }
 }
 
@@ -943,6 +957,64 @@ async fn receiver_set_volume_reaches_player_and_media_status() {
         volume_commands(&harness.player),
         vec![(transport, 0.3, false)]
     );
+}
+
+async fn next_app_volume(harness: &mut Harness) -> VolumeState {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        harness.app_volumes.recv(),
+    )
+    .await
+    .expect("app volume update")
+    .expect("app volume channel open")
+}
+
+#[tokio::test]
+async fn app_hears_the_device_volume_at_launch_and_on_change() {
+    let mut harness = setup().await;
+    let transport = launch(&mut harness.client).await;
+    let at = |level: f64, muted: bool| VolumeState { level, muted };
+    // The starting level, before any sender or player changes it.
+    assert_eq!(next_app_volume(&mut harness).await, at(1.0, false));
+
+    // Phone volume keys or the volume slider.
+    send(
+        &mut harness.client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"SET_VOLUME","requestId":2,"volume":{"level":0.3}}"#,
+    )
+    .await;
+    assert_eq!(next_app_volume(&mut harness).await, at(0.3, false));
+
+    // Re-sending the same level is not a change; the app next hears the mute.
+    send(
+        &mut harness.client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"SET_VOLUME","requestId":3,"volume":{"level":0.3}}"#,
+    )
+    .await;
+    send(
+        &mut harness.client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"SET_VOLUME","requestId":4,"volume":{"muted":true}}"#,
+    )
+    .await;
+    assert_eq!(next_app_volume(&mut harness).await, at(0.3, true));
+
+    // The player's real level (e.g. read back from a Sonos).
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: transport,
+            level: 0.42,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(next_app_volume(&mut harness).await, at(0.42, false));
 }
 
 #[tokio::test]

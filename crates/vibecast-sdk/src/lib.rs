@@ -106,7 +106,7 @@ pub use pipeline::{
 };
 pub use types::{
     DrmInfo, DrmSystem, LaunchCredentials, PlaybackMedia, PlaybackState, PlaybackStream,
-    StreamSource,
+    StreamSource, VolumeState,
 };
 
 // Re-export the Cast protocol types apps need so they depend on this crate only.
@@ -262,6 +262,11 @@ pub trait AppSession: Send + Sync {
 
     /// Called when canonical playback state changes.
     async fn on_playback_update(&self, _ctx: &AppContext, _state: PlaybackState) {}
+
+    /// Called with the receiver's output volume when the session starts and
+    /// whenever that volume changes (sender volume keys or slider, or the
+    /// player reporting its real level).
+    async fn on_volume_update(&self, _ctx: &AppContext, _volume: VolumeState) {}
 
     /// Called before the session is torn down.
     async fn on_stop(&self, _ctx: &AppContext) {}

@@ -33,7 +33,7 @@ use vibecast_proto::CastMessage;
 use vibecast_sdk::{
     AppContext, AppSession, LaunchCredentials, MediaResolveError, MessageDisposition,
     NoopSenderChannel, PlaybackController, PlaybackMedia, PlaybackState, PlayerCapabilities,
-    ReceiverContext, SenderChannel,
+    ReceiverContext, SenderChannel, VolumeState,
 };
 use vibecast_settings::PlayerSettings;
 
@@ -259,6 +259,11 @@ enum AppJob {
         ctx: AppContext,
         state: PlaybackState,
     },
+    /// The device volume changed (or the session just started).
+    VolumeUpdate {
+        ctx: AppContext,
+        volume: VolumeState,
+    },
     /// The session is being torn down (final job).
     Stop { ctx: AppContext },
 }
@@ -280,6 +285,7 @@ async fn run_app_session(app: Arc<dyn AppSession>, mut jobs: mpsc::Receiver<AppJ
                 }
             }
             AppJob::PlaybackUpdate { ctx, state } => app.on_playback_update(&ctx, state).await,
+            AppJob::VolumeUpdate { ctx, volume } => app.on_volume_update(&ctx, volume).await,
             AppJob::Stop { ctx } => {
                 app.on_stop(&ctx).await;
                 break;
@@ -470,8 +476,19 @@ impl DeviceHub {
                     .as_ref()
                     .is_some_and(|settle| settle.generation == generation)
                 {
-                    if let Some((level, muted)) = self.volume_settle.take().and_then(|s| s.held) {
-                        self.adopt_reported_volume(level, muted).await;
+                    match self.volume_settle.take().and_then(|s| s.held) {
+                        Some((level, muted)) => {
+                            tracing::debug!(
+                                generation,
+                                level,
+                                muted,
+                                "volume settle ended unconfirmed; adopting the held player report"
+                            );
+                            self.adopt_reported_volume(level, muted).await;
+                        }
+                        None => {
+                            tracing::debug!(generation, "volume settle ended with no player report")
+                        }
                     }
                 }
             }
@@ -587,10 +604,16 @@ impl DeviceHub {
                 self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
             }
             ReceiverRequest::SetVolume(r) => {
+                tracing::debug!(
+                    sender = %source,
+                    request_id = r.request_id,
+                    update = ?r.volume,
+                    "receiver SET_VOLUME"
+                );
                 let mut volume = self.volume.clone();
                 volume.apply_update(&r.volume);
                 self.set_device_volume(volume, r.request_id, None).await;
-                let targets = self
+                let targets: Vec<String> = self
                     .sessions
                     .iter()
                     .filter(|(_, session)| {
@@ -598,6 +621,11 @@ impl DeviceHub {
                     })
                     .map(|(session_id, _)| session_id.clone())
                     .collect();
+                if targets.is_empty() && !self.sessions.is_empty() {
+                    tracing::debug!(
+                        "volume not sent to the player: no session with media has reported its level yet"
+                    );
+                }
                 self.command_player_volume(targets).await;
             }
         }
@@ -747,7 +775,8 @@ impl DeviceHub {
             jobs: jobs_tx,
             volume_reported: false,
         };
-        self.sessions.insert(session_id, session);
+        self.sessions.insert(session_id.clone(), session);
+        self.notify_app_volume(&session_id).await;
 
         let response = self.receiver_status(request.request_id);
         self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
@@ -949,6 +978,13 @@ impl DeviceHub {
                 self.stop_playback(transport, r.request_id).await;
             }
             MediaRequest::SetVolume(r) => {
+                tracing::debug!(
+                    session_id = %transport,
+                    sender = %source,
+                    request_id = r.request_id,
+                    update = ?r.volume,
+                    "media SET_VOLUME"
+                );
                 let mut volume = match self.sessions.get(transport) {
                     Some(session) => session.coordinator.volume.clone(),
                     None => return,
@@ -1470,8 +1506,17 @@ impl DeviceHub {
                 if self.volume_settle.is_some() {
                     if self.volume_matches(level, muted) {
                         // The player confirmed the command.
+                        tracing::debug!(session_id = %session_id, level, muted, "player confirmed volume command");
                         self.volume_settle = None;
                     } else if let Some(settle) = self.volume_settle.as_mut() {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            level,
+                            muted,
+                            commanded_level = self.volume.level,
+                            commanded_muted = self.volume.muted,
+                            "player volume report disagrees with the pending command; holding it"
+                        );
                         settle.held = Some((level, muted));
                     }
                     return;
@@ -1527,9 +1572,24 @@ impl DeviceHub {
         } else {
             self.volume.level
         };
+        let changed = !self.volume_matches(volume.level, volume.muted);
+        tracing::debug!(
+            from_level = self.volume.level,
+            from_muted = self.volume.muted,
+            level = volume.level,
+            muted = volume.muted,
+            changed,
+            "device volume set"
+        );
         self.volume = volume;
         for session in self.sessions.values_mut() {
             session.coordinator.volume = self.volume.clone();
+        }
+        if changed {
+            let session_ids: Vec<String> = self.sessions.keys().cloned().collect();
+            for session_id in session_ids {
+                self.notify_app_volume(&session_id).await;
+            }
         }
 
         let response = self.receiver_status(receiver_request_id);
@@ -1587,6 +1647,7 @@ impl DeviceHub {
             return;
         }
         for session_id in targets {
+            tracing::debug!(session_id = %session_id, level, muted, "volume command to player");
             self.player
                 .send(PlayerCommand::Volume {
                     session_id,
@@ -1627,6 +1688,19 @@ impl DeviceHub {
                     && !pipeline_in_flight
                     && (coordinator.player_state != PlayerState::Idle
                         || idle_reason == Some(IdleReason::Error));
+                if coordinator.player_state != player_state
+                    || coordinator.idle_reason != idle_reason
+                {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        from = ?coordinator.player_state,
+                        to = ?player_state,
+                        ?idle_reason,
+                        current_time,
+                        stops_pipeline = stopped_from_active,
+                        "player state transition"
+                    );
+                }
                 coordinator.player_state = player_state;
                 coordinator.current_time = current_time;
                 coordinator.idle_reason = idle_reason;
@@ -1712,6 +1786,22 @@ impl DeviceHub {
             None => return,
         };
         let _ = jobs.send(AppJob::PlaybackUpdate { ctx, state }).await;
+    }
+
+    /// Tell `session_id`'s app the current device volume.
+    async fn notify_app_volume(&self, session_id: &str) {
+        let Some(session) = self.sessions.get(session_id) else {
+            return;
+        };
+        let volume = VolumeState {
+            level: self.volume.level,
+            muted: self.volume.muted,
+        };
+        let ctx = self.callback_context(session, None);
+        let _ = session
+            .jobs
+            .send(AppJob::VolumeUpdate { ctx, volume })
+            .await;
     }
 
     fn unregister_proxies(&self, session_id: &str) {
