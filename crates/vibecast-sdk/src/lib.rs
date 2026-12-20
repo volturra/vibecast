@@ -263,9 +263,13 @@ pub trait AppSession: Send + Sync {
     /// Called when canonical playback state changes.
     async fn on_playback_update(&self, _ctx: &AppContext, _state: PlaybackState) {}
 
-    /// Called with the receiver's output volume when the session starts and
-    /// whenever that volume changes (sender volume keys or slider, or the
-    /// player reporting its real level).
+    /// Called with the receiver's output volume once the hub knows it (a
+    /// player reported its level or was sent a volume command), at session
+    /// start if that already happened, then with the latest level after each
+    /// change that reaches the output (sender volume keys or slider, or the
+    /// player reporting its level). The hub keeps only the latest level, so
+    /// an app busy in another callback skips the levels in between; this
+    /// callback may run out of order with the session's other callbacks.
     async fn on_volume_update(&self, _ctx: &AppContext, _volume: VolumeState) {}
 
     /// Called before the session is torn down.

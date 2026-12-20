@@ -88,6 +88,7 @@ const FAKE_SETTING: SettingKey<String> = SettingKey::new("playerValue");
 struct FakeApp {
     launched_setting: Arc<Mutex<Option<String>>>,
     volumes: mpsc::UnboundedSender<VolumeState>,
+    hold: Arc<tokio::sync::Notify>,
 }
 
 fn fake_manifest() -> AppManifest {
@@ -128,6 +129,7 @@ impl AppProvider for FakeApp {
             .expect("fake setting has string type");
         Ok(Arc::new(FakeSession {
             volumes: self.volumes.clone(),
+            hold: self.hold.clone(),
         }))
     }
 }
@@ -135,8 +137,10 @@ impl AppProvider for FakeApp {
 const FAKE_NS: &str = "urn:x-cast:test.fake";
 
 struct FakeSession {
-    /// Every volume the hub reports to the app, in order.
+    /// Each volume the app is called with, in order.
     volumes: mpsc::UnboundedSender<VolumeState>,
+    /// An `APP_HOLD` message blocks the app's callback until this is notified.
+    hold: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -192,6 +196,8 @@ impl AppSession for FakeSession {
                 Some("APP_PAUSE") => ctx.playback_controller().pause().await,
                 Some("APP_SEEK") => ctx.playback_controller().seek(33.0).await,
                 Some("APP_STOP") => ctx.playback_controller().stop().await,
+                // A slow callback, e.g. one waiting on the network.
+                Some("APP_HOLD") => self.hold.notified().await,
                 message_type => {
                     ctx.send_custom(
                         namespace,
@@ -235,6 +241,7 @@ struct Harness {
     proxy: Arc<FakeProxy>,
     launched_setting: Arc<Mutex<Option<String>>>,
     app_volumes: mpsc::UnboundedReceiver<VolumeState>,
+    app_hold: Arc<tokio::sync::Notify>,
 }
 
 fn attenuation_volume() -> Volume {
@@ -298,11 +305,13 @@ async fn setup_harness(
     let proxy = Arc::new(FakeProxy::default());
     let launched_setting = Arc::new(Mutex::new(None));
     let (volumes, app_volumes) = mpsc::unbounded_channel();
+    let app_hold = Arc::new(tokio::sync::Notify::new());
     let hub = DeviceHub::new(HubConfig {
         identity: DeviceIdentity::new("Living Room".into(), "Chromecast".into(), "dev-1".into()),
         registry: AppRegistry::new(vec![Arc::new(FakeApp {
             launched_setting: launched_setting.clone(),
             volumes,
+            hold: app_hold.clone(),
         })])
         .expect("registry"),
         player: player.clone(),
@@ -336,6 +345,7 @@ async fn setup_harness(
         proxy,
         launched_setting,
         app_volumes,
+        app_hold,
     }
 }
 
@@ -970,12 +980,39 @@ async fn next_app_volume(harness: &mut Harness) -> VolumeState {
 }
 
 #[tokio::test]
-async fn app_hears_the_device_volume_at_launch_and_on_change() {
+async fn app_hears_the_device_volume_once_the_player_reports_it() {
     let mut harness = setup().await;
-    let transport = launch(&mut harness.client).await;
+    let transport = launch_and_load(&mut harness.client).await;
     let at = |level: f64, muted: bool| VolumeState { level, muted };
-    // The starting level, before any sender or player changes it.
-    assert_eq!(next_app_volume(&mut harness).await, at(1.0, false));
+    let nothing_heard = |harness: &mut Harness, why: &str| {
+        assert!(harness.app_volumes.try_recv().is_err(), "{why}");
+    };
+    // The configured default is not the output's level: the app hears
+    // nothing at launch, nor a sender level that never reached the output.
+    send(
+        &mut harness.client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"SET_VOLUME","requestId":2,"volume":{"level":0.95}}"#,
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    nothing_heard(
+        &mut harness,
+        "a level before any player report reached the app",
+    );
+
+    // The player's real level (e.g. read back from a Sonos).
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: transport,
+            level: 0.42,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(next_app_volume(&mut harness).await, at(0.42, false));
 
     // Phone volume keys or the volume slider.
     send(
@@ -995,6 +1032,8 @@ async fn app_hears_the_device_volume_at_launch_and_on_change() {
         r#"{"type":"SET_VOLUME","requestId":3,"volume":{"level":0.3}}"#,
     )
     .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    nothing_heard(&mut harness, "an unchanged level reached the app");
     send(
         &mut harness.client,
         ns::RECEIVER,
@@ -1003,18 +1042,183 @@ async fn app_hears_the_device_volume_at_launch_and_on_change() {
     )
     .await;
     assert_eq!(next_app_volume(&mut harness).await, at(0.3, true));
+}
 
-    // The player's real level (e.g. read back from a Sonos).
+#[tokio::test]
+async fn app_hears_only_levels_that_reach_the_output() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
     harness
         .hub
         .send_player_report(PlayerReport::Volume {
-            session_id: transport,
+            session_id: transport.clone(),
             level: 0.42,
             muted: false,
         })
         .await
         .unwrap();
-    assert_eq!(next_app_volume(&mut harness).await, at(0.42, false));
+    assert_eq!(next_app_volume(&mut harness).await.level, 0.42);
+
+    // A relaunched app hears the output's level at launch.
+    let client = &mut harness.client;
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        &format!(r#"{{"type":"STOP","requestId":19,"sessionId":"{transport}"}}"#),
+    )
+    .await;
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":20,"appId":"APP1"}"#,
+    )
+    .await;
+    assert_eq!(next_app_volume(&mut harness).await.level, 0.42);
+
+    // With no media, volume keys change the device volume senders see, but
+    // the output never gets it, so the app does not hear it.
+    let client = &mut harness.client;
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"SET_VOLUME","requestId":21,"volume":{"level":0.9}}"#,
+    )
+    .await;
+    loop {
+        let status = next_json(client).await;
+        if status["type"] == "RECEIVER_STATUS" && status["requestId"] == 21 {
+            assert_eq!(status["status"]["volume"]["level"], 0.9);
+            break;
+        }
+    }
+    assert!(volume_commands(&harness.player).is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let heard = harness.app_volumes.try_recv();
+    assert!(heard.is_err(), "a level the output never got: {heard:?}");
+}
+
+#[tokio::test]
+async fn a_first_player_report_at_the_default_level_still_reaches_the_app() {
+    let mut harness = setup().await;
+    let transport = launch(&mut harness.client).await;
+    // The output happens to sit at the configured default: no change, but
+    // it is the first real level the app hears.
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: transport,
+            level: 1.0,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next_app_volume(&mut harness).await,
+        VolumeState {
+            level: 1.0,
+            muted: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn app_hears_a_volume_sent_to_an_output_that_never_reports_it() {
+    // The fake player never reports its volume, like an AirPlay output.
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+    send(
+        &mut harness.client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"SET_VOLUME","requestId":8,"mediaSessionId":1,"volume":{"level":0.3}}"#,
+    )
+    .await;
+    // The output was set to 0.3, so that is its level.
+    assert_eq!(
+        next_app_volume(&mut harness).await,
+        VolumeState {
+            level: 0.3,
+            muted: false
+        }
+    );
+    // A report that predates the command is held until the settle ends.
+    let _ = next_json(&mut harness.client).await; // RECEIVER_STATUS
+    let _ = next_json(&mut harness.client).await; // MEDIA_STATUS
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: transport,
+            level: 0.6,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let early = harness.app_volumes.try_recv();
+    assert!(early.is_err(), "a held report reached the app: {early:?}");
+}
+
+#[tokio::test]
+async fn volume_burst_while_the_app_is_busy_never_stalls_the_hub() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: transport.clone(),
+            level: 1.0,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(next_app_volume(&mut harness).await.level, 1.0);
+    let client = &mut harness.client;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await; // connect status
+
+    // The app is stuck in a slow callback while a sender drags the volume
+    // slider: 40 changes, more than the 32-slot job queue holds.
+    send(client, FAKE_NS, &transport, r#"{"type":"APP_HOLD"}"#).await;
+    send(
+        client,
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    for step in 1..=40 {
+        let level = f64::from(step) / 100.0;
+        send(
+            client,
+            ns::RECEIVER,
+            "receiver-0",
+            &format!(r#"{{"type":"SET_VOLUME","requestId":{step},"volume":{{"level":{level}}}}}"#),
+        )
+        .await;
+        // The hub keeps answering every change.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let status = next_json(client).await;
+                if status["type"] == "RECEIVER_STATUS" && status["requestId"] == step {
+                    assert_eq!(status["status"]["volume"]["level"], level);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("hub stalled at step {step}"));
+    }
+
+    // Once the callback returns, the app catches up to the latest level.
+    harness.app_hold.notify_one();
+    loop {
+        if next_app_volume(&mut harness).await.level == 0.4 {
+            break;
+        }
+    }
 }
 
 #[tokio::test]
