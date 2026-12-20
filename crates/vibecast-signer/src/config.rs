@@ -80,7 +80,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub token_file: Option<PathBuf>,
 
-    /// Background cert poll interval in seconds (`0` to disable or `0.001..=86400`; default: 300 if `--sync-cert-path`, else 0).
+    /// Background cert poll interval in seconds (`0` or `0.001..=86400`; `0` disables periodic polling; default: 300 if `--sync-cert-path`, else 0). A startup sync whose donor fetch fails is retried every 10 s, or every interval if shorter, until it succeeds, even at `0`.
     #[arg(long)]
     pub cert_poll_seconds: Option<f64>,
 

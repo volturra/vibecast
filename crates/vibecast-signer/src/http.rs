@@ -403,26 +403,34 @@ pub fn create_router(state: Arc<HttpAppConfig>) -> Router {
 /// overwrites without holding a lock across donor network I/O.
 ///
 /// Shares `cert_sync`'s donor concurrency semaphore with HTTP handlers and
-/// skips a poll tick when all permits are busy. Returns immediately without
-/// polling when `interval` is zero, and skips the first immediate
-/// [`tokio::time::interval`] tick so the first poll fires after `interval`
-/// (assuming the caller ran the initial sync before bind).
+/// skips a poll tick when all permits are busy. The first poll fires one
+/// period after spawn (the caller attempts the initial sync before bind).
+///
+/// Pass `initially_synced = true` if that initial sync succeeded. If it did not
+/// (e.g. the donor was down at startup), the poller retries every
+/// [`INITIAL_SYNC_RETRY`] (capped at `interval`) until a sync succeeds, then
+/// polls every `interval` — or stops, when `interval` is zero. With a zero
+/// `interval` and a successful initial sync it returns without polling.
 pub fn spawn_cert_poller(
     signer: Arc<RemoteDonorSigner>,
     sync_cert_path: PathBuf,
     sync_key_path: Option<PathBuf>,
     interval: Duration,
+    initially_synced: bool,
     cert_sync: Arc<CertSyncCoord>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if interval.is_zero() {
+        let mut synced = initially_synced;
+        if synced && interval.is_zero() {
             return;
         }
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // First tick fires immediately; skip it because initial sync runs before bind.
-        ticker.tick().await;
+        let retry = if interval.is_zero() {
+            INITIAL_SYNC_RETRY
+        } else {
+            interval.min(INITIAL_SYNC_RETRY)
+        };
+        let mut ticker = poll_ticker(if synced { interval } else { retry }).await;
         loop {
             tokio::select! {
                 biased;
@@ -452,7 +460,7 @@ pub fn spawn_cert_poller(
                             if *shutdown_rx.borrow() {
                                 break;
                             }
-                            if let Err(err) = cert_sync
+                            match cert_sync
                                 .write_if_newer_async(
                                     seq,
                                     cert_der,
@@ -461,7 +469,19 @@ pub fn spawn_cert_poller(
                                 )
                                 .await
                             {
-                                tracing::warn!(%err, "background donor TLS cert sync failed");
+                                // `Ok(None)` counts as synced: a newer fetch already wrote the cert.
+                                Ok(_) if !synced => {
+                                    tracing::info!("synced donor TLS certificate after startup failure");
+                                    synced = true;
+                                    if interval.is_zero() {
+                                        break;
+                                    }
+                                    ticker = poll_ticker(interval).await;
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::warn!(%err, "background donor TLS cert sync failed");
+                                }
                             }
                         }
                         Err(err) => {
@@ -472,6 +492,19 @@ pub fn spawn_cert_poller(
             }
         }
     })
+}
+
+/// Retry period for the background cert sync while the startup sync has not
+/// yet succeeded (see [`spawn_cert_poller`]).
+pub const INITIAL_SYNC_RETRY: Duration = Duration::from_secs(10);
+
+/// A poll ticker whose first tick is one `period` from now.
+async fn poll_ticker(period: Duration) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick fires immediately; consume it.
+    ticker.tick().await;
+    ticker
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1411,6 +1444,7 @@ mod tests {
             dir.path().join("donor.cert.pem"),
             None,
             Duration::from_millis(20),
+            true,
             Arc::new(CertSyncCoord::default()),
             shutdown_rx,
         );
@@ -1588,6 +1622,7 @@ mod tests {
             dir.path().join("donor.cert.pem"),
             None,
             Duration::from_millis(15),
+            true,
             Arc::clone(&cert_sync),
             shutdown_rx,
         );
