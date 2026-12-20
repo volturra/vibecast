@@ -739,6 +739,23 @@ impl AirPlaySink {
 
         *self.cli_stdin.lock().await = stdin;
         *self.cmd_pipe.lock().await = Some(cmd_pipe);
+        // set_volume skips the pipe until it is installed, so a level set while
+        // cliairplay was starting never reached it; resend the current level if
+        // it differs from argv. Read it under the command lock: a set_volume
+        // that stores a newer level after this read then writes after us.
+        {
+            let _cmd_guard = self.cmd_lock.lock().await;
+            let current = {
+                let st = self.state.lock().unwrap();
+                (st.volume, st.muted)
+            };
+            if current != (vol, muted) {
+                let cmd = format!("VOLUME={}\n", volume_pct(current.0, current.1));
+                if let Err(err) = write_pipe_cmd_locked(&self.cmd_pipe, &cmd).await {
+                    tracing::warn!(%err, "resending AirPlay volume after start failed");
+                }
+            }
+        }
         let mut rt = self.rt.lock().await;
         rt.temp_dir = Some(temp_dir);
         rt.cli = Some(child);
@@ -818,6 +835,15 @@ async fn write_pipe_cmd_locked(
         .map_err(|e| format!("AirPlay command pipe write failed: {e}"))?;
     let _ = tokio::time::timeout(FLUSH_TIMEOUT, pipe.flush()).await;
     Ok(())
+}
+
+/// The `VOLUME=` percentage cliairplay takes for `level` (0.0-1.0); 0 when `muted`.
+fn volume_pct(level: f64, muted: bool) -> u32 {
+    if muted {
+        0
+    } else {
+        (level * 100.0).round() as u32
+    }
 }
 
 async fn send_pipe_cmd_on(
@@ -1855,11 +1881,7 @@ impl AudioBackend for AirPlaySink {
             st.volume = clamped;
             st.muted = muted;
         }
-        let pct = if muted {
-            0u32
-        } else {
-            (clamped * 100.0).round() as u32
-        };
+        let pct = volume_pct(clamped, muted);
         if self.cmd_pipe.lock().await.is_some() {
             self.send_pipe_cmd(&format!("VOLUME={pct}\n")).await?;
         }

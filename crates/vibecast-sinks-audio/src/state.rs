@@ -291,6 +291,9 @@ pub async fn default_initialize_volume<B: AudioBackend + ?Sized>(
 const VOLUME_POLL_TICKS: u32 = 2;
 /// Upper bound on one volume read-back, so a hung device never stalls polling.
 const VOLUME_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on one volume write. The driver holds newer levels while a
+/// write is in flight, so a hung device must not hold them forever.
+const VOLUME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Read-back levels closer than this to the last reported level are not
 /// changes (absorbs float noise between two reads of the same device level).
 const VOLUME_REPORT_EPSILON: f64 = 1e-6;
@@ -298,14 +301,16 @@ const VOLUME_REPORT_EPSILON: f64 = 1e-6;
 /// During a burst of volume commands, write the newest level once no command
 /// has arrived for this long, or after [`VOLUME_BATCH_MAX`] since the last
 /// write, whichever comes first. A command after a quiet spell is written at
-/// once.
+/// once. While a write is in flight, the newest level also waits for that
+/// write to finish.
 const VOLUME_BATCH_QUIET: Duration = Duration::from_millis(100);
 /// Longest a waiting volume command is held after the previous write, so a
-/// long drag still moves the output.
+/// long drag still moves the output. While a write is in flight, the newest
+/// level instead waits for it to finish, at most [`VOLUME_WRITE_TIMEOUT`].
 const VOLUME_BATCH_MAX: Duration = Duration::from_millis(500);
 
 /// An accepted volume command waiting to be written to the output.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 struct VolumeWrite {
     session_id: String,
     level: f64,
@@ -316,39 +321,64 @@ struct VolumeWrite {
     batched: u32,
 }
 
+impl VolumeWrite {
+    /// One volume command, accepted at `gen`.
+    fn new(session_id: String, level: f64, muted: bool, gen: u64) -> Self {
+        Self {
+            session_id,
+            level,
+            muted,
+            gen,
+            batched: 1,
+        }
+    }
+}
+
 /// Batches bursts of volume commands into fewer output writes; see
 /// [`VOLUME_BATCH_QUIET`] and [`VOLUME_BATCH_MAX`]. Cast volume commands carry
-/// absolute levels, so a batch writes only the newest one.
+/// absolute levels, so a batch writes only the newest one. A write the output
+/// is still applying is never cancelled for a newer one: the newer one waits.
 #[derive(Default)]
 struct VolumeBatch {
     pending: Option<VolumeWrite>,
     last_command: Option<tokio::time::Instant>,
     last_write: Option<tokio::time::Instant>,
+    /// The write the output is still applying, if any.
+    writing: Option<VolumeWrite>,
 }
 
 impl VolumeBatch {
-    /// Take a command that arrived at `now`. Returns it when it should be
-    /// written at once (nothing is waiting and no command came recently);
-    /// otherwise it replaces any waiting command.
+    /// Take a command that arrived at `now`. Returns the write to start now:
+    /// this command after a quiet spell, or the newest level once
+    /// [`VOLUME_BATCH_MAX`] has passed since the last write. Otherwise holds
+    /// it in place of any waiting command, and always while a write is in
+    /// flight.
     fn accept(&mut self, write: VolumeWrite, now: tokio::time::Instant) -> Option<VolumeWrite> {
         let quiet = self
             .last_command
             .is_none_or(|last| now.duration_since(last) >= VOLUME_BATCH_QUIET);
         self.last_command = Some(now);
-        if self.pending.is_none() && quiet {
-            self.last_write = Some(now);
+        let held = self.pending.take().map_or(0, |pending| pending.batched);
+        let write = VolumeWrite {
+            batched: held + write.batched,
+            ..write
+        };
+        let overdue = self
+            .last_write
+            .is_some_and(|last| now.duration_since(last) >= VOLUME_BATCH_MAX);
+        if self.writing.is_none() && ((held == 0 && quiet) || overdue) {
             return Some(write);
         }
-        let batched = self.pending.as_ref().map_or(0, |pending| pending.batched);
-        self.pending = Some(VolumeWrite {
-            batched: batched + write.batched,
-            ..write
-        });
+        self.pending = Some(write);
         None
     }
 
-    /// When the waiting command is due, if one is waiting.
+    /// When the waiting command is due, if one is waiting and no write is in
+    /// flight.
     fn deadline(&self) -> Option<tokio::time::Instant> {
+        if self.writing.is_some() {
+            return None;
+        }
         self.pending.as_ref()?;
         let quiet = self.last_command? + VOLUME_BATCH_QUIET;
         Some(
@@ -360,15 +390,123 @@ impl VolumeBatch {
     /// The waiting command, if it is due at `now`.
     fn take_due(&mut self, now: tokio::time::Instant) -> Option<VolumeWrite> {
         if self.deadline().is_some_and(|deadline| now >= deadline) {
-            self.last_write = Some(now);
             self.pending.take()
         } else {
             None
         }
     }
 
+    /// The output started applying `write` at `now`.
+    fn write_started(&mut self, write: VolumeWrite, now: tokio::time::Instant) {
+        self.last_write = Some(now);
+        self.writing = Some(write);
+    }
+
+    /// The write accepted at `gen` finished (applied, failed or timed out) or
+    /// its task was cancelled.
+    fn write_finished(&mut self, gen: u64) {
+        if self.writing.as_ref().is_some_and(|write| write.gen == gen) {
+            self.writing = None;
+        }
+    }
+
     fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// The newest level for `session_id` that is waiting or in flight.
+    fn newest_level(&self, session_id: &str) -> Option<(f64, bool)> {
+        self.pending
+            .iter()
+            .chain(&self.writing)
+            .find(|write| write.session_id == session_id)
+            .map(|write| (write.level, write.muted))
+    }
+}
+
+/// Sends a volume write's `gen` to the worker when dropped: once the write
+/// task has set the output volume, or when the task is cancelled first.
+struct WriteDone {
+    gen: u64,
+    tx: mpsc::UnboundedSender<u64>,
+}
+
+impl Drop for WriteDone {
+    fn drop(&mut self) {
+        let _ = self.tx.send(self.gen);
+    }
+}
+
+/// The volume writes of one driver: the batch, the write task in flight, and
+/// the channel its tasks report back on.
+struct VolumeWriter {
+    batch: VolumeBatch,
+    task: Option<JoinHandle<()>>,
+    done_tx: mpsc::UnboundedSender<u64>,
+}
+
+impl VolumeWriter {
+    /// Write `write` to the output, then confirm it with a read-back. Drops
+    /// it if it is no longer current (see
+    /// [`DriverSession::volume_write_current`]). The task in flight is only
+    /// ever a read-back here: the batch holds new writes until the output has
+    /// applied the previous one.
+    async fn start<B: AudioBackend + 'static>(
+        &mut self,
+        backend: &Arc<B>,
+        reports: &mpsc::Sender<PlayerReport>,
+        session: &Arc<Mutex<DriverSession>>,
+        write: VolumeWrite,
+        now: tokio::time::Instant,
+    ) {
+        if !session
+            .lock()
+            .unwrap()
+            .volume_write_current(&write.session_id, write.gen)
+        {
+            tracing::debug!(
+                session_id = %write.session_id,
+                level = write.level,
+                gen = write.gen,
+                "dropping stale volume write"
+            );
+            return;
+        }
+        tracing::debug!(
+            session_id = %write.session_id,
+            level = write.level,
+            muted = write.muted,
+            gen = write.gen,
+            batched = write.batched,
+            "volume write started"
+        );
+        abort_and_join(&mut self.task).await;
+        let b_ref = Arc::clone(backend);
+        let r_ref = reports.clone();
+        let s_ref = Arc::clone(session);
+        let session_id = write.session_id.clone();
+        let (level, muted, gen) = (write.level, write.muted, write.gen);
+        let done = WriteDone {
+            gen,
+            tx: self.done_tx.clone(),
+        };
+        self.task = Some(tokio::spawn(async move {
+            write_output_volume(&b_ref, &session_id, level, muted, gen).await;
+            drop(done);
+            // Confirm the command with the level the output reached.
+            read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, gen).await;
+        }));
+        self.batch.write_started(write, now);
+    }
+
+    /// Forget the batch and cancel the write task, as the output's volume is
+    /// read again. Returns the newest level for `session_id` that was waiting
+    /// or in flight.
+    fn reset(&mut self, session_id: &str) -> Option<(f64, bool)> {
+        let newest = self.batch.newest_level(session_id);
+        self.batch = VolumeBatch::default();
+        abort_and_join_nonblocking(&mut self.task);
+        newest
     }
 }
 
@@ -416,6 +554,37 @@ impl DriverSession {
             false
         }
     }
+
+    /// Whether volume commands for `session_id` go to the output: its LOAD
+    /// finished the volume step (see `volume_ready_session`).
+    fn volume_ready_for(&self, session_id: &str) -> bool {
+        self.volume_ready_session.as_deref() == Some(session_id)
+    }
+
+    /// Whether a volume write accepted for `session_id` at `gen` should still
+    /// reach the output: the session is still volume-ready (no LOAD has
+    /// started reading the output level again since) and no newer volume
+    /// command was accepted.
+    fn volume_write_current(&self, session_id: &str, gen: u64) -> bool {
+        self.volume_ready_for(session_id) && self.volume_gen == gen
+    }
+}
+
+/// The worker loop's own state, which [`handle_command`] and the loop's
+/// timers update.
+struct WorkerState<B: AudioBackend + 'static> {
+    backend: Arc<B>,
+    reports: mpsc::Sender<PlayerReport>,
+    session: Arc<Mutex<DriverSession>>,
+    ctrl_queue: Arc<Mutex<CtrlQueue>>,
+    load_task: Option<JoinHandle<()>>,
+    ctrl_task: Option<JoinHandle<()>>,
+    vol_poll_task: Option<JoinHandle<()>>,
+    volume: VolumeWriter,
+}
+
+fn is_running(task: &Option<JoinHandle<()>>) -> bool {
+    task.as_ref().is_some_and(|t| !t.is_finished())
 }
 
 /// Bridges [`AudioBackend`] implementations to `vibecast`'s non-blocking
@@ -465,22 +634,28 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
             }))
             .await;
 
-        let worker_backend = Arc::clone(&backend);
-        let worker_reports = reports;
-        let worker_session = Arc::clone(&session);
+        let (vol_done_tx, mut vol_done_rx) = mpsc::unbounded_channel::<u64>();
+        let mut w = WorkerState {
+            backend: Arc::clone(&backend),
+            reports,
+            session: Arc::clone(&session),
+            ctrl_queue: Arc::new(Mutex::new(CtrlQueue::default())),
+            load_task: None,
+            ctrl_task: None,
+            vol_poll_task: None,
+            volume: VolumeWriter {
+                batch: VolumeBatch::default(),
+                task: None,
+                done_tx: vol_done_tx,
+            },
+        };
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.tick().await;
-            let mut load_task: Option<JoinHandle<()>> = None;
-            let ctrl_queue = Arc::new(Mutex::new(CtrlQueue::default()));
-            let mut ctrl_task: Option<JoinHandle<()>> = None;
-            let mut vol_task: Option<JoinHandle<()>> = None;
-            let mut vol_poll_task: Option<JoinHandle<()>> = None;
-            let mut volume_batch = VolumeBatch::default();
             let mut ticks: u32 = 0;
             let mut cb_open = true;
             loop {
-                let batch_deadline = volume_batch.deadline();
+                let batch_deadline = w.volume.batch.deadline();
                 tokio::select! {
                     biased;
                     _ = &mut shutdown_rx => {
@@ -490,30 +665,18 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                         let Some(command) = cmd else {
                             break;
                         };
-                        handle_command(
-                            &worker_backend,
-                            &worker_reports,
-                            &worker_session,
-                            &mut load_task,
-                            &ctrl_queue,
-                            &mut ctrl_task,
-                            &mut vol_task,
-                            &mut volume_batch,
-                            command,
-                        ).await;
+                        handle_command(&mut w, command).await;
                     }
                     () = tokio::time::sleep_until(
                         batch_deadline.unwrap_or_else(tokio::time::Instant::now),
                     ), if batch_deadline.is_some() => {
-                        if let Some(write) = volume_batch.take_due(tokio::time::Instant::now()) {
-                            start_volume_write(
-                                &worker_backend,
-                                &worker_reports,
-                                &worker_session,
-                                &mut vol_task,
-                                write,
-                            ).await;
+                        let now = tokio::time::Instant::now();
+                        if let Some(write) = w.volume.batch.take_due(now) {
+                            w.volume.start(&w.backend, &w.reports, &w.session, write, now).await;
                         }
+                    }
+                    Some(gen) = vol_done_rx.recv() => {
+                        w.volume.batch.write_finished(gen);
                     }
                     cb = cb_rx.recv(), if cb_open => {
                         let Some(snap) = cb else {
@@ -521,7 +684,7 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                             continue;
                         };
                         let emit_session = {
-                            let mut guard = worker_session.lock().unwrap();
+                            let mut guard = w.session.lock().unwrap();
                             if guard.preparing_load {
                                 None
                             } else if let Some(session_id) = guard.active_session_id.clone() {
@@ -541,33 +704,33 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                                 current_time = snap.current_time,
                                 "audio output state changed"
                             );
-                            send_state_report(&worker_reports, session_id, snap).await;
+                            send_state_report(&w.reports, session_id, snap).await;
                         }
                     }
                     _ = ticker.tick() => {
                         ticks = ticks.wrapping_add(1);
                         if ticks.is_multiple_of(VOLUME_POLL_TICKS) {
                             maybe_poll_volume(
-                                &worker_backend,
-                                &worker_reports,
-                                &worker_session,
-                                &vol_task,
-                                volume_batch.has_pending(),
-                                &mut vol_poll_task,
+                                &w.backend,
+                                &w.reports,
+                                &w.session,
+                                &w.volume.task,
+                                w.volume.batch.has_pending(),
+                                &mut w.vol_poll_task,
                             );
                         }
                         let (session_id, preparing) = {
-                            let guard = worker_session.lock().unwrap();
+                            let guard = w.session.lock().unwrap();
                             (guard.active_session_id.clone(), guard.preparing_load)
                         };
                         if !preparing {
                             if let Some(session_id) = session_id {
-                                let snap = worker_backend.status();
+                                let snap = w.backend.status();
                                 if snap.state != PlayerState::Idle {
-                                    send_state_report(&worker_reports, session_id, snap).await;
+                                    send_state_report(&w.reports, session_id, snap).await;
                                 } else {
                                     let should_emit = {
-                                        let mut guard = worker_session.lock().unwrap();
+                                        let mut guard = w.session.lock().unwrap();
                                         if guard.active_session_id.as_deref() == Some(&session_id)
                                             && !guard.preparing_load
                                         {
@@ -579,7 +742,7 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                                     };
                                     if should_emit {
                                         send_state_report(
-                                            &worker_reports,
+                                            &w.reports,
                                             session_id,
                                             PlaybackSnapshot {
                                                 state: PlayerState::Idle,
@@ -594,10 +757,10 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                     }
                 }
             }
-            abort_ctrl_queue(&ctrl_queue, &mut ctrl_task).await;
-            abort_and_join(&mut load_task).await;
-            abort_and_join(&mut vol_task).await;
-            abort_and_join(&mut vol_poll_task).await;
+            abort_ctrl_queue(&w.ctrl_queue, &mut w.ctrl_task).await;
+            abort_and_join(&mut w.load_task).await;
+            abort_and_join(&mut w.volume.task).await;
+            abort_and_join(&mut w.vol_poll_task).await;
         });
 
         Self {
@@ -677,18 +840,17 @@ async fn fail_load_task<B: AudioBackend + 'static>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_command<B: AudioBackend + 'static>(
-    backend: &Arc<B>,
-    reports: &mpsc::Sender<PlayerReport>,
-    session: &Arc<Mutex<DriverSession>>,
-    load_task: &mut Option<JoinHandle<()>>,
-    ctrl_queue: &Arc<Mutex<CtrlQueue>>,
-    ctrl_task: &mut Option<JoinHandle<()>>,
-    vol_task: &mut Option<JoinHandle<()>>,
-    volume_batch: &mut VolumeBatch,
-    command: PlayerCommand,
-) {
+async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, command: PlayerCommand) {
+    let WorkerState {
+        backend,
+        reports,
+        session,
+        ctrl_queue,
+        load_task,
+        ctrl_task,
+        volume,
+        ..
+    } = w;
     match command {
         PlayerCommand::Load { session_id, media } => {
             abort_ctrl_queue(ctrl_queue, ctrl_task).await;
@@ -720,9 +882,13 @@ async fn handle_command<B: AudioBackend + 'static>(
                 // Re-report the output level: the receiver may have changed
                 // its level while no media was loaded.
                 guard.known_volume = None;
+                let mut carried = None;
                 if guard.volume_session_id.as_deref() != Some(&session_id) {
                     guard.volume_ready_session = None;
-                    abort_and_join_nonblocking(vol_task);
+                    // A later LOAD for the session that had the volume must
+                    // read the output level again too.
+                    guard.volume_session_id = None;
+                    carried = volume.reset(&session_id);
                 }
                 if guard.active_session_id.as_deref() != Some(&session_id) {
                     guard.pending_volume = None;
@@ -734,7 +900,16 @@ async fn handle_command<B: AudioBackend + 'static>(
                 if !backend.supports_volume() {
                     guard.volume_session_id = Some(session_id.clone());
                 }
-                (guard.load_gen, need_vol, guard.volume_gen)
+                let vol_gen = guard.volume_gen;
+                if let Some(level) = carried {
+                    // This session's last level (a LOAD after a STOP) had not
+                    // reached the output yet. The sender already shows it, so
+                    // apply it once the starting level is read, like a volume
+                    // command that arrives during the LOAD.
+                    guard.pending_volume = Some(level);
+                    guard.volume_gen = guard.volume_gen.wrapping_add(1);
+                }
+                (guard.load_gen, need_vol, vol_gen)
             };
 
             let _ = reports
@@ -793,9 +968,7 @@ async fn handle_command<B: AudioBackend + 'static>(
                         let Some(((level, muted), gen)) = pending else {
                             break;
                         };
-                        if let Err(err) = b_ref.set_volume(level, muted).await {
-                            tracing::warn!(%err, session_id = %session_id, "volume command failed");
-                        }
+                        write_output_volume(&b_ref, &session_id, level, muted, gen).await;
                         read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, gen).await;
                     }
                 }
@@ -936,7 +1109,7 @@ async fn handle_command<B: AudioBackend + 'static>(
             let clamped = clamp_volume(level);
             let gen = {
                 let mut guard = session.lock().unwrap();
-                if guard.volume_ready_session.as_deref() != Some(&session_id) {
+                if !guard.volume_ready_for(&session_id) {
                     if guard.preparing_load
                         && guard.active_session_id.as_deref() == Some(&session_id)
                     {
@@ -955,89 +1128,50 @@ async fn handle_command<B: AudioBackend + 'static>(
                 guard.known_volume = None;
                 guard.volume_gen
             };
-            let write = VolumeWrite {
-                session_id,
-                level: clamped,
-                muted,
-                gen,
-                batched: 1,
-            };
-            match volume_batch.accept(write.clone(), tokio::time::Instant::now()) {
-                Some(write) => start_volume_write(backend, reports, session, vol_task, write).await,
-                None => tracing::debug!(
-                    session_id = %write.session_id,
-                    level = clamped,
-                    muted,
-                    gen,
+            let now = tokio::time::Instant::now();
+            let write = VolumeWrite::new(session_id, clamped, muted, gen);
+            if let Some(write) = volume.batch.accept(write, now) {
+                volume.start(backend, reports, session, write, now).await;
+            } else if let Some(held) = &volume.batch.pending {
+                tracing::debug!(
+                    session_id = %held.session_id,
+                    level = held.level,
+                    muted = held.muted,
+                    gen = held.gen,
+                    batched = held.batched,
                     "volume command batched"
-                ),
+                );
             }
         }
     }
 }
 
-/// Write `write` to the output, superseding any write still in flight, then
-/// confirm it with a read-back. Drops it if a newer volume command arrived
-/// while it waited in the batch, if a LOAD for another session took over, or
-/// if a LOAD for this one after a STOP is still re-reading the output level
-/// when it comes due. A STOP alone does not drop it: like a volume command
-/// sent after the STOP, it applies.
-async fn start_volume_write<B: AudioBackend + 'static>(
+/// Set the output volume. A failure is logged, not returned: a failed volume
+/// write is not a playback failure, and the read-back that follows reports
+/// the level the output kept (on backends that can read it).
+async fn write_output_volume<B: AudioBackend>(
     backend: &Arc<B>,
-    reports: &mpsc::Sender<PlayerReport>,
-    session: &Arc<Mutex<DriverSession>>,
-    vol_task: &mut Option<JoinHandle<()>>,
-    write: VolumeWrite,
+    session_id: &str,
+    level: f64,
+    muted: bool,
+    gen: u64,
 ) {
-    let VolumeWrite {
-        session_id,
-        level,
-        muted,
-        gen,
-        batched,
-    } = write;
-    {
-        let guard = session.lock().unwrap();
-        if guard.volume_ready_session.as_deref() != Some(&session_id) || guard.volume_gen != gen {
-            tracing::debug!(session_id = %session_id, level, gen, "dropping stale batched volume write");
-            return;
-        }
-    }
-    let superseded = vol_task.as_ref().is_some_and(|t| !t.is_finished());
+    let started = std::time::Instant::now();
+    let written = tokio::time::timeout(VOLUME_WRITE_TIMEOUT, backend.set_volume(level, muted))
+        .await
+        .unwrap_or_else(|_| Err("volume write timed out".into()));
     tracing::debug!(
         session_id = %session_id,
         level,
         muted,
         gen,
-        batched,
-        superseded,
-        "volume write started"
+        ok = written.is_ok(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "volume write finished"
     );
-    abort_and_join(vol_task).await;
-    let b_ref = Arc::clone(backend);
-    let r_ref = reports.clone();
-    let s_ref = Arc::clone(session);
-    *vol_task = Some(tokio::spawn(async move {
-        let started = std::time::Instant::now();
-        let written = b_ref.set_volume(level, muted).await;
-        tracing::debug!(
-            session_id = %session_id,
-            level,
-            muted,
-            gen,
-            ok = written.is_ok(),
-            elapsed_ms = started.elapsed().as_millis(),
-            "volume write finished"
-        );
-        if let Err(err) = written {
-            // A failed volume write is not a playback failure: keep
-            // playing. The read-back below reports the level the
-            // output kept (on backends that can read it).
-            tracing::warn!(%err, session_id = %session_id, "volume command failed");
-        }
-        // Confirm the command with the level the output reached.
-        read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, gen).await;
-    }));
+    if let Err(err) = written {
+        tracing::warn!(%err, session_id = %session_id, "volume command failed");
+    }
 }
 
 /// Start a background volume read-back for the active session, unless the
@@ -1052,8 +1186,11 @@ fn maybe_poll_volume<B: AudioBackend + 'static>(
     write_pending: bool,
     vol_poll_task: &mut Option<JoinHandle<()>>,
 ) {
-    let busy = |task: &Option<JoinHandle<()>>| task.as_ref().is_some_and(|t| !t.is_finished());
-    if !backend.supports_volume() || write_pending || busy(vol_task) || busy(vol_poll_task) {
+    if !backend.supports_volume()
+        || write_pending
+        || is_running(vol_task)
+        || is_running(vol_poll_task)
+    {
         return;
     }
     // Take the generation now, while no write is in flight: a command handled
@@ -2578,6 +2715,16 @@ mod tests {
         .expect("volume write reached the backend");
     }
 
+    async fn send_volume(driver: &SinkDriver<VolumeBackend>, session_id: &str, level: f64) {
+        driver
+            .send(PlayerCommand::Volume {
+                session_id: session_id.into(),
+                level,
+                muted: false,
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn driver_reports_starting_and_device_side_volume_changes() {
         let backend = VolumeBackend::with_volume(0.4);
@@ -2597,35 +2744,137 @@ mod tests {
     }
 
     fn volume_write(level: f64) -> VolumeWrite {
-        VolumeWrite {
-            session_id: "s1".into(),
-            level,
-            muted: false,
-            gen: 0,
-            batched: 1,
-        }
+        VolumeWrite::new("s1".into(), level, false, 0)
     }
 
     /// Feed `commands` (arrival ms, level) through a batch, firing its timer
-    /// on time as the worker loop does; returns (write ms, level, batched).
+    /// on time as the worker loop does; each write takes `write_ms` on the
+    /// output. Returns (write ms, level, batched).
+    fn simulate_batch_with(commands: &[(u64, f64)], write_ms: u64) -> Vec<(u64, f64, u32)> {
+        let start = tokio::time::Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let ms_of = |instant: tokio::time::Instant| {
+            u64::try_from(instant.duration_since(start).as_millis()).unwrap()
+        };
+        let mut batch = VolumeBatch::default();
+        let mut writes = Vec::new();
+        let mut write_done: Option<u64> = None;
+        let mut next = commands.iter().peekable();
+        // Jump from event to event: a write finishing, a command, or the timer.
+        while let Some(ms) = [
+            write_done,
+            next.peek().map(|(ms, _)| *ms),
+            batch.deadline().map(ms_of),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        {
+            // The worker handles a finished write, then a waiting command,
+            // before a due timer.
+            if write_done == Some(ms) {
+                write_done = None;
+                batch.write_finished(0);
+            }
+            let mut start = |batch: &mut VolumeBatch, write: Option<VolumeWrite>| {
+                if let Some(write) = write {
+                    writes.push((ms, write.level, write.batched));
+                    batch.write_started(write, at(ms));
+                    write_done = Some(ms + write_ms);
+                }
+            };
+            while let Some((_, level)) = next.next_if(|(arrival, _)| *arrival == ms) {
+                let write = batch.accept(volume_write(*level), at(ms));
+                start(&mut batch, write);
+            }
+            let write = batch.take_due(at(ms));
+            start(&mut batch, write);
+        }
+        writes
+    }
+
     fn simulate_batch(commands: &[(u64, f64)]) -> Vec<(u64, f64, u32)> {
+        simulate_batch_with(commands, 0)
+    }
+
+    #[test]
+    fn a_command_100_ms_after_the_last_is_written_at_once() {
+        let writes = simulate_batch(&[(0, 0.2), (100, 0.3)]);
+        assert_eq!(writes, vec![(0, 0.2, 1), (100, 0.3, 1)]);
+        let writes = simulate_batch(&[(0, 0.2), (99, 0.3)]);
+        assert_eq!(writes, vec![(0, 0.2, 1), (199, 0.3, 1)]);
+    }
+
+    #[test]
+    fn a_slow_write_holds_the_next_level_until_it_finishes() {
+        // A slider drag on a speaker that takes 700 ms per write: no write is
+        // cancelled, and each next one carries the newest level.
+        let commands: Vec<(u64, f64)> = (0..=24)
+            .map(|i| (i * 50, f64::from(u32::try_from(i).unwrap()) / 100.0))
+            .collect();
+        let writes = simulate_batch_with(&commands, 700);
+        assert_eq!(writes, vec![(0, 0.0, 1), (700, 0.14, 14), (1400, 0.24, 10)]);
+    }
+
+    #[test]
+    fn a_command_past_the_cap_is_written_at_once() {
+        // The worker was busy and the timer did not fire: the command that
+        // arrives past the cap is written with everything held before it.
         let start = tokio::time::Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let mut batch = VolumeBatch::default();
-        let mut writes = Vec::new();
-        let end = commands.last().map_or(0, |(ms, _)| ms + 1000);
-        for ms in 0..=end {
-            // The worker handles a waiting command before a due timer.
-            for (_, level) in commands.iter().filter(|(arrival, _)| *arrival == ms) {
-                if let Some(write) = batch.accept(volume_write(*level), at(ms)) {
-                    writes.push((ms, write.level, write.batched));
-                }
-            }
-            if let Some(write) = batch.take_due(at(ms)) {
-                writes.push((ms, write.level, write.batched));
-            }
-        }
-        writes
+        let first = batch.accept(volume_write(0.2), at(0)).unwrap();
+        batch.write_started(first, at(0));
+        batch.write_finished(0);
+        assert!(batch.accept(volume_write(0.3), at(50)).is_none());
+        let write = batch.accept(volume_write(0.4), at(600)).unwrap();
+        assert_eq!((write.level, write.batched), (0.4, 2));
+        assert!(!batch.has_pending());
+    }
+
+    #[tokio::test]
+    async fn a_volume_write_superseded_before_it_starts_is_dropped() {
+        let backend = VolumeBackend::with_volume(0.3);
+        let (reports, _rx) = mpsc::channel(8);
+        let session = Arc::new(Mutex::new(DriverSession {
+            active_session_id: Some("s1".into()),
+            volume_ready_session: Some("s1".into()),
+            volume_gen: 2,
+            ..DriverSession::default()
+        }));
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        let mut writer = VolumeWriter {
+            batch: VolumeBatch::default(),
+            task: None,
+            done_tx,
+        };
+        let stale = VolumeWrite::new("s1".into(), 0.6, false, 1);
+        writer
+            .start(
+                &backend,
+                &reports,
+                &session,
+                stale,
+                tokio::time::Instant::now(),
+            )
+            .await;
+        assert!(writer.task.is_none());
+        assert!(backend.sets.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn volume_polling_waits_while_a_write_is_batched() {
+        let backend = VolumeBackend::with_volume(0.3);
+        let (reports, _rx) = mpsc::channel(8);
+        let session = Arc::new(Mutex::new(DriverSession {
+            active_session_id: Some("s1".into()),
+            ..DriverSession::default()
+        }));
+        let mut poll = None;
+        maybe_poll_volume(&backend, &reports, &session, &None, true, &mut poll);
+        assert!(poll.is_none());
+        maybe_poll_volume(&backend, &reports, &session, &None, false, &mut poll);
+        assert!(poll.is_some());
     }
 
     #[test]
@@ -2666,13 +2915,7 @@ mod tests {
 
         // Ten volume-key presses in quick succession.
         for step in 1..=10 {
-            driver
-                .send(PlayerCommand::Volume {
-                    session_id: "s1".into(),
-                    level: 0.3 + f64::from(step) * 0.01,
-                    muted: false,
-                })
-                .await;
+            send_volume(&driver, "s1", 0.3 + f64::from(step) * 0.01).await;
         }
         wait_for_set(&backend, (0.3 + 10.0 * 0.01, false)).await;
 
@@ -2692,13 +2935,7 @@ mod tests {
     /// the second waits in the batch.
     async fn start_volume_burst(driver: &SinkDriver<VolumeBackend>, backend: &VolumeBackend) {
         for level in [0.5, 0.6] {
-            driver
-                .send(PlayerCommand::Volume {
-                    session_id: "s1".into(),
-                    level,
-                    muted: false,
-                })
-                .await;
+            send_volume(driver, "s1", level).await;
         }
         wait_for_set(backend, (0.5, false)).await;
     }
@@ -2747,6 +2984,93 @@ mod tests {
         driver.shutdown().await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_batched_volume_write_applies_when_the_same_session_loads_after_stop() {
+        let backend = VolumeBackend::with_volume(0.3);
+        let (driver, mut rx) = start_playing(&backend).await;
+        collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
+
+        start_volume_burst(&driver, &backend).await;
+        // Stop, then play again before the batch is due: the LOAD reads the
+        // output level again, then applies the 0.6 the sender shows.
+        driver
+            .send(PlayerCommand::Stop {
+                session_id: "s1".into(),
+            })
+            .await;
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s1".into(),
+                media: make_media("http://192.168.1.50/a.mp3"),
+            })
+            .await;
+        wait_for_set(&backend, (0.6, false)).await;
+        let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_secs(1)).await;
+        assert_eq!(volumes.last(), Some(&(0.6, false)));
+
+        driver.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_volume_drag_moves_the_output_every_half_second() {
+        let backend = VolumeBackend::with_volume(0.3);
+        let (driver, mut rx) = start_playing(&backend).await;
+        collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
+
+        // One command every 50 ms for 700 ms.
+        for step in 0..=14 {
+            send_volume(&driver, "s1", 0.4 + f64::from(step) * 0.01).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        wait_for_set(&backend, (0.4 + 14.0 * 0.01, false)).await;
+        let sets = backend.sets.lock().unwrap().clone();
+        assert_eq!(sets.len(), 3, "{sets:?}");
+        assert_eq!(sets[0], (0.4, false));
+        // The mid-drag write carries a level from around the 500 ms mark.
+        assert!((0.49..=0.51).contains(&sets[1].0), "{sets:?}");
+
+        driver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_volume_command_while_another_session_reloads_is_not_locked_out() {
+        let backend = VolumeBackend::with_volume(0.3);
+        let (driver, mut rx) = start_playing(&backend).await;
+        collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
+
+        // s2 loads and its volume step hangs on the read; s1 loads again
+        // before that read finishes.
+        backend
+            .hold_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s2".into(),
+                media: make_media("http://192.168.1.50/b.mp3"),
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), backend.read_started.notified())
+            .await
+            .expect("s2's LOAD reads the output level");
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s1".into(),
+                media: make_media("http://192.168.1.50/a.mp3"),
+            })
+            .await;
+        backend
+            .hold_reads
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        backend.release_read.notify_waiters();
+        collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
+
+        // s1's volume commands reach the output again.
+        send_volume(&driver, "s1", 0.7).await;
+        wait_for_set(&backend, (0.7, false)).await;
+
+        driver.shutdown().await;
+    }
+
     #[tokio::test]
     async fn stale_volume_read_does_not_bounce_commanded_level() {
         let backend = VolumeBackend::with_volume(0.4);
@@ -2762,13 +3086,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(4), backend.read_started.notified())
             .await
             .expect("driver polls the device volume");
-        driver
-            .send(PlayerCommand::Volume {
-                session_id: "s1".into(),
-                level: 0.8,
-                muted: false,
-            })
-            .await;
+        send_volume(&driver, "s1", 0.8).await;
         wait_for_set(&backend, (0.8, false)).await;
         backend
             .hold_reads
@@ -2797,13 +3115,7 @@ mod tests {
         // The sender drags its slider while the speaker's real level (0.2)
         // is still being read: only the latest level counts.
         for level in [0.5, 0.6] {
-            driver
-                .send(PlayerCommand::Volume {
-                    session_id: "s1".into(),
-                    level,
-                    muted: false,
-                })
-                .await;
+            send_volume(&driver, "s1", level).await;
         }
         // Let the driver handle the commands while the read is still held.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2820,13 +3132,7 @@ mod tests {
         assert_eq!(*backend.sets.lock().unwrap(), vec![(0.6, false)]);
 
         // Later commands still reach the device.
-        driver
-            .send(PlayerCommand::Volume {
-                session_id: "s1".into(),
-                level: 0.15,
-                muted: false,
-            })
-            .await;
+        send_volume(&driver, "s1", 0.15).await;
         wait_for_set(&backend, (0.15, false)).await;
 
         driver.shutdown().await;
@@ -2860,13 +3166,7 @@ mod tests {
         let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
         assert_eq!(volumes, vec![(0.2, false)]);
 
-        driver
-            .send(PlayerCommand::Volume {
-                session_id: "s1".into(),
-                level: 0.15,
-                muted: false,
-            })
-            .await;
+        send_volume(&driver, "s1", 0.15).await;
         wait_for_set(&backend, (0.15, false)).await;
 
         driver.shutdown().await;
@@ -2881,13 +3181,7 @@ mod tests {
 
         // The confirmation does not wait for the 2 s poll: a slow poll cycle
         // would let the receiver's settle window end first.
-        driver
-            .send(PlayerCommand::Volume {
-                session_id: "s1".into(),
-                level: 0.8,
-                muted: false,
-            })
-            .await;
+        send_volume(&driver, "s1", 0.8).await;
         let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(300)).await;
         assert_eq!(volumes, vec![(0.8, false)]);
 
@@ -2926,13 +3220,7 @@ mod tests {
         // again. Two quick commands (key repeat) must still end with the
         // driver confirming the level the device really has.
         for level in [0.8, 0.6] {
-            driver
-                .send(PlayerCommand::Volume {
-                    session_id: "s1".into(),
-                    level,
-                    muted: false,
-                })
-                .await;
+            send_volume(&driver, "s1", level).await;
         }
         let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(4500)).await;
         assert_eq!(volumes.last(), Some(&(0.6, false)), "reports: {volumes:?}");
@@ -2955,13 +3243,7 @@ mod tests {
         backend
             .fail_sets
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        driver
-            .send(PlayerCommand::Volume {
-                session_id: "s1".into(),
-                level: 0.9,
-                muted: false,
-            })
-            .await;
+        send_volume(&driver, "s1", 0.9).await;
         wait_for_set(&backend, (0.9, false)).await;
 
         // No error report (the hub would idle the session); the driver
