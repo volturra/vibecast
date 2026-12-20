@@ -6,12 +6,16 @@ use thiserror::Error;
 /// key management, or HTTP request validation.
 #[derive(Debug, Error)]
 pub enum SignerError {
-    /// Caller supplied invalid input (maps to HTTP `400`).
+    /// Invalid caller input, configuration, token file, donor endpoint, or
+    /// challenge payload. Maps to HTTP `400` on `POST /sign` (`GET /health` and
+    /// `GET /identity` return `503` for all errors).
     #[error("{0}")]
     BadRequest(String),
 
     /// Donor's active TLS peer certificate differs from the expected digest
-    /// (maps to HTTP `409`).
+    /// (maps to HTTP `409` with `error: "tls_cert_rotated"`, or HTTP `503` if
+    /// the `sync_key_path` check or `sync_cert_path` write fails; SPKI mismatch
+    /// returns `error: "tls_key_mismatch"`).
     #[error("donor TLS certificate rotated: expected={expected_sha256} actual={actual_sha256}")]
     TlsCertRotated {
         expected_sha256: String,

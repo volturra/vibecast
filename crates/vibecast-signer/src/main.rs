@@ -10,6 +10,7 @@ use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+use vibecast_net::is_loopback_ip;
 use vibecast_signer::config::{current_signer_env, resolve_settings, CliArgs, RunMode};
 use vibecast_signer::donor::{sync_cert_pem_from_donor, RemoteDonorSigner};
 use vibecast_signer::http::{create_router, spawn_cert_poller, CertSyncCoord, HttpAppConfig};
@@ -21,8 +22,8 @@ use vibecast_signer::selftest::run_self_test;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = CliArgs::parse();
-    let settings = resolve_settings(&args, &current_signer_env(), None)?;
-    init_tracing(settings.log_level.as_deref());
+    let settings = resolve_settings(&args, &current_signer_env()?, None)?;
+    init_tracing(settings.log_level.as_deref())?;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let timeout =
@@ -177,9 +178,7 @@ async fn main() -> anyhow::Result<()> {
                     .with_context(|| format!("resolving {bind_host}:{}", settings.listen_port))?
                     .collect();
             if resolved_addrs.is_empty()
-                || resolved_addrs
-                    .iter()
-                    .any(|addr| !vibecast_sdk::is_loopback_ip(addr.ip()))
+                || resolved_addrs.iter().any(|addr| !is_loopback_ip(addr.ip()))
             {
                 bail!(
                     "refusing to bind {bind_host}:{}: must resolve exclusively to loopback addresses",
@@ -190,7 +189,7 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .with_context(|| format!("binding {bind_host}:{}", settings.listen_port))?;
             let bound = listener.local_addr()?;
-            if !vibecast_sdk::is_loopback_ip(bound.ip()) {
+            if !is_loopback_ip(bound.ip()) {
                 bail!("refusing to serve on non-loopback address {bound}");
             }
             tracing::info!(
@@ -209,7 +208,9 @@ async fn main() -> anyhow::Result<()> {
                 .await;
 
             if let Some(handle) = poller_handle {
-                let _ = handle.await;
+                if let Err(err) = handle.await {
+                    tracing::warn!(%err, "cert poller task failed during shutdown");
+                }
             }
             if let Err(err) = serve_res {
                 bail!("HTTP server error: {err}");
@@ -219,15 +220,27 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-fn init_tracing(log_level: Option<&str>) {
-    let filter = match log_level {
-        Some(level) => EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info")),
-        None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-    };
+fn build_env_filter(log_level: Option<&str>) -> anyhow::Result<EnvFilter> {
+    match log_level {
+        Some(level) => {
+            let trimmed = level.trim();
+            if trimmed.is_empty() {
+                bail!("invalid --log-level value: must not be empty or whitespace");
+            }
+            EnvFilter::try_new(trimmed)
+                .with_context(|| format!("invalid --log-level value: {level:?}"))
+        }
+        None => Ok(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))),
+    }
+}
+
+fn init_tracing(log_level: Option<&str>) -> anyhow::Result<()> {
+    let filter = build_env_filter(log_level)?;
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+    Ok(())
 }
 
 async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
@@ -245,4 +258,19 @@ async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
         tokio::signal::ctrl_c().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_env_filter_accepts_valid_and_rejects_invalid_log_levels() {
+        assert!(build_env_filter(Some("debug")).is_ok());
+        assert!(build_env_filter(Some("vibecast_signer=trace,warn")).is_ok());
+        assert!(build_env_filter(Some("")).is_err());
+        assert!(build_env_filter(Some("   ")).is_err());
+        assert!(build_env_filter(Some("vibecast_signer=bogus")).is_err());
+        assert!(build_env_filter(Some("===")).is_err());
+    }
 }

@@ -13,7 +13,10 @@ use aws_lc_rs::signature::RsaEncoding;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair as RcgenKeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair as RcgenKeyPair,
+    KeyUsagePurpose,
+};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerConfig};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -31,10 +34,10 @@ use vibecast_security::sha256_hex;
 use vibecast_signer::donor::{sync_cert_pem_from_donor, RemoteDonorSigner};
 use vibecast_signer::error::SignerError;
 use vibecast_signer::http::{create_router, CertSyncCoord, HttpAppConfig};
-use vibecast_signer::keys::{encode_pem, load_or_create_token_file};
+use vibecast_signer::keys::{cert_spki_sha256, encode_pem, load_or_create_token_file};
 use vibecast_signer::proto::{
-    build_device_auth_challenge, replace_auth_response_crl, verify_device_auth_response,
-    DEVICE_AUTH_NAMESPACE,
+    build_device_auth_challenge, cert_validity_iso, parse_x509_der, replace_auth_response_crl,
+    verify_device_auth_response, verify_device_auth_response_for_challenge, DEVICE_AUTH_NAMESPACE,
 };
 use vibecast_signer::selftest::run_self_test;
 
@@ -315,6 +318,129 @@ async fn donor_signing_verifies_all_rsa_schemes_and_crl_rewrites() {
         assert_eq!(res.summary.crl_bytes, b"donor-crl-v1".len());
     }
 
+    // Verify (RSASSA_PKCS1v15, SHA1) = (1, 0) via a public-only static RSA-2048
+    // vector (no private key stored; aws-lc-rs 1.18 does not expose RSA-SHA1 signing).
+    let sha1_challenge = build_device_auth_challenge(nonce, 1, 0).unwrap();
+    assert!(!sha1_challenge.is_empty());
+    let sha1_tls_der = BASE64_STANDARD
+        .decode(concat!(
+            "MIICszCCAZugAwIBAgIBAzANBgkqhkiG9w0BAQsFADAcMRowGAYDVQQDDBFkb25vci1zaGExLXZl",
+            "Y3RvcjAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MDEwMTAwMDAwMFowHDEaMBgGA1UEAwwRZG9ub3It",
+            "c2hhMS12ZWN0b3IwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC6Vn8RGfaX5UvyMMMB",
+            "2EhezTr7Vgd8DsloFnWIBejdd68aG7iueaxBqu11BVdlchWz8QoD9KyPgcSYtJnxwEYB4QH4Nh8k",
+            "hhIwJ3UsJ/crijxijOPiopS/OQJKHQMvncRiPEkxsOc5c+evE5o3AD7b7/Wwhv2pnqWLsj066uG9",
+            "t17CJ778gUgEGxf50jgJ5VtbUWdlwhIPp1ZO/w+2FbDydtVpzBcN60JMX1Sah/jZQJgghKHmMaQM",
+            "h+HC7wnUsZpgFtBHmlL1+P+quYUFTAQak1Pc/H6Be0qKuik5yh6ouoRQGcyjAY1YZfsSuvuwu4pg",
+            "caVZ2gpodEg7tW6DuiwPAgMBAAEwDQYJKoZIhvcNAQELBQADggEBAFgBwW8WW3uGg6nkl3wi4HaS",
+            "0IXhJsqc9DHuylw1QnMi86kUVe1fSJnTpP0PY+JMUgu/5p+jbYmI/LFHMUGiiBaTzVtR0p7NVKMZ",
+            "T74ageb5T0eToIxGnfMcTOpnRvdYhRtxrRrHrFDWpv+K1kLl98/v3moQ9ogd5h8z3Q9qrz7jzq1I",
+            "RD7q0i3RfuCYNhIjEtGhPdU+TNdmuPJnezHFIZPUeFhUcgpnLLrj7OdD7RL8BH0/qNg3rg4QLaGY",
+            "2PcGIRDHlzCMYNU3SId4D+tGnSs8vl/eVPVrkKrm2gockvhTc1N2bNxQf8ysWDUuLD/9/tdTOdKs",
+            "bRNJCtHRDyE2o1Q="
+        ))
+        .unwrap();
+    let sha1_dev_der = BASE64_STANDARD
+        .decode(concat!(
+            "MIIC2zCCAcOgAwIBAgIBAjANBgkqhkiG9w0BAQsFADAdMRswGQYDVQQDDBJUZXN0IENhc3QgSUNB",
+            "IFNIQTEwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTAxMDEwMDAwMDBaMCExHzAdBgNVBAMMFlRlc3Qg",
+            "RG9ub3IgRGV2aWNlIFNIQTEwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDIGUQyKVEC",
+            "nsyRTq6PBgouu78EhClbGezUZ+3CBAKsd825w5iLMXCxn/GK2v56pewVcN5ek3P4N6rRgziteCyz",
+            "peOJ3Vix5wpZt/d1++oRgKNj6FvS2AGOi4CIBbwmCzUFQOLDjWR8c1l56asanQ3qeq3kCKhFReSY",
+            "Jrqqp3mnl7la+28WVgD4rehuhIn5g2DQyzyB790nbVfqudkIND88H1MM+uCFrtg01NyltnMZ1FaC",
+            "GyYmAoI8wHbIWjELnJPe9HPf1popgJEORH6i9yzO2aC/Sl58/jD+mI/5NjjPEaXgtbX2BTAPynY8",
+            "fkEenkbUAfRmmwL4CyU1lYDqolkRAgMBAAGjIDAeMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQD",
+            "AgeAMA0GCSqGSIb3DQEBCwUAA4IBAQCtiE9Z2bCJuGxKfJCD7IjSNDB7AUCH0CLrGT0VTXKLlPBk",
+            "6m5tQN0K9bbUmehEpHZzyKvSHDgcMpRiPAQZ2lxUN+it0LXTz8ZCHajkv/wXjypHjpVhs+9UtuRq",
+            "FBINWZhd+vaYkCEN57QKg2RR+nEwzEvcLHaILCScffRG8hxQ/UbgnEPn6e9OFjqCWdyE3wHZ8FCO",
+            "6YyS4VVrxYyoQCdRJEY3UVHFC92Nwq7lH6gIL9TtPLf9R7gtswvblC7sTJSS+9NZgL4+Pp5d1LUI",
+            "0IFSS2q3CGryeCQFJinrjoULHCnPKCNAI+wf2fTUqtUBmuQWTvVhMr/BaP30VF+Lp10j"
+        ))
+        .unwrap();
+    let sha1_ica_der = BASE64_STANDARD
+        .decode(concat!(
+            "MIIC2jCCAcKgAwIBAgIBATANBgkqhkiG9w0BAQsFADAdMRswGQYDVQQDDBJUZXN0IENhc3QgSUNB",
+            "IFNIQTEwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTAxMDEwMDAwMDBaMB0xGzAZBgNVBAMMElRlc3Qg",
+            "Q2FzdCBJQ0EgU0hBMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAOO+px3QfgaC9AgZ",
+            "weC4Ux4cinqrNWFiwLPz+traaZGxulg2PF1DG58VhrhqIgAvTP0XDwyhpKYJrRpXG5CvX+w4+DTN",
+            "y/GK24YlgbkN5WWptoU/6qj3mXPtj0QnBEJHGwZIBgO6wG8mHp5/olOITKX82hSl38q+/yQfGqLM",
+            "P1+7Y0NndwNuQu7JXRE96sDdAHNcZym7vIZzpvrLJuWaxkV+WyoQQpxydSwNpp+W6oI5TdBPy08N",
+            "D8CEzcrOlOwyGxaAVOUpLs8Mgydrj7tNrdvr6OO4Xs2k+H+Vf/ZzjoUblOMf6TBE0/N8avQ2kiKM",
+            "Lqv1ZEWi7JHlwnQrst1VXpsCAwEAAaMjMCEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC",
+            "AgQwDQYJKoZIhvcNAQELBQADggEBAKrLMlRY/rxh1Eh3mKeWAaOBXhiVxTGPB7+i5l8z/qerCP5/",
+            "j++Iby4cvHMflwxrtOUyDf7FiznLf53BrF7aSD/lPXKdSC0p+8zp8YHue9kgPLQZEBm8d4uRYZ4N",
+            "LSVHKEEV0uPfqmwB7OfS4s5EX4iV0vuJehima7ROE7eNrvKcqjyn+NZBVio12d6w5K8BXdfSXRj4",
+            "3db7Q7OCZfy7qUY48RXTCNEqLRZNcbbSptax25M9/dCQSXO+Aiih2Li8EhcDw2L6l2EL8I/KdY4+",
+            "b2Li2C/J6gkl0/wtVL/ta0RQK/nyGvVSLTLfg5sBkjawg3BAB+hXoAzRGI9VQWN4S34="
+        ))
+        .unwrap();
+    let sha1_sig = BASE64_STANDARD
+        .decode(concat!(
+            "nxzNxEY2YIVJ56S/rU2d6ifk4+I+pKqoNwqFzL1CvsHffsFFM7FCY1uq6wjF4qcS157Ntc9svSHX",
+            "zRwmWB0pEXmfCyLOHAHdjobojoR2FIHopJCQKRK0N0Y+Ns2PfyBBx/9J6YO889ZKo5SwEt8sBlHH",
+            "KhxTc1/xYaf7XKDbm9+qc4FKAzZUjm8B/R6hgkCo6++pCy6yb6PVda9aChyXp7zTE3R+iaVCv6Ot",
+            "yp8cdhwszGJSiEDoaXi+NSfHg4Wl6B37RdnlhCinGdIdT4QmYFyI+ic89WHqROlAw9uXPMqRfGD4",
+            "6H3BxhjFbsuW4kCcsHAkuOh2pI6nZvPJW+ywoA=="
+        ))
+        .unwrap();
+    let sha1_payload = DeviceAuthMessage {
+        challenge: None,
+        response: Some(AuthResponse {
+            signature: sha1_sig.clone(),
+            client_auth_certificate: sha1_dev_der.clone(),
+            intermediate_certificate: vec![sha1_ica_der.clone()],
+            signature_algorithm: Some(1),
+            sender_nonce: Some(nonce.to_vec()),
+            hash_algorithm: Some(0),
+            crl: Some(b"donor-crl-sha1".to_vec()),
+        }),
+        error: None,
+    }
+    .encode_to_vec();
+    let s_sha1 = verify_device_auth_response_for_challenge(
+        &sha1_payload,
+        nonce,
+        &sha1_tls_der,
+        Some((1, 0)),
+    )
+    .unwrap();
+    assert!(s_sha1.sender_nonce_matched);
+    assert!(s_sha1.signature_verified);
+    assert!(s_sha1.chain_verified);
+    assert!(s_sha1.crl_present);
+    assert_eq!(s_sha1.crl_bytes, b"donor-crl-sha1".len());
+    let s_sha1_mismatch = verify_device_auth_response_for_challenge(
+        &sha1_payload,
+        nonce,
+        &sha1_tls_der,
+        Some((1, 1)),
+    )
+    .unwrap();
+    assert!(!s_sha1_mismatch.signature_verified);
+    let mut bad_sha1_sig = sha1_sig;
+    bad_sha1_sig[0] ^= 0xff;
+    let bad_sha1_payload = DeviceAuthMessage {
+        challenge: None,
+        response: Some(AuthResponse {
+            signature: bad_sha1_sig,
+            client_auth_certificate: sha1_dev_der,
+            intermediate_certificate: vec![sha1_ica_der],
+            signature_algorithm: Some(1),
+            sender_nonce: Some(nonce.to_vec()),
+            hash_algorithm: Some(0),
+            crl: None,
+        }),
+        error: None,
+    }
+    .encode_to_vec();
+    let s_sha1_bad = verify_device_auth_response_for_challenge(
+        &bad_sha1_payload,
+        nonce,
+        &sha1_tls_der,
+        Some((1, 0)),
+    )
+    .unwrap();
+    assert!(!s_sha1_bad.signature_verified);
+
     // Post-signing CRL strip and override preserve signature + chain.
     let challenge = build_device_auth_challenge(nonce, 1, 1).unwrap();
     let base = signer.sign_challenge(&challenge, None).await.unwrap();
@@ -388,6 +514,38 @@ async fn full_external_identity_provider_rotation_and_key_mismatch() {
     .expect("ExternalIdentityProvider connects to vibecast-signer");
 
     let signer = provider.signer().unwrap();
+
+    // Verify all metadata fields returned by 200 GET /identity.
+    let client = reqwest::Client::new();
+    let id_ok_resp = client
+        .get(format!("http://{http_addr}/identity"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(id_ok_resp.status(), 200);
+    let id_ok: serde_json::Value = id_ok_resp.json().await.unwrap();
+    let parsed_v1 = parse_x509_der(&cert_v1, "cert_v1").unwrap();
+    let (expected_not_before, expected_not_after) = cert_validity_iso(&parsed_v1);
+    assert_eq!(id_ok["tls_cert_pem"], encode_pem("CERTIFICATE", &cert_v1));
+    assert_eq!(id_ok["tls_cert_sha256"], sha256_hex(&cert_v1));
+    assert_eq!(
+        id_ok["subject_public_key_sha256"],
+        cert_spki_sha256(&cert_v1).unwrap()
+    );
+    assert_eq!(id_ok["not_before"], expected_not_before);
+    assert_eq!(id_ok["not_after"], expected_not_after);
+    assert!(
+        id_ok["not_before"].as_str().unwrap().ends_with("+00:00"),
+        "expected UTC ISO-8601 not_before: {}",
+        id_ok["not_before"]
+    );
+    assert!(
+        id_ok["not_after"].as_str().unwrap().ends_with("+00:00"),
+        "expected UTC ISO-8601 not_after: {}",
+        id_ok["not_after"]
+    );
+
     let challenge = build_device_auth_challenge(b"provider-nonce-1", 1, 1).unwrap();
     let signed = signer
         .sign(challenge.clone(), cert_v1.clone())
@@ -420,7 +578,6 @@ async fn full_external_identity_provider_rotation_and_key_mismatch() {
     // Rotate donor TLS cert to a DIFFERENT key -> /identity, /health, pinned /sign,
     // and non-pinned /sign must ALL return 503 tls_key_mismatch and MUST NOT overwrite cert_path.
     let _cert_v3 = donor.rotate_new_key("donor-wrong-key");
-    let client = reqwest::Client::new();
 
     let id_resp = client
         .get(format!("http://{http_addr}/identity"))
@@ -592,8 +749,6 @@ async fn http_security_middleware_and_strict_body_validation() {
 
 #[tokio::test]
 async fn rejects_algorithm_downgrade_non_ca_and_expired_certs() {
-    use vibecast_signer::proto::verify_device_auth_response_for_challenge;
-
     let (tls_rsa, tls_rcgen) = rsa_key_pair_and_rcgen();
     let _ = tls_rsa;
     let valid_tls_der = make_tls_cert("donor-valid", &tls_rcgen);
@@ -752,4 +907,353 @@ fn bootstrap_adb_key_cert_out_requires_donor_host_before_writing_key() {
         !key_out.exists(),
         "key_out must not be written before validation"
     );
+}
+
+#[test]
+fn intermediate_ca_key_usage_extension_enforced() {
+    let (_, tls_rcgen) = rsa_key_pair_and_rcgen();
+    let tls_der = make_tls_cert("donor-ku", &tls_rcgen);
+    let nonce = b"key-usage-nonce!";
+    let mut signed_data = Vec::with_capacity(nonce.len() + tls_der.len());
+    signed_data.extend_from_slice(nonce);
+    signed_data.extend_from_slice(&tls_der);
+
+    let make_chain = |key_usages: Vec<KeyUsagePurpose>| {
+        let (_, ica_rcgen) = rsa_key_pair_and_rcgen();
+        let mut ica_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ica_params
+            .distinguished_name
+            .push(DnType::CommonName, "KU Test ICA");
+        ica_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ica_params.key_usages = key_usages;
+        ica_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        ica_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
+        let ica_cert = ica_params.self_signed(&ica_rcgen).unwrap();
+        let ica_issuer = Issuer::from_params(&ica_params, &ica_rcgen);
+
+        let (dev_rsa, dev_rcgen) = rsa_key_pair_and_rcgen();
+        let mut dev_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        dev_params
+            .distinguished_name
+            .push(DnType::CommonName, "KU Test Leaf");
+        dev_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        dev_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
+        let dev_cert = dev_params.signed_by(&dev_rcgen, &ica_issuer).unwrap();
+
+        DeviceAuthMessage {
+            challenge: None,
+            response: Some(AuthResponse {
+                signature: sign_with_donor(&dev_rsa, 1, 1, &signed_data),
+                client_auth_certificate: dev_cert.der().to_vec(),
+                intermediate_certificate: vec![ica_cert.der().to_vec()],
+                signature_algorithm: Some(1),
+                sender_nonce: Some(nonce.to_vec()),
+                hash_algorithm: Some(1),
+                crl: None,
+            }),
+            error: None,
+        }
+        .encode_to_vec()
+    };
+
+    // CA=true + KeyUsage(key_cert_sign) -> ACCEPTED.
+    let ok_payload = make_chain(vec![KeyUsagePurpose::KeyCertSign]);
+    let s_ok =
+        verify_device_auth_response_for_challenge(&ok_payload, nonce, &tls_der, Some((1, 1)))
+            .unwrap();
+    assert!(s_ok.signature_verified);
+    assert!(s_ok.chain_verified);
+
+    // CA=true + KeyUsage(digital_signature) (missing key_cert_sign) -> REJECTED.
+    let bad_payload = make_chain(vec![KeyUsagePurpose::DigitalSignature]);
+    let s_bad =
+        verify_device_auth_response_for_challenge(&bad_payload, nonce, &tls_der, Some((1, 1)))
+            .unwrap();
+    assert!(s_bad.signature_verified);
+    assert!(!s_bad.chain_verified);
+}
+
+fn isolated_signer_cmd(empty_cfg: &std::path::Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_vibecast-signer"));
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|s| s.starts_with("CAST_SIGNER_")) {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.arg("--config").arg(empty_cfg).kill_on_drop(true);
+    cmd
+}
+
+#[tokio::test]
+async fn cli_sync_tls_and_self_test_against_fake_donor() {
+    let (donor, cert_v1, tls_pkcs8) = FakeDonor::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let empty_cfg = dir.path().join("empty.toml");
+    let key_path = dir.path().join("device.key.pem");
+    let cert_path = dir.path().join("donor.cert.pem");
+    std::fs::write(&empty_cfg, "").unwrap();
+    std::fs::write(&key_path, encode_pem("PRIVATE KEY", &tls_pkcs8)).unwrap();
+
+    // --sync-tls with matching --key-path exits 0 and writes cert PEM.
+    let out_sync = tokio::time::timeout(
+        Duration::from_secs(10),
+        isolated_signer_cmd(&empty_cfg)
+            .args([
+                "--sync-tls",
+                "--donor-host",
+                "127.0.0.1",
+                "--donor-port",
+                &donor.addr.port().to_string(),
+                "--cert-out",
+                cert_path.to_str().unwrap(),
+                "--key-path",
+                key_path.to_str().unwrap(),
+            ])
+            .output(),
+    )
+    .await
+    .expect("sync-tls timed out")
+    .unwrap();
+    assert!(
+        out_sync.status.success(),
+        "sync-tls failed: {}",
+        String::from_utf8_lossy(&out_sync.stderr)
+    );
+    let sync_json: serde_json::Value = serde_json::from_slice(&out_sync.stdout).unwrap();
+    assert_eq!(sync_json["updated"], true);
+    assert_eq!(sync_json["tls_cert_sha256"], sha256_hex(&cert_v1));
+    let cert_v1_pem = encode_pem("CERTIFICATE", &cert_v1);
+    assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), cert_v1_pem);
+
+    // --self-test exits 0 with JSON containing status: "ok".
+    let out_selftest = tokio::time::timeout(
+        Duration::from_secs(15),
+        isolated_signer_cmd(&empty_cfg)
+            .args([
+                "--self-test",
+                "--donor-host",
+                "127.0.0.1",
+                "--donor-port",
+                &donor.addr.port().to_string(),
+            ])
+            .output(),
+    )
+    .await
+    .expect("self-test timed out")
+    .unwrap();
+    assert!(
+        out_selftest.status.success(),
+        "self-test failed: {}",
+        String::from_utf8_lossy(&out_selftest.stderr)
+    );
+    let selftest_json: serde_json::Value = serde_json::from_slice(&out_selftest.stdout).unwrap();
+    assert_eq!(selftest_json["status"], "ok");
+    assert_eq!(selftest_json["sequential_ok"], 3);
+    assert_eq!(selftest_json["concurrent_ok"], 3);
+    assert_eq!(selftest_json["rotation_detection_ok"], true);
+    assert_eq!(selftest_json["http_health_ready"], true);
+    assert_eq!(selftest_json["http_sign_verified"], true);
+
+    // --sync-tls with mismatched key exits non-zero and does NOT overwrite cert_path.
+    let _cert_v2 = donor.rotate_new_key("donor-cli-mismatch");
+    let out_mismatch = tokio::time::timeout(
+        Duration::from_secs(10),
+        isolated_signer_cmd(&empty_cfg)
+            .args([
+                "--sync-tls",
+                "--donor-host",
+                "127.0.0.1",
+                "--donor-port",
+                &donor.addr.port().to_string(),
+                "--cert-out",
+                cert_path.to_str().unwrap(),
+                "--key-path",
+                key_path.to_str().unwrap(),
+            ])
+            .output(),
+    )
+    .await
+    .expect("sync-tls mismatch timed out")
+    .unwrap();
+    assert!(!out_mismatch.status.success());
+    assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), cert_v1_pem);
+
+    let _ = donor.shutdown.send(());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_serve_health_key_mismatch_and_sigterm_shutdown() {
+    let (donor, cert_v1, tls_pkcs8) = FakeDonor::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let empty_cfg = dir.path().join("empty.toml");
+    let key_path = dir.path().join("device.key.pem");
+    let token_path = dir.path().join("signer.token");
+    std::fs::write(&empty_cfg, "").unwrap();
+    std::fs::write(&key_path, encode_pem("PRIVATE KEY", &tls_pkcs8)).unwrap();
+    let token = load_or_create_token_file(&token_path).unwrap();
+
+    let listen_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+
+    let mut child = isolated_signer_cmd(&empty_cfg)
+        .args([
+            "--serve",
+            "--donor-host",
+            "127.0.0.1",
+            "--donor-port",
+            &donor.addr.port().to_string(),
+            "--listen-host",
+            "127.0.0.1",
+            "--listen-port",
+            &listen_port.to_string(),
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--sync-key-path",
+            key_path.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let health_url = format!("http://127.0.0.1:{listen_port}/health");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let ready_json = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("vibecast-signer --serve exited prematurely: {status}");
+        }
+        match client.get(&health_url).bearer_auth(&token).send().await {
+            Ok(resp) if resp.status() == 200 => {
+                break resp.json::<serde_json::Value>().await.unwrap()
+            }
+            _ if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => panic!("timed out waiting for /health 200: {err}"),
+            Ok(resp) => panic!(
+                "timed out waiting for /health 200, last status: {}",
+                resp.status()
+            ),
+        }
+    };
+    assert_eq!(ready_json["ready"], true);
+    assert_eq!(ready_json["tls_cert_sha256"], sha256_hex(&cert_v1));
+
+    // Donor rotates to a mismatched key -> /health returns 503.
+    let _cert_v2 = donor.rotate_new_key("donor-serve-wrong-key");
+    let mismatch_resp = client
+        .get(&health_url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch_resp.status(), 503);
+    let mismatch_json: serde_json::Value = mismatch_resp.json().await.unwrap();
+    assert_eq!(mismatch_json["ready"], false);
+    assert_eq!(mismatch_json["error"], "tls_key_mismatch");
+
+    // Clean SIGTERM shutdown exits 0.
+    let pid = child.id().expect("spawned signer has pid");
+    let kill_status = tokio::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .await
+        .unwrap();
+    assert!(kill_status.success(), "kill -TERM failed: {kill_status}");
+    let exit_status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("signer did not exit promptly after SIGTERM")
+        .unwrap();
+    assert!(
+        exit_status.success(),
+        "expected clean exit on SIGTERM, got {exit_status}"
+    );
+
+    let _ = donor.shutdown.send(());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_bootstrap_adb_key_with_fake_adb() {
+    use std::os::unix::fs::PermissionsExt;
+    use vibecast_signer::keys::key_spki_sha256;
+
+    let (rsa_kp, _) = rsa_key_pair_and_rcgen();
+    let pkcs8_der = rsa_kp.as_der().unwrap();
+    let expected_pem = encode_pem("PRIVATE KEY", pkcs8_der.as_ref());
+
+    let dir = tempfile::tempdir().unwrap();
+    let empty_cfg = dir.path().join("empty.toml");
+    let ref_key = dir.path().join("ref.key.pem");
+    let key_out = dir.path().join("bootstrapped.key.pem");
+    let conf_path = dir.path().join("cast_shell.conf.large");
+    let fake_bin = dir.path().join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    std::fs::write(&empty_cfg, "").unwrap();
+    std::fs::write(&ref_key, &expected_pem).unwrap();
+    let expected_spki = key_spki_sha256(&ref_key).unwrap();
+    std::fs::write(
+        &conf_path,
+        json!({ "pkcs8-rsa-private-key": expected_pem }).to_string(),
+    )
+    .unwrap();
+
+    let escaped_conf = conf_path.to_str().unwrap().replace('\'', "'\\''");
+    let fake_adb = fake_bin.join("adb");
+    std::fs::write(
+        &fake_adb,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" != \"-s\" ] || [ \"$2\" != \"FAKE123\" ] || [ \"$3\" != \"shell\" ]; then\n  echo \"unexpected args: $*\" >&2\n  exit 2\nfi\ncat '{escaped_conf}'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let new_path = {
+        let mut paths = vec![fake_bin];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        std::env::join_paths(paths).unwrap()
+    };
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        isolated_signer_cmd(&empty_cfg)
+            .env("PATH", new_path)
+            .args([
+                "--bootstrap-adb-key",
+                "--key-out",
+                key_out.to_str().unwrap(),
+                "--adb-serial",
+                "FAKE123",
+            ])
+            .output(),
+    )
+    .await
+    .expect("bootstrap-adb-key timed out")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "bootstrap-adb-key failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["key"]["key_type"], "RSA");
+    assert_eq!(report["key"]["key_bits"], 2048);
+    assert_eq!(report["key"]["subject_public_key_sha256"], expected_spki);
+    assert_eq!(report["key"]["key_path"], key_out.display().to_string());
+
+    let mode = std::fs::metadata(&key_out).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(std::fs::read_to_string(&key_out).unwrap(), expected_pem);
+    assert_eq!(key_spki_sha256(&key_out).unwrap(), expected_spki);
 }

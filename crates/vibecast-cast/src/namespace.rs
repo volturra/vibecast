@@ -3,7 +3,7 @@
 // Transport-level namespaces.
 pub const HEARTBEAT: &str = "urn:x-cast:com.google.cast.tp.heartbeat";
 pub const CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";
-pub const DEVICE_AUTH: &str = "urn:x-cast:com.google.cast.tp.deviceauth";
+pub use vibecast_proto::DEVICE_AUTH_NAMESPACE as DEVICE_AUTH;
 
 // Platform namespaces.
 pub const RECEIVER: &str = "urn:x-cast:com.google.cast.receiver";

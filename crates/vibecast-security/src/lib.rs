@@ -18,7 +18,7 @@ mod tls;
 #[cfg(test)]
 mod tests;
 
-pub use auth::{build_auth_error, build_auth_response};
+pub use auth::{build_auth_error, build_auth_response, normalize_bearer_token};
 pub use bundle::{now_unix, sha256_hex, CertificateBundle};
 pub use error::SecurityError;
 pub use store::CertificateStore;

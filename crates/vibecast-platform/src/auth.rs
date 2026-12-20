@@ -417,21 +417,6 @@ async fn read_json_bounded<T: DeserializeOwned>(response: reqwest::Response) -> 
     serde_json::from_slice(&buf).map_err(|e| e.to_string())
 }
 
-fn normalize_bearer_token(raw: &str, source_label: &str) -> Result<String, PlatformError> {
-    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() {
-        return Err(PlatformError::AuthProvider(format!(
-            "{source_label} is empty"
-        )));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(PlatformError::AuthProvider(format!(
-            "{source_label} contains invalid control characters"
-        )));
-    }
-    Ok(trimmed.to_string())
-}
-
 async fn read_token_file(path: &Path) -> Result<String, PlatformError> {
     warn_if_permissive_secret_file(path, "external auth token file").await;
     let raw = tokio::fs::read_to_string(path).await.map_err(|err| {
@@ -440,10 +425,11 @@ async fn read_token_file(path: &Path) -> Result<String, PlatformError> {
             path.display()
         ))
     })?;
-    normalize_bearer_token(
+    vibecast_security::normalize_bearer_token(
         &raw,
         &format!("external auth token file {}", path.display()),
     )
+    .map_err(PlatformError::AuthProvider)
 }
 
 async fn resolve_bearer_token(
@@ -453,7 +439,10 @@ async fn resolve_bearer_token(
     match token_file {
         Some(path) => read_token_file(path).await.map(Some),
         None => static_token
-            .map(|token| normalize_bearer_token(token, "external auth bearer_token"))
+            .map(|token| {
+                vibecast_security::normalize_bearer_token(token, "external auth bearer_token")
+                    .map_err(PlatformError::AuthProvider)
+            })
             .transpose(),
     }
 }

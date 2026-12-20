@@ -12,6 +12,9 @@ pub mod cast_channel {
 
 mod framing;
 
+/// CastV2 transport-level namespace for device authentication.
+pub const DEVICE_AUTH_NAMESPACE: &str = "urn:x-cast:com.google.cast.tp.deviceauth";
+
 pub use cast_channel::{
     AuthChallenge, AuthError, AuthResponse, CastMessage, DeviceAuthMessage, HashAlgorithm,
     SignatureAlgorithm,

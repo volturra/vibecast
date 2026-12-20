@@ -3,6 +3,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/vibecast-net",
     "crates/vibecast-proto",
     "crates/vibecast-security",
     "crates/vibecast-cast",

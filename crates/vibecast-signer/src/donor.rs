@@ -1,13 +1,12 @@
-//! Live Cast V2 donor TLS client forwarding `AuthChallenge` payloads over
-//! port `8009`.
+//! Live Cast V2 donor TLS client forwarding `AuthChallenge` payloads
+//! (port `8009` by default).
 
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use prost::Message;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::verify_tls12_signature;
 use rustls::crypto::verify_tls13_signature;
@@ -19,15 +18,14 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use tokio_util::codec::Framed;
 use vibecast_proto::cast_channel::cast_message::{PayloadType, ProtocolVersion};
-use vibecast_proto::{CastCodec, CastMessage, DeviceAuthMessage};
+use vibecast_proto::{CastCodec, CastMessage};
 use vibecast_security::sha256_hex;
 
 use crate::error::SignerError;
 use crate::keys::{write_cert_pem_atomic, CertSyncReport};
 use crate::proto::{
     build_device_auth_challenge, cert_validity_iso, parse_challenge, parse_x509_der,
-    replace_auth_response_crl, verify_device_auth_response_for_challenge, VerificationSummary,
-    DEVICE_AUTH_NAMESPACE,
+    verify_device_auth_response_for_challenge, VerificationSummary, DEVICE_AUTH_NAMESPACE,
 };
 
 /// Verified signing result produced by [`RemoteDonorSigner`].
@@ -90,14 +88,32 @@ impl ServerCertVerifier for DonorCertVerifier {
     }
 }
 
+static DONOR_TLS_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+
 fn build_donor_tls_config() -> ClientConfig {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    ClientConfig::builder_with_provider(provider)
+    let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("safe default TLS versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(DonorCertVerifier::new()))
-        .with_no_client_auth()
+        .with_no_client_auth();
+    // Disable session resumption so every donor connection performs a full TLS
+    // handshake and observes live certificate rotation instead of a cached cert.
+    cfg.resumption = rustls::client::Resumption::disabled();
+    cfg
+}
+
+fn donor_tls_connector() -> &'static TlsConnector {
+    DONOR_TLS_CONNECTOR.get_or_init(|| TlsConnector::from(Arc::new(build_donor_tls_config())))
+}
+
+fn remaining_timeout(deadline: tokio::time::Instant) -> Result<Duration, SignerError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(SignerError::Donor("donor operation timed out".into()));
+    }
+    Ok(remaining)
 }
 
 fn parse_donor_endpoint(host: &str) -> Result<(String, ServerName<'static>), SignerError> {
@@ -134,17 +150,22 @@ fn parse_donor_endpoint(host: &str) -> Result<(String, ServerName<'static>), Sig
 async fn connect_donor_tls(
     host: &str,
     port: u16,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<(TlsStream<TcpStream>, Vec<u8>), SignerError> {
     let (connect_host, server_name) = parse_donor_endpoint(host)?;
-    let connector = TlsConnector::from(Arc::new(build_donor_tls_config()));
+    let connector = donor_tls_connector();
 
-    let connect_fut = async {
-        let tcp = TcpStream::connect((connect_host.as_str(), port)).await?;
-        let tls = connector.connect(server_name, tcp).await?;
-        Ok::<_, std::io::Error>(tls)
-    };
-    let tls_stream = tokio::time::timeout(timeout, connect_fut)
+    let connect_timeout = remaining_timeout(deadline)?;
+    let tcp = tokio::time::timeout(
+        connect_timeout,
+        TcpStream::connect((connect_host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| SignerError::Donor("failed to connect to donor: timeout".into()))?
+    .map_err(|e| SignerError::Donor(format!("failed to connect to donor: {e}")))?;
+
+    let tls_timeout = remaining_timeout(deadline)?;
+    let tls_stream = tokio::time::timeout(tls_timeout, connector.connect(server_name, tcp))
         .await
         .map_err(|_| SignerError::Donor("failed to connect to donor: timeout".into()))?
         .map_err(|e| SignerError::Donor(format!("failed to connect to donor: {e}")))?;
@@ -170,7 +191,8 @@ pub async fn fetch_donor_tls_cert_der(
     donor_port: u16,
     timeout: Duration,
 ) -> Result<Vec<u8>, SignerError> {
-    let (_stream, cert_der) = connect_donor_tls(donor_host, donor_port, timeout).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (_stream, cert_der) = connect_donor_tls(donor_host, donor_port, deadline).await?;
     Ok(cert_der)
 }
 
@@ -193,8 +215,6 @@ pub struct RemoteDonorSigner {
     pub donor_host: String,
     pub donor_port: u16,
     pub timeout: Duration,
-    pub override_crl: Option<Vec<u8>>,
-    pub strip_crl: bool,
 }
 
 impl RemoteDonorSigner {
@@ -205,8 +225,6 @@ impl RemoteDonorSigner {
             donor_host: donor_host.into(),
             donor_port,
             timeout,
-            override_crl: None,
-            strip_crl: false,
         }
     }
 
@@ -219,8 +237,14 @@ impl RemoteDonorSigner {
         expected_tls_cert_sha256: Option<&str>,
     ) -> Result<SignResult, SignerError> {
         let challenge = build_device_auth_challenge(nonce, signature_algorithm, hash_algorithm)?;
-        self.sign_challenge(&challenge, expected_tls_cert_sha256)
-            .await
+        self.sign_challenge_inner(
+            challenge,
+            nonce,
+            signature_algorithm,
+            hash_algorithm,
+            expected_tls_cert_sha256,
+        )
+        .await
     }
 
     /// Forward an encoded `DeviceAuthMessage` challenge to the donor and verify
@@ -231,17 +255,36 @@ impl RemoteDonorSigner {
         expected_tls_cert_sha256: Option<&str>,
     ) -> Result<SignResult, SignerError> {
         let (nonce, req_sig_alg, req_hash_alg) = parse_challenge(challenge_payload)?;
+        self.sign_challenge_inner(
+            challenge_payload.to_vec(),
+            &nonce,
+            req_sig_alg,
+            req_hash_alg,
+            expected_tls_cert_sha256,
+        )
+        .await
+    }
+
+    async fn sign_challenge_inner(
+        &self,
+        challenge_payload: Vec<u8>,
+        nonce: &[u8],
+        req_sig_alg: i32,
+        req_hash_alg: i32,
+        expected_tls_cert_sha256: Option<&str>,
+    ) -> Result<SignResult, SignerError> {
         let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + self.timeout;
 
         let (tls_stream, tls_cert_der) =
-            connect_donor_tls(&self.donor_host, self.donor_port, self.timeout).await?;
-        let tls_sha256 = sha256_hex(&tls_cert_der);
-        let tls_cert = parse_x509_der(&tls_cert_der, "donor TLS peer certificate")?;
-        let (not_before, not_after) = cert_validity_iso(&tls_cert);
+            connect_donor_tls(&self.donor_host, self.donor_port, deadline).await?;
 
         if let Some(expected) = expected_tls_cert_sha256 {
             let expected_norm = expected.trim().to_ascii_lowercase();
+            let tls_sha256 = sha256_hex(&tls_cert_der);
             if expected_norm != tls_sha256 {
+                let tls_cert = parse_x509_der(&tls_cert_der, "donor TLS peer certificate")?;
+                let (not_before, not_after) = cert_validity_iso(&tls_cert);
                 return Err(SignerError::TlsCertRotated {
                     expected_sha256: expected_norm,
                     actual_sha256: tls_sha256,
@@ -259,16 +302,18 @@ impl RemoteDonorSigner {
             namespace: DEVICE_AUTH_NAMESPACE.into(),
             payload_type: PayloadType::Binary as i32,
             payload_utf8: None,
-            payload_binary: Some(challenge_payload.to_vec()),
+            payload_binary: Some(challenge_payload),
         };
 
         let mut framed = Framed::new(tls_stream, CastCodec);
-        tokio::time::timeout(self.timeout, framed.send(msg))
+        let send_timeout = remaining_timeout(deadline)?;
+        tokio::time::timeout(send_timeout, framed.send(msg))
             .await
             .map_err(|_| SignerError::Donor("donor auth exchange failed: send timeout".into()))?
             .map_err(|e| SignerError::Donor(format!("donor auth exchange failed: {e}")))?;
 
-        let response_msg = tokio::time::timeout(self.timeout, framed.next())
+        let read_timeout = remaining_timeout(deadline)?;
+        let response_msg = tokio::time::timeout(read_timeout, framed.next())
             .await
             .map_err(|_| SignerError::Donor("donor auth exchange failed: read timeout".into()))?
             .ok_or_else(|| {
@@ -286,31 +331,11 @@ impl RemoteDonorSigner {
             ));
         }
 
-        let mut payload = response_msg.payload_binary.unwrap_or_default();
-        if self.strip_crl || self.override_crl.is_some() {
-            // Surface donor AuthError or malformed frames as SignerError::Donor (503)
-            // before rewriting CRL.
-            let decoded = DeviceAuthMessage::decode(payload.as_slice())
-                .map_err(|_| SignerError::Donor("malformed DeviceAuthMessage from donor".into()))?;
-            if let Some(err) = decoded.error {
-                return Err(SignerError::Donor(format!(
-                    "donor returned AuthError (error_type={})",
-                    err.error_type
-                )));
-            }
-            let crl = if self.strip_crl {
-                None
-            } else {
-                self.override_crl.as_deref()
-            };
-            payload = replace_auth_response_crl(&payload, crl).map_err(|e| {
-                SignerError::Donor(format!("rewriting donor AuthResponse CRL: {e}"))
-            })?;
-        }
+        let payload = response_msg.payload_binary.unwrap_or_default();
 
         let summary = verify_device_auth_response_for_challenge(
             &payload,
-            &nonce,
+            nonce,
             &tls_cert_der,
             Some((req_sig_alg, req_hash_alg)),
         )?;
@@ -347,5 +372,74 @@ mod tests {
         assert!(parse_donor_endpoint("::1]").is_err());
         assert!(parse_donor_endpoint("   ").is_err());
         assert!(parse_donor_endpoint("[not-an-ip]").is_err());
+    }
+
+    #[tokio::test]
+    async fn remaining_timeout_reports_remaining_and_expired() {
+        let future_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let remaining = remaining_timeout(future_deadline).expect("future deadline should be Ok");
+        assert!(!remaining.is_zero() && remaining <= Duration::from_secs(1));
+
+        let expired_deadline = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        match remaining_timeout(expired_deadline) {
+            Err(SignerError::Donor(msg)) => assert!(msg.contains("timed out")),
+            other => panic!("expected SignerError::Donor timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_nonce_enforces_shared_deadline_across_phases() {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let cert_der = params.self_signed(&kp).unwrap().der().to_vec();
+        let priv_key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(kp.serialize_der()),
+        );
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(cert_der)], priv_key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Each phase waits less than the 150ms total timeout, but combined (210ms)
+        // exceeds it. Only a shared deadline fails with a timeout instead of EOF.
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let Ok(tls) = acceptor.accept(tcp).await else {
+                return;
+            };
+            let mut framed = Framed::new(tls, CastCodec);
+            let _ = framed.next().await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(framed);
+        });
+
+        let signer = RemoteDonorSigner::new(
+            addr.ip().to_string(),
+            addr.port(),
+            Duration::from_millis(150),
+        );
+        let err = signer
+            .sign_nonce(b"0123456789abcdef", 1, 1, None)
+            .await
+            .expect_err("slow multi-phase donor must exceed shared deadline");
+        match err {
+            SignerError::Donor(msg) => assert!(
+                msg.contains("timeout") || msg.contains("timed out"),
+                "unexpected donor error: {msg}"
+            ),
+            other => panic!("expected SignerError::Donor timeout, got {other:?}"),
+        }
+
+        let _ = server.await;
     }
 }
