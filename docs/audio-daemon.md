@@ -70,7 +70,7 @@ When `[processor].enabled = true`, `FfmpegAudioProcessor::process`:
 
 By default `[auth].provider = "manifest"` reads `[device].certs` (`certs.json`).
 
-To delegate Cast challenge signing to an external loopback signer bridge (for example, a donor Android TV bridge running over `adb forward`):
+To delegate Cast challenge signing to an external loopback signer bridge (for example, [`vibecast-signer`](signer.md) backed by a donor Android TV receiver):
 
 ```toml
 [auth]

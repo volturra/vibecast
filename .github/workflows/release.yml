@@ -162,14 +162,14 @@ jobs:
           key: release-${{ matrix.target }}
       - name: Install aws-lc-rs build deps
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang
-      - name: Build vibecast + vibecast-audio-daemon (release)
-        run: cargo build -p vibecast-cli -p vibecast-audio-daemon --release --locked --target ${{ matrix.target }}
+      - name: Build vibecast + vibecast-audio-daemon + vibecast-signer (release)
+        run: cargo build -p vibecast-cli -p vibecast-audio-daemon -p vibecast-signer --release --locked --target ${{ matrix.target }}
       - name: Package
         run: |
           set -euo pipefail
           tag='${{ needs.release-please.outputs.tag }}'
           target='${{ matrix.target }}'
-          for bin in vibecast vibecast-audio-daemon; do
+          for bin in vibecast vibecast-audio-daemon vibecast-signer; do
             name="${bin}-${tag}-${target}"
             mkdir -p "dist/$name"
             cp "target/$target/release/$bin" "dist/$name/$bin"

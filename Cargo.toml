@@ -30,6 +30,7 @@ members = [
     "crates/vibecast-processor-ffmpeg",
     "crates/vibecast-sinks-audio",
     "crates/vibecast-audio-daemon",
+    "crates/vibecast-signer",
 ]
 
 [workspace.package]
@@ -53,6 +54,7 @@ prost-build = "0.14"
 protox = "0.9"
 
 # TLS + certificates (device-auth uses static harvested signatures, so no runtime RSA signing)
+aws-lc-rs = "1"
 rustls = "0.23"
 tokio-rustls = "0.26"
 rustls-pki-types = { version = "1", features = ["std"] }
