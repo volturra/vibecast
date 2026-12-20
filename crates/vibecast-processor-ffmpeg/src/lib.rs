@@ -42,6 +42,8 @@ pub use vibecast_audio_common::{
 pub const DEFAULT_REMOTE_PULL_PLATFORMS: &[&str] = &["sonos", "dlna"];
 
 const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
+/// Upper bound on range requests for one relay source download.
+const MAX_RANGE_REQUESTS: usize = 256;
 
 /// Output encoding strategy when preparing media via `ffmpeg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,7 +470,7 @@ impl FfmpegAudioProcessor {
         cmd.args(profile.codec_args());
         cmd.args(["-threads", "1", "-fs", &max_bytes_arg, "-f", muxer]);
         if muxer == "ipod" {
-            // Index at the front, as renderers expect of a progressive m4a.
+            // Write moov before mdat so renderers can play the m4a progressively.
             cmd.args(["-movflags", "+faststart"]);
         }
         cmd.arg(&output_path);
@@ -687,73 +689,160 @@ async fn download_validated_audio(
     dest_path: &PathBuf,
     cancel_rx: &watch::Receiver<bool>,
 ) -> Result<(), MediaProcessError> {
-    let mut resp = send_validated_request(
-        raw_url,
-        headers,
-        allow_loopback,
-        &[],
-        timeout,
-        ProbeMode::Get {
-            allow_non_2xx: false,
-        },
-        // googlevideo throttles range-less requests to about twice real time,
-        // which can outlast `prepare_timeout`; an open range is served at full
-        // speed, and servers without range support answer 200 with everything.
-        Some("bytes=0-"),
-        false,
-    )
-    .await
-    .map_err(MediaProcessError::ProcessingFailed)?
-    .response;
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes {
-            return Err(MediaProcessError::ProcessingFailed(
-                "audio source exceeds max_media_bytes limit".into(),
-            ));
-        }
-    }
-
+    // Drop any caller-supplied Range: we set our own, and reqwest would send both.
+    let headers: HashMap<String, String> = headers
+        .iter()
+        .filter(|(name, _)| !name.trim().eq_ignore_ascii_case("range"))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     let mut file = tokio::fs::File::create(dest_path)
         .await
         .map_err(|e| MediaProcessError::ProcessingFailed(format!("creating source temp: {e}")))?;
     let mut total: u64 = 0;
     let mut cancel_watch = cancel_rx.clone();
-    loop {
-        if *cancel_watch.borrow() {
+    // `timeout` bounds the whole download, however many range requests it takes.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stated_total: Option<u64> = None;
+    for _ in 0..MAX_RANGE_REQUESTS {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             return Err(MediaProcessError::ProcessingFailed(
-                "audio download cancelled on session stop".into(),
+                "audio download timed out".into(),
             ));
         }
-        let cancel_fut = async {
-            let _ = cancel_watch.wait_for(|&s| s).await;
-        };
-        let chunk = tokio::select! {
-            c = resp.chunk() => {
-                c.map_err(|e| MediaProcessError::ProcessingFailed(format!("reading audio chunk: {e}")))?
+        // googlevideo throttles range-less requests to about twice real time,
+        // which can outlast `prepare_timeout`, but serves open ranges at full
+        // speed. A server may answer an open range with only part of the file,
+        // so request the rest until the bytes received reach the
+        // `Content-Range` total. A part whose total is unknown (`*`) is taken as
+        // the whole file.
+        let range = format!("bytes={total}-");
+        let mut resp = send_validated_request(
+            raw_url,
+            &headers,
+            allow_loopback,
+            &[],
+            remaining,
+            ProbeMode::Get {
+                allow_non_2xx: false,
+            },
+            Some(&range),
+            false,
+        )
+        .await
+        .map_err(MediaProcessError::ProcessingFailed)?
+        .response;
+        let expected_total = if resp.status().as_u16() == 206 {
+            let (start, full_len) = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .ok_or_else(|| {
+                    MediaProcessError::ProcessingFailed(
+                        "audio source sent a partial response without a valid Content-Range".into(),
+                    )
+                })?;
+            if start != total {
+                return Err(MediaProcessError::ProcessingFailed(
+                    "audio source sent a partial response for the wrong range".into(),
+                ));
             }
-            () = cancel_fut => {
+            if total > 0 && full_len != stated_total {
+                return Err(MediaProcessError::ProcessingFailed(
+                    "audio source changed length mid-download".into(),
+                ));
+            }
+            stated_total = full_len;
+            full_len
+        } else if total == 0 {
+            // The server ignored the range and sent the whole file.
+            None
+        } else {
+            return Err(MediaProcessError::ProcessingFailed(
+                "audio source stopped honouring range requests mid-download".into(),
+            ));
+        };
+        if expected_total.is_some_and(|len| len > max_bytes)
+            || resp
+                .content_length()
+                .is_some_and(|len| total.saturating_add(len) > max_bytes)
+        {
+            return Err(MediaProcessError::ProcessingFailed(
+                "audio source exceeds max_media_bytes limit".into(),
+            ));
+        }
+
+        let received_before = total;
+        loop {
+            if *cancel_watch.borrow() {
                 return Err(MediaProcessError::ProcessingFailed(
                     "audio download cancelled on session stop".into(),
                 ));
             }
-        };
-        let Some(bytes) = chunk else {
-            break;
-        };
-        total = total.saturating_add(bytes.len() as u64);
-        if total > max_bytes {
-            return Err(MediaProcessError::ProcessingFailed(
-                "audio stream exceeded max_media_bytes limit".into(),
-            ));
+            let cancel_fut = async {
+                let _ = cancel_watch.wait_for(|&s| s).await;
+            };
+            let chunk = tokio::select! {
+                c = resp.chunk() => {
+                    c.map_err(|e| MediaProcessError::ProcessingFailed(format!("reading audio chunk: {e}")))?
+                }
+                () = cancel_fut => {
+                    return Err(MediaProcessError::ProcessingFailed(
+                        "audio download cancelled on session stop".into(),
+                    ));
+                }
+            };
+            let Some(bytes) = chunk else {
+                break;
+            };
+            total = total.saturating_add(bytes.len() as u64);
+            if total > max_bytes {
+                return Err(MediaProcessError::ProcessingFailed(
+                    "audio stream exceeded max_media_bytes limit".into(),
+                ));
+            }
+            file.write_all(&bytes).await.map_err(|e| {
+                MediaProcessError::ProcessingFailed(format!("writing temp file: {e}"))
+            })?;
         }
-        file.write_all(&bytes)
-            .await
-            .map_err(|e| MediaProcessError::ProcessingFailed(format!("writing temp file: {e}")))?;
+
+        match expected_total {
+            Some(len) if total < len => {
+                if total == received_before {
+                    return Err(MediaProcessError::ProcessingFailed(
+                        "audio source sent an empty partial response".into(),
+                    ));
+                }
+            }
+            _ => {
+                file.flush().await.map_err(|e| {
+                    MediaProcessError::ProcessingFailed(format!("flushing temp file: {e}"))
+                })?;
+                return Ok(());
+            }
+        }
     }
-    file.flush()
-        .await
-        .map_err(|e| MediaProcessError::ProcessingFailed(format!("flushing temp file: {e}")))?;
-    Ok(())
+    Err(MediaProcessError::ProcessingFailed(
+        "audio source needed too many range requests".into(),
+    ))
+}
+
+/// Parse `Content-Range: bytes <start>-<end>/<total>` into the start offset and
+/// the total length (`None` when the server sends `*`).
+fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let (range, full_len) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let full_len = match full_len.trim() {
+        "*" => None,
+        len => Some(len.parse().ok()?),
+    };
+    Some((start, full_len))
 }
 
 fn stream_direct_compatible<S: AsRef<str>>(
@@ -807,10 +896,11 @@ impl MediaProcessor for FfmpegAudioProcessor {
 
         // 1. Expand inline DASH MPDs while preserving alternatives, DRM flags, and `segment_query`.
         let mut expanded = Vec::with_capacity(media.streams.len());
-        // URLs pulled out of an inline DASH manifest (e.g. YouTube's googlevideo
-        // renditions). Sonos never starts playing these when handed them directly,
-        // while the same audio served over LAN HTTP plays, so remote-pull sinks
-        // always get them through the relay.
+        // URLs extracted from an inline DASH manifest (e.g. YouTube googlevideo
+        // renditions). Remote-pull sinks never receive clear ones directly: Sonos
+        // never starts them, but plays the same audio over LAN HTTP. Step 3 drops
+        // them from direct playback; step 4 relays buffered media and rejects live
+        // media.
         let mut manifest_extracted = HashSet::new();
         let mut had_audio_or_mpd_video_only = false;
         for stream in media.streams {
@@ -857,8 +947,9 @@ impl MediaProcessor for FfmpegAudioProcessor {
         }
 
         // 3. If any non-DRM audio stream plays directly without relay, filter out
-        // relay-requiring streams so ProfileNegotiator + SinkDriver.first() never
-        // pick an unplayable URL at index 0.
+        // relay-requiring streams (and, for remote-pull sinks, manifest-extracted
+        // URLs) so ProfileNegotiator + SinkDriver.first() never pick an
+        // unplayable URL at index 0.
         let remote_pull = self.is_remote_pull(&ctx.capabilities);
         let plays_direct = |s: &PlaybackStream| {
             s.drm.is_none()
@@ -2266,7 +2357,8 @@ mod tests {
         tokio::fs::read(&out).await.unwrap()
     }
 
-    /// Serves `body` like googlevideo: only to requests that carry a `Range`.
+    /// Serves `body` only to requests that carry a `Range`, so a range-less
+    /// download fails fast (googlevideo throttles those instead).
     async fn spawn_range_only_server(body: Vec<u8>) -> (u16, tokio::task::JoinHandle<()>) {
         use axum::http::{header, HeaderMap, StatusCode};
         use axum::response::IntoResponse;
@@ -2352,7 +2444,7 @@ mod tests {
         );
         assert_eq!(out.streams[0].content_type, "audio/mp4");
 
-        // A progressive m4a with its index first, as Sonos plays it.
+        // Expect a non-fragmented m4a with moov before mdat.
         let body = reqwest::get(relay_url)
             .await
             .unwrap()
@@ -2372,9 +2464,9 @@ mod tests {
 
     #[tokio::test]
     async fn remote_pull_sinks_never_get_dash_extracted_audio_directly() {
-        // A public googlevideo-style URL the relay cannot reach here (`.invalid`
-        // never resolves): handing it to Sonos directly would succeed, relaying
-        // it fails.
+        // `.invalid` never resolves, so relaying this URL fails while passing it
+        // through directly would succeed. An error therefore proves process()
+        // chose the relay.
         let proc = FfmpegAudioProcessor::start(FfmpegProcessorConfig {
             bind_host: "127.0.0.1".into(),
             ..Default::default()
@@ -2396,10 +2488,14 @@ mod tests {
             http: reqwest::Client::new(),
         };
 
+        // The relay's outbound DNS check rejects the unresolvable host.
         let result = proc.process(&ctx, media).await;
         assert!(
-            result.is_err(),
-            "handed the sink the source URL: {:?}",
+            matches!(
+                &result,
+                Err(MediaProcessError::IncompatibleMedia(reason)) if reason.starts_with("media URL")
+            ),
+            "expected the relay's DNS check to reject the source, got: {:?}",
             result.map(|media| media.streams)
         );
         proc.shutdown().await;
@@ -2440,5 +2536,105 @@ mod tests {
             StreamSource::Url(url) if url == "https://media.invalid/videoplayback?itag=140"
         ));
         proc.shutdown().await;
+    }
+
+    /// Serves `body` honouring the requested start offset, but at most `cap`
+    /// bytes per response, as servers that cap open-ended ranges do.
+    async fn spawn_capped_range_server(
+        body: Vec<u8>,
+        cap: usize,
+        delay: Duration,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use axum::http::{header, HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        let app = axum::Router::new().route(
+            "/capped",
+            get(move |headers: HeaderMap| {
+                let body = body.clone();
+                async move {
+                    tokio::time::sleep(delay).await;
+                    let start: usize = headers
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("bytes="))
+                        .and_then(|v| v.strip_suffix('-'))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let end = (start + cap).min(body.len());
+                    let range = format!("bytes {start}-{}/{}", end - 1, body.len());
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(header::CONTENT_RANGE, range)],
+                        body[start..end].to_vec(),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn download_follows_capped_partial_responses_to_the_end() {
+        let body: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let (port, server) = spawn_capped_range_server(body.clone(), 3_000, Duration::ZERO).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("src");
+        let (_tx, rx) = watch::channel(false);
+
+        download_validated_audio(
+            &format!("http://127.0.0.1:{port}/capped"),
+            &HashMap::new(),
+            true,
+            Duration::from_secs(5),
+            1 << 20,
+            &dest,
+            &rx,
+        )
+        .await
+        .unwrap();
+
+        let got = std::fs::read(&dest).unwrap();
+        assert_eq!(got.len(), body.len(), "download stopped early");
+        assert!(got == body, "downloaded bytes differ from the source");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_gives_up_when_capped_parts_outlast_the_timeout() {
+        // Ten 200 ms parts against a 1 s budget: each part alone fits, all do not.
+        let body = vec![7u8; 10_000];
+        let (port, server) =
+            spawn_capped_range_server(body, 1_000, Duration::from_millis(200)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_tx, rx) = watch::channel(false);
+
+        let started = std::time::Instant::now();
+        let result = download_validated_audio(
+            &format!("http://127.0.0.1:{port}/capped"),
+            &HashMap::new(),
+            true,
+            Duration::from_secs(1),
+            1 << 20,
+            &dir.path().join("src"),
+            &rx,
+        )
+        .await;
+
+        assert!(result.is_err(), "download outlasted its timeout");
+        // The one deadline covers every part: it fails near 1 s, not after all ten (2 s).
+        assert!(
+            started.elapsed() < Duration::from_millis(1_800),
+            "{:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }
