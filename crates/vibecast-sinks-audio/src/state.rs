@@ -295,12 +295,13 @@ const VOLUME_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// changes (absorbs float noise between two reads of the same device level).
 const VOLUME_REPORT_EPSILON: f64 = 1e-6;
 
-/// While volume commands keep arriving (a slider drag or a held volume key
-/// sends one every ~50 ms), the output gets only the newest level, once no
-/// command has arrived for this long...
+/// During a burst of volume commands, write the newest level once no command
+/// has arrived for this long, or after [`VOLUME_BATCH_MAX`] since the last
+/// write, whichever comes first. A command after a quiet spell is written at
+/// once.
 const VOLUME_BATCH_QUIET: Duration = Duration::from_millis(100);
-/// ...or once this long has passed since the last write, so a long drag still
-/// moves the output. A command after a quiet spell is written at once.
+/// Longest a waiting volume command is held after the previous write, so a
+/// long drag still moves the output.
 const VOLUME_BATCH_MAX: Duration = Duration::from_millis(500);
 
 /// An accepted volume command waiting to be written to the output.
@@ -976,8 +977,11 @@ async fn handle_command<B: AudioBackend + 'static>(
 }
 
 /// Write `write` to the output, superseding any write still in flight, then
-/// confirm it with a read-back. Drops it if a LOAD, STOP or newer command
-/// made it stale while it waited in the batch.
+/// confirm it with a read-back. Drops it if a newer volume command arrived
+/// while it waited in the batch, if a LOAD for another session took over, or
+/// if a LOAD for this one after a STOP is still re-reading the output level
+/// when it comes due. A STOP alone does not drop it: like a volume command
+/// sent after the STOP, it applies.
 async fn start_volume_write<B: AudioBackend + 'static>(
     backend: &Arc<B>,
     reports: &mpsc::Sender<PlayerReport>,
@@ -1038,8 +1042,8 @@ async fn start_volume_write<B: AudioBackend + 'static>(
 
 /// Start a background volume read-back for the active session, unless the
 /// backend has no volume control (`supports_volume()` is false), no session
-/// is active, one is already running, a volume write is in flight or waiting
-/// in the batch (it reads back itself when done), or a load is preparing.
+/// is active, one is already running, a volume write is in flight (it reads
+/// back itself when done) or waiting in the batch, or a load is preparing.
 fn maybe_poll_volume<B: AudioBackend + 'static>(
     backend: &Arc<B>,
     reports: &mpsc::Sender<PlayerReport>,
@@ -2651,7 +2655,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    // Paused clock: the ten commands arrive at the same instant however slow
+    // the host is, so the batch never flushes in between.
+    #[tokio::test(start_paused = true)]
     async fn rapid_volume_commands_reach_the_output_as_first_and_last_level() {
         let backend = VolumeBackend::with_volume(0.3);
         let (driver, mut rx) = start_playing(&backend).await;
@@ -2678,6 +2684,65 @@ mod tests {
         );
         let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
         assert_eq!(volumes.last(), Some(&(0.3 + 10.0 * 0.01, false)));
+
+        driver.shutdown().await;
+    }
+
+    /// Send two volume commands back to back: the first is written at once,
+    /// the second waits in the batch.
+    async fn start_volume_burst(driver: &SinkDriver<VolumeBackend>, backend: &VolumeBackend) {
+        for level in [0.5, 0.6] {
+            driver
+                .send(PlayerCommand::Volume {
+                    session_id: "s1".into(),
+                    level,
+                    muted: false,
+                })
+                .await;
+        }
+        wait_for_set(backend, (0.5, false)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batched_volume_write_is_dropped_when_another_session_loads() {
+        let backend = VolumeBackend::with_volume(0.3);
+        let (driver, mut rx) = start_playing(&backend).await;
+        collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
+
+        start_volume_burst(&driver, &backend).await;
+        // Another sender loads before the batch is due: s1's waiting level
+        // must not reach s2's output.
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s2".into(),
+                media: make_media("http://192.168.1.50/b.mp3"),
+            })
+            .await;
+        collect_volume_reports(&mut rx, Duration::from_secs(1)).await;
+        assert_eq!(*backend.sets.lock().unwrap(), vec![(0.5, false)]);
+
+        driver.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batched_volume_write_still_applies_after_stop() {
+        let backend = VolumeBackend::with_volume(0.3);
+        let (driver, mut rx) = start_playing(&backend).await;
+        collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
+
+        start_volume_burst(&driver, &backend).await;
+        // The sender already shows 0.6; a STOP does not undo that, just as a
+        // volume command sent after the STOP would still apply.
+        driver
+            .send(PlayerCommand::Stop {
+                session_id: "s1".into(),
+            })
+            .await;
+        wait_for_set(&backend, (0.6, false)).await;
+        assert_eq!(
+            *backend.sets.lock().unwrap(),
+            vec![(0.5, false), (0.6, false)]
+        );
 
         driver.shutdown().await;
     }
