@@ -12,7 +12,7 @@ use vibecast_security::{normalize_bearer_token, sha256_hex};
 use crate::error::SignerError;
 use crate::proto::{cert_validity_iso, parse_x509_der};
 
-use super::spki::{encode_pem, ensure_key_matches_cert};
+use super::spki::{encode_pem, parse_cast_shell_conf_pkcs8_key, KeyBootstrapReport};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -115,10 +115,18 @@ fn sync_parent_dir(_path: &Path) -> io::Result<()> {
 }
 
 /// Atomically write `data` to `path` with explicit Unix file permissions.
+///
+/// Creates missing parent directories with mode `0o700` on Unix when `mode`
+/// denies group/other access (`mode & 0o077 == 0`), and uses default umask
+/// (`create_dir_all`) otherwise.
 pub fn write_bytes_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), SignerError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            if mode & 0o077 == 0 {
+                ensure_private_parent_dir(path)?;
+            } else {
+                fs::create_dir_all(parent)?;
+            }
         }
     }
     let tmp = write_temp_file_synced(path, data, mode)?;
@@ -126,6 +134,26 @@ pub fn write_bytes_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), Sig
     tmp.disarm();
     sync_parent_dir(path)?;
     Ok(())
+}
+
+/// Extract `pkcs8-rsa-private-key` from a donor Cast shell configuration JSON
+/// payload and write it as a `0o600` PKCS#8 PEM file.
+///
+/// Accepts PKCS#8 `PRIVATE KEY` PEM blocks, PKCS#1 `RSA PRIVATE KEY` PEM blocks
+/// (wrapped into PKCS#8 `PrivateKeyInfo`), and base64-encoded PKCS#8 DER.
+pub fn extract_pkcs8_key_from_cast_shell_conf(
+    conf_json: &[u8],
+    key_out: &Path,
+) -> Result<KeyBootstrapReport, SignerError> {
+    let (pkcs8_pem, key_bits, spki_sha256) = parse_cast_shell_conf_pkcs8_key(conf_json)?;
+    write_bytes_atomic(key_out, pkcs8_pem.as_bytes(), 0o600)?;
+
+    Ok(KeyBootstrapReport {
+        key_type: "RSA".into(),
+        key_bits,
+        subject_public_key_sha256: spki_sha256,
+        key_path: key_out.display().to_string(),
+    })
 }
 
 /// Create missing parent directories for `path` step-by-step using mode `0o700`
@@ -195,14 +223,14 @@ fn read_token_file_inner(path: &Path) -> Result<Option<String>, SignerError> {
             )));
         }
     };
-    if let Ok(meta) = file.metadata() {
-        warn_if_permissive_mode(path, &meta);
-    }
     let mut raw = String::new();
     file.read_to_string(&mut raw).map_err(|e| {
         SignerError::Donor(format!("failed to read token file {}: {e}", path.display()))
     })?;
-    normalize_bearer_token(&raw, &format!("token file {}", path.display()))
+    if let Ok(meta) = file.metadata() {
+        warn_if_permissive_mode(path, &meta);
+    }
+    normalize_bearer_token(&raw, format_args!("token file {}", path.display()))
         .map(Some)
         .map_err(SignerError::BadRequest)
 }
@@ -217,19 +245,27 @@ fn read_token_file(path: &Path) -> Result<String, SignerError> {
     })
 }
 
-/// Validate a DER X.509 certificate (optionally asserting SPKI match against
-/// `key_path`) and atomically write it as PEM (`0o644`) if changed.
-pub fn write_cert_pem_atomic(
+/// Validate a DER X.509 certificate, optionally compare its SPKI SHA-256
+/// against a precomputed `expected_spki`, and atomically write it as PEM
+/// (`0o644`) if changed.
+pub(crate) fn write_cert_pem_atomic_with_expected_spki(
     tls_cert_der: &[u8],
     cert_path: &Path,
-    key_path: Option<&Path>,
+    expected_spki: Option<&str>,
 ) -> Result<CertSyncReport, SignerError> {
     let cert = parse_x509_der(tls_cert_der, "donor TLS peer certificate")?;
     let cert_sha256 = sha256_hex(tls_cert_der);
     let spki_sha256 = sha256_hex(cert.public_key().raw);
     let (not_before, not_after) = cert_validity_iso(&cert);
 
-    ensure_key_matches_cert(tls_cert_der, key_path)?;
+    if let Some(expected) = expected_spki {
+        if spki_sha256 != expected {
+            return Err(SignerError::TlsKeyMismatch {
+                expected_spki: expected.to_owned(),
+                actual_spki: spki_sha256,
+            });
+        }
+    }
 
     let pem_bytes = encode_pem("CERTIFICATE", tls_cert_der).into_bytes();
     let existing = fs::read(cert_path).ok();
@@ -248,9 +284,26 @@ pub fn write_cert_pem_atomic(
     })
 }
 
+/// Validate a DER X.509 certificate (optionally asserting SPKI match against
+/// `key_path`) and atomically write it as PEM (`0o644`) if changed.
+pub fn write_cert_pem_atomic(
+    tls_cert_der: &[u8],
+    cert_path: &Path,
+    key_path: Option<&Path>,
+) -> Result<CertSyncReport, SignerError> {
+    let expected_spki = match key_path {
+        Some(path) => Some(super::spki::key_spki_sha256(path)?),
+        None => None,
+    };
+    write_cert_pem_atomic_with_expected_spki(tls_cert_der, cert_path, expected_spki.as_deref())
+}
+
 /// Load an existing bearer token from `path`, or atomically create a 32-byte
 /// base64url token file (mode `0o600`) without exposing partial writes or
 /// clobbering an existing file or dangling symlink.
+///
+/// Logs a `tracing::warn!` on Unix when an existing readable token file grants
+/// group or other permissions (`mode & 0o077 != 0`), without logging its value.
 pub fn load_or_create_token_file(path: &Path) -> Result<String, SignerError> {
     if let Some(token) = read_token_file_inner(path)? {
         return Ok(token);
@@ -451,6 +504,24 @@ mod tests {
             "expected octal mode in warning, got: {logs}"
         );
         assert!(!logs.contains(secret), "warning must never log token value");
+
+        // A 0o600 file must not emit a permissive-mode warning.
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let buf_private = SharedLogBuf::default();
+        let subscriber_private = tracing_subscriber::fmt()
+            .with_writer(buf_private.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let loaded_private = tracing::subscriber::with_default(subscriber_private, || {
+            load_or_create_token_file(&token_path).unwrap()
+        });
+        assert_eq!(loaded_private, secret);
+        let private_logs = String::from_utf8(buf_private.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            private_logs.is_empty(),
+            "expected no WARN for 0600 token file, got: {private_logs}"
+        );
     }
 
     #[test]
@@ -484,5 +555,95 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("data.bin")]);
+
+        // Private mode creates a missing parent dir with mode 0o700 on Unix.
+        let private_target = dir.path().join("priv_dir").join("secret.key");
+        write_bytes_atomic(&private_target, b"secret", 0o600).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(private_target.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[test]
+    fn extract_pkcs8_key_handles_b64_der_pem_and_pkcs1_rsa() {
+        use aws_lc_rs::encoding::AsDer;
+        use base64::prelude::{Engine, BASE64_STANDARD};
+
+        let kp = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
+        let pkcs8_der = kp.as_der().unwrap();
+        let pkcs8_b64 = BASE64_STANDARD.encode(pkcs8_der.as_ref());
+        let pkcs8_pem = encode_pem("PRIVATE KEY", pkcs8_der.as_ref());
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_b64 = dir.path().join("b64.key.pem");
+        let conf_b64 = serde_json::json!({ "pkcs8-rsa-private-key": pkcs8_b64 }).to_string();
+        let r1 = extract_pkcs8_key_from_cast_shell_conf(conf_b64.as_bytes(), &out_b64).unwrap();
+        assert_eq!(r1.key_type, "RSA");
+        assert_eq!(r1.key_bits, 2048);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&out_b64).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let out_pem = dir.path().join("pem.key.pem");
+        let conf_pem = serde_json::json!({ "pkcs8-rsa-private-key": pkcs8_pem }).to_string();
+        let r2 = extract_pkcs8_key_from_cast_shell_conf(conf_pem.as_bytes(), &out_pem).unwrap();
+        assert_eq!(r1.subject_public_key_sha256, r2.subject_public_key_sha256);
+
+        // Extract PKCS#1 inner key from PKCS#8 and verify wrapping round-trips identically.
+        let (tag, body, rest) = crate::proto::read_der_tlv(pkcs8_der.as_ref()).unwrap();
+        assert_eq!(tag, 0x30);
+        assert!(rest.is_empty());
+        let (_vtag, _ver, rest) = crate::proto::read_der_tlv(body).unwrap();
+        let (_atag, _alg, rest) = crate::proto::read_der_tlv(rest).unwrap();
+        let (ptag, pkcs1_der, rest) = crate::proto::read_der_tlv(rest).unwrap();
+        assert_eq!(ptag, 0x04);
+        assert!(rest.is_empty());
+
+        let out_pkcs1 = dir.path().join("from_pkcs1.key.pem");
+        let conf_pkcs1 = serde_json::json!({
+            "pkcs8-rsa-private-key": encode_pem("RSA PRIVATE KEY", pkcs1_der)
+        })
+        .to_string();
+        let r_pkcs1 =
+            extract_pkcs8_key_from_cast_shell_conf(conf_pkcs1.as_bytes(), &out_pkcs1).unwrap();
+        assert_eq!(r_pkcs1.key_type, "RSA");
+        assert_eq!(r_pkcs1.key_bits, 2048);
+        assert_eq!(
+            r_pkcs1.subject_public_key_sha256,
+            r1.subject_public_key_sha256
+        );
+        assert!(fs::read_to_string(&out_pkcs1)
+            .unwrap()
+            .starts_with("-----BEGIN PRIVATE KEY-----\n"));
+        assert_eq!(
+            super::super::key_spki_sha256(&out_pkcs1).unwrap(),
+            r1.subject_public_key_sha256
+        );
+
+        // Reject invalid / non-RSA / malformed PKCS#1 payloads.
+        assert!(extract_pkcs8_key_from_cast_shell_conf(b"not-json", &out_pem).is_err());
+        assert!(extract_pkcs8_key_from_cast_shell_conf(b"[]", &out_pem).is_err());
+        assert!(extract_pkcs8_key_from_cast_shell_conf(b"{}", &out_pem).is_err());
+        let ec_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ec_conf =
+            serde_json::json!({ "pkcs8-rsa-private-key": ec_kp.serialize_pem() }).to_string();
+        assert!(extract_pkcs8_key_from_cast_shell_conf(ec_conf.as_bytes(), &out_pem).is_err());
+        let bad_pkcs1_pem = encode_pem("RSA PRIVATE KEY", &[0x30, 0x03, 0x02, 0x01, 0x00]);
+        let bad_conf = serde_json::json!({ "pkcs8-rsa-private-key": bad_pkcs1_pem }).to_string();
+        assert!(extract_pkcs8_key_from_cast_shell_conf(bad_conf.as_bytes(), &out_pkcs1).is_err());
     }
 }

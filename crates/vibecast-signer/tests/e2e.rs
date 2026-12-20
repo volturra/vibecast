@@ -34,10 +34,12 @@ use vibecast_security::sha256_hex;
 use vibecast_signer::donor::{sync_cert_pem_from_donor, RemoteDonorSigner};
 use vibecast_signer::error::SignerError;
 use vibecast_signer::http::{create_router, CertSyncCoord, HttpAppConfig};
-use vibecast_signer::keys::{cert_spki_sha256, encode_pem, load_or_create_token_file};
+use vibecast_signer::keys::{
+    cert_spki_sha256, encode_pem, load_or_create_token_file, DEFAULT_CAST_SHELL_CONF_PATH,
+};
 use vibecast_signer::proto::{
-    build_device_auth_challenge, cert_validity_iso, parse_x509_der, replace_auth_response_crl,
-    verify_device_auth_response, verify_device_auth_response_for_challenge, DEVICE_AUTH_NAMESPACE,
+    build_device_auth_challenge, replace_auth_response_crl, verify_device_auth_response,
+    verify_device_auth_response_for_challenge, DEVICE_AUTH_NAMESPACE,
 };
 use vibecast_signer::selftest::run_self_test;
 
@@ -84,13 +86,19 @@ fn make_certified_key(cert_der: &[u8], pkcs8_der: &[u8]) -> Arc<CertifiedKey> {
     ))
 }
 
-fn make_device_chain() -> (Arc<RsaKeyPair>, Vec<u8>, Vec<u8>) {
+fn make_ca_and_leaf(
+    ica_cn: &str,
+    leaf_cn: &str,
+    is_ca: IsCa,
+    key_usages: Vec<KeyUsagePurpose>,
+) -> (Arc<RsaKeyPair>, Vec<u8>, Vec<u8>) {
     let (_, ica_rcgen) = rsa_key_pair_and_rcgen();
     let mut ica_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ica_params
         .distinguished_name
-        .push(DnType::CommonName, "Test Cast ICA");
-    ica_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        .push(DnType::CommonName, ica_cn);
+    ica_params.is_ca = is_ca;
+    ica_params.key_usages = key_usages;
     ica_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
     ica_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
     let ica_cert = ica_params.self_signed(&ica_rcgen).unwrap();
@@ -100,12 +108,21 @@ fn make_device_chain() -> (Arc<RsaKeyPair>, Vec<u8>, Vec<u8>) {
     let mut dev_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     dev_params
         .distinguished_name
-        .push(DnType::CommonName, "Test Donor Device");
+        .push(DnType::CommonName, leaf_cn);
     dev_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
     dev_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
     let dev_cert = dev_params.signed_by(&dev_rcgen, &ica_issuer).unwrap();
 
     (dev_rsa, dev_cert.der().to_vec(), ica_cert.der().to_vec())
+}
+
+fn make_device_chain() -> (Arc<RsaKeyPair>, Vec<u8>, Vec<u8>) {
+    make_ca_and_leaf(
+        "Test Cast ICA",
+        "Test Donor Device",
+        IsCa::Ca(BasicConstraints::Unconstrained),
+        Vec::new(),
+    )
 }
 
 fn sign_with_donor(
@@ -320,7 +337,10 @@ async fn donor_signing_verifies_all_rsa_schemes_and_crl_rewrites() {
 
     // Verify (RSASSA_PKCS1v15, SHA1) = (1, 0) via a public-only static RSA-2048
     // vector (no private key stored; aws-lc-rs 1.18 does not expose RSA-SHA1 signing).
-    let sha1_challenge = build_device_auth_challenge(nonce, 1, 0).unwrap();
+    let pkcs1 = SignatureAlgorithm::RsassaPkcs1v15 as i32;
+    let sha1 = HashAlgorithm::Sha1 as i32;
+    let sha256 = HashAlgorithm::Sha256 as i32;
+    let sha1_challenge = build_device_auth_challenge(nonce, pkcs1, sha1).unwrap();
     assert!(!sha1_challenge.is_empty());
     let sha1_tls_der = BASE64_STANDARD
         .decode(concat!(
@@ -388,9 +408,9 @@ async fn donor_signing_verifies_all_rsa_schemes_and_crl_rewrites() {
             signature: sha1_sig.clone(),
             client_auth_certificate: sha1_dev_der.clone(),
             intermediate_certificate: vec![sha1_ica_der.clone()],
-            signature_algorithm: Some(1),
+            signature_algorithm: Some(pkcs1),
             sender_nonce: Some(nonce.to_vec()),
-            hash_algorithm: Some(0),
+            hash_algorithm: Some(sha1),
             crl: Some(b"donor-crl-sha1".to_vec()),
         }),
         error: None,
@@ -400,7 +420,7 @@ async fn donor_signing_verifies_all_rsa_schemes_and_crl_rewrites() {
         &sha1_payload,
         nonce,
         &sha1_tls_der,
-        Some((1, 0)),
+        Some((pkcs1, sha1)),
     )
     .unwrap();
     assert!(s_sha1.sender_nonce_matched);
@@ -412,7 +432,7 @@ async fn donor_signing_verifies_all_rsa_schemes_and_crl_rewrites() {
         &sha1_payload,
         nonce,
         &sha1_tls_der,
-        Some((1, 1)),
+        Some((pkcs1, sha256)),
     )
     .unwrap();
     assert!(!s_sha1_mismatch.signature_verified);
@@ -424,9 +444,9 @@ async fn donor_signing_verifies_all_rsa_schemes_and_crl_rewrites() {
             signature: bad_sha1_sig,
             client_auth_certificate: sha1_dev_der,
             intermediate_certificate: vec![sha1_ica_der],
-            signature_algorithm: Some(1),
+            signature_algorithm: Some(pkcs1),
             sender_nonce: Some(nonce.to_vec()),
-            hash_algorithm: Some(0),
+            hash_algorithm: Some(sha1),
             crl: None,
         }),
         error: None,
@@ -436,7 +456,7 @@ async fn donor_signing_verifies_all_rsa_schemes_and_crl_rewrites() {
         &bad_sha1_payload,
         nonce,
         &sha1_tls_der,
-        Some((1, 0)),
+        Some((pkcs1, sha1)),
     )
     .unwrap();
     assert!(!s_sha1_bad.signature_verified);
@@ -525,26 +545,15 @@ async fn full_external_identity_provider_rotation_and_key_mismatch() {
         .unwrap();
     assert_eq!(id_ok_resp.status(), 200);
     let id_ok: serde_json::Value = id_ok_resp.json().await.unwrap();
-    let parsed_v1 = parse_x509_der(&cert_v1, "cert_v1").unwrap();
-    let (expected_not_before, expected_not_after) = cert_validity_iso(&parsed_v1);
     assert_eq!(id_ok["tls_cert_pem"], encode_pem("CERTIFICATE", &cert_v1));
     assert_eq!(id_ok["tls_cert_sha256"], sha256_hex(&cert_v1));
     assert_eq!(
         id_ok["subject_public_key_sha256"],
         cert_spki_sha256(&cert_v1).unwrap()
     );
-    assert_eq!(id_ok["not_before"], expected_not_before);
-    assert_eq!(id_ok["not_after"], expected_not_after);
-    assert!(
-        id_ok["not_before"].as_str().unwrap().ends_with("+00:00"),
-        "expected UTC ISO-8601 not_before: {}",
-        id_ok["not_before"]
-    );
-    assert!(
-        id_ok["not_after"].as_str().unwrap().ends_with("+00:00"),
-        "expected UTC ISO-8601 not_after: {}",
-        id_ok["not_after"]
-    );
+    // make_tls_cert pins validity to 2020-01-01..2099-01-01 UTC.
+    assert_eq!(id_ok["not_before"], "2020-01-01T00:00:00+00:00");
+    assert_eq!(id_ok["not_after"], "2099-01-01T00:00:00+00:00");
 
     let challenge = build_device_auth_challenge(b"provider-nonce-1", 1, 1).unwrap();
     let signed = signer
@@ -763,24 +772,8 @@ async fn rejects_algorithm_downgrade_non_ca_and_expired_certs() {
         .to_vec();
 
     // Chain with non-CA intermediate.
-    let (_, non_ca_ica_rcgen) = rsa_key_pair_and_rcgen();
-    let mut non_ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    non_ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "Not A CA");
-    non_ca_params.is_ca = IsCa::NoCa;
-    non_ca_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    non_ca_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-    let non_ca_ica_cert = non_ca_params.self_signed(&non_ca_ica_rcgen).unwrap();
-    let non_ca_issuer = Issuer::from_params(&non_ca_params, &non_ca_ica_rcgen);
-    let (dev_rsa, dev_rcgen) = rsa_key_pair_and_rcgen();
-    let mut dev_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    dev_params
-        .distinguished_name
-        .push(DnType::CommonName, "Leaf");
-    dev_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    dev_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-    let dev_cert = dev_params.signed_by(&dev_rcgen, &non_ca_issuer).unwrap();
+    let (dev_rsa, dev_der, non_ca_ica_der) =
+        make_ca_and_leaf("Not A CA", "Leaf", IsCa::NoCa, Vec::new());
 
     let nonce = b"downgrade-nonce!";
     let mut signed_data = Vec::new();
@@ -791,8 +784,8 @@ async fn rejects_algorithm_downgrade_non_ca_and_expired_certs() {
         challenge: None,
         response: Some(AuthResponse {
             signature: sig,
-            client_auth_certificate: dev_cert.der().to_vec(),
-            intermediate_certificate: vec![non_ca_ica_cert.der().to_vec()],
+            client_auth_certificate: dev_der,
+            intermediate_certificate: vec![non_ca_ica_der],
             signature_algorithm: Some(1),
             sender_nonce: Some(nonce.to_vec()),
             hash_algorithm: Some(1),
@@ -875,19 +868,16 @@ async fn pinned_sign_without_sync_cert_path_checks_sync_key_on_rotation() {
     let _ = donor.shutdown.send(());
 }
 
-#[test]
-fn bootstrap_adb_key_cert_out_requires_donor_host_before_writing_key() {
+#[tokio::test]
+async fn bootstrap_adb_key_cert_out_requires_donor_host_before_writing_key() {
     let dir = tempfile::tempdir().unwrap();
     let empty_cfg = dir.path().join("empty.toml");
     std::fs::write(&empty_cfg, "").unwrap();
     let key_out = dir.path().join("device.key.pem");
     let cert_out = dir.path().join("donor.cert.pem");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_vibecast-signer"))
-        .env_remove("CAST_SIGNER_DONOR_HOST")
+    let output = isolated_signer_cmd(&empty_cfg)
         .args([
-            "--config",
-            empty_cfg.to_str().unwrap(),
             "--bootstrap-adb-key",
             "--key-out",
             key_out.to_str().unwrap(),
@@ -895,6 +885,7 @@ fn bootstrap_adb_key_cert_out_requires_donor_host_before_writing_key() {
             cert_out.to_str().unwrap(),
         ])
         .output()
+        .await
         .unwrap();
 
     assert!(!output.status.success());
@@ -911,6 +902,8 @@ fn bootstrap_adb_key_cert_out_requires_donor_host_before_writing_key() {
 
 #[test]
 fn intermediate_ca_key_usage_extension_enforced() {
+    let pkcs1 = SignatureAlgorithm::RsassaPkcs1v15 as i32;
+    let sha256 = HashAlgorithm::Sha256 as i32;
     let (_, tls_rcgen) = rsa_key_pair_and_rcgen();
     let tls_der = make_tls_cert("donor-ku", &tls_rcgen);
     let nonce = b"key-usage-nonce!";
@@ -919,36 +912,22 @@ fn intermediate_ca_key_usage_extension_enforced() {
     signed_data.extend_from_slice(&tls_der);
 
     let make_chain = |key_usages: Vec<KeyUsagePurpose>| {
-        let (_, ica_rcgen) = rsa_key_pair_and_rcgen();
-        let mut ica_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ica_params
-            .distinguished_name
-            .push(DnType::CommonName, "KU Test ICA");
-        ica_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ica_params.key_usages = key_usages;
-        ica_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-        ica_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-        let ica_cert = ica_params.self_signed(&ica_rcgen).unwrap();
-        let ica_issuer = Issuer::from_params(&ica_params, &ica_rcgen);
-
-        let (dev_rsa, dev_rcgen) = rsa_key_pair_and_rcgen();
-        let mut dev_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        dev_params
-            .distinguished_name
-            .push(DnType::CommonName, "KU Test Leaf");
-        dev_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-        dev_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-        let dev_cert = dev_params.signed_by(&dev_rcgen, &ica_issuer).unwrap();
+        let (dev_rsa, dev_der, ica_der) = make_ca_and_leaf(
+            "KU Test ICA",
+            "KU Test Leaf",
+            IsCa::Ca(BasicConstraints::Unconstrained),
+            key_usages,
+        );
 
         DeviceAuthMessage {
             challenge: None,
             response: Some(AuthResponse {
-                signature: sign_with_donor(&dev_rsa, 1, 1, &signed_data),
-                client_auth_certificate: dev_cert.der().to_vec(),
-                intermediate_certificate: vec![ica_cert.der().to_vec()],
-                signature_algorithm: Some(1),
+                signature: sign_with_donor(&dev_rsa, pkcs1, sha256, &signed_data),
+                client_auth_certificate: dev_der,
+                intermediate_certificate: vec![ica_der],
+                signature_algorithm: Some(pkcs1),
                 sender_nonce: Some(nonce.to_vec()),
-                hash_algorithm: Some(1),
+                hash_algorithm: Some(sha256),
                 crl: None,
             }),
             error: None,
@@ -958,17 +937,25 @@ fn intermediate_ca_key_usage_extension_enforced() {
 
     // CA=true + KeyUsage(key_cert_sign) -> ACCEPTED.
     let ok_payload = make_chain(vec![KeyUsagePurpose::KeyCertSign]);
-    let s_ok =
-        verify_device_auth_response_for_challenge(&ok_payload, nonce, &tls_der, Some((1, 1)))
-            .unwrap();
+    let s_ok = verify_device_auth_response_for_challenge(
+        &ok_payload,
+        nonce,
+        &tls_der,
+        Some((pkcs1, sha256)),
+    )
+    .unwrap();
     assert!(s_ok.signature_verified);
     assert!(s_ok.chain_verified);
 
     // CA=true + KeyUsage(digital_signature) (missing key_cert_sign) -> REJECTED.
     let bad_payload = make_chain(vec![KeyUsagePurpose::DigitalSignature]);
-    let s_bad =
-        verify_device_auth_response_for_challenge(&bad_payload, nonce, &tls_der, Some((1, 1)))
-            .unwrap();
+    let s_bad = verify_device_auth_response_for_challenge(
+        &bad_payload,
+        nonce,
+        &tls_der,
+        Some((pkcs1, sha256)),
+    )
+    .unwrap();
     assert!(s_bad.signature_verified);
     assert!(!s_bad.chain_verified);
 }
@@ -1098,6 +1085,10 @@ async fn cli_serve_health_key_mismatch_and_sigterm_shutdown() {
         probe.local_addr().unwrap().port()
     };
 
+    let stderr_path = dir.path().join("signer.stderr.log");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let read_stderr = || std::fs::read_to_string(&stderr_path).unwrap_or_default();
+
     let mut child = isolated_signer_cmd(&empty_cfg)
         .args([
             "--serve",
@@ -1115,7 +1106,7 @@ async fn cli_serve_health_key_mismatch_and_sigterm_shutdown() {
             key_path.to_str().unwrap(),
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
         .unwrap();
 
@@ -1127,7 +1118,10 @@ async fn cli_serve_health_key_mismatch_and_sigterm_shutdown() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let ready_json = loop {
         if let Some(status) = child.try_wait().unwrap() {
-            panic!("vibecast-signer --serve exited prematurely: {status}");
+            panic!(
+                "vibecast-signer --serve exited prematurely: {status}\nstderr:\n{}",
+                read_stderr()
+            );
         }
         match client.get(&health_url).bearer_auth(&token).send().await {
             Ok(resp) if resp.status() == 200 => {
@@ -1136,10 +1130,14 @@ async fn cli_serve_health_key_mismatch_and_sigterm_shutdown() {
             _ if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(err) => panic!("timed out waiting for /health 200: {err}"),
+            Err(err) => panic!(
+                "timed out waiting for /health 200: {err}\nstderr:\n{}",
+                read_stderr()
+            ),
             Ok(resp) => panic!(
-                "timed out waiting for /health 200, last status: {}",
-                resp.status()
+                "timed out waiting for /health 200, last status: {}\nstderr:\n{}",
+                resp.status(),
+                read_stderr()
             ),
         }
     };
@@ -1205,12 +1203,14 @@ async fn cli_bootstrap_adb_key_with_fake_adb() {
     )
     .unwrap();
 
+    let expected_remote_cmd = format!("su -c \"cat {DEFAULT_CAST_SHELL_CONF_PATH}\"");
+    let escaped_expected_cmd = expected_remote_cmd.replace('\'', "'\\''");
     let escaped_conf = conf_path.to_str().unwrap().replace('\'', "'\\''");
     let fake_adb = fake_bin.join("adb");
     std::fs::write(
         &fake_adb,
         format!(
-            "#!/bin/sh\nif [ \"$1\" != \"-s\" ] || [ \"$2\" != \"FAKE123\" ] || [ \"$3\" != \"shell\" ]; then\n  echo \"unexpected args: $*\" >&2\n  exit 2\nfi\ncat '{escaped_conf}'\n"
+            "#!/bin/sh\nif [ \"$1\" != \"-s\" ] || [ \"$2\" != \"FAKE123\" ] || [ \"$3\" != \"shell\" ] || [ \"$4\" != '{escaped_expected_cmd}' ]; then\n  echo \"unexpected args: $*\" >&2\n  exit 2\nfi\ncat '{escaped_conf}'\n"
         ),
     )
     .unwrap();

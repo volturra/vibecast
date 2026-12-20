@@ -1,8 +1,9 @@
-//! PEM/DER encoding, SPKI hashing, key/certificate matching, and donor key extraction.
+//! PEM/DER encoding, SPKI hashing, key/certificate matching, and donor key parsing.
 
 use std::fs;
 use std::path::Path;
 
+use aws_lc_rs::signature::KeyPair as _;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -12,9 +13,7 @@ use vibecast_security::sha256_hex;
 use crate::error::SignerError;
 use crate::proto::parse_x509_der;
 
-use super::store::{ensure_private_parent_dir, write_bytes_atomic};
-
-/// Summary returned by [`extract_pkcs8_key_from_cast_shell_conf`] and
+/// Summary returned by [`super::extract_pkcs8_key_from_cast_shell_conf`] and
 /// [`super::bootstrap_adb_key`].
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct KeyBootstrapReport {
@@ -72,6 +71,23 @@ fn signing_key_spki_sha256(private_key: &PrivateKeyDer<'_>) -> Result<String, Si
     Ok(sha256_hex(spki.as_ref()))
 }
 
+/// Verify that `actual_spki` matches `key_path` when `key_path` is `Some`.
+pub(super) fn ensure_key_matches_spki(
+    actual_spki: &str,
+    key_path: Option<&Path>,
+) -> Result<(), SignerError> {
+    if let Some(kp) = key_path {
+        let expected_spki = key_spki_sha256(kp)?;
+        if actual_spki != expected_spki {
+            return Err(SignerError::TlsKeyMismatch {
+                expected_spki,
+                actual_spki: actual_spki.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Verify that `cert_der`'s SPKI matches `key_path` when `key_path` is `Some`.
 pub fn ensure_key_matches_cert(
     cert_der: &[u8],
@@ -79,15 +95,19 @@ pub fn ensure_key_matches_cert(
 ) -> Result<(), SignerError> {
     if let Some(kp) = key_path {
         let actual_spki = cert_spki_sha256(cert_der)?;
-        let expected_spki = key_spki_sha256(kp)?;
-        if actual_spki != expected_spki {
-            return Err(SignerError::TlsKeyMismatch {
-                expected_spki,
-                actual_spki,
-            });
-        }
+        ensure_key_matches_spki(&actual_spki, Some(kp))?;
     }
     Ok(())
+}
+
+fn der_len_encoded_size(len: usize) -> usize {
+    if len < 0x80 {
+        1
+    } else {
+        let be = len.to_be_bytes();
+        let first_nonzero = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
+        1 + (be.len() - first_nonzero)
+    }
 }
 
 /// Append an ASN.1 DER definite length using short form (`< 128`) or long form (`>= 128`).
@@ -114,28 +134,54 @@ fn wrap_pkcs1_rsa_in_pkcs8(pkcs1_der: &[u8]) -> Vec<u8> {
         0x05, 0x00, // NULL
     ];
 
-    let mut inner = Vec::with_capacity(PKCS8_RSA_HEADER.len() + 1 + 5 + pkcs1_der.len());
-    inner.extend_from_slice(PKCS8_RSA_HEADER);
-    inner.push(0x04); // OCTET STRING
-    push_der_len(pkcs1_der.len(), &mut inner);
-    inner.extend_from_slice(pkcs1_der);
-
-    let mut out = Vec::with_capacity(1 + 5 + inner.len());
+    let inner_len =
+        PKCS8_RSA_HEADER.len() + 1 + der_len_encoded_size(pkcs1_der.len()) + pkcs1_der.len();
+    let total_len = 1 + der_len_encoded_size(inner_len) + inner_len;
+    let mut out = Vec::with_capacity(total_len);
     out.push(0x30); // SEQUENCE
-    push_der_len(inner.len(), &mut out);
-    out.extend_from_slice(&inner);
+    push_der_len(inner_len, &mut out);
+    out.extend_from_slice(PKCS8_RSA_HEADER);
+    out.push(0x04); // OCTET STRING
+    push_der_len(pkcs1_der.len(), &mut out);
+    out.extend_from_slice(pkcs1_der);
     out
 }
 
-/// Extract `pkcs8-rsa-private-key` from a donor Cast shell configuration JSON
-/// payload and write it as a `0o600` PKCS#8 PEM file.
+/// Compute the SPKI SHA-256 hex digest from a PKCS#1 `RSAPublicKey` DER slice
+/// without re-parsing the private key.
+fn rsa_pkcs1_pub_spki_sha256(pkcs1_pub_der: &[u8]) -> String {
+    const SPKI_RSA_ALG_ID: &[u8] = &[
+        0x30, 0x0d, // SEQUENCE (AlgorithmIdentifier, 13 bytes)
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+        0x01, // OID 1.2.840.113549.1.1.1 (rsaEncryption)
+        0x05, 0x00, // NULL
+    ];
+
+    let bit_string_content_len = 1 + pkcs1_pub_der.len();
+    let inner_len = SPKI_RSA_ALG_ID.len()
+        + 1
+        + der_len_encoded_size(bit_string_content_len)
+        + bit_string_content_len;
+    let total_len = 1 + der_len_encoded_size(inner_len) + inner_len;
+    let mut spki = Vec::with_capacity(total_len);
+    spki.push(0x30); // SEQUENCE
+    push_der_len(inner_len, &mut spki);
+    spki.extend_from_slice(SPKI_RSA_ALG_ID);
+    spki.push(0x03); // BIT STRING
+    push_der_len(bit_string_content_len, &mut spki);
+    spki.push(0x00); // 0 unused bits
+    spki.extend_from_slice(pkcs1_pub_der);
+    sha256_hex(&spki)
+}
+
+/// Parse `pkcs8-rsa-private-key` from a donor Cast shell configuration JSON
+/// payload, returning `(pkcs8_pem, key_bits, spki_sha256)`.
 ///
 /// Accepts PKCS#8 `PRIVATE KEY` PEM blocks, PKCS#1 `RSA PRIVATE KEY` PEM blocks
 /// (wrapped into PKCS#8 `PrivateKeyInfo`), and base64-encoded PKCS#8 DER.
-pub fn extract_pkcs8_key_from_cast_shell_conf(
+pub(super) fn parse_cast_shell_conf_pkcs8_key(
     conf_json: &[u8],
-    key_out: &Path,
-) -> Result<KeyBootstrapReport, SignerError> {
+) -> Result<(String, usize, String), SignerError> {
     let text = std::str::from_utf8(conf_json)
         .map_err(|_| SignerError::Donor("invalid JSON in donor cast_shell configuration".into()))?;
     let value: serde_json::Value = serde_json::from_str(text)
@@ -181,54 +227,29 @@ pub fn extract_pkcs8_key_from_cast_shell_conf(
             SignerError::Donor("donor pkcs8-rsa-private-key is not an RSA private key".into())
         })?;
     let key_bits = rsa_pair.public_modulus_len() * 8;
+    let spki_sha256 = rsa_pkcs1_pub_spki_sha256(rsa_pair.public_key().as_ref());
     let pkcs8_pem = encode_pem("PRIVATE KEY", pkcs8_key.secret_pkcs8_der());
-    let private_key = PrivateKeyDer::Pkcs8(pkcs8_key);
-    let spki_sha256 = signing_key_spki_sha256(&private_key)?;
-
-    ensure_private_parent_dir(key_out)?;
-    write_bytes_atomic(key_out, pkcs8_pem.as_bytes(), 0o600)?;
-
-    Ok(KeyBootstrapReport {
-        key_type: "RSA".into(),
-        key_bits,
-        subject_public_key_sha256: spki_sha256,
-        key_path: key_out.display().to_string(),
-    })
+    Ok((pkcs8_pem, key_bits, spki_sha256))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn read_der_tlv(data: &[u8]) -> (u8, &[u8], &[u8]) {
-        let tag = data[0];
-        let (len, header_end) = if data[1] < 0x80 {
-            (data[1] as usize, 2)
-        } else {
-            let num_bytes = (data[1] & 0x7f) as usize;
-            let mut len = 0usize;
-            for &b in &data[2..2 + num_bytes] {
-                len = (len << 8) | (b as usize);
-            }
-            (len, 2 + num_bytes)
-        };
-        let end = header_end + len;
-        (tag, &data[header_end..end], &data[end..])
-    }
+    use crate::proto::read_der_tlv;
 
     fn extract_pkcs1_from_pkcs8(pkcs8_der: &[u8]) -> &[u8] {
-        let (tag, body, rest) = read_der_tlv(pkcs8_der);
+        let (tag, body, rest) = read_der_tlv(pkcs8_der).unwrap();
         assert_eq!(tag, 0x30);
         assert!(rest.is_empty());
 
-        let (tag, version, rest) = read_der_tlv(body);
+        let (tag, version, rest) = read_der_tlv(body).unwrap();
         assert_eq!(tag, 0x02);
         assert_eq!(version, &[0x00]);
 
-        let (tag, _alg_id, rest) = read_der_tlv(rest);
+        let (tag, _alg_id, rest) = read_der_tlv(rest).unwrap();
         assert_eq!(tag, 0x30);
 
-        let (tag, pkcs1, rest) = read_der_tlv(rest);
+        let (tag, pkcs1, rest) = read_der_tlv(rest).unwrap();
         assert_eq!(tag, 0x04);
         assert!(rest.is_empty());
         pkcs1
@@ -251,79 +272,31 @@ mod tests {
     }
 
     #[test]
-    fn extract_pkcs8_key_handles_b64_der_and_pem() {
+    fn single_parse_spki_matches_signing_key_spki() {
         use aws_lc_rs::encoding::AsDer;
         let kp = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
         let pkcs8_der = kp.as_der().unwrap();
-        let pkcs8_b64 = BASE64_STANDARD.encode(pkcs8_der.as_ref());
-        let pkcs8_pem = encode_pem("PRIVATE KEY", pkcs8_der.as_ref());
-
-        let dir = tempfile::tempdir().unwrap();
-        let out_b64 = dir.path().join("b64.key.pem");
-        let conf_b64 = serde_json::json!({ "pkcs8-rsa-private-key": pkcs8_b64 }).to_string();
-        let r1 = extract_pkcs8_key_from_cast_shell_conf(conf_b64.as_bytes(), &out_b64).unwrap();
-        assert_eq!(r1.key_type, "RSA");
-        assert_eq!(r1.key_bits, 2048);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&out_b64).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
-        let out_pem = dir.path().join("pem.key.pem");
-        let conf_pem = serde_json::json!({ "pkcs8-rsa-private-key": pkcs8_pem }).to_string();
-        let r2 = extract_pkcs8_key_from_cast_shell_conf(conf_pem.as_bytes(), &out_pem).unwrap();
-        assert_eq!(r1.subject_public_key_sha256, r2.subject_public_key_sha256);
-
-        // Reject invalid / non-RSA payloads.
-        assert!(extract_pkcs8_key_from_cast_shell_conf(b"not-json", &out_pem).is_err());
-        assert!(extract_pkcs8_key_from_cast_shell_conf(b"[]", &out_pem).is_err());
-        assert!(extract_pkcs8_key_from_cast_shell_conf(b"{}", &out_pem).is_err());
-
-        let ec_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let ec_conf =
-            serde_json::json!({ "pkcs8-rsa-private-key": ec_kp.serialize_pem() }).to_string();
-        assert!(extract_pkcs8_key_from_cast_shell_conf(ec_conf.as_bytes(), &out_pem).is_err());
+        let conf = serde_json::json!({
+            "pkcs8-rsa-private-key": encode_pem("PRIVATE KEY", pkcs8_der.as_ref())
+        })
+        .to_string();
+        let (pem, bits, spki_sha) = parse_cast_shell_conf_pkcs8_key(conf.as_bytes()).unwrap();
+        assert_eq!(bits, 2048);
+        assert_eq!(spki_sha, key_spki_sha256_bytes(pem.as_bytes()).unwrap());
     }
 
     #[test]
-    fn extract_pkcs8_key_wraps_pkcs1_rsa_pem() {
+    fn extract_pkcs1_helper_round_trips_through_wrap() {
         use aws_lc_rs::encoding::AsDer;
         let kp = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
         let pkcs8_der = kp.as_der().unwrap();
         let pkcs1_der = extract_pkcs1_from_pkcs8(pkcs8_der.as_ref());
-        let pkcs1_pem = encode_pem("RSA PRIVATE KEY", pkcs1_der);
-
-        let dir = tempfile::tempdir().unwrap();
-        let out_pkcs8 = dir.path().join("from_pkcs8.key.pem");
-        let conf_pkcs8 =
-            serde_json::json!({ "pkcs8-rsa-private-key": encode_pem("PRIVATE KEY", pkcs8_der.as_ref()) })
-                .to_string();
-        let r_pkcs8 =
-            extract_pkcs8_key_from_cast_shell_conf(conf_pkcs8.as_bytes(), &out_pkcs8).unwrap();
-
-        let out_pkcs1 = dir.path().join("from_pkcs1.key.pem");
-        let conf_pkcs1 = serde_json::json!({ "pkcs8-rsa-private-key": pkcs1_pem }).to_string();
-        let r_pkcs1 =
-            extract_pkcs8_key_from_cast_shell_conf(conf_pkcs1.as_bytes(), &out_pkcs1).unwrap();
-
-        assert_eq!(r_pkcs1.key_type, "RSA");
-        assert_eq!(r_pkcs1.key_bits, 2048);
+        let wrapped = wrap_pkcs1_rsa_in_pkcs8(pkcs1_der);
+        let parsed = aws_lc_rs::rsa::KeyPair::from_pkcs8(&wrapped).unwrap();
+        assert_eq!(parsed.public_modulus_len() * 8, 2048);
         assert_eq!(
-            r_pkcs1.subject_public_key_sha256,
-            r_pkcs8.subject_public_key_sha256
+            rsa_pkcs1_pub_spki_sha256(parsed.public_key().as_ref()),
+            key_spki_sha256_bytes(encode_pem("PRIVATE KEY", &wrapped).as_bytes()).unwrap()
         );
-        let written = fs::read_to_string(&out_pkcs1).unwrap();
-        assert!(written.starts_with("-----BEGIN PRIVATE KEY-----\n"));
-        assert_eq!(
-            key_spki_sha256(&out_pkcs1).unwrap(),
-            r_pkcs8.subject_public_key_sha256
-        );
-
-        // Malformed PKCS#1 RSA PEM must be rejected by KeyPair::from_pkcs8.
-        let bad_pkcs1_pem = encode_pem("RSA PRIVATE KEY", &[0x30, 0x03, 0x02, 0x01, 0x00]);
-        let bad_conf = serde_json::json!({ "pkcs8-rsa-private-key": bad_pkcs1_pem }).to_string();
-        assert!(extract_pkcs8_key_from_cast_shell_conf(bad_conf.as_bytes(), &out_pkcs1).is_err());
     }
 }

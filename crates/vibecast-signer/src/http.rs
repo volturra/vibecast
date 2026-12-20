@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -23,21 +23,108 @@ use vibecast_proto::{HashAlgorithm, SignatureAlgorithm};
 
 use crate::donor::{fetch_donor_tls_cert_der, RemoteDonorSigner};
 use crate::error::SignerError;
-use crate::keys::{cert_spki_sha256, encode_pem, key_spki_sha256_bytes, write_cert_pem_atomic};
-use crate::proto::{cert_validity_iso, parse_x509_der, MAX_CHALLENGE_BYTES, MAX_NONCE_BYTES};
+use crate::keys::{
+    cert_spki_sha256, encode_pem, key_spki_sha256_bytes, write_cert_pem_atomic_with_expected_spki,
+};
+use crate::proto::{
+    cert_validity_iso, parse_x509_der, random_nonce_16, MAX_CHALLENGE_BYTES, MAX_NONCE_BYTES,
+};
 
 const MAX_BODY_BYTES: usize = 65_536;
-const DEFAULT_MAX_CONCURRENT_DONOR_OPS: usize = 8;
 const MAX_KEY_SPKI_CACHE_ENTRIES: usize = 16;
+const MAX_COORD_PATHS: usize = 64;
+const DEFAULT_MAX_CONCURRENT_DONOR_OPS: usize = 8;
+
+enum CertWriteOutcome {
+    Written(bool),
+    Stale(Vec<u8>),
+}
+
+/// Normalize `path` for coordinator keying: canonicalize when possible, or
+/// canonicalize the longest existing ancestor and clean `.`/`..` lexically.
+fn normalize_coord_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut comps: Vec<Component<'_>> = abs.components().collect();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while matches!(
+        comps.last(),
+        Some(Component::Normal(_) | Component::CurDir | Component::ParentDir)
+    ) {
+        let prefix: PathBuf = comps.iter().collect();
+        if let Ok(canon) = std::fs::canonicalize(&prefix) {
+            let mut out = canon;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return clean_lexical_path(&out);
+        }
+        let comp = comps.pop().expect("loop condition ensures non-empty");
+        suffix.push(comp.as_os_str().to_os_string());
+    }
+    clean_lexical_path(&abs)
+}
+
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+struct CoordMap {
+    entries: HashMap<PathBuf, Arc<std::sync::Mutex<u64>>>,
+    evicted_max_seq: u64,
+}
 
 /// Coordinates concurrent `sync_cert_path` writers using monotonic fetch
 /// sequence numbers without holding a lock across donor network I/O so stale
-/// snapshots can never overwrite a newer certificate. Tracks ordering
-/// independently per `cert_path`.
-#[derive(Debug, Default)]
+/// snapshots can never overwrite a newer certificate. Also owns the shared
+/// donor concurrency semaphore used by HTTP handlers and `spawn_cert_poller`.
+///
+/// Tracks ordering independently per normalized `cert_path` (canonicalized
+/// when existing, or longest existing ancestor plus lexical cleanup otherwise)
+/// with a per-path mutex held across disk I/O outside the map lock. Prunes idle
+/// entries (`Arc::get_mut` succeeds) once the map reaches `MAX_COORD_PATHS`
+/// (64), raises a conservative evicted high-water mark so delayed writes for
+/// evicted paths can never overwrite newer certificates, and never evicts
+/// active concurrent paths mid-flight.
+#[derive(Debug)]
 pub struct CertSyncCoord {
     next_seq: AtomicU64,
-    last_written_seq: std::sync::Mutex<HashMap<PathBuf, u64>>,
+    last_written_seq: std::sync::Mutex<CoordMap>,
+    donor_semaphore: Arc<Semaphore>,
+}
+
+impl Default for CertSyncCoord {
+    fn default() -> Self {
+        Self {
+            next_seq: AtomicU64::new(0),
+            last_written_seq: std::sync::Mutex::new(CoordMap::default()),
+            donor_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_DONOR_OPS)),
+        }
+    }
 }
 
 impl CertSyncCoord {
@@ -47,9 +134,67 @@ impl CertSyncCoord {
         self.next_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    pub(crate) fn donor_semaphore(&self) -> &Arc<Semaphore> {
+        &self.donor_semaphore
+    }
+
+    fn path_lock(&self, cert_path: &Path) -> Arc<std::sync::Mutex<u64>> {
+        let key = normalize_coord_path(cert_path);
+        let mut state = self
+            .last_written_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.entries.get(&key) {
+            return Arc::clone(entry);
+        }
+        if state.entries.len() >= MAX_COORD_PATHS {
+            let mut evicted_max = state.evicted_max_seq;
+            state.entries.retain(|_, v| {
+                if let Some(mutex) = Arc::get_mut(v) {
+                    let seq = *mutex.get_mut().unwrap_or_else(|e| e.into_inner());
+                    evicted_max = evicted_max.max(seq);
+                    false
+                } else {
+                    true
+                }
+            });
+            state.evicted_max_seq = evicted_max;
+        }
+        let entry = Arc::new(std::sync::Mutex::new(state.evicted_max_seq));
+        state.entries.insert(key, Arc::clone(&entry));
+        entry
+    }
+
+    fn write_if_newer_inner(
+        &self,
+        seq: u64,
+        cert_der: &[u8],
+        cert_path: &Path,
+        key_path: Option<&Path>,
+        key_spki_cache: Option<&KeySpkiCache>,
+    ) -> Result<Option<bool>, SignerError> {
+        let lock = self.path_lock(cert_path);
+        let mut last_seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= *last_seq {
+            return Ok(None);
+        }
+        let expected_spki = match (key_path, key_spki_cache) {
+            (Some(kp), Some(cache)) => Some(cache.get_or_load(kp)?),
+            (Some(kp), None) => Some(crate::keys::key_spki_sha256(kp)?),
+            (None, _) => None,
+        };
+        let report = write_cert_pem_atomic_with_expected_spki(
+            cert_der,
+            cert_path,
+            expected_spki.as_deref(),
+        )?;
+        *last_seq = seq;
+        Ok(Some(report.updated))
+    }
+
     /// Write `cert_der` only if `seq` is strictly newer than the last committed
-    /// write for `cert_path`. Returns `Ok(Some(updated))` when written, or
-    /// `Ok(None)` if skipped as stale.
+    /// write for normalized `cert_path`. Returns `Ok(Some(updated))` when
+    /// written, or `Ok(None)` if skipped as stale.
     pub fn write_if_newer(
         &self,
         seq: u64,
@@ -57,18 +202,7 @@ impl CertSyncCoord {
         cert_path: &Path,
         key_path: Option<&Path>,
     ) -> Result<Option<bool>, SignerError> {
-        let mut last_by_path = self
-            .last_written_seq
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(&last) = last_by_path.get(cert_path) {
-            if seq <= last {
-                return Ok(None);
-            }
-        }
-        let report = write_cert_pem_atomic(cert_der, cert_path, key_path)?;
-        last_by_path.insert(cert_path.to_path_buf(), seq);
-        Ok(Some(report.updated))
+        self.write_if_newer_inner(seq, cert_der, cert_path, key_path, None)
     }
 
     /// Run [`Self::write_if_newer`] on Tokio's blocking pool so disk I/O,
@@ -80,9 +214,36 @@ impl CertSyncCoord {
         cert_path: PathBuf,
         key_path: Option<PathBuf>,
     ) -> Result<Option<bool>, SignerError> {
+        match self
+            .write_if_newer_with_cache_async(seq, cert_der, cert_path, key_path, None)
+            .await?
+        {
+            CertWriteOutcome::Written(updated) => Ok(Some(updated)),
+            CertWriteOutcome::Stale(_) => Ok(None),
+        }
+    }
+
+    async fn write_if_newer_with_cache_async(
+        self: &Arc<Self>,
+        seq: u64,
+        cert_der: Vec<u8>,
+        cert_path: PathBuf,
+        key_path: Option<PathBuf>,
+        key_spki_cache: Option<Arc<KeySpkiCache>>,
+    ) -> Result<CertWriteOutcome, SignerError> {
         let coord = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            coord.write_if_newer(seq, &cert_der, &cert_path, key_path.as_deref())
+            let outcome = coord.write_if_newer_inner(
+                seq,
+                &cert_der,
+                &cert_path,
+                key_path.as_deref(),
+                key_spki_cache.as_deref(),
+            )?;
+            match outcome {
+                Some(updated) => Ok(CertWriteOutcome::Written(updated)),
+                None => Ok(CertWriteOutcome::Stale(cert_der)),
+            }
         })
         .await
         .map_err(|err| SignerError::Donor(format!("cert sync worker failed: {err}")))?
@@ -110,7 +271,13 @@ impl std::fmt::Debug for HttpAppConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Stamp identifying the on-disk state of a private-key file.
+///
+/// On Unix, file identity (`dev`, `ino`) and metadata-change time (`ctime`,
+/// `ctime_nsec`) detect same-tick, same-length atomic replacements; non-Unix
+/// targets fall back to `(modified, len)` because `std::fs::Metadata` provides
+/// no portable inode/ctime equivalent.
+#[derive(Debug, PartialEq, Eq)]
 struct KeyFileStamp {
     modified: SystemTime,
     len: u64,
@@ -147,7 +314,7 @@ impl KeyFileStamp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct CachedKeySpki {
     stamp: KeyFileStamp,
     spki_sha256: String,
@@ -158,14 +325,14 @@ struct KeySpkiCache {
     entries: std::sync::Mutex<HashMap<PathBuf, CachedKeySpki>>,
 }
 
+fn key_load_err(err: impl std::fmt::Display) -> SignerError {
+    SignerError::Donor(format!("failed to load local TLS private key: {err}"))
+}
+
 impl KeySpkiCache {
     fn get_or_load(&self, key_path: &Path) -> Result<String, SignerError> {
-        let mut file = std::fs::File::open(key_path).map_err(|e| {
-            SignerError::Donor(format!("failed to load local TLS private key: {e}"))
-        })?;
-        let meta = file.metadata().map_err(|e| {
-            SignerError::Donor(format!("failed to load local TLS private key: {e}"))
-        })?;
+        let mut file = std::fs::File::open(key_path).map_err(key_load_err)?;
+        let meta = file.metadata().map_err(key_load_err)?;
         let stamp = KeyFileStamp::from_metadata(&meta);
 
         if let Some(ref stamp) = stamp {
@@ -178,9 +345,7 @@ impl KeySpkiCache {
         }
 
         let mut key_bytes = Vec::new();
-        file.read_to_end(&mut key_bytes).map_err(|e| {
-            SignerError::Donor(format!("failed to load local TLS private key: {e}"))
-        })?;
+        file.read_to_end(&mut key_bytes).map_err(key_load_err)?;
         let spki_sha256 = key_spki_sha256_bytes(&key_bytes)?;
         if let Some(stamp) = stamp {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -219,11 +384,15 @@ fn create_router_with_state(router_state: Arc<RouterState>) -> Router {
 }
 
 /// Build the Axum [`Router`] exposing `GET /health`, `GET /identity`, and
-/// `POST /sign` with Origin, Host, bearer-token, and body-size enforcement.
+/// `POST /sign` with Origin, Host, bearer-token, body-size enforcement, and a
+/// shared donor concurrency semaphore (`DEFAULT_MAX_CONCURRENT_DONOR_OPS = 8`,
+/// returning fail-fast `503 {"error": "donor busy"}` when saturated, with
+/// `"ready": false` on `GET /health`).
 pub fn create_router(state: Arc<HttpAppConfig>) -> Router {
+    let donor_semaphore = Arc::clone(state.cert_sync.donor_semaphore());
     let router_state = Arc::new(RouterState {
         config: state,
-        donor_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_DONOR_OPS)),
+        donor_semaphore,
         key_spki_cache: Arc::new(KeySpkiCache::default()),
     });
     create_router_with_state(router_state)
@@ -233,8 +402,11 @@ pub fn create_router(state: Arc<HttpAppConfig>) -> Router {
 /// live TLS certificate to `sync_cert_path`, using `cert_sync` to avoid stale
 /// overwrites without holding a lock across donor network I/O.
 ///
-/// Skips the first immediate [`tokio::time::interval`] tick so the first poll
-/// fires after `interval` (assuming the caller ran the initial sync before bind).
+/// Shares `cert_sync`'s donor concurrency semaphore with HTTP handlers and
+/// skips a poll tick when all permits are busy. Returns immediately without
+/// polling when `interval` is zero, and skips the first immediate
+/// [`tokio::time::interval`] tick so the first poll fires after `interval`
+/// (assuming the caller ran the initial sync before bind).
 pub fn spawn_cert_poller(
     signer: Arc<RemoteDonorSigner>,
     sync_cert_path: PathBuf,
@@ -258,6 +430,10 @@ pub fn spawn_cert_poller(
                     break;
                 }
                 _ = ticker.tick() => {
+                    let Ok(donor_permit) = Arc::clone(cert_sync.donor_semaphore()).try_acquire_owned() else {
+                        tracing::debug!("skipping background donor TLS cert poll; donor busy");
+                        continue;
+                    };
                     let seq = cert_sync.next_seq();
                     let fetch_result = tokio::select! {
                         biased;
@@ -270,6 +446,7 @@ pub fn spawn_cert_poller(
                             signer.timeout,
                         ) => res,
                     };
+                    drop(donor_permit);
                     match fetch_result {
                         Ok(cert_der) => {
                             if *shutdown_rx.borrow() {
@@ -312,7 +489,7 @@ fn is_valid_port(port: &str) -> bool {
 /// or `*.localhost` (with optional single trailing root dot on hostnames).
 #[must_use]
 pub fn is_loopback_host_header(raw: &str) -> bool {
-    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
         return false;
     }
     if raw.starts_with('[') {
@@ -339,9 +516,6 @@ pub fn is_loopback_host_header(raw: &str) -> bool {
     } else {
         raw
     };
-    if host.starts_with('[') || host.ends_with(']') {
-        return false;
-    }
     is_loopback_host_str(host)
 }
 
@@ -412,13 +586,6 @@ fn acquire_donor_permit(
             include_ready,
         ))
     })
-}
-
-pub(crate) fn random_nonce_16() -> Result<[u8; 16], SignerError> {
-    let mut nonce = [0u8; 16];
-    aws_lc_rs::rand::fill(&mut nonce)
-        .map_err(|_| SignerError::Donor("CSPRNG failure generating nonce".into()))?;
-    Ok(nonce)
 }
 
 fn tls_key_mismatch_response(err: &SignerError, include_ready: bool) -> Response {
@@ -506,7 +673,7 @@ async fn health_handler(State(state): State<Arc<RouterState>>) -> Response {
     let sign_result = state
         .config
         .signer
-        .sign_nonce(
+        .sign_nonce_with_spki(
             &nonce,
             SignatureAlgorithm::RsassaPkcs1v15 as i32,
             HashAlgorithm::Sha256 as i32,
@@ -515,11 +682,11 @@ async fn health_handler(State(state): State<Arc<RouterState>>) -> Response {
         .await;
     drop(donor_permit);
     match sign_result {
-        Ok(result) => {
+        Ok(with_spki) => {
             if let Some(key_path) = state.config.sync_key_path.as_deref() {
-                if let Some(resp) = check_key_or_response_cached(
+                if let Some(resp) = check_key_spki_or_response_cached(
                     &state.key_spki_cache,
-                    &result.tls_cert_der,
+                    &with_spki.tls_cert_spki_sha256,
                     key_path,
                     true,
                 )
@@ -528,6 +695,7 @@ async fn health_handler(State(state): State<Arc<RouterState>>) -> Response {
                     return resp;
                 }
             }
+            let result = with_spki.result;
             (
                 StatusCode::OK,
                 Json(json!({
@@ -720,7 +888,7 @@ async fn sign_handler(State(state): State<Arc<RouterState>>, body: Bytes) -> Res
             state
                 .config
                 .signer
-                .sign_challenge(&challenge_bytes, expected_sha256.as_deref())
+                .sign_challenge_with_spki(&challenge_bytes, expected_sha256.as_deref())
                 .await
         }
         SignInput::Nonce {
@@ -731,18 +899,18 @@ async fn sign_handler(State(state): State<Arc<RouterState>>, body: Bytes) -> Res
             state
                 .config
                 .signer
-                .sign_nonce(&nonce, sig_alg, hash_alg, expected_sha256.as_deref())
+                .sign_nonce_with_spki(&nonce, sig_alg, hash_alg, expected_sha256.as_deref())
                 .await
         }
     };
     drop(donor_permit);
 
     match sign_result {
-        Ok(result) => {
+        Ok(with_spki) => {
             if let Some(key_path) = state.config.sync_key_path.as_deref() {
-                if let Some(resp) = check_key_or_response_cached(
+                if let Some(resp) = check_key_spki_or_response_cached(
                     &state.key_spki_cache,
-                    &result.tls_cert_der,
+                    &with_spki.tls_cert_spki_sha256,
                     key_path,
                     false,
                 )
@@ -751,6 +919,7 @@ async fn sign_handler(State(state): State<Arc<RouterState>>, body: Bytes) -> Res
                     return resp;
                 }
             }
+            let result = with_spki.result;
             let response_b64 = BASE64_STANDARD.encode(&result.device_auth_response);
             let s = result.summary;
             (
@@ -781,64 +950,75 @@ async fn sign_handler(State(state): State<Arc<RouterState>>, body: Bytes) -> Res
             not_after,
             tls_cert_der,
         }) => {
-            let key_path = state.config.sync_key_path.as_deref();
-            let mut cert_synced = false;
-            let mut fallback_cert_der: Option<Vec<u8>> = None;
-            if let Some(sync_cert_path) = state.config.sync_cert_path.as_deref() {
-                if !tls_cert_der.is_empty() {
-                    let der_for_fallback = key_path.map(|_| tls_cert_der.clone());
-                    match state
-                        .config
-                        .cert_sync
-                        .write_if_newer_async(
-                            fetch_seq,
-                            tls_cert_der,
-                            sync_cert_path.to_path_buf(),
-                            state.config.sync_key_path.clone(),
-                        )
-                        .await
-                    {
-                        Ok(Some(updated)) => {
-                            cert_synced = updated;
-                        }
-                        Ok(None) => {
-                            fallback_cert_der = der_for_fallback;
-                        }
-                        Err(err @ SignerError::TlsKeyMismatch { .. }) => {
-                            return tls_key_mismatch_response(&err, false);
-                        }
-                        Err(err) => {
-                            return json_error(StatusCode::SERVICE_UNAVAILABLE, &err.to_string());
-                        }
-                    }
-                } else {
-                    fallback_cert_der = key_path.map(|_| tls_cert_der);
-                }
-            } else {
-                fallback_cert_der = key_path.map(|_| tls_cert_der);
-            }
-            if let (Some(cert_der), Some(kp)) = (fallback_cert_der, key_path) {
-                if let Some(resp) =
-                    check_key_or_response_cached(&state.key_spki_cache, &cert_der, kp, false).await
-                {
-                    return resp;
-                }
-            }
-            (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "error": "tls_cert_rotated",
-                    "expected_sha256": expected_sha256,
-                    "actual_sha256": actual_sha256,
-                    "not_before": not_before,
-                    "not_after": not_after,
-                    "cert_synced": cert_synced,
-                })),
+            handle_tls_cert_rotated(
+                &state,
+                fetch_seq,
+                expected_sha256,
+                actual_sha256,
+                not_before,
+                not_after,
+                tls_cert_der,
             )
-                .into_response()
+            .await
         }
         Err(err) => json_error(StatusCode::SERVICE_UNAVAILABLE, &err.to_string()),
     }
+}
+
+async fn handle_tls_cert_rotated(
+    state: &Arc<RouterState>,
+    fetch_seq: u64,
+    expected_sha256: String,
+    actual_sha256: String,
+    not_before: String,
+    not_after: String,
+    tls_cert_der: Vec<u8>,
+) -> Response {
+    let key_path = state.config.sync_key_path.as_deref();
+    let mut cert_synced = false;
+    let fallback_cert_der: Option<Vec<u8>> = match state.config.sync_cert_path.as_deref() {
+        Some(sync_cert_path) if !tls_cert_der.is_empty() => {
+            match state
+                .config
+                .cert_sync
+                .write_if_newer_with_cache_async(
+                    fetch_seq,
+                    tls_cert_der,
+                    sync_cert_path.to_path_buf(),
+                    state.config.sync_key_path.clone(),
+                    Some(Arc::clone(&state.key_spki_cache)),
+                )
+                .await
+            {
+                Ok(CertWriteOutcome::Written(updated)) => {
+                    cert_synced = updated;
+                    None
+                }
+                Ok(CertWriteOutcome::Stale(returned_der)) => key_path.map(|_| returned_der),
+                Err(err) => return key_check_error_response(&err, false),
+            }
+        }
+        _ => key_path.map(|_| tls_cert_der),
+    };
+    if let (Some(cert_der), Some(kp)) = (fallback_cert_der, key_path) {
+        if let Some(resp) =
+            check_key_or_response_cached(&state.key_spki_cache, &cert_der, kp, false).await
+        {
+            return resp;
+        }
+    }
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "tls_cert_rotated",
+            "expected_sha256": expected_sha256,
+            "actual_sha256": actual_sha256,
+            "not_before": not_before,
+            "not_after": not_after,
+            "cert_synced": cert_synced,
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1099,14 +1279,31 @@ mod tests {
         // Atomically replace key with a different key of the exact same byte
         // length (without sleeping or altering length) and confirm invalidation
         // via Unix file identity (dev/ino/ctime).
-        let kp2 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let pem1 = kp1.serialize_pem();
-        let pem2 = kp2.serialize_pem();
-        assert_eq!(pem1.len(), pem2.len());
-        crate::keys::write_bytes_atomic(&key_path, pem2.as_bytes(), 0o600).unwrap();
-        let expected_spki2 = crate::keys::key_spki_sha256(&key_path).unwrap();
-        assert_ne!(expected_spki2, spki1);
-        assert_eq!(cache.get_or_load(&key_path).unwrap(), expected_spki2);
+        #[cfg(unix)]
+        let expected_spki2 = {
+            let kp2 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let pem1 = kp1.serialize_pem();
+            let pem2 = kp2.serialize_pem();
+            assert_eq!(pem1.len(), pem2.len());
+            crate::keys::write_bytes_atomic(&key_path, pem2.as_bytes(), 0o600).unwrap();
+            let expected = crate::keys::key_spki_sha256(&key_path).unwrap();
+            assert_ne!(expected, spki1);
+            assert_eq!(cache.get_or_load(&key_path).unwrap(), expected);
+            expected
+        };
+        // Non-Unix targets use (modified, len), so verify invalidation with a
+        // length-changing key replacement.
+        #[cfg(not(unix))]
+        let _expected_spki2 = {
+            let kp2 = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+            let pem2 = kp2.serialize_pem();
+            assert_ne!(kp1.serialize_pem().len(), pem2.len());
+            crate::keys::write_bytes_atomic(&key_path, pem2.as_bytes(), 0o600).unwrap();
+            let expected = crate::keys::key_spki_sha256(&key_path).unwrap();
+            assert_ne!(expected, spki1);
+            assert_eq!(cache.get_or_load(&key_path).unwrap(), expected);
+            expected
+        };
 
         // Verify permission revocation fails instead of serving a cached entry
         // (skipped when running as root, which bypasses mode 0o000).
@@ -1228,5 +1425,281 @@ mod tests {
             .expect("poller exited promptly on shutdown")
             .unwrap();
         stall_task.abort();
+    }
+
+    #[test]
+    fn cert_sync_coord_normalizes_dot_segments_and_bounds_idle_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_canonical = dir.path().join("donor.cert.pem");
+        let path_dotted = dir.path().join(".").join("donor.cert.pem");
+        let cert_v1 = make_test_cert_der("norm-v1");
+        let cert_v2 = make_test_cert_der("norm-v2");
+
+        let coord = CertSyncCoord::default();
+        let s1 = coord.next_seq();
+        let s2 = coord.next_seq();
+
+        assert_eq!(
+            coord
+                .write_if_newer(s2, &cert_v2, &path_canonical, None)
+                .unwrap(),
+            Some(true)
+        );
+        // Treat the same path via `./` as stale and refuse to overwrite.
+        assert_eq!(
+            coord
+                .write_if_newer(s1, &cert_v1, &path_dotted, None)
+                .unwrap(),
+            None
+        );
+        assert_cert_pem_eq(&path_canonical, &cert_v2);
+
+        // Prune idle entries once the map reaches MAX_COORD_PATHS.
+        for i in 0..(MAX_COORD_PATHS + 10) {
+            let p = dir.path().join(format!("p-{i}.cert.pem"));
+            let _ = coord.path_lock(&p);
+        }
+        assert!(coord.last_written_seq.lock().unwrap().entries.len() <= MAX_COORD_PATHS);
+    }
+
+    #[test]
+    fn cert_sync_coord_eviction_preserves_high_water_mark_and_active_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.cert.pem");
+        let path_active = dir.path().join("active.cert.pem");
+        let cert_v1 = make_test_cert_der("evict-v1");
+        let cert_v2 = make_test_cert_der("evict-v2");
+        let cert_v3 = make_test_cert_der("evict-v3");
+
+        let coord = CertSyncCoord::default();
+        let s1 = coord.next_seq();
+        let s2 = coord.next_seq();
+        assert_eq!(
+            coord.write_if_newer(s2, &cert_v2, &path_a, None).unwrap(),
+            Some(true)
+        );
+
+        let active_arc = coord.path_lock(&path_active);
+        for i in 0..MAX_COORD_PATHS {
+            let p = dir.path().join(format!("other-{i}.cert.pem"));
+            let _ = coord.path_lock(&p);
+        }
+
+        // Active entry must survive eviction and map stays bounded.
+        {
+            let state = coord.last_written_seq.lock().unwrap();
+            assert!(state.entries.len() <= MAX_COORD_PATHS);
+            assert!(state.evicted_max_seq >= s2);
+            let retained = state
+                .entries
+                .get(&normalize_coord_path(&path_active))
+                .unwrap();
+            assert!(Arc::ptr_eq(retained, &active_arc));
+        }
+
+        // Stale seq issued before eviction must still be rejected.
+        assert_eq!(
+            coord.write_if_newer(s1, &cert_v1, &path_a, None).unwrap(),
+            None
+        );
+        assert_cert_pem_eq(&path_a, &cert_v2);
+
+        // Fresh seq after eviction writes normally.
+        let s3 = coord.next_seq();
+        assert_eq!(
+            coord.write_if_newer(s3, &cert_v3, &path_a, None).unwrap(),
+            Some(true)
+        );
+        assert_cert_pem_eq(&path_a, &cert_v3);
+        drop(active_arc);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_coord_path_resolves_symlink_ancestor_across_missing_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        let link_dir = dir.path().join("link");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let alias_missing_parent = link_dir.join("missing").join("..").join("cert.pem");
+        let canonical_target = real_dir.join("cert.pem");
+        assert_eq!(
+            normalize_coord_path(&alias_missing_parent),
+            normalize_coord_path(&canonical_target)
+        );
+
+        let coord = CertSyncCoord::default();
+        let cert_v1 = make_test_cert_der("sym-v1");
+        let cert_v2 = make_test_cert_der("sym-v2");
+        let s1 = coord.next_seq();
+        let s2 = coord.next_seq();
+        assert_eq!(
+            coord
+                .write_if_newer(s2, &cert_v2, &canonical_target, None)
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            coord
+                .write_if_newer(s1, &cert_v1, &alias_missing_parent, None)
+                .unwrap(),
+            None
+        );
+        assert_cert_pem_eq(&canonical_target, &cert_v2);
+    }
+
+    #[tokio::test]
+    async fn spawn_cert_poller_skips_when_donor_semaphore_saturated() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let accepted_task = Arc::clone(&accepted);
+        let (first_conn_tx, first_conn_rx) = tokio::sync::oneshot::channel();
+        let first_conn_tx = Arc::new(std::sync::Mutex::new(Some(first_conn_tx)));
+        let server = tokio::spawn(async move {
+            loop {
+                if let Ok((_stream, _)) = listener.accept().await {
+                    accepted_task.fetch_add(1, Ordering::Relaxed);
+                    if let Some(tx) = first_conn_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Arc::new(RemoteDonorSigner::new(
+            addr.ip().to_string(),
+            addr.port(),
+            Duration::from_secs(2),
+        ));
+        let cert_sync = Arc::new(CertSyncCoord::default());
+        let mut held = Vec::new();
+        while let Ok(permit) = Arc::clone(cert_sync.donor_semaphore()).try_acquire_owned() {
+            held.push(permit);
+        }
+        assert!(!held.is_empty());
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let poller = spawn_cert_poller(
+            Arc::clone(&signer),
+            dir.path().join("donor.cert.pem"),
+            None,
+            Duration::from_millis(15),
+            Arc::clone(&cert_sync),
+            shutdown_rx,
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            0,
+            "poller must skip ticks while donor semaphore is saturated"
+        );
+        // Release one permit and verify the poller actually polls.
+        held.pop();
+        tokio::time::timeout(Duration::from_secs(1), first_conn_rx)
+            .await
+            .expect("poller resumed after permit released")
+            .unwrap();
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), poller)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(held);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn router_shares_coord_donor_semaphore() {
+        let config = test_http_config();
+        let coord_sem = Arc::clone(config.cert_sync.donor_semaphore());
+        let mut held = Vec::new();
+        while let Ok(permit) = Arc::clone(&coord_sem).try_acquire_owned() {
+            held.push(permit);
+        }
+        assert_eq!(coord_sem.available_permits(), 0);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = create_router(config);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let host = format!("127.0.0.1:{}", addr.port());
+        let resp = send_raw_http(
+            addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
+        assert!(resp.contains("\"donor busy\""), "{resp}");
+
+        drop(held);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sign_handler_stale_cert_write_still_checks_sync_key_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("donor.cert.pem");
+        let key_path = dir.path().join("device.key.pem");
+
+        let kp_expected = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        std::fs::write(&key_path, kp_expected.serialize_pem()).unwrap();
+        let cert_newer = rcgen::CertificateParams::new(vec!["newer".to_string()])
+            .unwrap()
+            .self_signed(&kp_expected)
+            .unwrap()
+            .der()
+            .to_vec();
+        let cert_stale_wrong_key = make_test_cert_der("stale-wrong-key");
+
+        let coord = Arc::new(CertSyncCoord::default());
+        let stale_seq = coord.next_seq();
+        let newer_seq = coord.next_seq();
+        assert_eq!(
+            coord
+                .write_if_newer(newer_seq, &cert_newer, &cert_path, Some(&key_path))
+                .unwrap(),
+            Some(true)
+        );
+
+        let router_state = Arc::new(RouterState {
+            config: Arc::new(HttpAppConfig {
+                signer: Arc::new(RemoteDonorSigner::new(
+                    "127.0.0.1",
+                    1,
+                    Duration::from_secs(1),
+                )),
+                sync_cert_path: Some(cert_path.clone()),
+                sync_key_path: Some(key_path),
+                auth_token: None,
+                cert_sync: Arc::clone(&coord),
+            }),
+            donor_semaphore: Arc::new(Semaphore::new(1)),
+            key_spki_cache: Arc::new(KeySpkiCache::default()),
+        });
+
+        let resp = handle_tls_cert_rotated(
+            &router_state,
+            stale_seq,
+            "0".repeat(64),
+            "1".repeat(64),
+            "2020-01-01T00:00:00+00:00".into(),
+            "2099-01-01T00:00:00+00:00".into(),
+            cert_stale_wrong_key,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "tls_key_mismatch");
+        // Newer cert on disk must remain untouched.
+        assert_cert_pem_eq(&cert_path, &cert_newer);
     }
 }

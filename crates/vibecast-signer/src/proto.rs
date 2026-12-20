@@ -23,6 +23,14 @@ pub const MAX_CHALLENGE_BYTES: usize = 4096;
 /// Maximum `sender_nonce` byte length accepted.
 pub const MAX_NONCE_BYTES: usize = 1024;
 
+/// Generate a 16-byte cryptographically random nonce for Cast `AuthChallenge`.
+pub(crate) fn random_nonce_16() -> Result<[u8; 16], SignerError> {
+    let mut nonce = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut nonce)
+        .map_err(|_| SignerError::Donor("CSPRNG failure generating nonce".into()))?;
+    Ok(nonce)
+}
+
 // Standard X.509 signature, hash, and MGF1 algorithm OIDs as DER content bytes
 // (RFC 3279 / RFC 4055 / RFC 5758), compared directly without heap allocation.
 // 1.2.840.113549.1.1.5 (sha1WithRSAEncryption)
@@ -122,8 +130,7 @@ pub fn parse_challenge(challenge_payload: &[u8]) -> Result<(Vec<u8>, i32, i32), 
             "challenge payload size is invalid".into(),
         ));
     }
-    let msg = DeviceAuthMessage::decode(challenge_payload)
-        .map_err(|_| SignerError::BadRequest("malformed DeviceAuthMessage protobuf".into()))?;
+    let msg = DeviceAuthMessage::decode(challenge_payload).map_err(|_| malformed_proto_err())?;
     let challenge = msg.challenge.ok_or_else(|| {
         SignerError::BadRequest("DeviceAuthMessage missing challenge field".into())
     })?;
@@ -153,25 +160,37 @@ struct ProtoFieldSpan {
     payload: Option<(usize, usize)>,
 }
 
+const FIELD_DEVICE_AUTH_RESPONSE: u32 = 2;
+const FIELD_AUTH_RESPONSE_CRL: u32 = 7;
+const WIRE_TYPE_LENGTH_DELIMITED: u8 = 2;
+
+const fn proto_field_tag(field_number: u32, wire_type: u8) -> u8 {
+    ((field_number as u8) << 3) | wire_type
+}
+
 fn malformed_proto_err() -> SignerError {
     SignerError::BadRequest("malformed DeviceAuthMessage protobuf".into())
+}
+
+fn malformed_donor_proto_err() -> SignerError {
+    SignerError::Donor("malformed DeviceAuthMessage protobuf".into())
 }
 
 fn decode_varint(input: &[u8], pos: &mut usize) -> Result<u64, SignerError> {
     let mut result: u64 = 0;
     for i in 0..10 {
-        let byte = *input.get(*pos).ok_or_else(malformed_proto_err)?;
+        let byte = *input.get(*pos).ok_or_else(malformed_donor_proto_err)?;
         *pos += 1;
         // The 10th byte may only carry bit 0 (value 0 or 1).
         if i == 9 && byte > 1 {
-            return Err(malformed_proto_err());
+            return Err(malformed_donor_proto_err());
         }
         result |= u64::from(byte & 0x7f) << (i * 7);
         if byte & 0x80 == 0 {
             return Ok(result);
         }
     }
-    Err(malformed_proto_err())
+    Err(malformed_donor_proto_err())
 }
 
 fn encode_varint(mut value: u64, out: &mut Vec<u8>) {
@@ -193,7 +212,7 @@ fn read_proto_field(input: &[u8], pos: &mut usize) -> Result<ProtoFieldSpan, Sig
     let tag = decode_varint(input, pos)?;
     let number_u64 = tag >> 3;
     if number_u64 == 0 || number_u64 > u64::from((1u32 << 29) - 1) {
-        return Err(malformed_proto_err());
+        return Err(malformed_donor_proto_err());
     }
     let number = number_u64 as u32;
     let wire_type = (tag & 0x07) as u8;
@@ -205,38 +224,38 @@ fn read_proto_field(input: &[u8], pos: &mut usize) -> Result<ProtoFieldSpan, Sig
         }
         // 64-bit fixed
         1 => {
-            let end = pos.checked_add(8).ok_or_else(malformed_proto_err)?;
+            let end = pos.checked_add(8).ok_or_else(malformed_donor_proto_err)?;
             if end > input.len() {
-                return Err(malformed_proto_err());
+                return Err(malformed_donor_proto_err());
             }
             *pos = end;
             None
         }
         // Length-delimited
-        2 => {
+        WIRE_TYPE_LENGTH_DELIMITED => {
             let len_u64 = decode_varint(input, pos)?;
-            let len = usize::try_from(len_u64).map_err(|_| malformed_proto_err())?;
+            let len = usize::try_from(len_u64).map_err(|_| malformed_donor_proto_err())?;
             let payload_start = *pos;
             let payload_end = payload_start
                 .checked_add(len)
-                .ok_or_else(malformed_proto_err)?;
+                .ok_or_else(malformed_donor_proto_err)?;
             if payload_end > input.len() {
-                return Err(malformed_proto_err());
+                return Err(malformed_donor_proto_err());
             }
             *pos = payload_end;
             Some((payload_start, payload_end))
         }
         // 32-bit fixed
         5 => {
-            let end = pos.checked_add(4).ok_or_else(malformed_proto_err)?;
+            let end = pos.checked_add(4).ok_or_else(malformed_donor_proto_err)?;
             if end > input.len() {
-                return Err(malformed_proto_err());
+                return Err(malformed_donor_proto_err());
             }
             *pos = end;
             None
         }
         // Reject deprecated groups (3, 4) and invalid wire types (6, 7).
-        _ => return Err(malformed_proto_err()),
+        _ => return Err(malformed_donor_proto_err()),
     };
     Ok(ProtoFieldSpan {
         number,
@@ -247,69 +266,77 @@ fn read_proto_field(input: &[u8], pos: &mut usize) -> Result<ProtoFieldSpan, Sig
     })
 }
 
-fn rewrite_auth_response_crl(inner: &[u8], crl: Option<&[u8]>) -> Result<Vec<u8>, SignerError> {
-    let extra = crl.map_or(0, |c| c.len().saturating_add(16));
-    let mut out = Vec::with_capacity(inner.len().saturating_add(extra));
+fn rewrite_auth_response_crl(
+    inner: &[u8],
+    crl: Option<&[u8]>,
+    out: &mut Vec<u8>,
+) -> Result<(), SignerError> {
+    out.clear();
     let mut pos = 0;
     while pos < inner.len() {
         let field = read_proto_field(inner, &mut pos)?;
-        if field.number == 7 {
-            if field.wire_type != 2 {
-                return Err(malformed_proto_err());
+        if field.number == FIELD_AUTH_RESPONSE_CRL {
+            if field.wire_type != WIRE_TYPE_LENGTH_DELIMITED {
+                return Err(malformed_donor_proto_err());
             }
             continue;
         }
         out.extend_from_slice(&inner[field.start..field.end]);
     }
     if let Some(new_crl) = crl {
-        // Field 7 (`crl`), wire type 2 (length-delimited): (7 << 3) | 2 == 0x3a.
-        out.push((7 << 3) | 2);
-        encode_varint(new_crl.len() as u64, &mut out);
+        out.push(proto_field_tag(
+            FIELD_AUTH_RESPONSE_CRL,
+            WIRE_TYPE_LENGTH_DELIMITED,
+        ));
+        encode_varint(new_crl.len() as u64, out);
         out.extend_from_slice(new_crl);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Replace or strip `AuthResponse.crl` (field 7) via raw protobuf wire-format
 /// splicing, preserving all other fields (including unknown fields) verbatim.
+///
+/// Returns `SignerError::Donor` on malformed donor wire data or missing `AuthResponse`.
 pub fn replace_auth_response_crl(
     device_auth_payload: &[u8],
     crl: Option<&[u8]>,
 ) -> Result<Vec<u8>, SignerError> {
-    let mut scan_pos = 0;
-    let mut last_response_start: Option<usize> = None;
-    while scan_pos < device_auth_payload.len() {
-        let field = read_proto_field(device_auth_payload, &mut scan_pos)?;
-        if field.number == 2 {
-            if field.wire_type != 2 {
-                return Err(malformed_proto_err());
+    let mut fields = Vec::new();
+    let mut pos = 0;
+    let mut last_response_idx: Option<usize> = None;
+    while pos < device_auth_payload.len() {
+        let field = read_proto_field(device_auth_payload, &mut pos)?;
+        if field.number == FIELD_DEVICE_AUTH_RESPONSE {
+            if field.wire_type != WIRE_TYPE_LENGTH_DELIMITED {
+                return Err(malformed_donor_proto_err());
             }
-            last_response_start = Some(field.start);
+            last_response_idx = Some(fields.len());
         }
+        fields.push(field);
     }
-    let last_response_start = last_response_start
-        .ok_or_else(|| SignerError::BadRequest("DeviceAuthMessage missing AuthResponse".into()))?;
+    let last_response_idx = last_response_idx
+        .ok_or_else(|| SignerError::Donor("DeviceAuthMessage missing AuthResponse".into()))?;
 
     let extra = crl.map_or(0, |c| c.len().saturating_add(16));
     let mut out = Vec::with_capacity(device_auth_payload.len().saturating_add(extra));
-    let mut pos = 0;
-    while pos < device_auth_payload.len() {
-        let field = read_proto_field(device_auth_payload, &mut pos)?;
-        if field.number == 2 {
-            let (payload_start, payload_end) = field.payload.ok_or_else(malformed_proto_err)?;
-            let append_crl = if field.start == last_response_start {
-                crl
-            } else {
-                None
-            };
-            let new_resp = rewrite_auth_response_crl(
+    let mut scratch = Vec::new();
+    for (idx, field) in fields.into_iter().enumerate() {
+        if field.number == FIELD_DEVICE_AUTH_RESPONSE {
+            let (payload_start, payload_end) =
+                field.payload.ok_or_else(malformed_donor_proto_err)?;
+            let append_crl = if idx == last_response_idx { crl } else { None };
+            rewrite_auth_response_crl(
                 &device_auth_payload[payload_start..payload_end],
                 append_crl,
+                &mut scratch,
             )?;
-            // Field 2 (`response`), wire type 2 (length-delimited): (2 << 3) | 2 == 0x12.
-            out.push((2 << 3) | 2);
-            encode_varint(new_resp.len() as u64, &mut out);
-            out.extend_from_slice(&new_resp);
+            out.push(proto_field_tag(
+                FIELD_DEVICE_AUTH_RESPONSE,
+                WIRE_TYPE_LENGTH_DELIMITED,
+            ));
+            encode_varint(scratch.len() as u64, &mut out);
+            out.extend_from_slice(&scratch);
         } else {
             out.extend_from_slice(&device_auth_payload[field.start..field.end]);
         }
@@ -402,6 +429,26 @@ pub fn verify_device_auth_response_for_challenge(
     tls_cert_der: &[u8],
     expected_algs: Option<(i32, i32)>,
 ) -> Result<VerificationSummary, SignerError> {
+    verify_device_auth_response_with_spki(
+        device_auth_payload,
+        nonce,
+        tls_cert_der,
+        None,
+        expected_algs,
+    )
+    .map(|(summary, _)| summary)
+}
+
+/// Like [`verify_device_auth_response_for_challenge`], additionally reusing an
+/// already-computed `tls_cert_sha256` and returning `(summary, tls_cert_spki_sha256)`
+/// so callers avoid re-parsing `tls_cert_der`.
+pub(crate) fn verify_device_auth_response_with_spki(
+    device_auth_payload: &[u8],
+    nonce: &[u8],
+    tls_cert_der: &[u8],
+    precomputed_tls_sha256: Option<&str>,
+    expected_algs: Option<(i32, i32)>,
+) -> Result<(VerificationSummary, String), SignerError> {
     let msg = DeviceAuthMessage::decode(device_auth_payload)
         .map_err(|_| SignerError::Donor("malformed DeviceAuthMessage from donor".into()))?;
 
@@ -416,6 +463,7 @@ pub fn verify_device_auth_response_for_challenge(
         .ok_or_else(|| SignerError::Donor("donor response missing AuthResponse".into()))?;
 
     let tls_cert = parse_x509_der(tls_cert_der, "TLS peer certificate")?;
+    let tls_cert_spki_sha256 = sha256_hex(tls_cert.public_key().raw);
     let (tls_cert_not_before, tls_cert_not_after) = cert_validity_iso(&tls_cert);
 
     let client_cert_der = &response.client_auth_certificate;
@@ -481,19 +529,26 @@ pub fn verify_device_auth_response_for_challenge(
 
     let crl = response.crl.as_deref().unwrap_or(&[]);
 
-    Ok(VerificationSummary {
-        tls_cert_sha256: sha256_hex(tls_cert_der),
-        tls_cert_not_before,
-        tls_cert_not_after,
-        client_cert_sha256: sha256_hex(client_cert_der),
-        client_cert_subject: client_cert.subject().to_string(),
-        intermediate_count: intermediates.len(),
-        sender_nonce_matched,
-        signature_verified,
-        chain_verified,
-        crl_present: !crl.is_empty(),
-        crl_bytes: crl.len(),
-    })
+    let tls_cert_sha256 = match precomputed_tls_sha256 {
+        Some(existing) => existing.to_string(),
+        None => sha256_hex(tls_cert_der),
+    };
+    Ok((
+        VerificationSummary {
+            tls_cert_sha256,
+            tls_cert_not_before,
+            tls_cert_not_after,
+            client_cert_sha256: sha256_hex(client_cert_der),
+            client_cert_subject: client_cert.subject().to_string(),
+            intermediate_count: intermediates.len(),
+            sender_nonce_matched,
+            signature_verified,
+            chain_verified,
+            crl_present: !crl.is_empty(),
+            crl_bytes: crl.len(),
+        },
+        tls_cert_spki_sha256,
+    ))
 }
 
 fn is_cert_valid_at(cert: &X509Certificate<'_>, unix_secs: i64) -> bool {
@@ -584,6 +639,7 @@ fn algorithm_identifiers_match(
             a.header.class() == b.header.class()
                 && a.header.tag() == b.header.tag()
                 && a.header.is_constructed() == b.header.is_constructed()
+                && a.header.length() == b.header.length()
                 && a.header.raw_tag() == b.header.raw_tag()
                 && a.data == b.data
         }
@@ -604,7 +660,7 @@ struct RsassaPssParams {
 }
 
 /// Read one DER TLV element `(tag_byte, content, rest)` with strict DER length rules.
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, after_tag) = input.split_first()?;
     let (&len_byte, after_len_byte) = after_tag.split_first()?;
     let (len, content_start) = if len_byte < 0x80 {
@@ -694,6 +750,9 @@ fn parse_pss_hash_alg(alg_id_der: &[u8]) -> Option<PssHash> {
 }
 
 /// Parse DER-encoded `RSASSA-PSS-params` SEQUENCE content bytes (RFC 4055 §3.1).
+///
+/// Accepts SHA-1 and SHA-256 (rejecting SHA-224/384/512 and other digests) and
+/// permits explicitly encoded `DEFAULT` fields.
 fn parse_rsassa_pss_params_bytes(mut rest: &[u8]) -> Option<RsassaPssParams> {
     let mut hash_alg: Option<PssHash> = None;
     let mut mgf1_hash: Option<PssHash> = None;
@@ -1087,8 +1146,11 @@ mod tests {
         ];
         for case in cases {
             assert!(
-                replace_auth_response_crl(case, Some(b"crl")).is_err(),
-                "expected error for malformed input: {case:02x?}"
+                matches!(
+                    replace_auth_response_crl(case, Some(b"crl")),
+                    Err(SignerError::Donor(_))
+                ),
+                "expected SignerError::Donor for malformed input: {case:02x?}"
             );
         }
     }
@@ -1311,6 +1373,148 @@ mod tests {
 
         let tampered_cert = parse_x509_der(&tampered_der, "tampered").unwrap();
         assert!(!verify_issued_by(&tampered_cert, &valid_cert));
+    }
+
+    #[test]
+    fn algorithm_identifiers_match_covers_present_parameters() {
+        let oid = x509_parser::der_parser::oid!(1.2.840 .113549 .1 .1 .11);
+        let null_a = Any::from_der(&[0x05, 0x00]).unwrap().1;
+        let null_b = Any::from_der(&[0x05, 0x00]).unwrap().1;
+        let oct_diff = Any::from_der(&[0x04, 0x01, 0x00]).unwrap().1;
+        let mk = |parameters| AlgorithmIdentifier {
+            algorithm: oid.clone(),
+            parameters,
+        };
+        assert!(algorithm_identifiers_match(&mk(None), &mk(None)));
+        assert!(!algorithm_identifiers_match(
+            &mk(None),
+            &mk(Some(null_a.clone()))
+        ));
+        assert!(algorithm_identifiers_match(
+            &mk(Some(null_a.clone())),
+            &mk(Some(null_b))
+        ));
+        assert!(!algorithm_identifiers_match(
+            &mk(Some(null_a)),
+            &mk(Some(oct_diff))
+        ));
+    }
+
+    #[test]
+    fn verify_rsassa_pss_cert_signature_accepts_valid_sha256_vector() {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
+        use aws_lc_rs::signature::{KeyPair as _, RSA_PSS_SHA256};
+
+        let ca_kp = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let sha256_alg = der_tlv(0x30, &der_tlv(0x06, OID_SHA256_DER));
+        let mgf1_sha256 = der_tlv(
+            0x30,
+            &[der_tlv(0x06, OID_MGF1_DER), sha256_alg.clone()].concat(),
+        );
+        let mut pss_params = Vec::new();
+        pss_params.extend_from_slice(&der_tlv(0xa0, &sha256_alg));
+        pss_params.extend_from_slice(&der_tlv(0xa1, &mgf1_sha256));
+        pss_params.extend_from_slice(&der_tlv(0xa2, &der_tlv(0x02, &[32])));
+        let pss_seq = der_tlv(0x30, &pss_params);
+        let seq_any = Any::from_der(&pss_seq).unwrap().1;
+
+        // Build SPKI DER for the ephemeral RSA-2048 public key.
+        let pkcs1_pub = ca_kp.public_key().as_ref();
+        let mut bit_str = Vec::with_capacity(1 + pkcs1_pub.len());
+        bit_str.push(0x00);
+        bit_str.extend_from_slice(pkcs1_pub);
+        let rsa_alg_id = der_tlv(
+            0x30,
+            &[
+                der_tlv(
+                    0x06,
+                    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
+                ),
+                vec![0x05, 0x00],
+            ]
+            .concat(),
+        );
+        let spki_der = der_tlv(0x30, &[rsa_alg_id, der_tlv(0x03, &bit_str)].concat());
+
+        let tbs = b"synthetic-tbs-certificate-bytes";
+        let rng = SystemRandom::new();
+        let mut sig = vec![0u8; ca_kp.public_modulus_len()];
+        ca_kp.sign(&RSA_PSS_SHA256, &rng, tbs, &mut sig).unwrap();
+        assert!(verify_rsassa_pss_cert_signature(
+            Some(&seq_any),
+            &spki_der,
+            tbs,
+            &sig
+        ));
+        // Tampered TBS must fail verification.
+        assert!(!verify_rsassa_pss_cert_signature(
+            Some(&seq_any),
+            &spki_der,
+            b"tampered-tbs-bytes",
+            &sig
+        ));
+    }
+
+    #[test]
+    fn verify_device_auth_response_enforces_path_len_across_intermediates() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+
+        let make_ca_params = |cn: &str, bc: BasicConstraints| {
+            let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.distinguished_name.push(DnType::CommonName, cn);
+            p.is_ca = IsCa::Ca(bc);
+            p
+        };
+
+        // Two intermediates where Root has pathLenConstraint=0 -> chain_verified must be false,
+        // while the same chain with pathLenConstraint=1 must pass.
+        let run_case = |root_bc: BasicConstraints| {
+            let root_kp = KeyPair::generate().unwrap();
+            let root_params = make_ca_params("Root CA", root_bc);
+            let root_cert = root_params.self_signed(&root_kp).unwrap();
+            let root_issuer = Issuer::new(root_params, &root_kp);
+
+            let sub_kp = KeyPair::generate().unwrap();
+            let sub_params = make_ca_params("Sub CA", BasicConstraints::Unconstrained);
+            let sub_cert = sub_params.signed_by(&sub_kp, &root_issuer).unwrap();
+            let sub_issuer = Issuer::new(sub_params, &sub_kp);
+
+            let leaf_kp = KeyPair::generate().unwrap();
+            let mut leaf_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            leaf_params
+                .distinguished_name
+                .push(DnType::CommonName, "Leaf");
+            let leaf_cert = leaf_params.signed_by(&leaf_kp, &sub_issuer).unwrap();
+
+            let tls_kp = KeyPair::generate().unwrap();
+            let tls_cert = make_ca_params("TLS", BasicConstraints::Unconstrained)
+                .self_signed(&tls_kp)
+                .unwrap();
+
+            let payload = DeviceAuthMessage {
+                challenge: None,
+                response: Some(vibecast_proto::AuthResponse {
+                    signature: vec![0u8; 256],
+                    client_auth_certificate: leaf_cert.der().to_vec(),
+                    intermediate_certificate: vec![
+                        sub_cert.der().to_vec(),
+                        root_cert.der().to_vec(),
+                    ],
+                    signature_algorithm: Some(SignatureAlgorithm::RsassaPkcs1v15 as i32),
+                    sender_nonce: Some(b"n".to_vec()),
+                    hash_algorithm: Some(HashAlgorithm::Sha256 as i32),
+                    crl: None,
+                }),
+                error: None,
+            }
+            .encode_to_vec();
+
+            verify_device_auth_response(&payload, b"n", tls_cert.der()).unwrap()
+        };
+
+        assert!(!run_case(BasicConstraints::Constrained(0)).chain_verified);
+        assert!(run_case(BasicConstraints::Constrained(1)).chain_verified);
     }
 
     #[test]
