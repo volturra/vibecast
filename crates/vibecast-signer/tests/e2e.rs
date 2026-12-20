@@ -153,6 +153,11 @@ struct FakeDonor {
 
 impl FakeDonor {
     async fn start() -> (Self, Vec<u8>, Vec<u8>) {
+        Self::start_on(0).await
+    }
+
+    /// Like [`FakeDonor::start`], on a fixed loopback port (`0` = any).
+    async fn start_on(port: u16) -> (Self, Vec<u8>, Vec<u8>) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (tls_rsa, tls_rcgen) = rsa_key_pair_and_rcgen();
         let tls_pkcs8 = tls_rsa.as_der().unwrap().as_ref().to_vec();
@@ -178,7 +183,7 @@ impl FakeDonor {
         .with_cert_resolver(Arc::new(SwappableResolver(Arc::clone(&resolver))));
         let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, mut rx) = oneshot::channel::<()>();
         let task_state = Arc::clone(&state);
@@ -1173,6 +1178,174 @@ async fn cli_serve_health_key_mismatch_and_sigterm_shutdown() {
         exit_status.success(),
         "expected clean exit on SIGTERM, got {exit_status}"
     );
+
+    let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn cli_serve_starts_with_donor_down_and_syncs_cert_once_it_is_up() {
+    let free_port = || {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let donor_port = free_port();
+    let listen_port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let empty_cfg = dir.path().join("empty.toml");
+    let cert_path = dir.path().join("donor.cert.pem");
+    std::fs::write(&empty_cfg, "").unwrap();
+
+    // Nothing listens on donor_port yet: the first cert sync fails.
+    let mut child = isolated_signer_cmd(&empty_cfg)
+        .args([
+            "--serve",
+            "--donor-host",
+            "127.0.0.1",
+            "--donor-port",
+            &donor_port.to_string(),
+            "--listen-host",
+            "127.0.0.1",
+            "--listen-port",
+            &listen_port.to_string(),
+            "--sync-cert-path",
+            cert_path.to_str().unwrap(),
+            "--cert-poll-seconds",
+            "0.1",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // The signer still comes up and listens.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::net::TcpStream::connect(("127.0.0.1", listen_port))
+        .await
+        .is_err()
+    {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "signer exited with the donor down"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "signer never listened"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!cert_path.exists());
+
+    // Once the donor is up, the background poller writes its cert.
+    let (donor, cert_v1, _) = FakeDonor::start_on(donor_port).await;
+    let want = encode_pem("CERTIFICATE", &cert_v1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(&cert_path).ok().as_deref() != Some(want.as_str()) {
+        assert!(child.try_wait().unwrap().is_none(), "signer exited");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cert never synced after the donor came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    child.kill().await.unwrap();
+    let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn cli_serve_exits_on_missing_sync_key_even_with_donor_down() {
+    let free_port = || {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let empty_cfg = dir.path().join("empty.toml");
+    std::fs::write(&empty_cfg, "").unwrap();
+
+    // Nothing listens on the donor port, and the key file does not exist:
+    // the outage is tolerated, the missing key is not.
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        isolated_signer_cmd(&empty_cfg)
+            .args([
+                "--serve",
+                "--donor-host",
+                "127.0.0.1",
+                "--donor-port",
+                &free_port().to_string(),
+                "--listen-host",
+                "127.0.0.1",
+                "--listen-port",
+                &free_port().to_string(),
+                "--sync-cert-path",
+                dir.path().join("donor.cert.pem").to_str().unwrap(),
+                "--sync-key-path",
+                dir.path().join("missing.key.pem").to_str().unwrap(),
+            ])
+            .output(),
+    )
+    .await
+    .expect("signer kept running with a missing --sync-key-path")
+    .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to load local TLS private key"),
+        "unexpected failure: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cli_serve_still_exits_on_startup_key_mismatch() {
+    let (donor, _cert_v1, _) = FakeDonor::start().await;
+    let (other_rsa, _) = rsa_key_pair_and_rcgen();
+    let dir = tempfile::tempdir().unwrap();
+    let empty_cfg = dir.path().join("empty.toml");
+    let key_path = dir.path().join("device.key.pem");
+    let cert_path = dir.path().join("donor.cert.pem");
+    let listen_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    std::fs::write(&empty_cfg, "").unwrap();
+    std::fs::write(
+        &key_path,
+        encode_pem("PRIVATE KEY", other_rsa.as_der().unwrap().as_ref()),
+    )
+    .unwrap();
+
+    // The donor is reachable but its TLS key is not ours: a config error, not
+    // an outage, so the signer must refuse to start rather than retry forever.
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        isolated_signer_cmd(&empty_cfg)
+            .args([
+                "--serve",
+                "--donor-host",
+                "127.0.0.1",
+                "--donor-port",
+                &donor.addr.port().to_string(),
+                "--listen-host",
+                "127.0.0.1",
+                "--listen-port",
+                &listen_port.to_string(),
+                "--sync-cert-path",
+                cert_path.to_str().unwrap(),
+                "--sync-key-path",
+                key_path.to_str().unwrap(),
+            ])
+            .output(),
+    )
+    .await
+    .expect("signer kept running with a mismatched --sync-key-path")
+    .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not match local key"),
+        "unexpected failure: {stderr}"
+    );
+    assert!(!cert_path.exists());
 
     let _ = donor.shutdown.send(());
 }

@@ -12,10 +12,13 @@ use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use vibecast_net::is_loopback_ip;
 use vibecast_signer::config::{current_signer_env, resolve_settings, CliArgs, RunMode};
-use vibecast_signer::donor::{sync_cert_pem_from_donor, RemoteDonorSigner};
+use vibecast_signer::donor::{
+    fetch_donor_tls_cert_der, sync_cert_pem_from_donor, RemoteDonorSigner,
+};
 use vibecast_signer::http::{create_router, spawn_cert_poller, CertSyncCoord, HttpAppConfig};
 use vibecast_signer::keys::{
-    bootstrap_adb_key, load_or_create_token_file, DEFAULT_CAST_SHELL_CONF_PATH,
+    bootstrap_adb_key, key_spki_sha256, load_or_create_token_file, write_cert_pem_atomic,
+    DEFAULT_CAST_SHELL_CONF_PATH,
 };
 use vibecast_signer::selftest::run_self_test;
 
@@ -106,22 +109,36 @@ async fn main() -> anyhow::Result<()> {
                 .as_deref()
                 .context("--donor-host is required for --serve")?;
 
+            // A failed donor fetch at boot (e.g. donor down) must not keep the
+            // signer from starting: the poller retries it until it succeeds.
+            // Local config errors stay fatal: an unreadable key is checked
+            // before the fetch, a key mismatch or cert write error after it.
+            let mut initially_synced = false;
             if let Some(sync_cert_path) = settings.sync_cert_path.as_deref() {
-                let report = sync_cert_pem_from_donor(
-                    donor_host,
-                    settings.donor_port,
-                    sync_cert_path,
-                    settings.sync_key_path.as_deref(),
-                    timeout,
-                )
-                .await
-                .context("initial donor TLS cert sync failed")?;
-                tracing::info!(
-                    cert_path = %report.cert_path,
-                    sha256 = %report.tls_cert_sha256,
-                    updated = report.updated,
-                    "synced donor TLS certificate"
-                );
+                if let Some(key_path) = settings.sync_key_path.as_deref() {
+                    key_spki_sha256(key_path).context("invalid --sync-key-path")?;
+                }
+                match fetch_donor_tls_cert_der(donor_host, settings.donor_port, timeout).await {
+                    Ok(cert_der) => {
+                        let report = write_cert_pem_atomic(
+                            &cert_der,
+                            sync_cert_path,
+                            settings.sync_key_path.as_deref(),
+                        )
+                        .context("initial donor TLS cert sync failed")?;
+                        initially_synced = true;
+                        tracing::info!(
+                            cert_path = %report.cert_path,
+                            sha256 = %report.tls_cert_sha256,
+                            updated = report.updated,
+                            "synced donor TLS certificate"
+                        );
+                    }
+                    Err(err) => tracing::warn!(
+                        %err,
+                        "initial donor TLS cert fetch failed; serving anyway and retrying"
+                    ),
+                }
             }
 
             let auth_token = match settings.token_file.as_deref() {
@@ -145,20 +162,17 @@ async fn main() -> anyhow::Result<()> {
             let cert_sync = Arc::new(CertSyncCoord::default());
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let poller_handle = if let Some(sync_cert_path) = settings.sync_cert_path.clone() {
-                if settings.cert_poll_seconds > 0.0 {
-                    let poll_interval = Duration::try_from_secs_f64(settings.cert_poll_seconds)
-                        .context("invalid --cert-poll-seconds duration")?;
-                    Some(spawn_cert_poller(
-                        Arc::clone(&signer),
-                        sync_cert_path,
-                        settings.sync_key_path.clone(),
-                        poll_interval,
-                        Arc::clone(&cert_sync),
-                        shutdown_rx,
-                    ))
-                } else {
-                    None
-                }
+                let poll_interval = Duration::try_from_secs_f64(settings.cert_poll_seconds)
+                    .context("invalid --cert-poll-seconds duration")?;
+                Some(spawn_cert_poller(
+                    Arc::clone(&signer),
+                    sync_cert_path,
+                    settings.sync_key_path.clone(),
+                    poll_interval,
+                    initially_synced,
+                    Arc::clone(&cert_sync),
+                    shutdown_rx,
+                ))
             } else {
                 None
             };
