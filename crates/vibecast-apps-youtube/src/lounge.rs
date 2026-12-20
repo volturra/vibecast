@@ -341,6 +341,7 @@ impl LoungeConnection {
         incoming: &Incoming,
         command_tx: &mpsc::Sender<LoungeCommand>,
     ) -> Result<std::ops::ControlFlow<()>, LoungeError> {
+        tracing::debug!(incoming = %incoming.summary(), "YouTube Lounge message received");
         let outbound = self.handle_internal(incoming);
         if !outbound.is_empty() {
             self.post(&outbound).await?;
@@ -460,6 +461,14 @@ impl LoungeConnection {
         url.query_pairs_mut()
             .append_pair("zx", &uuid::Uuid::new_v4().simple().to_string());
 
+        tracing::debug!(
+            batch = %batch
+                .iter()
+                .map(|outbound| outbound.summary(&self.current))
+                .collect::<Vec<_>>()
+                .join("; "),
+            "YouTube Lounge batch sent"
+        );
         let body = form_body(
             batch,
             self.bound.ofs,
@@ -519,7 +528,6 @@ fn form_body(
 }
 
 impl Outbound {
-    #[cfg(test)]
     fn name(&self) -> &'static str {
         match self {
             Self::AutoplayMode => "onAutoplayModeChanged",
@@ -532,6 +540,27 @@ impl Outbound {
             Self::Volume => "onVolumeChanged",
             Self::PartyGamesMode => "onPartyGamesModeChanged",
             Self::DiscoveryDeviceId => "setDiscoveryDeviceId",
+        }
+    }
+
+    /// The message name plus its playback fields, for debug logs. Omits the
+    /// remote's `ctt`/`playerParams` and the device ids.
+    fn summary(&self, current: &CurrentMedia) -> String {
+        let state = match self {
+            Self::State(state) => Some(state),
+            Self::NowPlaying => current.state.as_ref(),
+            _ => None,
+        };
+        match state {
+            Some(state) => format!(
+                "{} state={} currentTime={} duration={} loadedTime={}",
+                self.name(),
+                lounge_state(state),
+                state.current_time,
+                state.duration.unwrap_or_default(),
+                loaded_time(state),
+            ),
+            None => self.name().to_owned(),
         }
     }
 
@@ -624,18 +653,30 @@ fn bool_str(value: bool) -> &'static str {
     }
 }
 
+fn lounge_state(state: &PlaybackState) -> &'static str {
+    match state.player_state {
+        PlayerState::Playing => "1",
+        PlayerState::Paused => "2",
+        PlayerState::Buffering => "3",
+        PlayerState::Idle => "0",
+    }
+}
+
+/// How far the media is loaded. vibecast's sinks fetch the whole stream, so
+/// once the duration is known all of it counts as loaded; reporting the
+/// playhead instead tells the remote nothing is buffered.
+fn loaded_time(state: &PlaybackState) -> f64 {
+    state.duration.map_or(state.current_time, |duration| {
+        duration.max(state.current_time)
+    })
+}
+
 fn append_state_fields(
     form: &mut url::form_urlencoded::Serializer<'_, String>,
     prefix: &str,
     state: &PlaybackState,
 ) {
-    let lounge_state = match state.player_state {
-        PlayerState::Playing => "1",
-        PlayerState::Paused => "2",
-        PlayerState::Buffering => "3",
-        PlayerState::Idle => "0",
-    };
-    form.append_pair(&format!("{prefix}state"), lounge_state)
+    form.append_pair(&format!("{prefix}state"), lounge_state(state))
         .append_pair(
             &format!("{prefix}currentTime"),
             &state.current_time.to_string(),
@@ -646,7 +687,7 @@ fn append_state_fields(
         )
         .append_pair(
             &format!("{prefix}loadedTime"),
-            &state.current_time.to_string(),
+            &loaded_time(state).to_string(),
         )
         .append_pair(&format!("{prefix}seekableStartTime"), "0")
         .append_pair(
@@ -766,6 +807,35 @@ enum Incoming {
     Ignored,
 }
 
+impl Incoming {
+    /// Describes the message for debug logs. Omits `setPlaylist`'s `ctt`
+    /// (a credential transfer token) and `playerParams`.
+    fn summary(&self) -> String {
+        match self {
+            Self::Command(LoungeCommand::SetPlaylist {
+                video_ids,
+                current_index,
+                current_time,
+                ..
+            }) => format!(
+                "setPlaylist videoIds={} currentIndex={current_index} currentTime={current_time}",
+                video_ids.join(",")
+            ),
+            Self::Command(LoungeCommand::UpdatePlaylist { video_ids, .. }) => {
+                format!("updatePlaylist videoIds={}", video_ids.join(","))
+            }
+            Self::Command(command) => format!("{command:?}"),
+            Self::GetNowPlaying => "getNowPlaying".to_owned(),
+            Self::GetPlaybackSpeed => "getPlaybackSpeed".to_owned(),
+            Self::GetVolume => "getVolume".to_owned(),
+            Self::GetPartyGamesMode => "getPartyGamesMode".to_owned(),
+            Self::SetDiscoveryDeviceId => "getDiscoveryDeviceId".to_owned(),
+            Self::RemoteConnected => "remoteConnected".to_owned(),
+            Self::Ignored => "ignored".to_owned(),
+        }
+    }
+}
+
 fn parse_incoming(bytes: &[u8]) -> Result<IncomingBatch, LoungeError> {
     let mut aid = 0;
     let mut messages = Vec::new();
@@ -815,7 +885,10 @@ fn parse_message(message: &[Value]) -> Incoming {
         "getPartyGamesMode" => Incoming::GetPartyGamesMode,
         "getDiscoveryDeviceId" => Incoming::SetDiscoveryDeviceId,
         "remoteConnected" => Incoming::RemoteConnected,
-        _ => Incoming::Ignored,
+        _ => {
+            tracing::debug!(message = ?name, "ignored YouTube Lounge message");
+            Incoming::Ignored
+        }
     }
 }
 
@@ -1307,6 +1380,64 @@ mod tests {
         assert_eq!(
             values.get("req0_currentTime").map(String::as_str),
             Some("42.5")
+        );
+    }
+
+    #[test]
+    fn playing_state_reports_the_whole_track_as_loaded() {
+        // The ~1 s-in YouTube Music report: playing, barely started, duration known.
+        let body = form_body(
+            &[Outbound::State(PlaybackState {
+                player_state: PlayerState::Playing,
+                current_time: 0.129,
+                duration: Some(225.715),
+                idle_reason: None,
+            })],
+            0,
+            &CurrentMedia::default(),
+            "",
+            "",
+        );
+        let values = form(&body);
+        assert_eq!(values["req0__sc"], "onStateChange");
+        assert_eq!(values["req0_state"], "1");
+        assert_eq!(values["req0_currentTime"], "0.129");
+        assert_eq!(values["req0_duration"], "225.715");
+        assert_eq!(values["req0_loadedTime"], "225.715");
+        assert_eq!(values["req0_seekableEndTime"], "225.715");
+    }
+
+    #[test]
+    fn loaded_time_is_the_position_until_the_duration_is_known() {
+        let state = |current_time, duration| PlaybackState {
+            player_state: PlayerState::Buffering,
+            current_time,
+            duration,
+            idle_reason: None,
+        };
+        assert_eq!(loaded_time(&state(12.0, None)), 12.0);
+        assert_eq!(loaded_time(&state(12.0, Some(200.0))), 200.0);
+        // A live or misreported duration never reports less than the playhead.
+        assert_eq!(loaded_time(&state(12.0, Some(5.0))), 12.0);
+    }
+
+    #[test]
+    fn set_playlist_summary_omits_the_credential_token() {
+        // Captured SHIELD setPlaylist (ctt/playerParams shortened).
+        let set_playlist = frame(
+            r#"[[9,["setPlaylist",{"listId":"RQ_list","ctt":"APmki7T7","playerParams":"YADIAQCQAgE=","videoIds":"Az9BrdBTKpo,yUbu5YuZEnw","currentIndex":"0","currentTime":"0"}]]]"#,
+        );
+        let incoming = parse_incoming(set_playlist.as_bytes())
+            .unwrap()
+            .messages
+            .remove(0);
+        let summary = incoming.summary();
+        assert!(summary.starts_with("setPlaylist"), "{summary}");
+        assert!(summary.contains("Az9BrdBTKpo,yUbu5YuZEnw"), "{summary}");
+        assert!(!summary.contains("APmki7T7"), "ctt leaked: {summary}");
+        assert!(
+            !summary.contains("YADIAQCQAgE="),
+            "playerParams leaked: {summary}"
         );
     }
 
