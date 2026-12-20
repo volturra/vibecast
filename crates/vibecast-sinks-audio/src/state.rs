@@ -2590,7 +2590,7 @@ mod tests {
     }
 
     /// Backend with a readable device volume that tests can change behind the
-    /// driver's back, hold mid-read, or make refuse writes.
+    /// driver's back, hold mid-read, or make refuse or stall writes.
     #[derive(Default)]
     struct VolumeBackend {
         volume: Mutex<(f64, bool)>,
@@ -2598,6 +2598,8 @@ mod tests {
         read_started: Notify,
         release_read: Notify,
         fail_sets: std::sync::atomic::AtomicBool,
+        stall_sets: std::sync::atomic::AtomicBool,
+        reads: std::sync::atomic::AtomicUsize,
         sets: Mutex<Vec<(f64, bool)>>,
         state: Mutex<PlaybackSnapshot>,
     }
@@ -2617,6 +2619,7 @@ mod tests {
             Ok(())
         }
         async fn read_volume(&self) -> Result<Option<(f64, bool)>, String> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // Snapshot first: a held read returns the level from when it
             // started, like a device response that is already in flight.
             let current = *self.volume.lock().unwrap();
@@ -2633,6 +2636,10 @@ mod tests {
         }
         async fn set_volume(&self, level: f64, muted: bool) -> Result<(), String> {
             self.sets.lock().unwrap().push((level, muted));
+            if self.stall_sets.load(std::sync::atomic::Ordering::SeqCst) {
+                // A device that never answers.
+                std::future::pending::<()>().await;
+            }
             if self.fail_sets.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("device rejected volume".into());
             }
@@ -2760,35 +2767,38 @@ mod tests {
         let mut writes = Vec::new();
         let mut write_done: Option<u64> = None;
         let mut next = commands.iter().peekable();
-        // Jump from event to event: a write finishing, a command, or the timer.
+        let mut now = 0;
+        // Jump from event to event: a write finishing, a command, or the timer
+        // (a timer already due fires at once).
         while let Some(ms) = [
             write_done,
             next.peek().map(|(ms, _)| *ms),
-            batch.deadline().map(ms_of),
+            batch.deadline().map(|deadline| ms_of(deadline).max(now)),
         ]
         .into_iter()
         .flatten()
         .min()
         {
-            // The worker handles a finished write, then a waiting command,
-            // before a due timer.
-            if write_done == Some(ms) {
-                write_done = None;
-                batch.write_finished(0);
-            }
-            let mut start = |batch: &mut VolumeBatch, write: Option<VolumeWrite>| {
+            now = ms;
+            let mut start_write = |batch: &mut VolumeBatch, write: Option<VolumeWrite>| {
                 if let Some(write) = write {
                     writes.push((ms, write.level, write.batched));
                     batch.write_started(write, at(ms));
                     write_done = Some(ms + write_ms);
                 }
             };
+            // In the worker's order: a waiting command, a due timer, then a
+            // finished write.
             while let Some((_, level)) = next.next_if(|(arrival, _)| *arrival == ms) {
                 let write = batch.accept(volume_write(*level), at(ms));
-                start(&mut batch, write);
+                start_write(&mut batch, write);
             }
             let write = batch.take_due(at(ms));
-            start(&mut batch, write);
+            start_write(&mut batch, write);
+            if write_done == Some(ms) {
+                write_done = None;
+                batch.write_finished(0);
+            }
         }
         writes
     }
@@ -2991,8 +3001,13 @@ mod tests {
         collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
 
         start_volume_burst(&driver, &backend).await;
-        // Stop, then play again before the batch is due: the LOAD reads the
-        // output level again, then applies the 0.6 the sender shows.
+        // Let 0.5's read-back finish, still well inside the 100 ms window.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Stop, then play again; the LOAD's read of the output level hangs
+        // until the batch would have been due.
+        backend
+            .hold_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         driver
             .send(PlayerCommand::Stop {
                 session_id: "s1".into(),
@@ -3004,9 +3019,53 @@ mod tests {
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
             .await;
+        tokio::time::timeout(Duration::from_secs(2), backend.read_started.notified())
+            .await
+            .expect("the LOAD reads the output level");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        backend
+            .hold_reads
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        backend.release_read.notify_waiters();
+
+        // The LOAD applies the 0.6 the sender shows once its read is done.
         wait_for_set(&backend, (0.6, false)).await;
         let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_secs(1)).await;
         assert_eq!(volumes.last(), Some(&(0.6, false)));
+
+        driver.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_volume_write_holds_newer_levels_for_at_most_the_write_timeout() {
+        let backend = VolumeBackend::with_volume(0.3);
+        let (driver, mut rx) = start_playing(&backend).await;
+        collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
+
+        // The speaker stops answering volume writes.
+        backend
+            .stall_sets
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        send_volume(&driver, "s1", 0.5).await;
+        wait_for_set(&backend, (0.5, false)).await;
+        send_volume(&driver, "s1", 0.6).await;
+        let reads = backend.reads.load(std::sync::atomic::Ordering::SeqCst);
+
+        // While the write hangs, the newer level waits and no poll reads
+        // the output.
+        tokio::time::sleep(VOLUME_WRITE_TIMEOUT - Duration::from_secs(1)).await;
+        assert_eq!(*backend.sets.lock().unwrap(), vec![(0.5, false)]);
+        assert_eq!(
+            backend.reads.load(std::sync::atomic::Ordering::SeqCst),
+            reads
+        );
+
+        // Once the write times out, the newest level goes out.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            *backend.sets.lock().unwrap(),
+            vec![(0.5, false), (0.6, false)]
+        );
 
         driver.shutdown().await;
     }

@@ -2463,6 +2463,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_volume_set_while_cliairplay_starts_is_sent_once_its_pipe_opens() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spawned = dir.path().join("spawned");
+        let pipe_go = dir.path().join("pipe.go");
+        let cmd_log = dir.path().join("cmds.log");
+        let mock_cli = dir.path().join("mock-cli.sh");
+        let mock_ff = dir.path().join("mock-ff.sh");
+        // Mock cliairplay: signals it has started, then waits for the test
+        // before opening --cmdpipe, logging every command it reads.
+        let cli_script = format!(
+            "#!/bin/sh\ncmd=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--cmdpipe\" ]; then cmd=\"$2\"; shift 2; else shift; fi\ndone\ncat >/dev/null &\ntouch \"{spawned}\"\nwhile [ ! -f \"{pipe_go}\" ]; do sleep 0.01; done\nwhile IFS= read -r line; do\n  echo \"$line\" >> \"{cmd_log}\"\ndone < \"$cmd\"\n",
+            spawned = spawned.display(),
+            pipe_go = pipe_go.display(),
+            cmd_log = cmd_log.display(),
+        );
+        std::fs::write(&mock_cli, cli_script).unwrap();
+        std::fs::write(&mock_ff, "#!/bin/sh\nhead -c 65536 /dev/zero\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&mock_ff, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opts = AirPlayOptions {
+            cliairplay_bin: mock_cli.to_string_lossy().into_owned(),
+            ffmpeg_bin: mock_ff.to_string_lossy().into_owned(),
+            allow_loopback: true,
+            ..Default::default()
+        };
+        let target = AirPlayTarget {
+            host: "192.168.1.50".into(),
+            ..Default::default()
+        };
+        let sink = Arc::new(AirPlaySink::new(target, opts));
+        let sink_load = Arc::clone(&sink);
+        let load_task = tokio::spawn(async move {
+            sink_load
+                .load(
+                    "http://127.0.0.1:9/dummy.mp3",
+                    "audio/mpeg",
+                    &HashMap::new(),
+                    true,
+                    0.0,
+                    SinkMetadata::default(),
+                )
+                .await
+        });
+
+        // cliairplay is running with the old level in its argv, and its
+        // command pipe is not open yet: this level has nowhere to go.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !spawned.exists() {
+            assert!(Instant::now() < deadline, "mock cliairplay never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sink.set_volume(0.8, false).await.unwrap();
+        std::fs::write(&pipe_go, b"1").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let cmds = std::fs::read_to_string(&cmd_log).unwrap_or_default();
+            if cmds.contains("VOLUME=80\n") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected VOLUME=80 in {cmds:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        load_task.abort();
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn load_with_lock_re_reads_autoplay_and_allows_play_before_started_status() {
         use std::os::unix::fs::PermissionsExt;
 
