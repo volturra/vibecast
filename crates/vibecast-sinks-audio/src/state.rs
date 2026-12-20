@@ -291,20 +291,28 @@ pub async fn default_initialize_volume<B: AudioBackend + ?Sized>(
 const VOLUME_POLL_TICKS: u32 = 2;
 /// Upper bound on one volume read-back, so a hung device never stalls polling.
 const VOLUME_READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// Read-back levels closer than this to the known level are not changes
-/// (covers devices that store whole percent steps, e.g. UPnP `0..=100`).
-const VOLUME_REPORT_EPSILON: f64 = 0.01;
+/// Read-back levels closer than this to the last reported level are not
+/// changes (absorbs float noise between two reads of the same device level).
+const VOLUME_REPORT_EPSILON: f64 = 1e-6;
 
 #[derive(Default)]
 struct DriverSession {
     active_session_id: Option<String>,
     volume_session_id: Option<String>,
-    explicit_volume: Option<(f64, bool)>,
-    /// Bumped on every volume command, so an in-flight read-back that started
-    /// before it is discarded instead of reporting the superseded level.
+    /// The session whose LOAD finished its volume step (initialize, then
+    /// attempt a read-back report). The driver drops volume commands for any
+    /// other session: the receiver's level for it may still be the configured
+    /// default, and applying a level derived from that could jump the output
+    /// (e.g. a speaker at 20% to 95%).
+    volume_ready_session: Option<String>,
+    /// Bumped on every volume command. The driver discards any read-back
+    /// scheduled (at LOAD or poll spawn) before the bump instead of reporting
+    /// the superseded level.
     volume_gen: u64,
-    /// The output volume the receiver last learned about (commanded by it or
-    /// reported to it); read-backs equal to this are not reported again.
+    /// The output volume last reported to the receiver; the driver drops
+    /// read-backs within `VOLUME_REPORT_EPSILON` of it. Every volume command
+    /// clears it, so the next read-back re-confirms the real level even if the
+    /// hub handles an older queued report after the command.
     known_volume: Option<(f64, bool)>,
     preparing_load: bool,
     load_gen: u64,
@@ -508,7 +516,6 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
             guard.load_gen = guard.load_gen.wrapping_add(1);
             guard.active_session_id = None;
             guard.preparing_load = false;
-            guard.explicit_volume = None;
         }
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
@@ -600,11 +607,11 @@ async fn handle_command<B: AudioBackend + 'static>(
             let stream = media.streams.first().cloned().unwrap();
             let metadata = SinkMetadata::from_payload(&media);
             let start_time = clamp_non_negative(media.start_time);
-            let (my_gen, need_vol_init) = {
+            let (my_gen, need_vol_init, vol_gen) = {
                 let mut guard = session.lock().unwrap();
                 guard.load_gen = guard.load_gen.wrapping_add(1);
                 if guard.volume_session_id.as_deref() != Some(&session_id) {
-                    guard.explicit_volume = None;
+                    guard.volume_ready_session = None;
                     guard.known_volume = None;
                     abort_and_join_nonblocking(vol_task);
                 }
@@ -615,7 +622,7 @@ async fn handle_command<B: AudioBackend + 'static>(
                 if !backend.supports_volume() {
                     guard.volume_session_id = Some(session_id.clone());
                 }
-                (guard.load_gen, need_vol)
+                (guard.load_gen, need_vol, guard.volume_gen)
             };
 
             let _ = reports
@@ -648,20 +655,16 @@ async fn handle_command<B: AudioBackend + 'static>(
                         .await;
                         return;
                     }
-                    let explicit = {
-                        let mut guard = s_ref.lock().unwrap();
-                        if guard.load_gen == my_gen {
-                            guard.volume_session_id = Some(session_id.clone());
-                            guard.explicit_volume
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some((lvl, muted)) = explicit {
-                        let _ = b_ref.set_volume(lvl, muted).await;
+                    // Tell the sender the output's real starting volume, then
+                    // accept volume commands for this session. Both flags are
+                    // set together: a LOAD that replaces this one before the
+                    // read finishes runs the volume step again.
+                    read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, vol_gen).await;
+                    let mut guard = s_ref.lock().unwrap();
+                    if guard.load_gen == my_gen {
+                        guard.volume_session_id = Some(session_id.clone());
+                        guard.volume_ready_session = Some(session_id.clone());
                     }
-                    // Tell the sender the output's real starting volume.
-                    read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id).await;
                 }
 
                 if s_ref.lock().unwrap().load_gen != my_gen {
@@ -756,7 +759,6 @@ async fn handle_command<B: AudioBackend + 'static>(
                     guard.load_gen = guard.load_gen.wrapping_add(1);
                     guard.active_session_id = None;
                     guard.preparing_load = false;
-                    guard.explicit_volume = None;
                     if guard.volume_session_id.as_deref() == Some(&session_id) {
                         guard.volume_session_id = None;
                     }
@@ -801,34 +803,32 @@ async fn handle_command<B: AudioBackend + 'static>(
             let clamped = clamp_volume(level);
             {
                 let mut guard = session.lock().unwrap();
-                guard.explicit_volume = Some((clamped, muted));
+                if guard.volume_ready_session.as_deref() != Some(&session_id) {
+                    tracing::debug!(session_id = %session_id, "ignoring volume command before the output level was read");
+                    return;
+                }
                 guard.volume_session_id = Some(session_id.clone());
                 guard.volume_gen = guard.volume_gen.wrapping_add(1);
-                guard.known_volume = Some((clamped, muted));
+                guard.known_volume = None;
             }
             abort_and_join(vol_task).await;
             let b_ref = Arc::clone(backend);
-            let s_ref = Arc::clone(session);
-            let my_gen = session.lock().unwrap().volume_gen;
             *vol_task = Some(tokio::spawn(async move {
                 if let Err(err) = b_ref.set_volume(clamped, muted).await {
                     // A failed volume write is not a playback failure: keep
-                    // playing, and forget the commanded level so the next
-                    // read-back reports the output's real volume to the sender.
+                    // playing. The next read-back reports the level the
+                    // output kept (on backends that can read it).
                     tracing::warn!(%err, session_id = %session_id, "volume command failed");
-                    let mut guard = s_ref.lock().unwrap();
-                    if guard.volume_gen == my_gen {
-                        guard.known_volume = None;
-                    }
                 }
             }));
         }
     }
 }
 
-/// Start a background volume read-back for the active session, unless one is
-/// already running, a volume write is in flight (its read could still see the
-/// old level and bounce the sender's slider back), or a load is preparing.
+/// Start a background volume read-back for the active session, unless the
+/// backend has fixed volume, no session is active, one is already running, a
+/// volume write is in flight (its read could still see the old level and
+/// bounce the sender's slider back), or a load is preparing.
 fn maybe_poll_volume<B: AudioBackend + 'static>(
     backend: &Arc<B>,
     reports: &mpsc::Sender<PlayerReport>,
@@ -840,13 +840,15 @@ fn maybe_poll_volume<B: AudioBackend + 'static>(
     if !backend.supports_volume() || busy(vol_task) || busy(vol_poll_task) {
         return;
     }
-    let session_id = {
+    // Take the generation now, while no write is in flight: a command handled
+    // before the spawned task runs must still invalidate its read.
+    let (session_id, gen) = {
         let guard = session.lock().unwrap();
         if guard.preparing_load {
             return;
         }
         match guard.active_session_id.clone() {
-            Some(session_id) => session_id,
+            Some(session_id) => (session_id, guard.volume_gen),
             None => return,
         }
     };
@@ -854,20 +856,20 @@ fn maybe_poll_volume<B: AudioBackend + 'static>(
     let r_ref = reports.clone();
     let s_ref = Arc::clone(session);
     *vol_poll_task = Some(tokio::spawn(async move {
-        read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id).await;
+        read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, gen).await;
     }));
 }
 
 /// Read the output volume and report it if it differs from what the receiver
-/// already knows. The read is discarded if a volume command arrived while it
-/// was in flight or the session changed.
+/// already knows. Discards the read if a volume command arrived after the
+/// caller took `gen`, or the session changed.
 async fn read_and_report_volume<B: AudioBackend>(
     backend: &Arc<B>,
     reports: &mpsc::Sender<PlayerReport>,
     session: &Arc<Mutex<DriverSession>>,
     session_id: &str,
+    gen: u64,
 ) {
-    let gen = session.lock().unwrap().volume_gen;
     let read = tokio::time::timeout(VOLUME_READ_TIMEOUT, backend.read_volume()).await;
     let Ok(Ok(Some((level, muted)))) = read else {
         return;
@@ -2383,8 +2385,122 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         backend.release_read.notify_one();
 
-        // Neither the stale 0.4 nor later reads of the commanded 0.8 are
-        // reported back, so the sender's slider stays where the user put it.
+        // The stale 0.4 is never reported, so the sender's slider does not
+        // bounce back; the driver only confirms the commanded level once.
+        let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(4500)).await;
+        assert_eq!(volumes, vec![(0.8, false)]);
+
+        driver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn volume_command_before_starting_level_is_read_is_dropped() {
+        let backend = VolumeBackend::with_volume(0.2);
+        backend
+            .hold_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (driver, mut rx) = start_playing(&backend).await;
+        tokio::time::timeout(Duration::from_secs(2), backend.read_started.notified())
+            .await
+            .expect("LOAD reads the starting volume");
+
+        // A key press derived from the receiver's default level (1.0)
+        // arrives while the speaker's real level (0.2) is still being read.
+        driver
+            .send(PlayerCommand::Volume {
+                session_id: "s1".into(),
+                level: 0.95,
+                muted: false,
+            })
+            .await;
+        // Let the driver handle the command while the read is still held.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        backend
+            .hold_reads
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        backend.release_read.notify_one();
+
+        let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
+        assert_eq!(volumes, vec![(0.2, false)]);
+        assert!(backend.sets.lock().unwrap().is_empty());
+
+        // Once the real level is reported, commands reach the device.
+        driver
+            .send(PlayerCommand::Volume {
+                session_id: "s1".into(),
+                level: 0.15,
+                muted: false,
+            })
+            .await;
+        wait_for_set(&backend, (0.15, false)).await;
+
+        driver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reload_during_starting_volume_read_keeps_volume_control() {
+        let backend = VolumeBackend::with_volume(0.2);
+        backend
+            .hold_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (driver, mut rx) = start_playing(&backend).await;
+        tokio::time::timeout(Duration::from_secs(2), backend.read_started.notified())
+            .await
+            .expect("first LOAD reads the starting volume");
+
+        // The user picks another track before the first read answers.
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s1".into(),
+                media: make_media("http://192.168.1.50/b.mp3"),
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), backend.read_started.notified())
+            .await
+            .expect("second LOAD reads the starting volume again");
+        backend
+            .hold_reads
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        backend.release_read.notify_one();
+        let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
+        assert_eq!(volumes, vec![(0.2, false)]);
+
+        driver
+            .send(PlayerCommand::Volume {
+                session_id: "s1".into(),
+                level: 0.15,
+                muted: false,
+            })
+            .await;
+        wait_for_set(&backend, (0.15, false)).await;
+
+        driver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn volume_commands_are_confirmed_once_then_polls_stay_quiet() {
+        let backend = VolumeBackend::with_volume(0.4);
+        let (driver, mut rx) = start_playing(&backend).await;
+        let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(500)).await;
+        assert_eq!(volumes, vec![(0.4, false)]);
+
+        // The hub may handle the 0.4 report after these commands and show 0.4
+        // again. Two quick commands (key repeat) must still end with the
+        // driver confirming the level the device really has.
+        for level in [0.8, 0.6] {
+            driver
+                .send(PlayerCommand::Volume {
+                    session_id: "s1".into(),
+                    level,
+                    muted: false,
+                })
+                .await;
+        }
+        let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(4500)).await;
+        assert_eq!(volumes.last(), Some(&(0.6, false)), "reports: {volumes:?}");
+        assert!(!volumes.contains(&(0.4, false)), "reports: {volumes:?}");
+
+        // Once confirmed, unchanged polls report nothing.
         let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(4500)).await;
         assert_eq!(volumes, Vec::<(f64, bool)>::new());
 

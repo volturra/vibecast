@@ -211,8 +211,8 @@ pub enum PlayerReport {
         message: String,
     },
     /// The player's actual output volume (e.g. read back from the device or
-    /// changed on it out-of-band). Optional: players that never send it keep
-    /// the receiver's last commanded volume.
+    /// changed on it out-of-band). Optional: if a player never sends it, the
+    /// receiver keeps reporting its last commanded volume.
     Volume {
         /// Owning session id.
         session_id: String,

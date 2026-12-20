@@ -47,8 +47,17 @@ use crate::registry::AppRegistry;
 use vibecast_player_api::ProxyRegistrar;
 
 const RECEIVER_0: &str = "receiver-0";
-/// Volume reports closer than this to the current level are echoes, not changes.
+/// A volume report within this of the current level, with the same mute
+/// state, is an echo and is not broadcast.
 const VOLUME_EPSILON: f64 = 1e-3;
+/// How long after a volume command the hub holds back player volume reports
+/// that disagree with it. Such a report may have been in flight when the
+/// command went out, so the hub keeps only the latest one and applies it when
+/// the window ends, unless a report confirming the command arrives first.
+/// Chosen to exceed the audio sinks' read-back period (`VOLUME_POLL_TICKS` in
+/// vibecast-sinks-audio, 2 s at the time of writing); a write plus read slower
+/// than the remaining margin still confirms after the window.
+pub(crate) const VOLUME_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A per-callback [`SenderChannel`] that writes custom-namespace app messages
 /// directly to the relevant connection(s), never through the hub mailbox (which
@@ -147,8 +156,17 @@ enum HubEvent {
         generation: u64,
         result: Result<PlaybackMedia, MediaResolveError>,
     },
+    /// The settle window of the volume command with this generation ended.
+    VolumeSettled(u64),
     /// Stop all app sessions cleanly, then acknowledge (graceful shutdown).
     Shutdown(tokio::sync::oneshot::Sender<()>),
+}
+
+/// A volume command waiting for the player to confirm it; see [`VOLUME_SETTLE`].
+struct VolumeSettle {
+    generation: u64,
+    /// The latest disagreeing report, applied when the window ends.
+    held: Option<(f64, bool)>,
 }
 
 struct AppPlaybackEvent {
@@ -344,6 +362,8 @@ pub struct DeviceHub {
     subscriptions: HashMap<(u64, String), String>,
     /// session id (== transport id) -> session.
     sessions: HashMap<String, Session>,
+    volume_settle: Option<VolumeSettle>,
+    volume_generation: u64,
     self_tx: mpsc::Sender<HubEvent>,
     events: Option<mpsc::Receiver<HubEvent>>,
 }
@@ -376,6 +396,8 @@ impl DeviceHub {
             connections: HashMap::new(),
             subscriptions: HashMap::new(),
             sessions: HashMap::new(),
+            volume_settle: None,
+            volume_generation: 0,
             self_tx: tx,
             events: Some(rx),
         }
@@ -435,6 +457,17 @@ impl DeviceHub {
             } => {
                 self.on_app_playback_processed(session_id, generation, result)
                     .await;
+            }
+            HubEvent::VolumeSettled(generation) => {
+                if self
+                    .volume_settle
+                    .as_ref()
+                    .is_some_and(|settle| settle.generation == generation)
+                {
+                    if let Some((level, muted)) = self.volume_settle.take().and_then(|s| s.held) {
+                        self.adopt_reported_volume(level, muted).await;
+                    }
+                }
             }
             HubEvent::Shutdown(ack) => {
                 for session_id in self.sessions.keys().cloned().collect::<Vec<_>>() {
@@ -1412,17 +1445,17 @@ impl DeviceHub {
                     return;
                 }
                 let level = level.clamp(0.0, 1.0);
-                // The player is echoing what it already has (or a value we
-                // just commanded): nothing to tell the senders.
-                if (level - self.volume.level).abs() < VOLUME_EPSILON && muted == self.volume.muted
-                {
+                if self.volume_settle.is_some() {
+                    if self.volume_matches(level, muted) {
+                        // The player confirmed the command.
+                        self.volume_settle = None;
+                    } else if let Some(settle) = self.volume_settle.as_mut() {
+                        settle.held = Some((level, muted));
+                    }
                     return;
                 }
                 tracing::debug!(session_id = %session_id, level, muted, "player volume report");
-                let mut volume = self.volume.clone();
-                volume.level = level;
-                volume.muted = muted;
-                self.set_device_volume(volume, 0, None).await;
+                self.adopt_reported_volume(level, muted).await;
             }
             PlayerReport::Error { code, message, .. } => {
                 tracing::warn!(session = %session_id, %code, %message, "player error");
@@ -1454,12 +1487,13 @@ impl DeviceHub {
     /// Volume model: a per-player receiver drives exactly one output, so there
     /// is a single device volume. Receiver-level and media-level SET_VOLUME
     /// both set it, and player volume reports overwrite it with the output's
-    /// real level. Every session's media volume mirrors it, so
-    /// RECEIVER_STATUS and MEDIA_STATUS never disagree.
+    /// real level. While a volume command's settle window is open, the hub
+    /// holds reports (see [`VOLUME_SETTLE`]). Every session's media volume
+    /// mirrors it, so RECEIVER_STATUS and MEDIA_STATUS never disagree.
     ///
-    /// RECEIVER_STATUS is broadcast with `receiver_request_id`; each session
-    /// with media broadcasts MEDIA_STATUS, the session in `media_request`
-    /// with that request id and the rest unsolicited (`0`).
+    /// Broadcasts RECEIVER_STATUS with `receiver_request_id`, then MEDIA_STATUS
+    /// for every session with media plus the `media_request` session: that
+    /// session carries its request id, the others `0`.
     async fn set_device_volume(
         &mut self,
         mut volume: Volume,
@@ -1499,19 +1533,60 @@ impl DeviceHub {
         }
     }
 
-    /// Push the device volume to the player, once per live session (each
-    /// per-player receiver has one player; commands are session-scoped).
-    async fn command_player_volume(&self) {
+    fn volume_matches(&self, level: f64, muted: bool) -> bool {
+        (level - self.volume.level).abs() < VOLUME_EPSILON && muted == self.volume.muted
+    }
+
+    /// Adopt a level the player reported, unless it only echoes the current one.
+    async fn adopt_reported_volume(&mut self, level: f64, muted: bool) {
+        if self.volume_matches(level, muted) {
+            return;
+        }
+        let mut volume = self.volume.clone();
+        volume.level = level;
+        volume.muted = muted;
+        self.set_device_volume(volume, 0, None).await;
+    }
+
+    /// Push the device volume to the player for every session with media
+    /// (each per-player receiver has one player; commands are
+    /// session-scoped), then hold back disagreeing reports for
+    /// [`VOLUME_SETTLE`].
+    ///
+    /// Sessions without media are skipped: until a LOAD the player has not
+    /// reported the output's real level, so the stored level may be the configured
+    /// default and would jump the output there.
+    async fn command_player_volume(&mut self) {
         let (level, muted) = (self.volume.level, self.volume.muted);
-        for session_id in self.sessions.keys() {
+        let targets: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.coordinator.current_media.is_some())
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for session_id in targets {
             self.player
                 .send(PlayerCommand::Volume {
-                    session_id: session_id.clone(),
+                    session_id,
                     level,
                     muted,
                 })
                 .await;
         }
+        self.volume_generation += 1;
+        let generation = self.volume_generation;
+        self.volume_settle = Some(VolumeSettle {
+            generation,
+            held: None,
+        });
+        let tx = self.self_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(VOLUME_SETTLE).await;
+            let _ = tx.send(HubEvent::VolumeSettled(generation)).await;
+        });
     }
 
     async fn apply_state(
