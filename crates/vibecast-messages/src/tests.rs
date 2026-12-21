@@ -16,6 +16,26 @@ fn parses_connect_via_discriminated_union() {
 }
 
 #[test]
+fn close_message_serializes_with_and_without_reason_code() {
+    let close = CloseMessage::new();
+    let value = serde_json::to_value(&close).unwrap();
+    assert_eq!(value, json!({"type": "CLOSE"}));
+
+    let default_close = CloseMessage::default();
+    assert_eq!(
+        serde_json::to_value(&default_close).unwrap(),
+        json!({"type": "CLOSE"})
+    );
+
+    let mut with_reason = CloseMessage::new();
+    with_reason.reason_code = Some(5);
+    assert_eq!(
+        serde_json::to_value(&with_reason).unwrap(),
+        json!({"type": "CLOSE", "reasonCode": 5})
+    );
+}
+
+#[test]
 fn parses_receiver_requests_and_ignores_unknown_fields() {
     let req: ReceiverRequest =
         serde_json::from_value(json!({"type": "GET_STATUS", "requestId": 7, "extra": true}))

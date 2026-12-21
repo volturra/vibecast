@@ -10,7 +10,7 @@ use std::sync::Arc;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::codec::Framed;
 
 use vibecast_proto::cast_channel::cast_message::{PayloadType, ProtocolVersion};
@@ -44,12 +44,26 @@ pub struct AuthMaterial {
     pub signer: Option<Arc<dyn DeviceAuthSigner>>,
 }
 
+/// Result of a non-blocking [`ConnectionHandle::try_send_json`] attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendStatus {
+    /// Message was queued for the writer task.
+    Sent,
+    /// The outbound queue is full (peer stalled or lagged).
+    Full,
+    /// The connection is already closed.
+    Closed,
+    /// JSON serialization failed.
+    SerializeFailed,
+}
+
 /// A cloneable handle for sending messages to one connected sender.
 #[derive(Clone, Debug)]
 pub struct ConnectionHandle {
     id: u64,
     peer: Arc<str>,
     tx: mpsc::Sender<CastMessage>,
+    close_tx: watch::Sender<bool>,
 }
 
 impl ConnectionHandle {
@@ -83,6 +97,38 @@ impl ConnectionHandle {
             source_id, dest_id, namespace, payload,
         ))
         .await
+    }
+
+    /// Enqueue a JSON (STRING) message (compact, no whitespace) without waiting
+    /// if the outbound queue is full.
+    ///
+    /// Reserves channel capacity before serializing so a full or closed queue
+    /// avoids allocation.
+    #[must_use]
+    pub fn try_send_json(
+        &self,
+        source_id: &str,
+        dest_id: &str,
+        namespace: &str,
+        data: &serde_json::Value,
+    ) -> SendStatus {
+        let permit = match self.tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => return SendStatus::Full,
+            Err(mpsc::error::TrySendError::Closed(_)) => return SendStatus::Closed,
+        };
+        let Ok(payload) = serde_json::to_string(data) else {
+            return SendStatus::SerializeFailed;
+        };
+        permit.send(message::build_string(
+            source_id, dest_id, namespace, payload,
+        ));
+        SendStatus::Sent
+    }
+
+    /// Request that this connection's read and write tasks close cleanly.
+    pub fn disconnect(&self) {
+        self.close_tx.send_replace(true);
     }
 
     /// Send a BINARY message.
@@ -143,10 +189,12 @@ pub async fn run_connection<S>(
 {
     let (mut sink, mut reader) = Framed::new(stream, CastCodec).split();
     let (tx, mut rx) = mpsc::channel::<CastMessage>(64);
+    let (close_tx, mut close_rx) = watch::channel(false);
     let handle = ConnectionHandle {
         id,
         peer: Arc::clone(&peer),
         tx,
+        close_tx,
     };
 
     // Writer task: drains outbound messages onto the wire. Aborted on drop.
@@ -168,9 +216,25 @@ pub async fn run_connection<S>(
     }
 
     loop {
-        match reader.next().await {
+        let next = tokio::select! {
+            biased;
+            _ = close_rx.wait_for(|closed| *closed) => {
+                tracing::debug!(peer = %peer, "connection closed by receiver");
+                break;
+            }
+            next = reader.next() => next,
+        };
+        match next {
             Some(Ok(message)) => {
-                if !dispatch(message, &auth, &handle, &events).await {
+                let keep_going = tokio::select! {
+                    biased;
+                    _ = close_rx.wait_for(|closed| *closed) => {
+                        tracing::debug!(peer = %peer, "connection closed by receiver");
+                        false
+                    }
+                    keep_going = dispatch(message, &auth, &handle, &events) => keep_going,
+                };
+                if !keep_going {
                     break;
                 }
             }

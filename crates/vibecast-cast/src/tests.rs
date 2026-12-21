@@ -178,6 +178,61 @@ async fn dropping_client_emits_disconnected() {
     }
 }
 
+#[tokio::test]
+async fn disconnect_interrupts_dispatch_blocked_on_full_outbound_queue() {
+    let (server_end, client_end) = tokio::io::duplex(256);
+    let (events_tx, mut events_rx) = mpsc::channel(16);
+    tokio::spawn(crate::run_connection(
+        server_end,
+        7,
+        Arc::from("stalled-peer"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+    let handle = match events_rx.recv().await.unwrap() {
+        ServerEvent::Connected(handle) => handle,
+        other => panic!("expected Connected, got {other:?}"),
+    };
+    let mut client = Framed::new(client_end, CastCodec);
+
+    // Fill both the tiny duplex return buffer and the 64-slot mpsc channel
+    // without reading from `client`.
+    let pad = serde_json::json!({"type": "PAD", "data": "x".repeat(512)});
+    let mut saw_full = false;
+    for _ in 0..100 {
+        if handle.try_send_json("receiver-0", "sender-0", ns::RECEIVER, &pad)
+            == crate::SendStatus::Full
+        {
+            saw_full = true;
+            break;
+        }
+    }
+    assert!(saw_full, "expected outbound queue to fill");
+
+    // Send a HEARTBEAT PING so dispatch blocks trying to enqueue PONG.
+    client
+        .send(message::build_string(
+            "sender-0",
+            "receiver-0",
+            ns::HEARTBEAT,
+            r#"{"type":"PING"}"#.into(),
+        ))
+        .await
+        .unwrap();
+    // Give the reader task a chance to enter dispatch() and block on PONG.
+    tokio::task::yield_now().await;
+
+    handle.disconnect();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), events_rx.recv())
+        .await
+        .expect("disconnect() must interrupt blocked dispatch()")
+        .expect("events channel open");
+    assert!(
+        matches!(event, ServerEvent::Disconnected { id: 7, .. }),
+        "expected Disconnected, got {event:?}"
+    );
+}
+
 // --- TLS roundtrip --------------------------------------------------------
 
 fn real_auth_material() -> (AuthMaterial, Vec<u8>) {

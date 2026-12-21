@@ -26,7 +26,7 @@ pub use common::{
     ApplicationStatus, CastNamespace, IdleReason, MediaCategory, MediaImage, MediaInfo,
     MediaMetadata, PlayerState, ReceiverStatus, StreamType, Volume, VolumeUpdate,
 };
-pub use connection::{CloseRequest, ConnectRequest, ConnectionMessage, SenderInfo};
+pub use connection::{CloseMessage, CloseRequest, ConnectRequest, ConnectionMessage, SenderInfo};
 pub use discovery::{DeviceInfoResponse, GetDeviceInfoRequest};
 pub use media::{
     media_command, ExtendedStatus, LoadFailedResponse, LoadRequest, MediaGetStatusRequest,

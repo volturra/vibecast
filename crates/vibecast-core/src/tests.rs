@@ -3078,3 +3078,218 @@ async fn app_load_keeps_active_media_session_id_until_pipeline_completes() {
     let buffering3 = next_json(&mut harness.client).await;
     assert_eq!(buffering3["status"][0]["mediaSessionId"], 4);
 }
+
+#[tokio::test]
+async fn stop_session_sends_close_to_app_subscribers_before_receiver_status() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+
+    // Subscribe a dedicated app sender id so receiver-0 stays subscribed under sender-1.
+    client
+        .send(message::build_string(
+            "sender-app",
+            &transport,
+            ns::CONNECTION,
+            r#"{"type":"CONNECT"}"#.to_string(),
+        ))
+        .await
+        .unwrap();
+    let _ = next_json(client).await; // connect status
+
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        &format!(r#"{{"type":"STOP","requestId":15,"sessionId":"{transport}"}}"#),
+    )
+    .await;
+
+    let close_msg = client.next().await.unwrap().unwrap();
+    assert_eq!(close_msg.namespace, ns::CONNECTION);
+    assert_eq!(close_msg.source_id, transport);
+    assert_eq!(close_msg.destination_id, "sender-app");
+    let close_json: Value =
+        serde_json::from_str(close_msg.payload_utf8.as_deref().unwrap()).unwrap();
+    assert_eq!(close_json, serde_json::json!({"type": "CLOSE"}));
+
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "RECEIVER_STATUS");
+    assert_eq!(status["requestId"], 15);
+    assert_eq!(status["status"]["applications"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn unknown_transport_replies_with_close_except_for_close() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    send(
+        client,
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+
+    // Non-CLOSE message on an unknown transport receives CLOSE from that transport.
+    send(
+        client,
+        ns::MEDIA,
+        "ghost-transport",
+        r#"{"type":"GET_STATUS","requestId":1}"#,
+    )
+    .await;
+    let reply = client.next().await.unwrap().unwrap();
+    assert_eq!(reply.namespace, ns::CONNECTION);
+    assert_eq!(reply.source_id, "ghost-transport");
+    assert_eq!(reply.destination_id, "sender-1");
+    let reply_json: Value = serde_json::from_str(reply.payload_utf8.as_deref().unwrap()).unwrap();
+    assert_eq!(reply_json, serde_json::json!({"type": "CLOSE"}));
+
+    // Sending CLOSE to an unknown transport must NOT reply with CLOSE (no loop).
+    send(
+        client,
+        ns::CONNECTION,
+        "ghost-transport",
+        r#"{"type":"CLOSE"}"#,
+    )
+    .await;
+    // Barrier reply must arrive directly with no intervening CLOSE frame.
+    let status = hub_barrier(client, 22).await;
+    assert_eq!(status["requestId"], 22);
+}
+
+#[tokio::test]
+async fn stalled_peer_close_paths_do_not_stall_hub() {
+    let mut harness = setup().await;
+    let healthy = &mut harness.client;
+    let transport = launch(healthy).await;
+
+    // 1. Unknown-transport flood from a non-reading peer fills its 64-slot queue
+    //    and triggers disconnect instead of stalling DeviceHub.
+    let (stalled_server, stalled_client) = tokio::io::duplex(1024);
+    let (events_tx, mut events_rx) = mpsc::channel::<ServerEvent>(128);
+    tokio::spawn(run_connection(
+        stalled_server,
+        2,
+        Arc::from("stalled-peer-1"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+    let (disc1_tx, disc1_rx) = tokio::sync::oneshot::channel();
+    let hub_handle = harness.hub.clone();
+    tokio::spawn(async move {
+        let mut disc_tx = Some(disc1_tx);
+        while let Some(event) = events_rx.recv().await {
+            let is_disc = matches!(event, ServerEvent::Disconnected { id: 2, .. });
+            if hub_handle.send_server_event(event).await.is_err() {
+                break;
+            }
+            if is_disc {
+                if let Some(tx) = disc_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    });
+    let mut stalled = Framed::new(stalled_client, CastCodec);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        for i in 0..80 {
+            if stalled
+                .send(message::build_string(
+                    &format!("stalled-src-{i}"),
+                    "ghost-transport",
+                    ns::MEDIA,
+                    r#"{"type":"GET_STATUS","requestId":1}"#.to_string(),
+                ))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        disc1_rx.await.expect("disconnected signal");
+    })
+    .await
+    .expect("unknown-transport flood must disconnect slow peer without stalling hub");
+    tokio::time::timeout(std::time::Duration::from_secs(2), hub_barrier(healthy, 30))
+        .await
+        .expect("unknown-transport CLOSE flood stalled hub");
+
+    // 2. Subscribe >64 distinct source_ids on the active session plus receiver-0
+    //    on a second peer, draining the CONNECT MEDIA_STATUS replies so the peer
+    //    stays connected with all 81 subscriptions registered. Then stop reading
+    //    and send STOP from the healthy peer: stop_session's CLOSE fan-out must
+    //    disconnect the slow peer without stalling the hub or RECEIVER_STATUS.
+    let (stalled_server2, stalled_client2) = tokio::io::duplex(1024);
+    let (events_tx2, mut events_rx2) = mpsc::channel::<ServerEvent>(128);
+    tokio::spawn(run_connection(
+        stalled_server2,
+        3,
+        Arc::from("stalled-peer-2"),
+        Arc::new(dummy_auth()),
+        events_tx2,
+    ));
+    let (disc2_tx, disc2_rx) = tokio::sync::oneshot::channel();
+    let hub_handle = harness.hub.clone();
+    tokio::spawn(async move {
+        let mut disc_tx = Some(disc2_tx);
+        while let Some(event) = events_rx2.recv().await {
+            let is_disc = matches!(event, ServerEvent::Disconnected { id: 3, .. });
+            if hub_handle.send_server_event(event).await.is_err() {
+                break;
+            }
+            if is_disc {
+                if let Some(tx) = disc_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    });
+    let mut stalled2 = Framed::new(stalled_client2, CastCodec);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        stalled2
+            .send(message::build_string(
+                "stalled-r0",
+                "receiver-0",
+                ns::CONNECTION,
+                r#"{"type":"CONNECT"}"#.to_string(),
+            ))
+            .await
+            .unwrap();
+        for i in 0..80 {
+            stalled2
+                .send(message::build_string(
+                    &format!("stalled-app-{i}"),
+                    &transport,
+                    ns::CONNECTION,
+                    r#"{"type":"CONNECT"}"#.to_string(),
+                ))
+                .await
+                .unwrap();
+            let ack = next_json(&mut stalled2).await;
+            assert_eq!(ack["type"], "MEDIA_STATUS");
+        }
+    })
+    .await
+    .expect("subscribing second peer timed out");
+
+    // Stop reading from stalled2 and issue STOP from healthy.
+    send(
+        healthy,
+        ns::RECEIVER,
+        "receiver-0",
+        &format!(r#"{{"type":"STOP","requestId":32,"sessionId":"{transport}"}}"#),
+    )
+    .await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(2), next_json(healthy))
+        .await
+        .expect("STOP with stalled subscriber stalled hub");
+    assert_eq!(status["type"], "RECEIVER_STATUS");
+    assert_eq!(status["requestId"], 32);
+    assert_eq!(status["status"]["applications"], serde_json::json!([]));
+    tokio::time::timeout(std::time::Duration::from_secs(2), disc2_rx)
+        .await
+        .expect("stop_session overflow must disconnect slow peer")
+        .expect("disconnected signal");
+}

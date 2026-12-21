@@ -17,7 +17,8 @@ mod server;
 mod tests;
 
 pub use connection::{
-    run_connection, AuthMaterial, ConnectionHandle, DeviceAuthFuture, DeviceAuthSigner, ServerEvent,
+    run_connection, AuthMaterial, ConnectionHandle, DeviceAuthFuture, DeviceAuthSigner, SendStatus,
+    ServerEvent,
 };
 pub use error::CastError;
 pub use server::CastServer;
