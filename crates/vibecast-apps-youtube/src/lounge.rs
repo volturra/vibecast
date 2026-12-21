@@ -59,10 +59,25 @@ impl PlaybackSender {
                 return;
             }
             if state.queue.len() >= self.inner.capacity {
+                // Evict the oldest non-Idle report first, then a non-terminal Idle
+                // report (bare/Interrupted), and only drop terminal Idle transitions
+                // (Finished/Cancelled/Error) when the entire queue consists of them.
                 let evict = state
                     .queue
                     .iter()
                     .position(|s| s.player_state != PlayerState::Idle)
+                    .or_else(|| {
+                        state.queue.iter().position(|s| {
+                            !matches!(
+                                s.idle_reason,
+                                Some(
+                                    IdleReason::Finished
+                                        | IdleReason::Cancelled
+                                        | IdleReason::Error
+                                )
+                            )
+                        })
+                    })
                     .unwrap_or(0);
                 state.queue.remove(evict);
             }
@@ -315,6 +330,9 @@ pub(crate) struct LoungeConnection {
     /// the current level if it differs from this, which covers a failed push
     /// or a change while unbound.
     pushed_volume: Option<(u8, bool)>,
+    /// True when the queue's previous/next state changed or failed to push and
+    /// must be included in the opening batch of the next bind.
+    pending_has_previous_next: bool,
 }
 
 #[derive(Clone)]
@@ -377,12 +395,30 @@ impl CurrentMedia {
         });
     }
 
+    fn clear(&mut self) {
+        self.video_ids.clear();
+        self.current_index = 0;
+        self.selected = false;
+        self.video_id = None;
+        self.list_id = None;
+        self.ctt = None;
+        self.player_params = None;
+        self.cpn.clear();
+        self.state = None;
+        self.next_pending = false;
+        self.reported_active = false;
+    }
+
     fn has_previous(&self) -> bool {
         self.selected && self.current_index > 0
     }
 
+    fn next_index(&self) -> Option<usize> {
+        next_video_index(self.selected, self.current_index, self.video_ids.len())
+    }
+
     fn has_next(&self) -> bool {
-        next_video_index(self.selected, self.current_index, self.video_ids.len()).is_some()
+        self.next_index().is_some()
     }
 }
 
@@ -390,6 +426,16 @@ fn new_cpn() -> String {
     use base64::Engine as _;
     let bytes = uuid::Uuid::new_v4().into_bytes();
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes[..12])
+}
+
+/// Strips URL paths and query/fragment parameters before logging a player-reported
+/// `content_id` (which during Phase 1 `LOAD` may be a signed URL).
+fn sanitize_content_id_for_log(id: &str) -> &str {
+    if id.contains("://") {
+        "<url>"
+    } else {
+        id.split(['?', '#']).next().unwrap_or(id)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -490,6 +536,7 @@ impl LoungeConnection {
             pending_incoming,
             volume: None,
             pushed_volume: None,
+            pending_has_previous_next: false,
         })
     }
 
@@ -571,6 +618,9 @@ impl LoungeConnection {
             Outbound::NowPlayingShorts,
             Outbound::DiscoveryDeviceId,
         ];
+        if self.pending_has_previous_next {
+            opening.push(Outbound::HasPreviousNext);
+        }
         opening.extend(self.handle_volume(*volume_rx.borrow_and_update()));
         if let Err(error) = self.post(&opening).await {
             self.pushed_volume = heard;
@@ -755,15 +805,7 @@ impl LoungeConnection {
                         vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
                     }
                     RemoveOutcome::Emptied => {
-                        self.current.selected = false;
-                        self.current.video_id = None;
-                        self.current.list_id = None;
-                        self.current.ctt = None;
-                        self.current.player_params = None;
-                        self.current.cpn.clear();
-                        self.current.state = None;
-                        self.current.next_pending = false;
-                        self.current.reported_active = false;
+                        self.current.clear();
                         vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
                     }
                 }
@@ -787,25 +829,11 @@ impl LoungeConnection {
                 }
             }
             Incoming::Command(LoungeCommand::ClearPlaylist) => {
-                self.current.video_ids.clear();
-                self.current.current_index = 0;
-                self.current.selected = false;
-                self.current.video_id = None;
-                self.current.list_id = None;
-                self.current.ctt = None;
-                self.current.player_params = None;
-                self.current.cpn.clear();
-                self.current.state = None;
-                self.current.next_pending = false;
-                self.current.reported_active = false;
+                self.current.clear();
                 vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
             }
             Incoming::Command(LoungeCommand::Next) => {
-                if let Some(next_idx) = next_video_index(
-                    self.current.selected,
-                    self.current.current_index,
-                    self.current.video_ids.len(),
-                ) {
+                if let Some(next_idx) = self.current.next_index() {
                     self.current.select_fresh(next_idx, 0.0);
                     vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
                 } else {
@@ -838,11 +866,7 @@ impl LoungeConnection {
 
     fn advance_if_next_pending(&mut self) -> Vec<Outbound> {
         if self.current.next_pending {
-            if let Some(next_idx) = next_video_index(
-                self.current.selected,
-                self.current.current_index,
-                self.current.video_ids.len(),
-            ) {
+            if let Some(next_idx) = self.current.next_index() {
                 self.current.select_fresh(next_idx, 0.0);
                 return vec![Outbound::HasPreviousNext, Outbound::NowPlaying];
             }
@@ -889,6 +913,7 @@ impl LoungeConnection {
                 // waiting on the Lounge HTTP round-trip.
                 let (finished_url, finished_body) = self.prepare_post(&[Outbound::State(finished)]);
                 self.current.select_fresh(next_index, 0.0);
+                self.pending_has_previous_next = true;
                 if command_tx.send(LoungeCommand::Next).await.is_err() {
                     return Ok(std::ops::ControlFlow::Break(()));
                 }
@@ -907,7 +932,7 @@ impl LoungeConnection {
         ) {
             if reported != expected {
                 tracing::debug!(
-                    reported,
+                    reported = sanitize_content_id_for_log(reported),
                     expected,
                     player_state = ?state.player_state,
                     "ignoring stale YouTube playback report"
@@ -943,20 +968,23 @@ impl LoungeConnection {
             return PlaybackAction::Post(Vec::new());
         }
         // Like the TV receiver, announce state transitions only; the remote
-        // extrapolates the position itself.
-        let previous = self.current.state.replace(state.clone());
-        let finished_transition = was_active
-            && state.player_state == PlayerState::Idle
+        // extrapolates the position itself. Omit `content_id` from the cached
+        // snapshot since only timing/state fields are ever read from it.
+        let snapshot = PlaybackState {
+            content_id: None,
+            player_state: state.player_state,
+            current_time: state.current_time,
+            duration: state.duration,
+            idle_reason: state.idle_reason,
+        };
+        let previous = self.current.state.replace(snapshot);
+        let finished_transition = state.player_state == PlayerState::Idle
             && state.idle_reason == Some(IdleReason::Finished)
             && previous
                 .as_ref()
                 .is_some_and(|previous| previous.player_state != PlayerState::Idle);
         if finished_transition && self.current.video_id.is_some() {
-            if let Some(next_index) = next_video_index(
-                self.current.selected,
-                self.current.current_index,
-                self.current.video_ids.len(),
-            ) {
+            if let Some(next_index) = self.current.next_index() {
                 return PlaybackAction::Advance {
                     finished: state,
                     next_index,
@@ -1025,8 +1053,15 @@ impl LoungeConnection {
     }
 
     async fn post(&mut self, batch: &[Outbound]) -> Result<(), LoungeError> {
+        let includes_hpn = batch
+            .iter()
+            .any(|item| matches!(item, Outbound::HasPreviousNext));
         let (url, body) = self.prepare_post(batch);
-        self.send_post(url, body).await
+        let result = self.send_post(url, body).await;
+        if includes_hpn {
+            self.pending_has_previous_next = result.is_err();
+        }
+        result
     }
 }
 
@@ -2168,6 +2203,7 @@ mod tests {
             pending_incoming: Vec::new(),
             volume: None,
             pushed_volume: None,
+            pending_has_previous_next: false,
         }
     }
 
@@ -2543,6 +2579,7 @@ mod tests {
             pending_incoming: Vec::new(),
             volume: None,
             pushed_volume: None,
+            pending_has_previous_next: false,
         };
         let (command_tx, _command_rx) = mpsc::channel(1);
         let (_playback_tx, mut playback_rx) = playback_channel(1);
@@ -2866,6 +2903,7 @@ mod tests {
             pending_incoming: Vec::new(),
             volume: None,
             pushed_volume: None,
+            pending_has_previous_next: false,
         };
         let (command_tx, _command_rx) = mpsc::channel(1);
         let (_playback_tx, mut playback_rx) = playback_channel(1);
@@ -3349,7 +3387,8 @@ mod tests {
             duration: Some(180.0),
             idle_reason: Some(IdleReason::Finished),
         };
-        let _ = connection.process_playback(dup, &command_tx).await.unwrap();
+        let flow = connection.process_playback(dup, &command_tx).await.unwrap();
+        assert!(flow.is_continue());
         assert!(command_rx.try_recv().is_err());
         assert_eq!(connection.current.current_index, 1);
         assert_eq!(posted_forms(&server).await.len(), 2);
@@ -3389,10 +3428,11 @@ mod tests {
             duration: Some(120.0),
             idle_reason: Some(IdleReason::Finished),
         };
-        let _ = connection
+        let flow = connection
             .process_playback(finished.clone(), &command_tx)
             .await
             .unwrap();
+        assert!(flow.is_continue());
         assert!(command_rx.try_recv().is_err());
         assert_eq!(connection.current.video_id.as_deref(), Some("vid-2"));
 
@@ -3403,7 +3443,7 @@ mod tests {
         assert_eq!(posts[0]["req0_state"], "0");
 
         // Duplicate Idle(Finished) even without content_id is ignored.
-        let _ = connection
+        let flow = connection
             .process_playback(
                 PlaybackState {
                     content_id: None,
@@ -3413,6 +3453,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(flow.is_continue());
         assert!(command_rx.try_recv().is_err());
         assert_eq!(posted_forms(&server).await.len(), 1);
     }
@@ -3451,14 +3492,16 @@ mod tests {
             idle_reason: Some(IdleReason::Finished),
         };
 
-        let _ = connection
+        let flow = connection
             .process_playback(stale_playing, &command_tx)
             .await
             .unwrap();
-        let _ = connection
+        assert!(flow.is_continue());
+        let flow = connection
             .process_playback(stale_finished, &command_tx)
             .await
             .unwrap();
+        assert!(flow.is_continue());
 
         assert!(command_rx.try_recv().is_err());
         assert_eq!(connection.current.current_index, 1);
@@ -3498,7 +3541,7 @@ mod tests {
             });
 
             let (command_tx, mut command_rx) = mpsc::channel(4);
-            let _ = connection
+            let flow = connection
                 .process_playback(
                     PlaybackState {
                         content_id: Some("vid-1".into()),
@@ -3511,6 +3554,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            assert!(flow.is_continue(), "{reason:?}");
 
             assert!(command_rx.try_recv().is_err(), "{reason:?}");
             assert!(connection.current.video_id.is_none(), "{reason:?}");
@@ -3525,9 +3569,90 @@ mod tests {
 
     #[tokio::test]
     async fn auto_advance_still_advances_and_emits_next_on_post_failure() {
-        // First POST (finished state) fails.
+        for (label, first_ok) in [("first post fails", false), ("second post fails", true)] {
+            let server = MockServer::start().await;
+            if first_ok {
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+
+            let mut connection = bound_connection(&server);
+            connection.handle_internal(&Incoming::Command(LoungeCommand::SetPlaylist {
+                video_ids: vec!["vid-1".into(), "vid-2".into()],
+                current_index: 0,
+                current_time: 0.0,
+                list_id: None,
+                ctt: None,
+                player_params: None,
+            }));
+            let old_cpn = connection.current.cpn.clone();
+            connection.current.reported_active = true;
+            connection.current.state = Some(PlaybackState {
+                content_id: Some("vid-1".into()),
+                player_state: PlayerState::Playing,
+                current_time: 100.0,
+                duration: Some(100.0),
+                idle_reason: None,
+            });
+
+            let (command_tx, mut command_rx) = mpsc::channel(4);
+            let result = connection
+                .process_playback(
+                    PlaybackState {
+                        content_id: Some("vid-1".into()),
+                        player_state: PlayerState::Idle,
+                        current_time: 100.0,
+                        duration: Some(100.0),
+                        idle_reason: Some(IdleReason::Finished),
+                    },
+                    &command_tx,
+                )
+                .await;
+            assert!(result.is_err(), "{label}");
+            assert_eq!(connection.current.current_index, 1, "{label}");
+            assert_eq!(
+                connection.current.video_id.as_deref(),
+                Some("vid-2"),
+                "{label}"
+            );
+            assert!(connection.pending_has_previous_next, "{label}");
+            assert_eq!(
+                command_rx.try_recv().unwrap(),
+                LoungeCommand::Next,
+                "{label}"
+            );
+
+            let posts = posted_forms(&server).await;
+            assert_eq!(posts[0]["req0__sc"], "onStateChange", "{label}");
+            assert_eq!(posts[0]["req0_state"], "0", "{label}");
+            assert_eq!(posts[0]["req0_cpn"], old_cpn, "{label}");
+            if first_ok {
+                assert_eq!(posts.len(), 2, "{label}");
+                assert_eq!(posts[1]["req0__sc"], "onHasPreviousNextChanged", "{label}");
+                assert_eq!(posts[1]["req1__sc"], "nowPlaying", "{label}");
+                assert_eq!(posts[1]["req1_videoId"], "vid-2", "{label}");
+                assert_eq!(posts[1]["req1_cpn"], connection.current.cpn, "{label}");
+            } else {
+                assert_eq!(posts.len(), 1, "{label}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_opening_batch_resends_has_previous_next_after_failed_advance() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
@@ -3535,90 +3660,39 @@ mod tests {
         let mut connection = bound_connection(&server);
         connection.handle_internal(&Incoming::Command(LoungeCommand::SetPlaylist {
             video_ids: vec!["vid-1".into(), "vid-2".into()],
-            current_index: 0,
+            current_index: 1,
             current_time: 0.0,
             list_id: None,
             ctt: None,
             player_params: None,
         }));
-        connection.current.reported_active = true;
-        connection.current.state = Some(PlaybackState {
-            content_id: Some("vid-1".into()),
-            player_state: PlayerState::Playing,
-            current_time: 100.0,
-            duration: Some(100.0),
-            idle_reason: None,
-        });
+        connection.pending_has_previous_next = true;
 
-        let (command_tx, mut command_rx) = mpsc::channel(4);
+        let (command_tx, _command_rx) = mpsc::channel(4);
+        let (_playback_tx, mut playback_rx) = playback_channel(4);
+        let (_volume_tx, mut volume_rx) = watch::channel(None);
+        let (identity_tx, _identity_rx) = watch::channel(None);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
         let result = connection
-            .process_playback(
-                PlaybackState {
-                    content_id: Some("vid-1".into()),
-                    player_state: PlayerState::Idle,
-                    current_time: 100.0,
-                    duration: Some(100.0),
-                    idle_reason: Some(IdleReason::Finished),
-                },
+            .run_bound(
                 &command_tx,
+                &mut playback_rx,
+                &mut volume_rx,
+                &identity_tx,
+                &mut cancel_rx,
             )
             .await;
-        assert!(result.is_err());
-        assert_eq!(connection.current.current_index, 1);
-        assert_eq!(connection.current.video_id.as_deref(), Some("vid-2"));
-        assert_eq!(command_rx.try_recv().unwrap(), LoungeCommand::Next);
+        assert!(result.is_err(), "failing poll ends the bind");
+        assert!(!connection.pending_has_previous_next);
 
-        // Second POST (HasPreviousNext + NowPlaying) fails.
-        let server2 = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200))
-            .up_to_n_times(1)
-            .mount(&server2)
-            .await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&server2)
-            .await;
-
-        let mut connection2 = bound_connection(&server2);
-        connection2.handle_internal(&Incoming::Command(LoungeCommand::SetPlaylist {
-            video_ids: vec!["vid-1".into(), "vid-2".into()],
-            current_index: 0,
-            current_time: 0.0,
-            list_id: None,
-            ctt: None,
-            player_params: None,
-        }));
-        connection2.current.reported_active = true;
-        connection2.current.state = Some(PlaybackState {
-            content_id: Some("vid-1".into()),
-            player_state: PlayerState::Playing,
-            current_time: 100.0,
-            duration: Some(100.0),
-            idle_reason: None,
-        });
-
-        let (command_tx2, mut command_rx2) = mpsc::channel(4);
-        let result2 = connection2
-            .process_playback(
-                PlaybackState {
-                    content_id: Some("vid-1".into()),
-                    player_state: PlayerState::Idle,
-                    current_time: 100.0,
-                    duration: Some(100.0),
-                    idle_reason: Some(IdleReason::Finished),
-                },
-                &command_tx2,
-            )
-            .await;
-        assert!(result2.is_err());
-        assert_eq!(connection2.current.current_index, 1);
-        assert_eq!(connection2.current.video_id.as_deref(), Some("vid-2"));
-        assert_eq!(command_rx2.try_recv().unwrap(), LoungeCommand::Next);
+        let posts = posted_forms(&server).await;
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].values().any(|v| v == "onHasPreviousNextChanged"));
     }
 
-    #[test]
-    fn playback_channel_preserves_idle_transitions_when_full() {
+    #[tokio::test]
+    async fn playback_channel_preserves_idle_transitions_when_full() {
         let (tx, mut rx) = playback_channel(3);
         let playing = |t: f64| PlaybackState {
             content_id: Some("vid-1".into()),
@@ -3627,13 +3701,14 @@ mod tests {
             duration: Some(10.0),
             idle_reason: None,
         };
-        let finished = PlaybackState {
+        let idle = |t: f64, reason: Option<IdleReason>| PlaybackState {
             content_id: Some("vid-1".into()),
             player_state: PlayerState::Idle,
-            current_time: 10.0,
+            current_time: t,
             duration: Some(10.0),
-            idle_reason: Some(IdleReason::Finished),
+            idle_reason: reason,
         };
+        let finished = idle(10.0, Some(IdleReason::Finished));
 
         tx.send(playing(1.0));
         tx.send(playing(2.0));
@@ -3641,10 +3716,39 @@ mod tests {
         tx.send(finished.clone());
         tx.send(playing(0.0));
 
-        assert_eq!(rx.try_recv().unwrap().current_time, 3.0);
-        assert_eq!(rx.try_recv().unwrap(), finished);
-        assert_eq!(rx.try_recv().unwrap().current_time, 0.0);
-        assert!(rx.try_recv().is_none());
+        assert_eq!(rx.recv().await.unwrap().current_time, 3.0);
+        assert_eq!(rx.recv().await.unwrap(), finished);
+        assert_eq!(rx.recv().await.unwrap().current_time, 0.0);
+
+        // When the queue is full of Idle reports, non-terminal Idle (None/Interrupted)
+        // is evicted before terminal Idle (Finished/Cancelled/Error).
+        let bare_idle = idle(1.0, None);
+        let interrupted = idle(2.0, Some(IdleReason::Interrupted));
+        let cancelled = idle(3.0, Some(IdleReason::Cancelled));
+        let error = idle(4.0, Some(IdleReason::Error));
+        tx.send(finished.clone());
+        tx.send(bare_idle);
+        tx.send(interrupted);
+        tx.send(cancelled.clone());
+        tx.send(error.clone());
+
+        assert_eq!(rx.recv().await.unwrap(), finished);
+        assert_eq!(rx.recv().await.unwrap(), cancelled);
+        assert_eq!(rx.recv().await.unwrap(), error);
+
+        // When all entries are terminal Idle, evict the oldest (index 0).
+        let finished_2 = idle(5.0, Some(IdleReason::Finished));
+        tx.send(finished);
+        tx.send(cancelled.clone());
+        tx.send(error.clone());
+        tx.send(finished_2.clone());
+
+        assert_eq!(rx.recv().await.unwrap(), cancelled);
+        assert_eq!(rx.recv().await.unwrap(), error);
+        assert_eq!(rx.recv().await.unwrap(), finished_2);
+
+        drop(tx);
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]
@@ -3681,12 +3785,17 @@ mod tests {
             duration: Some(60.0),
             idle_reason: Some(IdleReason::Finished),
         };
-        let _ = connection
+        let flow = connection
             .process_playback(finished.clone(), &command_tx)
             .await
             .unwrap();
+        assert!(flow.is_continue());
         assert!(command_rx.try_recv().is_err());
-        assert_eq!(posted_forms(&server).await.len(), 1);
+        assert_eq!(connection.current.video_id.as_deref(), Some("vid-1"));
+        let posts = posted_forms(&server).await;
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["req0__sc"], "onStateChange");
+        assert_eq!(posts[0]["req0_state"], "0");
 
         // Now append a next track while still in Idle(Finished); repeated
         // Idle(Finished) with the same content_id (or None) must not advance.
@@ -3694,11 +3803,12 @@ mod tests {
             video_id: "vid-2".into(),
         }));
         assert!(connection.current.has_next());
-        let _ = connection
+        let flow = connection
             .process_playback(finished.clone(), &command_tx)
             .await
             .unwrap();
-        let _ = connection
+        assert!(flow.is_continue());
+        let flow = connection
             .process_playback(
                 PlaybackState {
                     content_id: None,
@@ -3708,6 +3818,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(flow.is_continue());
         assert!(command_rx.try_recv().is_err());
         assert_eq!(connection.current.current_index, 0);
         assert_eq!(posted_forms(&server).await.len(), 1);
@@ -3747,15 +3858,16 @@ mod tests {
             duration: Some(60.0),
             idle_reason: Some(IdleReason::Finished),
         };
-        let _ = connection
+        let flow = connection
             .process_playback(finished.clone(), &command_tx)
             .await
             .unwrap();
+        assert!(flow.is_continue());
         assert_eq!(command_rx.try_recv().unwrap(), LoungeCommand::Next);
         assert_eq!(connection.current.current_index, 1);
 
         // Synthetic Buffering from start_resolved_media must not arm auto-advance.
-        let _ = connection
+        let flow = connection
             .process_playback(
                 PlaybackState {
                     content_id: Some("vid-1".into()),
@@ -3768,19 +3880,21 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(flow.is_continue());
         let posts_before_dup = posted_forms(&server).await.len();
 
         // Second forced Idle(Finished) from track 0 before track 1 reports active.
-        let _ = connection
+        let flow = connection
             .process_playback(finished.clone(), &command_tx)
             .await
             .unwrap();
+        assert!(flow.is_continue());
         assert!(command_rx.try_recv().is_err());
         assert_eq!(connection.current.current_index, 1);
         assert_eq!(posted_forms(&server).await.len(), posts_before_dup);
 
         // Once track 1 actually plays and finishes, it advances to track 2.
-        let _ = connection
+        let flow = connection
             .process_playback(
                 PlaybackState {
                     content_id: Some("vid-1".into()),
@@ -3793,10 +3907,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let _ = connection
+        assert!(flow.is_continue());
+        let flow = connection
             .process_playback(finished, &command_tx)
             .await
             .unwrap();
+        assert!(flow.is_continue());
         assert_eq!(command_rx.try_recv().unwrap(), LoungeCommand::Next);
         assert_eq!(connection.current.current_index, 2);
         assert_eq!(connection.current.video_id.as_deref(), Some("vid-3"));

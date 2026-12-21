@@ -2188,7 +2188,7 @@ impl DeviceHub {
                         .current_media
                         .as_ref()
                         .map(|m| m.content_id.clone())
-                        .filter(|id| !id.is_empty()),
+                        .filter(|id| !id.trim().is_empty()),
                     player_state: coordinator.player_state,
                     current_time: coordinator.current_time,
                     duration: coordinator.current_media.as_ref().and_then(|m| m.duration),

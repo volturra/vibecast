@@ -768,7 +768,7 @@ fn playback_media(
         content_id: details
             .as_ref()
             .and_then(|details| details.video_id.clone())
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.trim().is_empty())
             .or_else(|| Some(video_id.to_string())),
         title: details.as_ref().and_then(|details| details.title.clone()),
         subtitle: author.clone(),
@@ -1542,15 +1542,17 @@ mod tests {
         .unwrap();
         assert_eq!(absent.content_id.as_deref(), Some("fallback-id"));
 
-        let empty = playback_media(
-            make_response(serde_json::json!({"videoId": ""})),
-            "fallback-id",
-            0.0,
-            &audio_caps(),
-            PreferredVideoCodec::Auto,
-        )
-        .unwrap();
-        assert_eq!(empty.content_id.as_deref(), Some("fallback-id"));
+        for bad in ["", "   \t\n"] {
+            let empty = playback_media(
+                make_response(serde_json::json!({"videoId": bad})),
+                "fallback-id",
+                0.0,
+                &audio_caps(),
+                PreferredVideoCodec::Auto,
+            )
+            .unwrap();
+            assert_eq!(empty.content_id.as_deref(), Some("fallback-id"), "{bad:?}");
+        }
 
         let present = playback_media(
             make_response(serde_json::json!({"videoId": "explicit-id"})),

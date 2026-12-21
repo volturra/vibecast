@@ -149,7 +149,8 @@ pub struct PlaybackMedia {
     pub streams: Vec<PlaybackStream>,
     /// On-demand vs live.
     pub stream_type: StreamType,
-    /// Original content identifier from the LOAD request.
+    /// Content identifier from the LOAD request or app-resolved metadata
+    /// (for example YouTube `videoDetails.videoId` / Lounge `video_id`).
     pub content_id: Option<String>,
     /// Display title.
     pub title: Option<String>,
