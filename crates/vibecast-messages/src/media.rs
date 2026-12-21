@@ -291,6 +291,9 @@ pub struct LoadFailedResponse {
     /// Failure reason code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Numeric Google Cast `MediaError.DetailedErrorCode` value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detailed_error_code: Option<i32>,
 }
 
 impl LoadFailedResponse {
@@ -301,7 +304,15 @@ impl LoadFailedResponse {
             kind: "LOAD_FAILED",
             request_id,
             reason: Some(reason.into()),
+            detailed_error_code: None,
         }
+    }
+
+    /// Attach a numeric Google Cast `detailedErrorCode`.
+    #[must_use]
+    pub fn with_detailed_error_code(mut self, code: Option<i32>) -> Self {
+        self.detailed_error_code = code;
+        self
     }
 }
 
@@ -431,5 +442,15 @@ mod tests {
         assert_eq!(value["type"], "LOAD_FAILED");
         assert_eq!(value["requestId"], 7);
         assert_eq!(value["reason"], "AUTH_REQUIRED");
+        assert!(value.get("detailedErrorCode").is_none());
+
+        let with_code = serde_json::to_value(
+            LoadFailedResponse::new(8, "UPSTREAM_FAILURE").with_detailed_error_code(Some(103)),
+        )
+        .unwrap();
+        assert_eq!(with_code["type"], "LOAD_FAILED");
+        assert_eq!(with_code["requestId"], 8);
+        assert_eq!(with_code["reason"], "UPSTREAM_FAILURE");
+        assert_eq!(with_code["detailedErrorCode"], 103);
     }
 }
