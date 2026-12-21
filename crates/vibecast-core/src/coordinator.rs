@@ -181,9 +181,12 @@ pub(crate) fn loading_media_info(request: &LoadRequest, audio_sink: bool) -> Med
 /// Build a fully resolved `MediaInfo` from app-resolved media.
 pub(crate) fn media_info(media: &PlaybackMedia, audio_sink: bool) -> MediaInfo {
     let primary = media.streams.first();
-    let has_music_metadata = media.artist.is_some()
-        || media.album_artist.is_some()
-        || media.album_name.is_some()
+    let artist = non_empty(media.artist.as_deref());
+    let album_artist = non_empty(media.album_artist.as_deref());
+    let album_name = non_empty(media.album_name.as_deref());
+    let has_music_metadata = artist.is_some()
+        || album_artist.is_some()
+        || album_name.is_some()
         || media.track_number.is_some()
         || media.disc_number.is_some();
     let metadata = if media.title.is_some()
@@ -199,9 +202,9 @@ pub(crate) fn media_info(media: &PlaybackMedia, audio_sink: bool) -> MediaInfo {
             },
             title: media.title.clone(),
             subtitle: media.subtitle.clone(),
-            artist: media.artist.clone(),
-            album_artist: media.album_artist.clone(),
-            album_name: media.album_name.clone(),
+            artist,
+            album_artist,
+            album_name,
             track_number: media.track_number,
             disc_number: media.disc_number,
             images: media.images.clone(),
@@ -242,6 +245,13 @@ pub(crate) fn media_info(media: &PlaybackMedia, audio_sink: bool) -> MediaInfo {
 
 fn is_non_empty_object(value: &Value) -> bool {
     !matches!(value, Value::Object(map) if map.is_empty())
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -324,5 +334,39 @@ mod tests {
             .expect("title/subtitle should create metadata");
         assert_eq!(generic_meta.metadata_type, 0);
         assert_eq!(generic_meta.artist, None);
+    }
+
+    #[test]
+    fn media_info_ignores_blank_music_strings() {
+        let mut blank_with_title = PlaybackMedia::new(
+            "sess-blank-music",
+            vec![PlaybackStream::url(
+                "https://cdn.example/podcast.mp3",
+                "audio/mpeg",
+            )],
+            StreamType::Buffered,
+        );
+        blank_with_title.title = Some("Podcast".into());
+        blank_with_title.artist = Some("".into());
+        blank_with_title.album_artist = Some("   ".into());
+        blank_with_title.album_name = Some("\t".into());
+        let meta = media_info(&blank_with_title, true)
+            .metadata
+            .expect("title should still emit metadata");
+        assert_eq!(meta.metadata_type, 0);
+        assert_eq!(meta.artist, None);
+        assert_eq!(meta.album_artist, None);
+        assert_eq!(meta.album_name, None);
+
+        let mut blank_only = PlaybackMedia::new(
+            "sess-blank-only",
+            vec![PlaybackStream::url(
+                "https://cdn.example/audio.mp3",
+                "audio/mpeg",
+            )],
+            StreamType::Buffered,
+        );
+        blank_only.artist = Some("".into());
+        assert!(media_info(&blank_only, true).metadata.is_none());
     }
 }
