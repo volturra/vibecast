@@ -939,8 +939,9 @@ async fn launch_and_load(client: &mut Framed<DuplexStream, CastCodec>) -> String
         .await
         .unwrap();
     let _ = next_json(client).await; // connect status
-    send(
+    send_as(
         client,
+        "sender-app",
         ns::MEDIA,
         &transport,
         r#"{"type":"LOAD","requestId":2,"media":{"contentId":"abc"}}"#,
@@ -1174,8 +1175,9 @@ async fn app_hears_a_volume_sent_to_an_output_that_never_reports_it() {
     // The fake player never reports its volume, like an AirPlay output.
     let mut harness = setup().await;
     let transport = launch_and_load(&mut harness.client).await;
-    send(
+    send_as(
         &mut harness.client,
+        "sender-app",
         ns::MEDIA,
         &transport,
         r#"{"type":"SET_VOLUME","requestId":8,"mediaSessionId":2,"volume":{"level":0.3}}"#,
@@ -1272,8 +1274,9 @@ async fn media_set_volume_updates_receiver_status() {
     let client = &mut harness.client;
     let transport = launch_and_load(client).await;
 
-    send(
+    send_as(
         client,
+        "sender-app",
         ns::MEDIA,
         &transport,
         r#"{"type":"SET_VOLUME","requestId":8,"mediaSessionId":2,"volume":{"muted":true}}"#,
@@ -2144,6 +2147,286 @@ async fn receiver_stop_without_or_with_empty_session_id_stops_running_app() {
     assert_eq!(status["type"], "RECEIVER_STATUS");
     assert_eq!(status["requestId"], 14);
     assert_eq!(status["status"]["applications"], serde_json::json!([]));
+}
+
+async fn connect_client(
+    hub_handle: &DeviceHubHandle,
+    conn_id: u64,
+) -> Framed<DuplexStream, CastCodec> {
+    let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+    let (events_tx, mut events_rx) = mpsc::channel::<ServerEvent>(32);
+    let fwd = hub_handle.clone();
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            if fwd.send_server_event(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(run_connection(
+        server_end,
+        conn_id,
+        Arc::from("peer"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+    Framed::new(client_end, CastCodec)
+}
+
+async fn send_as(
+    client: &mut Framed<DuplexStream, CastCodec>,
+    source: &str,
+    namespace: &str,
+    dest: &str,
+    json: &str,
+) {
+    client
+        .send(message::build_string(
+            source,
+            dest,
+            namespace,
+            json.to_string(),
+        ))
+        .await
+        .unwrap();
+}
+
+async fn next_json_with_dest(client: &mut Framed<DuplexStream, CastCodec>) -> (String, Value) {
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), client.next())
+        .await
+        .expect("timed out waiting for Cast message")
+        .unwrap()
+        .unwrap();
+    let payload = serde_json::from_str(message.payload_utf8.as_deref().unwrap()).unwrap();
+    (message.destination_id, payload)
+}
+
+#[tokio::test]
+async fn status_broadcasts_echo_request_id_only_to_requesting_sender() {
+    let harness = setup().await;
+    let mut client_a = harness.client;
+    let mut client_b = connect_client(&harness.hub, 2).await;
+
+    // Both clients subscribe to receiver-0.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    send_as(
+        &mut client_b,
+        "sender-b",
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    // Barrier ensures client_b's CONNECT is processed before client_a's LAUNCH.
+    send_as(
+        &mut client_b,
+        "sender-b",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"GET_STATUS","requestId":100}"#,
+    )
+    .await;
+    let b_init = next_json(&mut client_b).await;
+    assert_eq!(b_init["type"], "RECEIVER_STATUS");
+    assert_eq!(b_init["requestId"], 100);
+
+    // 1. LAUNCH (fresh) -> A gets 42, B gets 0.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":42,"appId":"APP1"}"#,
+    )
+    .await;
+    let a_launch = next_json(&mut client_a).await;
+    let b_launch = next_json(&mut client_b).await;
+    assert_eq!(a_launch["type"], "RECEIVER_STATUS");
+    assert_eq!(a_launch["requestId"], 42);
+    assert_eq!(b_launch["type"], "RECEIVER_STATUS");
+    assert_eq!(b_launch["requestId"], 0);
+    let transport = a_launch["status"]["applications"][0]["transportId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. LAUNCH (already running join) -> A gets 46, B gets 0.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":46,"appId":"APP1"}"#,
+    )
+    .await;
+    let a_relaunch = next_json(&mut client_a).await;
+    let b_relaunch = next_json(&mut client_b).await;
+    assert_eq!(a_relaunch["type"], "RECEIVER_STATUS");
+    assert_eq!(a_relaunch["requestId"], 46);
+    assert_eq!(b_relaunch["type"], "RECEIVER_STATUS");
+    assert_eq!(b_relaunch["requestId"], 0);
+
+    // Both subscribe to the app transport.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    assert_eq!(next_json(&mut client_a).await["type"], "MEDIA_STATUS");
+    send_as(
+        &mut client_b,
+        "sender-b",
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    assert_eq!(next_json(&mut client_b).await["type"], "MEDIA_STATUS");
+
+    // 3. LOAD -> all 3 phases (IDLE/LOADING, resolved LOADING, BUFFERING): A gets 47, B gets 0.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":47,"media":{"contentId":"abc","contentType":"video/mp4"}}"#,
+    )
+    .await;
+    for phase in ["loading", "resolved-loading", "buffering"] {
+        let a_msg = next_json(&mut client_a).await;
+        let b_msg = next_json(&mut client_b).await;
+        assert_eq!(a_msg["type"], "MEDIA_STATUS", "{phase}");
+        assert_eq!(a_msg["requestId"], 47, "{phase}");
+        assert_eq!(b_msg["type"], "MEDIA_STATUS", "{phase}");
+        assert_eq!(b_msg["requestId"], 0, "{phase}");
+    }
+
+    // 4. Receiver SET_VOLUME -> RECEIVER_STATUS: A gets 43, B gets 0; MEDIA_STATUS: both get 0.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"SET_VOLUME","requestId":43,"volume":{"level":0.5}}"#,
+    )
+    .await;
+    let a_recv_vol = next_json(&mut client_a).await;
+    let b_recv_vol = next_json(&mut client_b).await;
+    assert_eq!(a_recv_vol["type"], "RECEIVER_STATUS");
+    assert_eq!(a_recv_vol["requestId"], 43);
+    assert_eq!(b_recv_vol["type"], "RECEIVER_STATUS");
+    assert_eq!(b_recv_vol["requestId"], 0);
+    let a_media_vol = next_json(&mut client_a).await;
+    let b_media_vol = next_json(&mut client_b).await;
+    assert_eq!(a_media_vol["type"], "MEDIA_STATUS");
+    assert_eq!(a_media_vol["requestId"], 0);
+    assert_eq!(b_media_vol["type"], "MEDIA_STATUS");
+    assert_eq!(b_media_vol["requestId"], 0);
+
+    // 5. Media SET_VOLUME -> RECEIVER_STATUS: both get 0; MEDIA_STATUS: A gets 48, B gets 0.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"SET_VOLUME","requestId":48,"mediaSessionId":2,"volume":{"muted":true}}"#,
+    )
+    .await;
+    let a_rvol = next_json(&mut client_a).await;
+    let b_rvol = next_json(&mut client_b).await;
+    assert_eq!(a_rvol["type"], "RECEIVER_STATUS");
+    assert_eq!(a_rvol["requestId"], 0);
+    assert_eq!(b_rvol["type"], "RECEIVER_STATUS");
+    assert_eq!(b_rvol["requestId"], 0);
+    let a_mvol = next_json(&mut client_a).await;
+    let b_mvol = next_json(&mut client_b).await;
+    assert_eq!(a_mvol["type"], "MEDIA_STATUS");
+    assert_eq!(a_mvol["requestId"], 48);
+    assert_eq!(b_mvol["type"], "MEDIA_STATUS");
+    assert_eq!(b_mvol["requestId"], 0);
+
+    // 6. PAUSE, PLAY, SEEK, media STOP -> A gets its requestId, B gets 0.
+    for (req_id, body, expected_state) in [
+        (
+            44,
+            r#"{"type":"PAUSE","requestId":44,"mediaSessionId":2}"#,
+            "PAUSED",
+        ),
+        (
+            49,
+            r#"{"type":"PLAY","requestId":49,"mediaSessionId":2}"#,
+            "PLAYING",
+        ),
+        (
+            50,
+            r#"{"type":"SEEK","requestId":50,"mediaSessionId":2,"currentTime":12.0}"#,
+            "PLAYING",
+        ),
+        (
+            51,
+            r#"{"type":"STOP","requestId":51,"mediaSessionId":2}"#,
+            "IDLE",
+        ),
+    ] {
+        send_as(&mut client_a, "sender-a", ns::MEDIA, &transport, body).await;
+        let a_msg = next_json(&mut client_a).await;
+        let b_msg = next_json(&mut client_b).await;
+        assert_eq!(a_msg["type"], "MEDIA_STATUS");
+        assert_eq!(a_msg["requestId"], req_id);
+        assert_eq!(a_msg["status"][0]["playerState"], expected_state);
+        assert_eq!(b_msg["type"], "MEDIA_STATUS");
+        assert_eq!(b_msg["requestId"], 0);
+        assert_eq!(b_msg["status"][0]["playerState"], expected_state);
+    }
+
+    // 7. Failed LOAD -> fail_to_idle IDLE/ERROR status: A gets 52, B gets 0.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":52,"media":{"contentId":"fail","contentType":"video/mp4"}}"#,
+    )
+    .await;
+    let a_loading = next_json(&mut client_a).await;
+    let b_loading = next_json(&mut client_b).await;
+    assert_eq!(a_loading["requestId"], 52);
+    assert_eq!(b_loading["requestId"], 0);
+    let a_failed = next_json(&mut client_a).await;
+    assert_eq!(a_failed["type"], "LOAD_FAILED");
+    assert_eq!(a_failed["requestId"], 52);
+    let a_err = next_json(&mut client_a).await;
+    let b_err = next_json(&mut client_b).await;
+    assert_eq!(a_err["type"], "MEDIA_STATUS");
+    assert_eq!(a_err["requestId"], 52);
+    assert_eq!(b_err["type"], "MEDIA_STATUS");
+    assert_eq!(b_err["requestId"], 0);
+
+    // 8. Receiver STOP -> A gets 45, B gets 0.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::RECEIVER,
+        "receiver-0",
+        &format!(r#"{{"type":"STOP","requestId":45,"sessionId":"{transport}"}}"#),
+    )
+    .await;
+    let a_stop = next_json(&mut client_a).await;
+    let b_stop = next_json(&mut client_b).await;
+    assert_eq!(a_stop["type"], "RECEIVER_STATUS");
+    assert_eq!(a_stop["requestId"], 45);
+    assert_eq!(b_stop["type"], "RECEIVER_STATUS");
+    assert_eq!(b_stop["requestId"], 0);
 
     harness.hub.shutdown().await;
 }
@@ -3292,4 +3575,92 @@ async fn stalled_peer_close_paths_do_not_stall_hub() {
         .await
         .expect("stop_session overflow must disconnect slow peer")
         .expect("disconnected signal");
+}
+
+#[tokio::test]
+async fn launch_without_receiver_connect_still_replies_to_requester_with_request_id() {
+    let harness = setup().await;
+    let mut client_a = harness.client;
+    let mut client_b = connect_client(&harness.hub, 2).await;
+
+    // Only client_b subscribes to receiver-0; client_a does NOT send CONNECT.
+    send_as(
+        &mut client_b,
+        "sender-b",
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    send_as(
+        &mut client_b,
+        "sender-b",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"GET_STATUS","requestId":101}"#,
+    )
+    .await;
+    let b_init = next_json(&mut client_b).await;
+    assert_eq!(b_init["requestId"], 101);
+
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":77,"appId":"APP1"}"#,
+    )
+    .await;
+    let (a_dest, a_msg) = next_json_with_dest(&mut client_a).await;
+    let (b_dest, b_msg) = next_json_with_dest(&mut client_b).await;
+    assert_eq!(a_dest, "sender-a");
+    assert_eq!(a_msg["type"], "RECEIVER_STATUS");
+    assert_eq!(a_msg["requestId"], 77);
+    assert_eq!(b_dest, "sender-b");
+    assert_eq!(b_msg["type"], "RECEIVER_STATUS");
+    assert_eq!(b_msg["requestId"], 0);
+
+    harness.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_senders_on_same_connection_receive_distinct_request_ids() {
+    let harness = setup().await;
+    let mut client = harness.client;
+
+    send_as(
+        &mut client,
+        "sender-1",
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    send_as(
+        &mut client,
+        "sender-2",
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    send_as(
+        &mut client,
+        "sender-1",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":88,"appId":"APP1"}"#,
+    )
+    .await;
+
+    let (d1, m1) = next_json_with_dest(&mut client).await;
+    let (d2, m2) = next_json_with_dest(&mut client).await;
+    assert_eq!(d1, "sender-1");
+    assert_eq!(m1["type"], "RECEIVER_STATUS");
+    assert_eq!(m1["requestId"], 88);
+    assert_eq!(d2, "sender-2");
+    assert_eq!(m2["type"], "RECEIVER_STATUS");
+    assert_eq!(m2["requestId"], 0);
+
+    harness.hub.shutdown().await;
 }

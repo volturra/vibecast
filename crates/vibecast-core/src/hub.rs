@@ -653,8 +653,14 @@ impl DeviceHub {
                         self.stop_session(&id).await;
                     }
                 }
-                let response = self.receiver_status(r.request_id);
-                self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
+                self.broadcast_with_request_id(
+                    RECEIVER_0,
+                    ns::RECEIVER,
+                    Some((conn_id, source)),
+                    r.request_id,
+                    |request_id| self.receiver_status(request_id),
+                )
+                .await;
             }
             ReceiverRequest::SetVolume(r) => {
                 tracing::debug!(
@@ -665,7 +671,8 @@ impl DeviceHub {
                 );
                 let mut volume = self.volume.clone();
                 volume.apply_update(&r.volume);
-                self.set_device_volume(volume, r.request_id, None).await;
+                self.set_device_volume(volume, r.request_id, None, Some((conn_id, source)))
+                    .await;
                 let targets: Vec<String> = self
                     .sessions
                     .iter()
@@ -724,8 +731,14 @@ impl DeviceHub {
             .any(|session| session.app_id == request.app_id)
         {
             tracing::info!(app_id = %request.app_id, "app already running; joining session");
-            let response = self.receiver_status(request.request_id);
-            self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
+            self.broadcast_with_request_id(
+                RECEIVER_0,
+                ns::RECEIVER,
+                Some((conn_id, source)),
+                request.request_id,
+                |request_id| self.receiver_status(request_id),
+            )
+            .await;
             return;
         }
 
@@ -835,8 +848,14 @@ impl DeviceHub {
         self.sessions.insert(session_id.clone(), session);
         self.notify_app_volume(&session_id);
 
-        let response = self.receiver_status(request.request_id);
-        self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
+        self.broadcast_with_request_id(
+            RECEIVER_0,
+            ns::RECEIVER,
+            Some((conn_id, source)),
+            request.request_id,
+            |request_id| self.receiver_status(request_id),
+        )
+        .await;
     }
 
     async fn stop_session(&mut self, session_id: &str) {
@@ -1044,7 +1063,8 @@ impl DeviceHub {
                     return;
                 }
                 tracing::debug!(session_id = %transport, request_id = r.request_id, "PLAY");
-                self.play(transport, r.request_id).await;
+                self.play(transport, Some((conn_id, source)), r.request_id)
+                    .await;
             }
             MediaRequest::Pause(r) => {
                 if !self
@@ -1061,7 +1081,8 @@ impl DeviceHub {
                     return;
                 }
                 tracing::debug!(session_id = %transport, request_id = r.request_id, "PAUSE");
-                self.pause(transport, r.request_id).await;
+                self.pause(transport, Some((conn_id, source)), r.request_id)
+                    .await;
             }
             MediaRequest::Seek(r) => {
                 if !self
@@ -1085,8 +1106,14 @@ impl DeviceHub {
                     resume_state = ?r.resume_state,
                     "SEEK"
                 );
-                self.seek(transport, r.request_id, position, r.resume_state.as_deref())
-                    .await;
+                self.seek(
+                    transport,
+                    Some((conn_id, source)),
+                    r.request_id,
+                    position,
+                    r.resume_state.as_deref(),
+                )
+                .await;
             }
             MediaRequest::Stop(r) => {
                 if !self
@@ -1103,7 +1130,8 @@ impl DeviceHub {
                     return;
                 }
                 tracing::debug!(session_id = %transport, request_id = r.request_id, "STOP");
-                self.stop_playback(transport, r.request_id).await;
+                self.stop_playback(transport, Some((conn_id, source)), r.request_id)
+                    .await;
             }
             MediaRequest::SetVolume(r) => {
                 if !self
@@ -1131,8 +1159,13 @@ impl DeviceHub {
                     None => return,
                 };
                 volume.apply_update(&r.volume);
-                self.set_device_volume(volume, 0, Some((transport, r.request_id)))
-                    .await;
+                self.set_device_volume(
+                    volume,
+                    0,
+                    Some((transport, r.request_id)),
+                    Some((conn_id, source)),
+                )
+                .await;
                 self.command_player_volume(vec![transport.to_string()])
                     .await;
                 self.notify_app(transport).await;
@@ -1193,7 +1226,14 @@ impl DeviceHub {
                     .current_time
                     .filter(|pos| pos.is_finite() && jump == 0 && has_media)
                 {
-                    self.seek(transport, r.request_id, pos.max(0.0), None).await;
+                    self.seek(
+                        transport,
+                        Some((conn_id, source)),
+                        r.request_id,
+                        pos.max(0.0),
+                        None,
+                    )
+                    .await;
                 } else {
                     let response = session.coordinator.status_response(r.request_id);
                     self.send_to(conn_id, transport, source, ns::MEDIA, &response)
@@ -1238,21 +1278,27 @@ impl DeviceHub {
     async fn transition(
         &mut self,
         transport: &str,
+        requester: Option<(u64, &str)>,
         request_id: i64,
         mutate: impl FnOnce(&mut Coordinator),
     ) {
         let response = match self.sessions.get_mut(transport) {
             Some(session) => {
                 mutate(&mut session.coordinator);
-                session.coordinator.status_response(request_id)
+                session.coordinator.status_response(0)
             }
             None => return,
         };
-        self.broadcast(transport, ns::MEDIA, &response).await;
+        self.broadcast_with_request_id(transport, ns::MEDIA, requester, request_id, |id| {
+            let mut response = response.clone();
+            response.request_id = id;
+            response
+        })
+        .await;
     }
 
-    async fn play(&mut self, session_id: &str, request_id: i64) {
-        self.transition(session_id, request_id, |coordinator| {
+    async fn play(&mut self, session_id: &str, requester: Option<(u64, &str)>, request_id: i64) {
+        self.transition(session_id, requester, request_id, |coordinator| {
             coordinator.player_state = PlayerState::Playing;
             coordinator.idle_reason = None;
         })
@@ -1265,8 +1311,8 @@ impl DeviceHub {
         self.notify_app(session_id).await;
     }
 
-    async fn pause(&mut self, session_id: &str, request_id: i64) {
-        self.transition(session_id, request_id, |coordinator| {
+    async fn pause(&mut self, session_id: &str, requester: Option<(u64, &str)>, request_id: i64) {
+        self.transition(session_id, requester, request_id, |coordinator| {
             coordinator.player_state = PlayerState::Paused;
             coordinator.idle_reason = None;
         })
@@ -1282,6 +1328,7 @@ impl DeviceHub {
     async fn seek(
         &mut self,
         session_id: &str,
+        requester: Option<(u64, &str)>,
         request_id: i64,
         position: f64,
         resume_state: Option<&str>,
@@ -1292,7 +1339,7 @@ impl DeviceHub {
             // PLAYBACK_UNCHANGED, omitted, and unknown values are seek-only.
             _ => None,
         };
-        self.transition(session_id, request_id, |coordinator| {
+        self.transition(session_id, requester, request_id, |coordinator| {
             coordinator.current_time = position;
             coordinator.idle_reason = None;
             if let Some(state) = target_state {
@@ -1326,12 +1373,17 @@ impl DeviceHub {
         self.notify_app(session_id).await;
     }
 
-    async fn stop_playback(&mut self, session_id: &str, request_id: i64) {
+    async fn stop_playback(
+        &mut self,
+        session_id: &str,
+        requester: Option<(u64, &str)>,
+        request_id: i64,
+    ) {
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.media_generation = session.media_generation.wrapping_add(1);
             session.media_load_in_flight = false;
         }
-        self.transition(session_id, request_id, |coordinator| {
+        self.transition(session_id, requester, request_id, |coordinator| {
             coordinator.set_idle(Some(IdleReason::Cancelled));
         })
         .await;
@@ -1411,11 +1463,22 @@ impl DeviceHub {
                 coordinator.player_state = PlayerState::Idle;
                 coordinator.idle_reason = None;
                 coordinator.current_time = 0.0;
-                coordinator.loading_response(load.request_id, &loading)
+                coordinator.loading_response(0, &loading)
             }
             None => return,
         };
-        self.broadcast(transport, ns::MEDIA, &response).await;
+        self.broadcast_with_request_id(
+            transport,
+            ns::MEDIA,
+            Some((conn_id, source)),
+            load.request_id,
+            |id| {
+                let mut response = response.clone();
+                response.request_id = id;
+                response
+            },
+        )
+        .await;
 
         // Phase 2: resolve media and run `MediaPipeline` off the hub mailbox.
         let (app, ctx) = match self.sessions.get(transport) {
@@ -1496,8 +1559,13 @@ impl DeviceHub {
             }
         };
 
-        self.start_resolved_media(&session_id, request_id, media)
-            .await;
+        self.start_resolved_media(
+            &session_id,
+            Some((connection_id, &sender_id)),
+            request_id,
+            media,
+        )
+        .await;
     }
 
     async fn on_app_playback(&mut self, event: AppPlaybackEvent) {
@@ -1548,12 +1616,14 @@ impl DeviceHub {
                     handle.abort();
                 }
             }
-            AppPlaybackCommand::Play => self.play(&session_id, 0).await,
-            AppPlaybackCommand::Pause => self.pause(&session_id, 0).await,
-            AppPlaybackCommand::Seek(position) => self.seek(&session_id, 0, position, None).await,
+            AppPlaybackCommand::Play => self.play(&session_id, None, 0).await,
+            AppPlaybackCommand::Pause => self.pause(&session_id, None, 0).await,
+            AppPlaybackCommand::Seek(position) => {
+                self.seek(&session_id, None, 0, position, None).await
+            }
             AppPlaybackCommand::Stop => {
                 tracing::debug!(session_id = %session_id, "app requested STOP");
-                self.stop_playback(&session_id, 0).await;
+                self.stop_playback(&session_id, None, 0).await;
             }
         }
     }
@@ -1577,11 +1647,11 @@ impl DeviceHub {
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.coordinator.media_session_id += 1;
                 }
-                self.start_resolved_media(&session_id, 0, media).await;
+                self.start_resolved_media(&session_id, None, 0, media).await;
             }
             Err(error) => {
                 tracing::warn!(%session_id, reason = %error.reason(), "app playback rejected by pipeline");
-                self.fail_to_idle(&session_id, 0).await;
+                self.fail_to_idle(&session_id, None, 0).await;
             }
         }
     }
@@ -1589,6 +1659,7 @@ impl DeviceHub {
     async fn start_resolved_media(
         &mut self,
         session_id: &str,
+        requester: Option<(u64, &str)>,
         request_id: i64,
         mut media: PlaybackMedia,
     ) {
@@ -1617,16 +1688,26 @@ impl DeviceHub {
                 coordinator.playback_media = Some(media.clone());
                 coordinator.current_media = Some(info.clone());
                 coordinator.current_time = media.start_time;
-                let loading = coordinator.loading_response(request_id, &info);
+                let loading = coordinator.loading_response(0, &info);
                 coordinator.player_state = PlayerState::Buffering;
                 coordinator.idle_reason = None;
-                let buffering = coordinator.status_response(request_id);
+                let buffering = coordinator.status_response(0);
                 (loading, buffering)
             }
             None => return,
         };
-        self.broadcast(session_id, ns::MEDIA, &loading).await;
-        self.broadcast(session_id, ns::MEDIA, &buffering).await;
+        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |id| {
+            let mut response = loading.clone();
+            response.request_id = id;
+            response
+        })
+        .await;
+        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |id| {
+            let mut response = buffering.clone();
+            response.request_id = id;
+            response
+        })
+        .await;
 
         self.player
             .send(PlayerCommand::Load {
@@ -1673,18 +1754,28 @@ impl DeviceHub {
         media
     }
 
-    async fn fail_to_idle(&mut self, session_id: &str, request_id: i64) {
+    async fn fail_to_idle(
+        &mut self,
+        session_id: &str,
+        requester: Option<(u64, &str)>,
+        request_id: i64,
+    ) {
         let Some(status) = self.sessions.get_mut(session_id).map(|session| {
             let coordinator = &mut session.coordinator;
             coordinator.set_idle(Some(IdleReason::Error));
             coordinator.clear_media();
-            coordinator.status_response(request_id)
+            coordinator.status_response(0)
         }) else {
             return;
         };
         self.unregister_proxies(session_id);
         self.schedule_pipeline_stop(session_id);
-        self.broadcast(session_id, ns::MEDIA, &status).await;
+        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |id| {
+            let mut response = status.clone();
+            response.request_id = id;
+            response
+        })
+        .await;
         self.notify_app(session_id).await;
     }
 
@@ -1707,7 +1798,8 @@ impl DeviceHub {
             .with_detailed_error_code(Some(detailed_error_code(failure.code)));
         self.send_to(conn_id, session_id, sender_id, ns::MEDIA, &failed)
             .await;
-        self.fail_to_idle(session_id, request_id).await;
+        self.fail_to_idle(session_id, Some((conn_id, sender_id)), request_id)
+            .await;
     }
 
     // -- player reports ---------------------------------------------------
@@ -1826,14 +1918,17 @@ impl DeviceHub {
     /// holds reports (see [`VOLUME_SETTLE`]). Every session's media volume
     /// mirrors it, so RECEIVER_STATUS and MEDIA_STATUS never disagree.
     ///
-    /// Broadcasts RECEIVER_STATUS with `receiver_request_id`, then MEDIA_STATUS
-    /// for every session with media plus the `media_request` session: that
-    /// session carries its request id, the others `0`.
+    /// Broadcasts RECEIVER_STATUS with `receiver_request_id` (only to
+    /// `requester`, `0` to other senders), then MEDIA_STATUS for every session
+    /// with media plus the `media_request` session: that session carries its
+    /// request id for `requester` (`0` for other senders), and other sessions
+    /// carry `0`.
     async fn set_device_volume(
         &mut self,
         mut volume: Volume,
         receiver_request_id: i64,
         media_request: Option<(&str, i64)>,
+        requester: Option<(u64, &str)>,
     ) {
         volume.level = if volume.level.is_finite() {
             volume.level.clamp(0.0, 1.0)
@@ -1854,7 +1949,6 @@ impl DeviceHub {
             session.coordinator.volume = self.volume.clone();
         }
 
-        let response = self.receiver_status(receiver_request_id);
         tracing::debug!(
             level = self.volume.level,
             muted = self.volume.muted,
@@ -1862,25 +1956,41 @@ impl DeviceHub {
             connections = self.subscriber_handles(RECEIVER_0).len(),
             "broadcasting receiver volume"
         );
-        self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
+        self.broadcast_with_request_id(
+            RECEIVER_0,
+            ns::RECEIVER,
+            requester,
+            receiver_request_id,
+            |request_id| self.receiver_status(request_id),
+        )
+        .await;
 
         let media_statuses: Vec<_> = self
             .sessions
             .iter()
             .filter_map(|(session_id, session)| {
-                let request_id = match media_request {
-                    Some((transport, request_id)) if transport == session_id => request_id,
+                let (req, request_id) = match media_request {
+                    Some((transport, request_id)) if transport == session_id => {
+                        (requester, request_id)
+                    }
                     _ if session.coordinator.current_media.is_none() => return None,
-                    _ => 0,
+                    _ => (None, 0),
                 };
                 Some((
                     session_id.clone(),
-                    session.coordinator.status_response(request_id),
+                    req,
+                    request_id,
+                    session.coordinator.status_response(0),
                 ))
             })
             .collect();
-        for (session_id, response) in media_statuses {
-            self.broadcast(&session_id, ns::MEDIA, &response).await;
+        for (session_id, req, request_id, response) in media_statuses {
+            self.broadcast_with_request_id(&session_id, ns::MEDIA, req, request_id, |id| {
+                let mut response = response.clone();
+                response.request_id = id;
+                response
+            })
+            .await;
         }
     }
 
@@ -1894,7 +2004,7 @@ impl DeviceHub {
             let mut volume = self.volume.clone();
             volume.level = level;
             volume.muted = muted;
-            self.set_device_volume(volume, 0, None).await;
+            self.set_device_volume(volume, 0, None, None).await;
         }
         self.set_output_volume();
     }
@@ -2185,6 +2295,96 @@ impl DeviceHub {
                 }
             }
         }
+        for conn_id in drop_ids {
+            self.drop_connection(conn_id);
+        }
+    }
+
+    /// Broadcast a status message on `transport`, echoing `request_id` only to
+    /// `requester` and sending `0` to all other subscribers. If `requester` is
+    /// not yet subscribed to `transport`, it still receives the correlated
+    /// reply directly.
+    async fn broadcast_with_request_id<T: Serialize>(
+        &mut self,
+        transport: &str,
+        namespace: &str,
+        requester: Option<(u64, &str)>,
+        request_id: i64,
+        build: impl Fn(i64) -> T,
+    ) {
+        let Some((req_conn, req_sender)) = requester.filter(|_| request_id != 0) else {
+            self.broadcast(transport, namespace, &build(0)).await;
+            return;
+        };
+
+        let mut drop_ids = Vec::new();
+        if let Some(handle) = self.connections.get(&req_conn) {
+            if let Ok(value) = serde_json::to_value(build(request_id)) {
+                match handle.try_send_json(transport, req_sender, namespace, &value) {
+                    SendStatus::Sent => {}
+                    SendStatus::Full => {
+                        tracing::warn!(
+                            conn_id = req_conn,
+                            transport = %transport,
+                            namespace = %namespace,
+                            "disconnecting slow peer (outbound queue full)"
+                        );
+                        drop_ids.push(req_conn);
+                    }
+                    SendStatus::Closed => {
+                        drop_ids.push(req_conn);
+                    }
+                    SendStatus::SerializeFailed => {
+                        tracing::warn!(
+                            conn_id = req_conn,
+                            transport = %transport,
+                            namespace = %namespace,
+                            "failed to serialize broadcast message"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut others = Vec::new();
+        for (conn_id, sender, target) in &self.subscriptions {
+            if target != transport || (*conn_id == req_conn && sender == req_sender) {
+                continue;
+            }
+            if let Some(handle) = self.connections.get(conn_id) {
+                others.push((handle.clone(), sender.as_str()));
+            }
+        }
+        if !others.is_empty() {
+            if let Ok(value) = serde_json::to_value(build(0)) {
+                for (handle, sender) in others {
+                    match handle.try_send_json(transport, sender, namespace, &value) {
+                        SendStatus::Sent => {}
+                        SendStatus::Full => {
+                            tracing::warn!(
+                                conn_id = handle.id(),
+                                transport = %transport,
+                                namespace = %namespace,
+                                "disconnecting slow peer (outbound queue full)"
+                            );
+                            drop_ids.push(handle.id());
+                        }
+                        SendStatus::Closed => {
+                            drop_ids.push(handle.id());
+                        }
+                        SendStatus::SerializeFailed => {
+                            tracing::warn!(
+                                conn_id = handle.id(),
+                                transport = %transport,
+                                namespace = %namespace,
+                                "failed to serialize broadcast message"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         for conn_id in drop_ids {
             self.drop_connection(conn_id);
         }
