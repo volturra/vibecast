@@ -26,7 +26,8 @@ use vibecast_messages::{
     GetDeviceInfoRequest, IdleReason, InvalidRequestResponse, LaunchErrorResponse, LaunchRequest,
     LoadFailedResponse, LoadRequest, MediaInvalidRequestResponse, MediaRequest,
     MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState, QueueItemIdsResponse,
-    ReceiverRequest, ReceiverStatus, ReceiverStatusResponse, SetupRequest, SetupResponse, Volume,
+    QueueItemsResponse, ReceiverRequest, ReceiverStatus, ReceiverStatusResponse, SetupRequest,
+    SetupResponse, Volume,
 };
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
 use vibecast_proto::CastMessage;
@@ -1039,16 +1040,26 @@ impl DeviceHub {
                 }
             }
             MediaRequest::QueueGetItemIds(r) => {
-                let item_ids = match self.sessions.get(transport) {
-                    Some(session)
-                        if session.coordinator.current_media.is_some()
-                            && session.coordinator.player_state != PlayerState::Idle =>
-                    {
-                        vec![session.coordinator.media_session_id]
-                    }
-                    _ => Vec::new(),
-                };
+                let item_ids = self
+                    .sessions
+                    .get(transport)
+                    .map(|session| session.coordinator.queue_item_ids(r.media_session_id))
+                    .unwrap_or_default();
                 let response = QueueItemIdsResponse::new(r.request_id, item_ids);
+                self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                    .await;
+            }
+            MediaRequest::QueueGetItems(r) => {
+                let items = self
+                    .sessions
+                    .get(transport)
+                    .map(|session| {
+                        session
+                            .coordinator
+                            .queue_items(r.media_session_id, &r.item_ids)
+                    })
+                    .unwrap_or_default();
+                let response = QueueItemsResponse::new(r.request_id, items);
                 self.send_to(conn_id, transport, source, ns::MEDIA, &response)
                     .await;
             }

@@ -7,13 +7,15 @@
 use serde_json::Value;
 use vibecast_messages::{
     media_command, ExtendedStatus, LoadRequest, MediaCategory, MediaInfo, MediaMetadata,
-    MediaStatus, MediaStatusResponse, PlayerState, RepeatMode, StreamType, Volume,
+    MediaStatus, MediaStatusResponse, PlayerState, QueueItem, RepeatMode, StreamType, Volume,
 };
 use vibecast_sdk::PlaybackMedia;
 
 const LOADING_PLAYER_STATE: &str = "LOADING";
 const METADATA_TYPE_GENERIC: u8 = 0;
 const METADATA_TYPE_MUSIC_TRACK: u8 = 3;
+/// Queue item id reported for single-item playback.
+const SINGLE_ITEM_ID: i64 = 1;
 
 /// Serialized playback state for one app session.
 pub(crate) struct Coordinator {
@@ -50,6 +52,47 @@ impl Coordinator {
     pub(crate) fn clear_media(&mut self) {
         self.current_media = None;
         self.playback_media = None;
+    }
+
+    /// Active single-item media matching the optional `media_session_id` filter.
+    fn active_queue_media(&self, media_session_id: Option<i64>) -> Option<&MediaInfo> {
+        if self.player_state == PlayerState::Idle
+            || media_session_id.is_some_and(|id| id != self.media_session_id)
+        {
+            return None;
+        }
+        self.current_media.as_ref()
+    }
+
+    /// Queue item ids for the active media, optionally filtered by `media_session_id`.
+    pub(crate) fn queue_item_ids(&self, media_session_id: Option<i64>) -> Vec<i64> {
+        if self.active_queue_media(media_session_id).is_some() {
+            vec![SINGLE_ITEM_ID]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Queue items matching `item_ids` for the active media, optionally filtered by
+    /// `media_session_id`.
+    pub(crate) fn queue_items(
+        &self,
+        media_session_id: Option<i64>,
+        item_ids: &[i64],
+    ) -> Vec<QueueItem> {
+        if !item_ids.contains(&SINGLE_ITEM_ID) {
+            return Vec::new();
+        }
+        self.active_queue_media(media_session_id)
+            .map(|media| {
+                vec![QueueItem {
+                    item_id: SINGLE_ITEM_ID,
+                    media: media.clone(),
+                    autoplay: true,
+                    start_time: None,
+                }]
+            })
+            .unwrap_or_default()
     }
 
     /// Build the current MEDIA_STATUS response (empty status when idle with no
@@ -96,7 +139,7 @@ impl Coordinator {
             idle_reason: self.idle_reason,
             custom_data: None,
             playback_rate: Some(playback_rate),
-            current_item_id: Some(1),
+            current_item_id: Some(SINGLE_ITEM_ID),
             repeat_mode: if is_active {
                 Some(RepeatMode::RepeatOff)
             } else {
@@ -122,7 +165,7 @@ impl Coordinator {
             idle_reason: None,
             custom_data: None,
             playback_rate: Some(1.0),
-            current_item_id: Some(1),
+            current_item_id: Some(SINGLE_ITEM_ID),
             repeat_mode: Some(RepeatMode::RepeatOff),
             extended_status: Some(ExtendedStatus {
                 player_state: LOADING_PLAYER_STATE.to_string(),

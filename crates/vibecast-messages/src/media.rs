@@ -1,7 +1,7 @@
 //! Media namespace messages (`urn:x-cast:com.google.cast.media`).
 //!
 //! Inbound: GET_STATUS, LOAD, PLAY, PAUSE, SEEK, STOP, SET_VOLUME, QUEUE_*.
-//! Outbound: MEDIA_STATUS, LOAD_FAILED, INVALID_REQUEST, QUEUE_ITEM_IDS.
+//! Outbound: MEDIA_STATUS, LOAD_FAILED, INVALID_REQUEST, QUEUE_ITEM_IDS, QUEUE_ITEMS.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -155,6 +155,19 @@ pub struct QueueGetItemIdsRequest {
     pub media_session_id: Option<i64>,
 }
 
+/// QUEUE_GET_ITEMS request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueGetItemsRequest {
+    /// Request id.
+    pub request_id: i64,
+    /// Optional media session filter.
+    #[serde(default)]
+    pub media_session_id: Option<i64>,
+    /// Queue item ids to fetch.
+    pub item_ids: Vec<i64>,
+}
+
 /// Discriminated union of inbound media namespace requests.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
@@ -177,6 +190,8 @@ pub enum MediaRequest {
     QueueLoad(QueueLoadRequest),
     /// QUEUE_GET_ITEM_IDS.
     QueueGetItemIds(QueueGetItemIdsRequest),
+    /// QUEUE_GET_ITEMS.
+    QueueGetItems(QueueGetItemsRequest),
 }
 
 impl MediaRequest {
@@ -193,6 +208,7 @@ impl MediaRequest {
             MediaRequest::SetVolume(r) => r.request_id,
             MediaRequest::QueueLoad(r) => r.request_id,
             MediaRequest::QueueGetItemIds(r) => r.request_id,
+            MediaRequest::QueueGetItems(r) => r.request_id,
         }
     }
 }
@@ -341,6 +357,21 @@ impl MediaInvalidRequestResponse {
     }
 }
 
+/// A queue item returned in QUEUE_ITEMS responses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueItem {
+    /// Queue item id.
+    pub item_id: i64,
+    /// Media descriptor for this item.
+    pub media: MediaInfo,
+    /// Whether playback starts automatically.
+    pub autoplay: bool,
+    /// Start position in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<f64>,
+}
+
 /// QUEUE_ITEM_IDS response.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -364,6 +395,30 @@ impl QueueItemIdsResponse {
             request_id,
             item_ids,
             sequence_number: 0,
+        }
+    }
+}
+
+/// QUEUE_ITEMS response.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueItemsResponse {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// Request id.
+    pub request_id: i64,
+    /// Queue items matching the requested ids.
+    pub items: Vec<QueueItem>,
+}
+
+impl QueueItemsResponse {
+    /// Build a QUEUE_ITEMS response.
+    #[must_use]
+    pub fn new(request_id: i64, items: Vec<QueueItem>) -> Self {
+        Self {
+            kind: "QUEUE_ITEMS",
+            request_id,
+            items,
         }
     }
 }
@@ -452,5 +507,64 @@ mod tests {
         assert_eq!(with_code["requestId"], 8);
         assert_eq!(with_code["reason"], "UPSTREAM_FAILURE");
         assert_eq!(with_code["detailedErrorCode"], 103);
+    }
+
+    #[test]
+    fn parses_queue_get_items_request_via_union() {
+        let request: MediaRequest = serde_json::from_value(json!({
+            "type": "QUEUE_GET_ITEMS",
+            "requestId": 12,
+            "mediaSessionId": 3,
+            "itemIds": [1, 4]
+        }))
+        .unwrap();
+        assert_eq!(request.request_id(), 12);
+        match request {
+            MediaRequest::QueueGetItems(r) => {
+                assert_eq!(r.media_session_id, Some(3));
+                assert_eq!(r.item_ids, vec![1, 4]);
+            }
+            _ => panic!("expected QUEUE_GET_ITEMS"),
+        }
+    }
+
+    #[test]
+    fn queue_items_response_serializes_and_round_trips_item() {
+        let media: MediaInfo = serde_json::from_value(json!({
+            "contentId": "vid-1",
+            "contentType": "video/mp4"
+        }))
+        .unwrap();
+        let item = QueueItem {
+            item_id: 1,
+            media: media.clone(),
+            autoplay: true,
+            start_time: None,
+        };
+        let value = serde_json::to_value(QueueItemsResponse::new(15, vec![item])).unwrap();
+        assert_eq!(value["type"], "QUEUE_ITEMS");
+        assert_eq!(value["requestId"], 15);
+        assert_eq!(value["items"][0]["itemId"], 1);
+        assert_eq!(value["items"][0]["media"]["contentId"], "vid-1");
+        assert_eq!(value["items"][0]["autoplay"], true);
+        assert!(value["items"][0].get("startTime").is_none());
+
+        let parsed: QueueItem = serde_json::from_value(value["items"][0].clone()).unwrap();
+        assert_eq!(parsed.item_id, 1);
+        assert_eq!(parsed.media.content_id, "vid-1");
+        assert!(parsed.autoplay);
+        assert_eq!(parsed.start_time, None);
+
+        let with_start = QueueItem {
+            item_id: 2,
+            media,
+            autoplay: false,
+            start_time: Some(30.5),
+        };
+        let with_start_json = serde_json::to_value(&with_start).unwrap();
+        assert_eq!(with_start_json["startTime"], 30.5);
+        let parsed_start: QueueItem = serde_json::from_value(with_start_json).unwrap();
+        assert_eq!(parsed_start.start_time, Some(30.5));
+        assert!(!parsed_start.autoplay);
     }
 }

@@ -2147,3 +2147,162 @@ async fn receiver_stop_without_or_with_empty_session_id_stops_running_app() {
 
     harness.hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn queue_get_item_ids_and_items_match_current_item_id_across_loads() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await; // connect status
+
+    // While idle with no media, both queue queries return empty arrays.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"QUEUE_GET_ITEM_IDS","requestId":10}"#,
+    )
+    .await;
+    let idle_ids = next_json(client).await;
+    assert_eq!(idle_ids["type"], "QUEUE_ITEM_IDS");
+    assert_eq!(idle_ids["requestId"], 10);
+    assert_eq!(idle_ids["itemIds"], serde_json::json!([]));
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"QUEUE_GET_ITEMS","requestId":11,"itemIds":[1]}"#,
+    )
+    .await;
+    let idle_items = next_json(client).await;
+    assert_eq!(idle_items["type"], "QUEUE_ITEMS");
+    assert_eq!(idle_items["requestId"], 11);
+    assert_eq!(idle_items["items"], serde_json::json!([]));
+
+    // Load multiple times so mediaSessionId increments (2, then 3).
+    for (idx, expected_session_id) in [(0, 2), (1, 3)] {
+        let base_req = 20 + idx * 10;
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"LOAD","requestId":{base_req},"media":{{"contentId":"item-{idx}","contentType":"video/mp4"}}}}"#
+            ),
+        )
+        .await;
+        let _loading = next_json(client).await;
+        let _resolved_loading = next_json(client).await;
+        let buffering = next_json(client).await;
+        assert_eq!(
+            buffering["status"][0]["mediaSessionId"],
+            expected_session_id
+        );
+        let current_item_id = buffering["status"][0]["currentItemId"].as_i64().unwrap();
+        assert_eq!(current_item_id, 1);
+
+        // QUEUE_GET_ITEM_IDS must match currentItemId, not mediaSessionId.
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"QUEUE_GET_ITEM_IDS","requestId":{}}}"#,
+                base_req + 1
+            ),
+        )
+        .await;
+        let ids_resp = next_json(client).await;
+        assert_eq!(ids_resp["type"], "QUEUE_ITEM_IDS");
+        assert_eq!(ids_resp["requestId"], base_req + 1);
+        assert_eq!(ids_resp["itemIds"], serde_json::json!([current_item_id]));
+
+        // QUEUE_GET_ITEMS returns the matching item for currentItemId.
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"QUEUE_GET_ITEMS","requestId":{},"itemIds":[{current_item_id},99]}}"#,
+                base_req + 2
+            ),
+        )
+        .await;
+        let items_resp = next_json(client).await;
+        assert_eq!(items_resp["type"], "QUEUE_ITEMS");
+        assert_eq!(items_resp["requestId"], base_req + 2);
+        let items = items_resp["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["itemId"], current_item_id);
+        assert_eq!(items[0]["autoplay"], true);
+        assert!(items[0].get("startTime").is_none());
+        assert_eq!(items[0]["media"]["metadata"]["title"], "Fake Title");
+
+        // Unknown item ids yield an empty list.
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"QUEUE_GET_ITEMS","requestId":{},"itemIds":[{expected_session_id},99]}}"#,
+                base_req + 3
+            ),
+        )
+        .await;
+        let unknown_resp = next_json(client).await;
+        assert_eq!(unknown_resp["type"], "QUEUE_ITEMS");
+        assert_eq!(unknown_resp["requestId"], base_req + 3);
+        assert_eq!(unknown_resp["items"], serde_json::json!([]));
+
+        // A stale/mismatched mediaSessionId returns empty for both queue queries.
+        let stale_session_id = expected_session_id - 1;
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"QUEUE_GET_ITEM_IDS","requestId":{},"mediaSessionId":{stale_session_id}}}"#,
+                base_req + 4
+            ),
+        )
+        .await;
+        let stale_ids = next_json(client).await;
+        assert_eq!(stale_ids["type"], "QUEUE_ITEM_IDS");
+        assert_eq!(stale_ids["requestId"], base_req + 4);
+        assert_eq!(stale_ids["itemIds"], serde_json::json!([]));
+
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"QUEUE_GET_ITEMS","requestId":{},"mediaSessionId":{stale_session_id},"itemIds":[{current_item_id}]}}"#,
+                base_req + 5
+            ),
+        )
+        .await;
+        let stale_items = next_json(client).await;
+        assert_eq!(stale_items["type"], "QUEUE_ITEMS");
+        assert_eq!(stale_items["requestId"], base_req + 5);
+        assert_eq!(stale_items["items"], serde_json::json!([]));
+
+        // Matching mediaSessionId returns the active item.
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"QUEUE_GET_ITEMS","requestId":{},"mediaSessionId":{expected_session_id},"itemIds":[{current_item_id}]}}"#,
+                base_req + 6
+            ),
+        )
+        .await;
+        let matched_items = next_json(client).await;
+        assert_eq!(matched_items["type"], "QUEUE_ITEMS");
+        assert_eq!(matched_items["requestId"], base_req + 6);
+        assert_eq!(matched_items["items"].as_array().unwrap().len(), 1);
+        assert_eq!(matched_items["items"][0]["itemId"], current_item_id);
+    }
+}
