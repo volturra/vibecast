@@ -25,7 +25,7 @@ const MAX_LABEL_LENGTH: usize = 63;
 pub const CAP_VIDEO_OUT: u32 = 1 << 0;
 /// Cast capability bit indicating Cast Connect support (`0x40000`).
 pub const CAP_CAST_CONNECT: u32 = 1 << 18;
-/// Default mDNS `ca` bitfield advertised by video receivers (`VIDEO_OUT` set,
+/// Default mDNS `ca` bitfield advertised by video receivers (`CAP_VIDEO_OUT` set,
 /// `CAP_CAST_CONNECT` cleared).
 pub const DEFAULT_VIDEO_CAPS: u32 = 463_365 & !CAP_CAST_CONNECT;
 /// Default mDNS `ca` bitfield advertised by audio-only receivers (`VIDEO_OUT` cleared).
