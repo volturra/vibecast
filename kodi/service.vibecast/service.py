@@ -856,14 +856,20 @@ class VibecastService:
             return
 
         with self._state_lock:
+            is_playing = self._player.isPlaying()
             self._state_hint = PLAYER_STATE_PLAYING
-            should_toggle = self._is_paused and self._player.isPlaying()
+            should_toggle = self._is_paused and is_playing
             self._is_paused = False
-            self._clear_deferred_seek_locked()
+            pending_seek = self._take_deferred_seek_for_playback_locked(
+                session_id, is_playing
+            )
 
+        if pending_seek is not None:
+            self._player.seekTime(pending_seek)
         if should_toggle:
             self._player.pause()
-        self._report_current_state(force=True)
+        if pending_seek is None:
+            self._report_current_state(force=True)
 
     def _handle_pause(self, payload: dict[str, Any]) -> None:
         session_id = _coerce_str(payload.get("sessionId"))
@@ -871,14 +877,20 @@ class VibecastService:
             return
 
         with self._state_lock:
+            is_playing = self._player.isPlaying()
             self._state_hint = PLAYER_STATE_PAUSED
-            should_toggle = (not self._is_paused) and self._player.isPlaying()
+            should_toggle = (not self._is_paused) and is_playing
             self._is_paused = True
-            self._clear_deferred_seek_locked()
+            pending_seek = self._take_deferred_seek_for_playback_locked(
+                session_id, is_playing
+            )
 
+        if pending_seek is not None:
+            self._player.seekTime(pending_seek)
         if should_toggle:
             self._player.pause()
-        self._report_current_state(force=True)
+        if pending_seek is None:
+            self._report_current_state(force=True)
 
     def _handle_seek(self, payload: dict[str, Any]) -> None:
         session_id = _coerce_str(payload.get("sessionId"))
@@ -1407,6 +1419,26 @@ class VibecastService:
         with self._state_lock:
             self._deferred_seek_report_at = None
         self._report_state(session_id, report_state, force=True)
+
+    def _take_deferred_seek_for_playback_locked(
+        self, session_id: str | None, is_playing: bool
+    ) -> float | None:
+        pending_session = self._deferred_seek_session_id
+        pending_position = self._deferred_seek_position
+        if (
+            is_playing
+            and pending_session is not None
+            and pending_session == session_id
+            and pending_position is not None
+        ):
+            # Flush the seek now but keep _deferred_seek_report_at so the
+            # settled report carries the post-seek time and target state.
+            self._deferred_seek_session_id = None
+            self._deferred_seek_position = None
+            self._deferred_seek_apply_at = None
+            return pending_position
+        self._clear_deferred_seek_locked()
+        return None
 
     def _clear_deferred_seek_locked(self) -> None:
         self._deferred_seek_session_id = None

@@ -27,8 +27,7 @@ use vibecast_messages::{
     LoadFailedResponse, LoadRequest, MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse,
     MediaRequest, MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState,
     QueueItemIdsResponse, QueueItemsResponse, ReceiverRequest, ReceiverStatus,
-    ReceiverStatusResponse, SetupRequest,
-    SetupResponse, Volume,
+    ReceiverStatusResponse, SetupRequest, SetupResponse, Volume,
 };
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
 use vibecast_proto::CastMessage;
@@ -329,6 +328,8 @@ struct Session {
     pipeline_lock: Arc<AsyncMutex<()>>,
     /// In-flight async resolve/pipeline task for this session.
     pipeline_task: Option<JoinHandle<()>>,
+    /// Whether a sender-announced `LOAD` is currently resolving or running the pipeline.
+    media_load_in_flight: bool,
     /// Whether `MediaPipeline::run` has been entered for the current playback lifecycle.
     pipeline_entered: Arc<AtomicBool>,
     /// Completion signal for the most recently queued async `on_session_stop` notification.
@@ -806,6 +807,7 @@ impl DeviceHub {
             media_generation: 0,
             pipeline_lock: Arc::new(AsyncMutex::new(())),
             pipeline_task: None,
+            media_load_in_flight: false,
             pipeline_entered: Arc::new(AtomicBool::new(false)),
             last_pipeline_stop: None,
             jobs: jobs_tx,
@@ -1005,6 +1007,7 @@ impl DeviceHub {
                         source,
                         r.request_id,
                         r.media_session_id,
+                        false,
                     )
                     .await
                 {
@@ -1021,6 +1024,7 @@ impl DeviceHub {
                         source,
                         r.request_id,
                         r.media_session_id,
+                        false,
                     )
                     .await
                 {
@@ -1037,6 +1041,7 @@ impl DeviceHub {
                         source,
                         r.request_id,
                         r.media_session_id,
+                        false,
                     )
                     .await
                 {
@@ -1061,6 +1066,7 @@ impl DeviceHub {
                         source,
                         r.request_id,
                         r.media_session_id,
+                        true,
                     )
                     .await
                 {
@@ -1077,6 +1083,7 @@ impl DeviceHub {
                         source,
                         r.request_id,
                         r.media_session_id,
+                        false,
                     )
                     .await
                 {
@@ -1173,11 +1180,15 @@ impl DeviceHub {
         source: &str,
         request_id: i64,
         media_session_id: i64,
+        allow_loading: bool,
     ) -> bool {
         let Some(session) = self.sessions.get(transport) else {
             return false;
         };
-        if session.coordinator.current_media.is_none() {
+        let has_active_media = session.coordinator.current_media.is_some()
+            && (session.coordinator.player_state != PlayerState::Idle
+                || (allow_loading && session.media_load_in_flight));
+        if !has_active_media {
             let response = MediaInvalidPlayerStateResponse::new(request_id, "No media loaded");
             self.send_to(conn_id, transport, source, ns::MEDIA, &response)
                 .await;
@@ -1288,6 +1299,7 @@ impl DeviceHub {
     async fn stop_playback(&mut self, session_id: &str, request_id: i64) {
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.media_generation = session.media_generation.wrapping_add(1);
+            session.media_load_in_flight = false;
         }
         self.transition(session_id, request_id, |coordinator| {
             coordinator.set_idle(Some(IdleReason::Cancelled));
@@ -1421,6 +1433,7 @@ impl DeviceHub {
         });
         if let Some(session) = self.sessions.get_mut(transport) {
             session.pipeline_task = Some(handle);
+            session.media_load_in_flight = true;
         } else {
             handle.abort();
         }
@@ -1441,6 +1454,7 @@ impl DeviceHub {
         }
         if let Some(session) = self.sessions.get_mut(&session_id) {
             session.pipeline_task = None;
+            session.media_load_in_flight = false;
         }
 
         let media = match result {
@@ -1471,9 +1485,6 @@ impl DeviceHub {
                 tracing::warn!(%session_id, "app tried to load media without streams");
             }
             AppPlaybackCommand::Load(media) => {
-                if let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.coordinator.media_session_id += 1;
-                }
                 let Some((proc_ctx, generation, pipeline_lock, pipeline_entered, wait_prev_stop)) =
                     self.prepare_pipeline_context(&session_id)
                 else {
@@ -1502,6 +1513,7 @@ impl DeviceHub {
                 });
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.pipeline_task = Some(handle);
+                    session.media_load_in_flight = false;
                 } else {
                     handle.abort();
                 }
@@ -1528,9 +1540,15 @@ impl DeviceHub {
         }
         if let Some(session) = self.sessions.get_mut(&session_id) {
             session.pipeline_task = None;
+            session.media_load_in_flight = false;
         }
         match result {
-            Ok(media) => self.start_resolved_media(&session_id, 0, media).await,
+            Ok(media) => {
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.coordinator.media_session_id += 1;
+                }
+                self.start_resolved_media(&session_id, 0, media).await;
+            }
             Err(error) => {
                 tracing::warn!(%session_id, reason = %error.reason(), "app playback rejected by pipeline");
                 self.fail_to_idle(&session_id, 0).await;

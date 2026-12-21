@@ -2659,7 +2659,7 @@ async fn media_seek_honors_resume_state() {
     assert_eq!(status["status"][0]["currentTime"], 70.0);
     assert_eq!(status["status"][0]["playerState"], "PAUSED");
 
-    // Unknown resumeState is ignored (seek only).
+    // Unknown resumeState seeks without changing state.
     send(
         client,
         ns::MEDIA,
@@ -2699,4 +2699,382 @@ async fn media_seek_honors_resume_state() {
         commands[7],
         PlayerCommand::Seek { position: 80.0, .. }
     ));
+}
+
+#[tokio::test]
+async fn media_commands_after_finished_or_error_return_invalid_player_state() {
+    for idle_reason in [
+        vibecast_messages::IdleReason::Finished,
+        vibecast_messages::IdleReason::Error,
+    ] {
+        let mut harness = setup().await;
+        let transport = launch_and_load(&mut harness.client).await;
+        let client = &mut harness.client;
+        send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+        let loaded = next_json(client).await;
+        let media_session_id = loaded["status"][0]["mediaSessionId"].as_i64().unwrap();
+
+        harness
+            .hub
+            .send_player_report(PlayerReport::State {
+                session_id: transport.clone(),
+                player_state: PlayerState::Idle,
+                current_time: 120.0,
+                duration: Some(120.0),
+                idle_reason: Some(idle_reason),
+            })
+            .await
+            .unwrap();
+        let idle = next_json(&mut harness.client).await;
+        assert_eq!(idle["status"][0]["playerState"], "IDLE");
+
+        let client = &mut harness.client;
+        let cases = [
+            (
+                40,
+                format!(r#"{{"type":"PLAY","requestId":40,"mediaSessionId":{media_session_id}}}"#),
+            ),
+            (
+                41,
+                format!(r#"{{"type":"PAUSE","requestId":41,"mediaSessionId":{media_session_id}}}"#),
+            ),
+            (
+                42,
+                format!(
+                    r#"{{"type":"SEEK","requestId":42,"mediaSessionId":{media_session_id},"currentTime":10.0}}"#
+                ),
+            ),
+            (
+                43,
+                format!(r#"{{"type":"STOP","requestId":43,"mediaSessionId":{media_session_id}}}"#),
+            ),
+            (
+                44,
+                format!(
+                    r#"{{"type":"SET_VOLUME","requestId":44,"mediaSessionId":{media_session_id},"volume":{{"level":0.2}}}}"#
+                ),
+            ),
+        ];
+        for (request_id, payload) in cases {
+            send(client, ns::MEDIA, &transport, &payload).await;
+            let msg = client.next().await.unwrap().unwrap();
+            assert_eq!(msg.destination_id, "sender-1");
+            let reply: Value = serde_json::from_str(msg.payload_utf8.as_deref().unwrap()).unwrap();
+            assert_eq!(reply["type"], "INVALID_PLAYER_STATE");
+            assert_eq!(reply["requestId"], request_id);
+            assert_eq!(reply["reason"], "No media loaded");
+        }
+
+        let status = hub_barrier(client, 45).await;
+        assert_eq!(status["status"]["volume"]["level"], 1.0);
+        assert_eq!(harness.player.commands().len(), 1);
+    }
+}
+
+#[derive(Debug)]
+struct GatedResolveApp {
+    gate: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl AppSession for GatedResolveApp {
+    async fn resolve_media(
+        &self,
+        ctx: &AppContext,
+        request: &LoadRequest,
+    ) -> Result<PlaybackMedia, MediaResolveError> {
+        self.gate.notified().await;
+        let mut media = PlaybackMedia::new(
+            ctx.session_id.clone(),
+            vec![PlaybackStream::url(
+                "https://cdn.example/video.mp4",
+                "video/mp4",
+            )],
+            StreamType::Buffered,
+        );
+        media.start_time = request.current_time;
+        Ok(media)
+    }
+}
+
+#[derive(Debug)]
+struct GatedPipelineProcessor {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl MediaProcessor for GatedPipelineProcessor {
+    fn name(&self) -> &'static str {
+        "gated"
+    }
+
+    async fn process(
+        &self,
+        _ctx: &ProcessingContext,
+        media: PlaybackMedia,
+    ) -> Result<PlaybackMedia, MediaProcessError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(media)
+    }
+}
+
+#[tokio::test]
+async fn media_load_phase1_rejects_playback_commands_but_allows_stop() {
+    struct GatedProvider(Arc<GatedResolveApp>);
+    #[async_trait]
+    impl AppProvider for GatedProvider {
+        fn manifest(&self) -> AppManifest {
+            fake_manifest()
+        }
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let catalog = SettingsCatalog::new(vec![fake_manifest().settings]).unwrap();
+    let service = SettingsService::new(catalog, Arc::new(MemorySettingsPersistence::default()))
+        .await
+        .unwrap();
+    let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+    let (events_tx, mut events_rx) = mpsc::channel::<ServerEvent>(32);
+    tokio::spawn(run_connection(
+        server_end,
+        1,
+        Arc::from("peer"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+    let player = Arc::new(FakePlayer::default());
+    let hub = DeviceHub::new(HubConfig {
+        identity: DeviceIdentity::new("Living Room".into(), "Chromecast".into(), "dev-1".into()),
+        registry: AppRegistry::new(vec![Arc::new(GatedProvider(Arc::new(GatedResolveApp {
+            gate: gate.clone(),
+        })))])
+        .unwrap(),
+        player: player.clone(),
+        proxy: Arc::new(FakeProxy::default()),
+        http: reqwest::Client::new(),
+        data_dir: std::env::temp_dir().join("vibecast-core-tests-loading"),
+        volume: attenuation_volume(),
+        user_agent: String::new(),
+        cast_device_capabilities: String::new(),
+        capabilities: PlayerCapabilities::default(),
+        pipeline: MediaPipeline::with_default_processors(),
+        player_settings: service.player("player-1").unwrap(),
+    });
+    let hub_handle = hub.handle();
+    let hub_handle_for_stale = hub_handle.clone();
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            if hub_handle.send_server_event(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(hub.run());
+
+    let mut client = Framed::new(client_end, CastCodec);
+    let transport = launch(&mut client).await;
+    send(
+        &mut client,
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    let _ = next_json(&mut client).await;
+
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":50,"media":{"contentId":"gated","contentType":"video/mp4"}}"#,
+    )
+    .await;
+    let loading = next_json(&mut client).await;
+    assert_eq!(
+        loading["status"][0]["extendedStatus"]["playerState"],
+        "LOADING"
+    );
+    let media_session_id = loading["status"][0]["mediaSessionId"].as_i64().unwrap();
+
+    for (request_id, payload) in [
+        (
+            51,
+            format!(r#"{{"type":"PLAY","requestId":51,"mediaSessionId":{media_session_id}}}"#),
+        ),
+        (
+            52,
+            format!(r#"{{"type":"PAUSE","requestId":52,"mediaSessionId":{media_session_id}}}"#),
+        ),
+        (
+            53,
+            format!(
+                r#"{{"type":"SEEK","requestId":53,"mediaSessionId":{media_session_id},"currentTime":12.0}}"#
+            ),
+        ),
+        (
+            54,
+            format!(
+                r#"{{"type":"SET_VOLUME","requestId":54,"mediaSessionId":{media_session_id},"volume":{{"level":0.4}}}}"#
+            ),
+        ),
+    ] {
+        send(&mut client, ns::MEDIA, &transport, &payload).await;
+        let reply = next_json(&mut client).await;
+        assert_eq!(reply["type"], "INVALID_PLAYER_STATE");
+        assert_eq!(reply["requestId"], request_id);
+        assert_eq!(reply["reason"], "No media loaded");
+    }
+
+    assert!(player.commands().is_empty());
+
+    // Even after a stale Idle/Error report from an earlier stream, STOP still cancels the load.
+    hub_handle_for_stale
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 0.0,
+            duration: None,
+            idle_reason: Some(vibecast_messages::IdleReason::Error),
+        })
+        .await
+        .unwrap();
+    let _stale_idle = next_json(&mut client).await;
+
+    // STOP cancels the in-flight load.
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport,
+        &format!(r#"{{"type":"STOP","requestId":55,"mediaSessionId":{media_session_id}}}"#),
+    )
+    .await;
+    let stopped = next_json(&mut client).await;
+    assert_eq!(stopped["type"], "MEDIA_STATUS");
+    assert_eq!(stopped["requestId"], 55);
+    assert_eq!(stopped["status"][0]["playerState"], "IDLE");
+    assert_eq!(stopped["status"][0]["idleReason"], "CANCELLED");
+
+    gate.notify_one();
+    assert_eq!(player.commands().len(), 1);
+    assert!(matches!(player.commands()[0], PlayerCommand::Stop { .. }));
+}
+
+#[tokio::test]
+async fn app_load_keeps_active_media_session_id_until_pipeline_completes() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut harness = setup_with_pipeline(
+        PlayerCapabilities::default(),
+        MediaPipeline::new(vec![Arc::new(GatedPipelineProcessor {
+            started: started.clone(),
+            release: release.clone(),
+        })]),
+    )
+    .await;
+    let transport = launch(&mut harness.client).await;
+    send(
+        &mut harness.client,
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    let _ = next_json(&mut harness.client).await;
+
+    // First load completes to establish active session id 2.
+    send(
+        &mut harness.client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":60,"media":{"contentId":"first","contentType":"video/mp4"}}"#,
+    )
+    .await;
+    let _loading1 = next_json(&mut harness.client).await;
+    started.notified().await;
+    release.notify_one();
+    let _resolved_loading1 = next_json(&mut harness.client).await;
+    let buffering1 = next_json(&mut harness.client).await;
+    assert_eq!(buffering1["status"][0]["mediaSessionId"], 2);
+
+    // Start an app-driven replacement load and pause while its pipeline is in flight.
+    send(
+        &mut harness.client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"PUSH_MEDIA"}"#,
+    )
+    .await;
+    started.notified().await;
+
+    // Commands targeting the announced mediaSessionId 2 must still succeed.
+    send(
+        &mut harness.client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"PAUSE","requestId":61,"mediaSessionId":2}"#,
+    )
+    .await;
+    let paused = next_json(&mut harness.client).await;
+    assert_eq!(paused["type"], "MEDIA_STATUS");
+    assert_eq!(paused["requestId"], 61);
+    assert_eq!(paused["status"][0]["mediaSessionId"], 2);
+    assert_eq!(paused["status"][0]["playerState"], "PAUSED");
+
+    // Releasing the replacement load bumps mediaSessionId to 3.
+    release.notify_one();
+    let loading2 = next_json(&mut harness.client).await;
+    assert_eq!(loading2["status"][0]["mediaSessionId"], 3);
+    let buffering2 = next_json(&mut harness.client).await;
+    assert_eq!(buffering2["status"][0]["mediaSessionId"], 3);
+
+    // After natural finish, an unannounced app load must not make old STOP succeed.
+    harness
+        .hub
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 120.0,
+            duration: Some(120.0),
+            idle_reason: Some(vibecast_messages::IdleReason::Finished),
+        })
+        .await
+        .unwrap();
+    let finished = next_json(&mut harness.client).await;
+    assert_eq!(finished["status"][0]["playerState"], "IDLE");
+
+    send(
+        &mut harness.client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"PUSH_MEDIA"}"#,
+    )
+    .await;
+    started.notified().await;
+
+    send(
+        &mut harness.client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"STOP","requestId":62,"mediaSessionId":3}"#,
+    )
+    .await;
+    let rejected = next_json(&mut harness.client).await;
+    assert_eq!(rejected["type"], "INVALID_PLAYER_STATE");
+    assert_eq!(rejected["requestId"], 62);
+    assert_eq!(rejected["reason"], "No media loaded");
+
+    release.notify_one();
+    let loading3 = next_json(&mut harness.client).await;
+    assert_eq!(loading3["status"][0]["mediaSessionId"], 4);
+    let buffering3 = next_json(&mut harness.client).await;
+    assert_eq!(buffering3["status"][0]["mediaSessionId"], 4);
 }
