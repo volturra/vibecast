@@ -96,6 +96,23 @@ impl AppRegistry {
     pub fn all(&self) -> &[Arc<RegisteredApp>] {
         &self.all
     }
+
+    /// Deduplicated mDNS Cast app-ID subtypes opted into by registered apps,
+    /// in registration order.
+    #[must_use]
+    pub fn mdns_subtypes(&self) -> Vec<&'static str> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for app in &self.all {
+            for &subtype in app.manifest.mdns_subtypes {
+                let key = subtype.trim().to_ascii_lowercase();
+                if !key.is_empty() && seen.insert(key) {
+                    out.push(subtype);
+                }
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -179,5 +196,46 @@ mod tests {
             AppRegistry::new(vec![one, two]),
             Err(RegistryError::DuplicateAppKey { app_key, .. }) if app_key == "shared"
         ));
+    }
+
+    struct SubtypeProvider {
+        app_key: &'static str,
+        app_ids: &'static [&'static str],
+        subtypes: &'static [&'static str],
+    }
+
+    #[async_trait]
+    impl AppProvider for SubtypeProvider {
+        fn manifest(&self) -> AppManifest {
+            AppManifest::without_settings(self.app_key, self.app_ids, self.app_key)
+                .with_mdns_subtypes(self.subtypes)
+        }
+
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            unreachable!("registry tests do not launch apps")
+        }
+    }
+
+    #[test]
+    fn aggregates_and_deduplicates_mdns_subtypes_in_order() {
+        let registry = AppRegistry::new(vec![
+            Arc::new(SubtypeProvider {
+                app_key: "one",
+                app_ids: &["APP1"],
+                subtypes: &["CC32E753", ""],
+            }),
+            Arc::new(SubtypeProvider {
+                app_key: "two",
+                app_ids: &["APP2"],
+                subtypes: &["cc32e753", "DEADBEEF"],
+            }),
+        ])
+        .unwrap();
+
+        assert_eq!(registry.mdns_subtypes(), vec!["CC32E753", "DEADBEEF"]);
     }
 }

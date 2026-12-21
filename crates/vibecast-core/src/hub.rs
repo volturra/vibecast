@@ -1750,10 +1750,13 @@ impl DeviceHub {
         media_session_id: i64,
         mut media: PlaybackMedia,
     ) -> PlaybackMedia {
-        let (manifest_routes, license_routes) = collect_routes(&media);
+        // Clear any proxy handlers from a superseded load before attaching the new set.
+        self.unregister_proxies(session_id);
+        let (manifest_routes, license_routes, media_routes) = collect_routes(&media);
         let has_manifest = !manifest_routes.is_empty();
         let has_license = !license_routes.is_empty();
-        if !has_manifest && !has_license {
+        let has_media = !media_routes.is_empty();
+        if !has_manifest && !has_license && !has_media {
             return media;
         }
         let Some(session) = self.sessions.get(session_id) else {
@@ -1766,15 +1769,18 @@ impl DeviceHub {
             self.allow_loopback_proxy,
             manifest_routes,
             license_routes,
+            media_routes,
         ));
         let manifest_base =
             has_manifest.then(|| self.proxy.register_manifest(session_id, proxy.clone()));
         let license_base =
             has_license.then(|| self.proxy.register_license(session_id, proxy.clone()));
+        let media_base = has_media.then(|| self.proxy.register_media(session_id, proxy.clone()));
         rewrite_streams(
             &mut media,
             manifest_base.as_deref(),
             license_base.as_deref(),
+            media_base.as_deref(),
             media_session_id,
         );
         media
@@ -2249,6 +2255,7 @@ impl DeviceHub {
     fn unregister_proxies(&self, session_id: &str) {
         self.proxy.unregister_manifest(session_id);
         self.proxy.unregister_license(session_id);
+        self.proxy.unregister_media(session_id);
     }
 
     fn drop_connection(&mut self, conn_id: u64) {

@@ -12,7 +12,9 @@ use tokio_util::codec::Framed;
 
 use vibecast_cast::{message, namespace as ns, run_connection, AuthMaterial, ServerEvent};
 use vibecast_messages::{PlayerState, Volume};
-use vibecast_player_api::{LicenseHandler, ManifestHandler, Player, PlayerCommand, PlayerReport};
+use vibecast_player_api::{
+    LicenseHandler, ManifestHandler, MediaHandler, Player, PlayerCommand, PlayerReport,
+};
 use vibecast_proto::CastCodec;
 use vibecast_sdk::{
     AppContext, AppManifest, AppProvider, AppSession, AppSettingsSchema, LaunchCredentials,
@@ -81,6 +83,19 @@ impl ProxyRegistrar for FakeProxy {
             .lock()
             .unwrap()
             .push(format!("-manifest:{session_id}"));
+    }
+    fn register_media(&self, session_id: &str, _handler: Arc<dyn MediaHandler>) -> String {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("+media:{session_id}"));
+        format!("http://proxy/media/{session_id}")
+    }
+    fn unregister_media(&self, session_id: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("-media:{session_id}"));
     }
 }
 
@@ -2195,6 +2210,10 @@ async fn stale_error_does_not_abort_inflight_load_and_pipeline_stops_keep_order(
             String::new()
         }
         fn unregister_manifest(&self, _session_id: &str) {}
+        fn register_media(&self, _session_id: &str, _handler: Arc<dyn MediaHandler>) -> String {
+            String::new()
+        }
+        fn unregister_media(&self, _session_id: &str) {}
     }
 
     let settings = SettingsService::new(
@@ -4147,4 +4166,240 @@ async fn hub_forwards_content_id_in_playback_updates() {
     );
 
     harness.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn hub_registers_rewrites_and_unregisters_byte_source_media_proxy() {
+    #[derive(Debug)]
+    struct TestBytes(bytes::Bytes);
+
+    #[async_trait]
+    impl vibecast_sdk::MediaByteSource for TestBytes {
+        fn len(&self) -> Option<u64> {
+            Some(self.0.len() as u64)
+        }
+
+        async fn read_range(
+            &self,
+            start: u64,
+            end_exclusive: Option<u64>,
+        ) -> Result<bytes::Bytes, vibecast_sdk::MediaByteError> {
+            let start = start as usize;
+            let end = end_exclusive
+                .map(|e| (e as usize).min(self.0.len()))
+                .unwrap_or(self.0.len());
+            Ok(self.0.slice(start..end))
+        }
+    }
+
+    struct ByteSourceApp {
+        load_count: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AppSession for ByteSourceApp {
+        async fn resolve_media(
+            &self,
+            ctx: &AppContext,
+            _request: &LoadRequest,
+        ) -> Result<PlaybackMedia, MediaResolveError> {
+            let n = self
+                .load_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let source: Arc<dyn vibecast_sdk::MediaByteSource> =
+                    Arc::new(TestBytes(bytes::Bytes::from_static(b"hello-audio")));
+                Ok(PlaybackMedia::new(
+                    &ctx.session_id,
+                    vec![vibecast_sdk::PlaybackStream::byte_source(
+                        source,
+                        "audio/ogg",
+                    )],
+                    StreamType::Buffered,
+                ))
+            } else {
+                Ok(PlaybackMedia::new(
+                    &ctx.session_id,
+                    vec![vibecast_sdk::PlaybackStream::url(
+                        "https://cdn.example/next.mp3",
+                        "audio/mpeg",
+                    )],
+                    StreamType::Buffered,
+                ))
+            }
+        }
+    }
+
+    struct Provider(Arc<ByteSourceApp>);
+    #[async_trait]
+    impl AppProvider for Provider {
+        fn manifest(&self) -> AppManifest {
+            AppManifest::without_settings("bytes", &["BYTESAPP"], "Bytes")
+        }
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let app = Arc::new(ByteSourceApp {
+        load_count: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let registry = AppRegistry::new(vec![Arc::new(Provider(app))]).unwrap();
+    let player = Arc::new(FakePlayer::default());
+    let proxy = Arc::new(FakeProxy::default());
+    let settings = SettingsService::new(
+        SettingsCatalog::new(vec![
+            AppManifest::without_settings("bytes", &["BYTESAPP"], "Bytes").settings,
+        ])
+        .unwrap(),
+        Arc::new(MemorySettingsPersistence::default()),
+    )
+    .await
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("vibecast-hub-bytes-{}", uuid::Uuid::new_v4()));
+    let hub = DeviceHub::new(HubConfig {
+        identity: DeviceIdentity::new("Test".into(), "Model".into(), "dev-bytes".into()),
+        registry,
+        player: player.clone(),
+        proxy: proxy.clone(),
+        http: reqwest::Client::new(),
+        data_dir: dir.clone(),
+        volume: attenuation_volume(),
+        user_agent: "test".into(),
+        cast_device_capabilities: "0".into(),
+        capabilities: PlayerCapabilities::default(),
+        pipeline: MediaPipeline::with_default_negotiator(Vec::new()),
+        player_settings: settings.player("p1").unwrap(),
+    });
+    let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+    let (events_tx, mut events_rx) = mpsc::channel(64);
+    tokio::spawn(run_connection(
+        server_end,
+        1,
+        Arc::from("peer"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+    let handle = hub.handle();
+    let forward_handle = handle.clone();
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            if forward_handle.send_server_event(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    let hub_task = tokio::spawn(hub.run());
+    let mut client = Framed::new(client_end, CastCodec);
+
+    send(
+        &mut client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":1,"appId":"BYTESAPP"}"#,
+    )
+    .await;
+    let status = next_json(&mut client).await;
+    let transport_id = status["status"]["applications"][0]["transportId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    send(
+        &mut client,
+        ns::CONNECTION,
+        &transport_id,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport_id,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"track-1","streamType":"BUFFERED"}}"#,
+    )
+    .await;
+
+    // Wait for player Load with rewritten /media/... URL.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut first_url = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(PlayerCommand::Load { media, .. }) = player.commands().first() {
+            first_url = Some(media.streams[0].url.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let first_url = first_url.expect("expected player Load for ByteSource");
+    assert!(first_url.contains("/media/"), "got {first_url}");
+    assert!(first_url.contains("/b0?v="), "got {first_url}");
+    assert!(proxy
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.starts_with("+media:")));
+
+    // Superseding LOAD with a direct URL must unregister the old media handler.
+    let events_before = proxy.events.lock().unwrap().len();
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport_id,
+        r#"{"type":"LOAD","requestId":3,"media":{"contentId":"track-2","streamType":"BUFFERED"}}"#,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if player
+            .commands()
+            .iter()
+            .filter(|c| matches!(c, PlayerCommand::Load { .. }))
+            .count()
+            >= 2
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let new_events = proxy.events.lock().unwrap()[events_before..].to_vec();
+    assert!(
+        new_events.iter().any(|e| e.starts_with("-media:")),
+        "superseding load should unregister media proxy, got {new_events:?}"
+    );
+
+    // Stopping session unregisters media proxy.
+    let events_before_stop = proxy.events.lock().unwrap().len();
+    send(
+        &mut client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"STOP","requestId":4}"#,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut saw_stop_unregister = false;
+    while tokio::time::Instant::now() < deadline {
+        if proxy.events.lock().unwrap()[events_before_stop..]
+            .iter()
+            .any(|e| e.starts_with("-media:"))
+        {
+            saw_stop_unregister = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_stop_unregister,
+        "stop should unregister media proxy, got {:?}",
+        &proxy.events.lock().unwrap()[events_before_stop..]
+    );
+
+    handle.shutdown().await;
+    let _ = hub_task.await;
+    let _ = std::fs::remove_dir_all(dir);
 }

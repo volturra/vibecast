@@ -24,8 +24,8 @@ use tokio::sync::watch;
 use vibecast_audio_common::{send_validated_request, ProbeMode, SsrfSafeProxy};
 use vibecast_sdk::{
     base_mime, infer_container, is_loopback_host_str, is_video_mime, validate_outbound_dns,
-    validate_outbound_url, MediaProcessError, MediaProcessor, Platform, PlaybackMedia,
-    PlaybackStream, PlayerCapabilities, ProcessingContext, StreamSource, StreamType,
+    validate_outbound_url, MediaByteSource, MediaProcessError, MediaProcessor, Platform,
+    PlaybackMedia, PlaybackStream, PlayerCapabilities, ProcessingContext, StreamSource, StreamType,
 };
 
 pub use dash::{extract_audio_from_inline_mpd, extract_audio_from_inline_mpd_with_policy};
@@ -44,6 +44,8 @@ pub const DEFAULT_REMOTE_PULL_PLATFORMS: &[&str] = &["sonos", "dlna"];
 const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
 /// Upper bound on range requests for one relay source download.
 const MAX_RANGE_REQUESTS: usize = 256;
+/// Chunk size used when draining an in-process [`MediaByteSource`] to disk.
+const BYTE_SOURCE_CHUNK_BYTES: u64 = 256 * 1024;
 
 /// Output encoding strategy when preparing media via `ffmpeg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,9 +405,9 @@ impl FfmpegAudioProcessor {
             .map_err(|reason| MediaProcessError::IncompatibleMedia(reason.to_string()))?;
 
         let profile = select_encoding(source_mime, &ctx.capabilities);
-        let (muxer, suffix) = profile.muxer_and_suffix();
+        let (_, suffix) = profile.muxer_and_suffix();
         let output_path = self.relay.allocate_temp_path(suffix);
-        let mut temp_guard = TempFileCleanup::new(output_path.clone());
+        let temp_guard = TempFileCleanup::new(output_path.clone());
 
         // For non-manifest finite audio streams, pre-fetch via `send_validated_request`
         // and run `ffmpeg` with `-protocol_whitelist file` offline.
@@ -457,6 +459,81 @@ impl FfmpegAudioProcessor {
             ));
         }
 
+        self.run_ffmpeg_and_register(
+            ctx,
+            cancel_rx,
+            profile,
+            &ffmpeg_input,
+            use_file_only,
+            output_path,
+            temp_guard,
+            fetched_src_guard,
+        )
+        .await
+    }
+
+    async fn prepare_byte_source_via_relay(
+        &self,
+        ctx: &ProcessingContext,
+        cancel_rx: &watch::Receiver<bool>,
+        source: Arc<dyn MediaByteSource>,
+        source_mime: &str,
+    ) -> Result<(String, String), MediaProcessError> {
+        let profile = select_encoding(source_mime, &ctx.capabilities);
+        let (_, suffix) = profile.muxer_and_suffix();
+        let output_path = self.relay.allocate_temp_path(suffix);
+        let temp_guard = TempFileCleanup::new(output_path.clone());
+
+        let src_path = self.relay.allocate_temp_path("src");
+        let fetched_src_guard = TempFileCleanup::new(src_path.clone());
+        let max_src_bytes = self
+            .config
+            .max_media_bytes
+            .saturating_mul(2)
+            .max(self.config.max_media_bytes);
+
+        download_byte_source(
+            source,
+            self.config.prepare_timeout,
+            max_src_bytes,
+            &src_path,
+            cancel_rx,
+        )
+        .await?;
+
+        if *cancel_rx.borrow() {
+            return Err(MediaProcessError::ProcessingFailed(
+                "ffmpeg preparation cancelled on session stop".into(),
+            ));
+        }
+
+        let path_str = src_path.to_string_lossy().into_owned();
+        self.run_ffmpeg_and_register(
+            ctx,
+            cancel_rx,
+            profile,
+            &path_str,
+            true,
+            output_path,
+            temp_guard,
+            fetched_src_guard,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_ffmpeg_and_register(
+        &self,
+        ctx: &ProcessingContext,
+        cancel_rx: &watch::Receiver<bool>,
+        profile: AudioTranscodeProfile,
+        ffmpeg_input: &str,
+        use_file_only: bool,
+        output_path: PathBuf,
+        mut temp_guard: TempFileCleanup,
+        fetched_src_guard: TempFileCleanup,
+    ) -> Result<(String, String), MediaProcessError> {
+        let (muxer, _) = profile.muxer_and_suffix();
         let max_bytes_arg = self.config.max_media_bytes.saturating_add(1).to_string();
         let mut cmd = Command::new(&self.config.ffmpeg_bin);
         strip_proxy_env(&mut cmd);
@@ -466,7 +543,7 @@ impl FfmpegAudioProcessor {
         } else {
             cmd.args(["-protocol_whitelist", "http,tcp", "-rw_timeout", "15000000"]);
         }
-        cmd.args(["-i", &ffmpeg_input, "-map", "0:a:0", "-vn"]);
+        cmd.args(["-i", ffmpeg_input, "-map", "0:a:0", "-vn"]);
         cmd.args(profile.codec_args());
         cmd.args(["-threads", "1", "-fs", &max_bytes_arg, "-f", muxer]);
         if muxer == "ipod" {
@@ -828,6 +905,109 @@ async fn download_validated_audio(
     ))
 }
 
+async fn download_byte_source(
+    source: Arc<dyn MediaByteSource>,
+    timeout: Duration,
+    max_bytes: u64,
+    dest_path: &PathBuf,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<(), MediaProcessError> {
+    let expected_total = source.len();
+    if expected_total.is_some_and(|len| len > max_bytes) {
+        return Err(MediaProcessError::ProcessingFailed(
+            "audio byte source exceeds max_media_bytes limit".into(),
+        ));
+    }
+
+    let mut file = tokio::fs::File::create(dest_path)
+        .await
+        .map_err(|e| MediaProcessError::ProcessingFailed(format!("creating source temp: {e}")))?;
+    let mut total: u64 = 0;
+    let mut cancel_watch = cancel_rx.clone();
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        if *cancel_watch.borrow() {
+            return Err(MediaProcessError::ProcessingFailed(
+                "audio byte source download cancelled on session stop".into(),
+            ));
+        }
+        if expected_total.is_some_and(|len| total >= len) {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(MediaProcessError::ProcessingFailed(
+                "audio byte source download timed out".into(),
+            ));
+        }
+        let end_exclusive = match expected_total {
+            Some(len) => total.saturating_add(BYTE_SOURCE_CHUNK_BYTES).min(len),
+            None => total.saturating_add(BYTE_SOURCE_CHUNK_BYTES),
+        };
+        let requested_len = end_exclusive.saturating_sub(total);
+        if requested_len == 0 {
+            break;
+        }
+
+        let chunk = tokio::select! {
+            res = tokio::time::timeout(remaining, source.read_range(total, Some(end_exclusive))) => {
+                match res {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(err)) => {
+                        return Err(MediaProcessError::ProcessingFailed(format!(
+                            "reading audio byte source: {err}"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(MediaProcessError::ProcessingFailed(
+                            "audio byte source download timed out".into(),
+                        ));
+                    }
+                }
+            }
+            () = async { let _ = cancel_watch.wait_for(|&s| s).await; } => {
+                return Err(MediaProcessError::ProcessingFailed(
+                    "audio byte source download cancelled on session stop".into(),
+                ));
+            }
+        };
+
+        if chunk.is_empty() {
+            if expected_total.is_some_and(|len| total < len) {
+                return Err(MediaProcessError::ProcessingFailed(
+                    "audio byte source ended before advertised length".into(),
+                ));
+            }
+            break;
+        }
+        if chunk.len() as u64 > requested_len {
+            return Err(MediaProcessError::ProcessingFailed(
+                "audio byte source returned more bytes than requested".into(),
+            ));
+        }
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes {
+            return Err(MediaProcessError::ProcessingFailed(
+                "audio byte source exceeded max_media_bytes limit".into(),
+            ));
+        }
+        file.write_all(&chunk).await.map_err(|e| {
+            MediaProcessError::ProcessingFailed(format!("writing source temp file: {e}"))
+        })?;
+    }
+
+    if total == 0 {
+        return Err(MediaProcessError::ProcessingFailed(
+            "audio byte source was empty".into(),
+        ));
+    }
+    file.flush().await.map_err(|e| {
+        MediaProcessError::ProcessingFailed(format!("flushing source temp file: {e}"))
+    })?;
+    Ok(())
+}
+
 /// Parse `Content-Range: bytes <start>-<end>/<total>` into the start offset and
 /// the total length (`None` when the server sends `*`).
 fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
@@ -994,20 +1174,39 @@ impl MediaProcessor for FfmpegAudioProcessor {
             ));
         }
 
-        let StreamSource::Url(source_url) = candidate.source else {
+        if matches!(candidate.source, StreamSource::InlineManifest(_)) {
             media.streams = expanded;
             return Ok(media);
-        };
+        }
         let (cancel_rx, _cancel_guard) = self.register_session_cancel(&ctx.session_id);
         let (relay_url, relay_mime) = {
-            let audio_fut = self.prepare_via_relay(
-                ctx,
-                &cancel_rx,
-                &source_url,
-                &candidate.content_type,
-                &candidate.request_headers,
-                candidate.segment_query.as_deref(),
-            );
+            let audio_fut = async {
+                match candidate.source {
+                    StreamSource::Url(source_url) => {
+                        self.prepare_via_relay(
+                            ctx,
+                            &cancel_rx,
+                            &source_url,
+                            &candidate.content_type,
+                            &candidate.request_headers,
+                            candidate.segment_query.as_deref(),
+                        )
+                        .await
+                    }
+                    StreamSource::ByteSource(source) => {
+                        self.prepare_byte_source_via_relay(
+                            ctx,
+                            &cancel_rx,
+                            source,
+                            &candidate.content_type,
+                        )
+                        .await
+                    }
+                    StreamSource::InlineManifest(_) => {
+                        unreachable!("inline manifests returned above")
+                    }
+                }
+            };
             let art_fut = self.prepare_remote_artwork_if_needed(ctx, &cancel_rx, &mut media.images);
             tokio::pin!(audio_fut);
             tokio::pin!(art_fut);
@@ -2636,5 +2835,148 @@ mod tests {
             started.elapsed()
         );
         server.abort();
+    }
+
+    #[derive(Debug)]
+    struct TestByteSource {
+        data: bytes::Bytes,
+        advertise_len: bool,
+    }
+
+    #[async_trait]
+    impl MediaByteSource for TestByteSource {
+        fn len(&self) -> Option<u64> {
+            self.advertise_len.then_some(self.data.len() as u64)
+        }
+
+        async fn read_range(
+            &self,
+            start: u64,
+            end_exclusive: Option<u64>,
+        ) -> Result<bytes::Bytes, vibecast_sdk::MediaByteError> {
+            let start = start as usize;
+            if start > self.data.len() {
+                return Ok(bytes::Bytes::new());
+            }
+            let end = end_exclusive
+                .map(|e| (e as usize).min(self.data.len()))
+                .unwrap_or(self.data.len());
+            Ok(self.data.slice(start..end))
+        }
+    }
+
+    #[tokio::test]
+    async fn download_byte_source_respects_bounds_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = bytes::Bytes::from((0..5000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let source: Arc<dyn MediaByteSource> = Arc::new(TestByteSource {
+            data: data.clone(),
+            advertise_len: true,
+        });
+        let dest = dir.path().join("ok.src");
+        let (_tx, rx) = watch::channel(false);
+        download_byte_source(source.clone(), Duration::from_secs(5), 10_000, &dest, &rx)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), data.as_ref());
+
+        // Rejects oversized source up front.
+        let too_big_dest = dir.path().join("big.src");
+        let err = download_byte_source(
+            source.clone(),
+            Duration::from_secs(5),
+            100,
+            &too_big_dest,
+            &rx,
+        )
+        .await;
+        assert!(err.is_err());
+
+        // Rejects cancelled read immediately.
+        let (cancel_tx, cancel_rx) = watch::channel(true);
+        let _ = cancel_tx;
+        let cancel_dest = dir.path().join("cancel.src");
+        let err = download_byte_source(
+            source,
+            Duration::from_secs(5),
+            10_000,
+            &cancel_dest,
+            &cancel_rx,
+        )
+        .await;
+        assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn processor_adapts_byte_source_onto_relay_and_cleans_up_on_stop() {
+        // Skip gracefully if ffmpeg is not installed in the test environment.
+        let ffmpeg_ok = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ffmpeg_ok {
+            return;
+        }
+
+        // Synthesize a tiny valid WAV buffer using ffmpeg.
+        let synth = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.2",
+                "-f",
+                "wav",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(synth.status.success());
+
+        let proc = FfmpegAudioProcessor::start(FfmpegProcessorConfig {
+            bind_host: "127.0.0.1".into(),
+            public_host: Some("127.0.0.1".into()),
+            ..FfmpegProcessorConfig::default()
+        })
+        .await
+        .unwrap();
+
+        let source: Arc<dyn MediaByteSource> = Arc::new(TestByteSource {
+            data: bytes::Bytes::from(synth.stdout),
+            advertise_len: true,
+        });
+        let media = PlaybackMedia::new(
+            "bs-session",
+            vec![PlaybackStream::byte_source(source, "audio/wav")],
+            StreamType::Buffered,
+        );
+        let ctx = ProcessingContext {
+            session_id: "bs-session".into(),
+            app_id: "CC32E753".into(),
+            capabilities: sonos_caps(),
+            http: reqwest::Client::new(),
+        };
+
+        let out = proc.process(&ctx, media).await.unwrap();
+        let StreamSource::Url(relay_url) = &out.streams[0].source else {
+            panic!("expected ByteSource to be rewritten to relay URL");
+        };
+        assert!(relay_url.starts_with(&proc.relay().base_url()));
+
+        let resp = reqwest::get(relay_url).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(!resp.bytes().await.unwrap().is_empty());
+
+        proc.on_session_stop("bs-session").await;
+        let after = reqwest::get(relay_url).await.unwrap();
+        assert_eq!(after.status(), 404);
+
+        proc.shutdown().await;
     }
 }

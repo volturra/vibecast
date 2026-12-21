@@ -34,6 +34,6 @@ pub use protocol::{
 };
 pub use proxy::{
     LicenseHandler, LicenseRequest, LicenseResponse, ManifestHandler, ManifestProxyRequest,
-    ManifestProxyResponse, ProxyError, ProxyRegistrar, ProxyResult, RouteId, RouteIdParseError,
-    RouteKind,
+    ManifestProxyResponse, MediaHandler, MediaProxyMeta, MediaProxyRequest, MediaProxyResponse,
+    ProxyError, ProxyRegistrar, ProxyResult, RouteId, RouteIdParseError, RouteKind,
 };

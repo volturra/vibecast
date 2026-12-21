@@ -22,7 +22,9 @@ use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::header::{
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, ORIGIN, RANGE,
+};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -35,9 +37,10 @@ use url::Url;
 use vibecast_player_api::headers::{filter_upstream_headers, filter_upstream_response_headers};
 use vibecast_player_api::{
     normalize_and_validate_registration, AppSettingsPayload, ClientMessage, LicenseHandler,
-    LicenseRequest, ManifestHandler, ManifestProxyRequest, Player, PlayerCommand,
-    PlayerRegistration, PlayerReport, ProxyRegistrar, RouteId, ServerMessage, SettingOptionPayload,
-    SettingPayload, SettingsSnapshotMessage, SettingsUpdateResultMessage, SettingsUpdateStatus,
+    LicenseRequest, ManifestHandler, ManifestProxyRequest, MediaHandler, MediaProxyRequest, Player,
+    PlayerCommand, PlayerRegistration, PlayerReport, ProxyRegistrar, RouteId, RouteKind,
+    ServerMessage, SettingOptionPayload, SettingPayload, SettingsSnapshotMessage,
+    SettingsUpdateResultMessage, SettingsUpdateStatus,
 };
 use vibecast_sdk::{format_url_host, is_loopback_host_str};
 use vibecast_settings::{
@@ -102,6 +105,8 @@ impl Player for PlayerSink {
 
 const MAX_WS_CONNECTIONS: usize = 32;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on bytes read/buffered per HTTP media byte-range request.
+const MAX_MEDIA_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Shared, cheaply-cloneable bridge state (axum handler state).
 #[derive(Clone)]
@@ -110,6 +115,7 @@ struct BridgeState {
     settings: SettingsService,
     licenses: Arc<Mutex<HashMap<String, Arc<dyn LicenseHandler>>>>,
     manifests: Arc<Mutex<HashMap<String, Arc<dyn ManifestHandler>>>>,
+    media: Arc<Mutex<HashMap<String, Arc<dyn MediaHandler>>>>,
     resolved_host: Arc<str>,
     configured_port: u16,
     port: Arc<AtomicU16>,
@@ -131,6 +137,10 @@ impl BridgeState {
 
     fn manifest_handler(&self, session_id: &str) -> Option<Arc<dyn ManifestHandler>> {
         self.manifests.lock().unwrap().get(session_id).cloned()
+    }
+
+    fn media_handler(&self, session_id: &str) -> Option<Arc<dyn MediaHandler>> {
+        self.media.lock().unwrap().get(session_id).cloned()
     }
 
     fn serving_port(&self) -> Option<u16> {
@@ -179,6 +189,7 @@ impl PlayerBridge {
             settings,
             licenses: Arc::new(Mutex::new(HashMap::new())),
             manifests: Arc::new(Mutex::new(HashMap::new())),
+            media: Arc::new(Mutex::new(HashMap::new())),
             resolved_host: Arc::from(resolved_host.as_str()),
             configured_port: port,
             port: Arc::new(AtomicU16::new(0)),
@@ -289,6 +300,7 @@ impl PlayerBridge {
         self.state.port.store(0, Ordering::SeqCst);
         self.state.licenses.lock().unwrap().clear();
         self.state.manifests.lock().unwrap().clear();
+        self.state.media.lock().unwrap().clear();
         tracing::info!("player bridge stopped");
     }
 
@@ -347,6 +359,31 @@ impl PlayerBridge {
     pub fn unregister_manifest_handler(&self, session_id: &str) {
         self.state.manifests.lock().unwrap().remove(session_id);
     }
+
+    /// Register a session raw media byte-source handler; returns its proxy URL prefix.
+    pub fn register_media_handler(
+        &self,
+        session_id: impl Into<String>,
+        handler: Arc<dyn MediaHandler>,
+    ) -> String {
+        let session_id = session_id.into();
+        self.state
+            .media
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), handler);
+        format!(
+            "http://{}:{}/media/{}",
+            format_url_host(&self.state.resolved_host),
+            self.state.effective_port(),
+            session_id
+        )
+    }
+
+    /// Unregister a session raw media byte-source handler.
+    pub fn unregister_media_handler(&self, session_id: &str) {
+        self.state.media.lock().unwrap().remove(session_id);
+    }
 }
 
 impl ProxyRegistrar for PlayerBridge {
@@ -365,6 +402,14 @@ impl ProxyRegistrar for PlayerBridge {
     fn unregister_manifest(&self, session_id: &str) {
         self.unregister_manifest_handler(session_id);
     }
+
+    fn register_media(&self, session_id: &str, handler: Arc<dyn MediaHandler>) -> String {
+        self.register_media_handler(session_id.to_string(), handler)
+    }
+
+    fn unregister_media(&self, session_id: &str) {
+        self.unregister_media_handler(session_id);
+    }
 }
 
 fn router(state: BridgeState) -> Router {
@@ -377,6 +422,10 @@ fn router(state: BridgeState) -> Router {
         .route(
             "/manifest/{session_id}/{route_path}",
             get(manifest_handler).head(manifest_handler),
+        )
+        .route(
+            "/media/{session_id}/{route_path}",
+            get(media_handler).head(media_handler),
         )
         .with_state(state)
 }
@@ -965,6 +1014,366 @@ async fn manifest_handler(
             tracing::warn!(%error, "manifest request failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+fn parse_ascii_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+/// Parse a single HTTP `Range: bytes=...` header against an optional total size.
+/// Returns `(start, end_exclusive)` on success, or `Err(())` for invalid,
+/// multi-range, or unsatisfiable ranges (answered with HTTP 416).
+fn parse_byte_range(raw: &str, total_len: Option<u64>) -> Result<(u64, Option<u64>), ()> {
+    let trimmed = raw.trim();
+    let unit = trimmed.get(..6).ok_or(())?;
+    if !unit.eq_ignore_ascii_case("bytes=") {
+        return Err(());
+    }
+    let spec = trimmed[6..].trim();
+    if spec.is_empty() || spec.contains(',') {
+        return Err(());
+    }
+    let (start_str, end_str) = spec.split_once('-').ok_or(())?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        let suffix = parse_ascii_u64(end_str).ok_or(())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let total = total_len.ok_or(())?;
+        if total == 0 {
+            return Err(());
+        }
+        let start = total.saturating_sub(suffix);
+        return Ok((start, Some(total)));
+    }
+
+    let start = parse_ascii_u64(start_str).ok_or(())?;
+    if total_len == Some(0) || total_len.is_some_and(|total| start >= total) {
+        return Err(());
+    }
+    if end_str.is_empty() {
+        return Ok((start, total_len));
+    }
+
+    let end = parse_ascii_u64(end_str).ok_or(())?;
+    if end < start {
+        return Err(());
+    }
+    let clamped_end = total_len.map_or(end, |total| end.min(total - 1));
+    let end_exclusive = clamped_end.checked_add(1).ok_or(())?;
+    Ok((start, Some(end_exclusive)))
+}
+
+fn range_not_satisfiable(total_len: Option<u64>) -> Response {
+    let content_range = match total_len {
+        Some(total) => format!("bytes */{total}"),
+        None => "bytes */*".to_string(),
+    };
+    Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CONTENT_RANGE, content_range)
+        .header("x-content-type-options", "nosniff")
+        .header("cache-control", "no-store, max-age=0")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn media_content_range(start: u64, len: u64, total_len: Option<u64>) -> String {
+    let end_inclusive = start.saturating_add(len.saturating_sub(1));
+    match total_len {
+        Some(total) => format!("bytes {start}-{end_inclusive}/{total}"),
+        None => format!("bytes {start}-{end_inclusive}/*"),
+    }
+}
+
+async fn media_handler(
+    method: Method,
+    Path((session_id, route_path)): Path<(String, String)>,
+    State(state): State<BridgeState>,
+    request_headers: HeaderMap,
+) -> Response {
+    let Some(handler) = state.media_handler(&session_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let route_segment = route_path.split('.').next().unwrap_or("");
+    let Ok(route_id) = route_segment.parse::<RouteId>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if route_id.kind() != RouteKind::Media {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let Some(meta) = handler.media_meta(route_id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let is_head = method == Method::HEAD;
+    let filtered_headers = filter_upstream_headers(&request_headers);
+    let max_chunk = MAX_MEDIA_CHUNK_BYTES as u64;
+
+    let mut range_values = request_headers.get_all(RANGE).iter();
+    let requested_range = match (range_values.next(), range_values.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return range_not_satisfiable(meta.total_len),
+        (Some(val), None) => {
+            let Ok(raw) = val.to_str() else {
+                return range_not_satisfiable(meta.total_len);
+            };
+            match parse_byte_range(raw, meta.total_len) {
+                Ok(parsed) => Some(parsed),
+                Err(()) => return range_not_satisfiable(meta.total_len),
+            }
+        }
+    };
+
+    if is_head {
+        let mut builder = Response::builder()
+            .header(CONTENT_TYPE, &meta.content_type)
+            .header(ACCEPT_RANGES, "bytes")
+            .header("x-content-type-options", "nosniff")
+            .header("cache-control", "no-store, max-age=0");
+        if let Some((start, end_exclusive)) = requested_range {
+            let bounded_end = match end_exclusive {
+                Some(end) => Some(end.min(start.saturating_add(max_chunk))),
+                None => Some(start.saturating_add(max_chunk)),
+            };
+            builder = builder.status(StatusCode::PARTIAL_CONTENT);
+            if let Some(end) = bounded_end {
+                let len = end.saturating_sub(start);
+                if meta.total_len.is_some() {
+                    builder = builder.header(CONTENT_LENGTH, len.to_string()).header(
+                        CONTENT_RANGE,
+                        media_content_range(start, len, meta.total_len),
+                    );
+                }
+            }
+        } else {
+            builder = builder.status(StatusCode::OK);
+            if let Some(total) = meta.total_len {
+                builder = builder.header(CONTENT_LENGTH, total.to_string());
+            }
+        }
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    if let Some((start, end_exclusive)) = requested_range {
+        let bounded_end = match end_exclusive {
+            Some(end) => end.min(start.saturating_add(max_chunk)),
+            None => start.saturating_add(max_chunk),
+        };
+        let requested_len = bounded_end.saturating_sub(start);
+        let request = MediaProxyRequest {
+            session_id,
+            route_id,
+            method,
+            headers: filtered_headers,
+            start,
+            end_exclusive: Some(bounded_end),
+        };
+        match handler.handle_media(request).await {
+            Ok(response) => {
+                if response.status >= 400 {
+                    if response.status == StatusCode::RANGE_NOT_SATISFIABLE.as_u16() {
+                        return range_not_satisfiable(response.total_len.or(meta.total_len));
+                    }
+                    return Response::builder()
+                        .status(response.status)
+                        .header(CONTENT_TYPE, response.content_type)
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header("x-content-type-options", "nosniff")
+                        .header("cache-control", "no-store, max-age=0")
+                        .body(Body::from(response.body))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+                let actual_len = response.body.len() as u64;
+                if actual_len > requested_len || actual_len > max_chunk {
+                    tracing::warn!(
+                        actual_len,
+                        requested_len,
+                        "media handler exceeded requested range bound"
+                    );
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+                let total_len = response.total_len.or(meta.total_len);
+                if actual_len == 0 {
+                    return range_not_satisfiable(total_len);
+                }
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(CONTENT_TYPE, response.content_type)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CONTENT_LENGTH, actual_len.to_string())
+                    .header(
+                        CONTENT_RANGE,
+                        media_content_range(start, actual_len, total_len),
+                    )
+                    .header("x-content-type-options", "nosniff")
+                    .header("cache-control", "no-store, max-age=0")
+                    .body(Body::from(response.body))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }
+            Err(error) => {
+                tracing::warn!(%error, "media range request failed");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    } else if meta.total_len == Some(0) {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, meta.content_type)
+            .header(ACCEPT_RANGES, "bytes")
+            .header(CONTENT_LENGTH, "0")
+            .header("x-content-type-options", "nosniff")
+            .header("cache-control", "no-store, max-age=0")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else if meta.total_len.is_some_and(|total| total <= max_chunk) {
+        let total = meta.total_len.unwrap_or(0);
+        let request = MediaProxyRequest {
+            session_id,
+            route_id,
+            method,
+            headers: filtered_headers,
+            start: 0,
+            end_exclusive: Some(total),
+        };
+        match handler.handle_media(request).await {
+            Ok(response) => {
+                if response.status >= 400 {
+                    return Response::builder()
+                        .status(response.status)
+                        .header(CONTENT_TYPE, response.content_type)
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header("x-content-type-options", "nosniff")
+                        .header("cache-control", "no-store, max-age=0")
+                        .body(Body::from(response.body))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+                let actual_len = response.body.len() as u64;
+                if actual_len > max_chunk {
+                    tracing::warn!(actual_len, max_chunk, "media handler exceeded chunk bound");
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, response.content_type)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CONTENT_LENGTH, actual_len.to_string())
+                    .header("x-content-type-options", "nosniff")
+                    .header("cache-control", "no-store, max-age=0")
+                    .body(Body::from(response.body))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }
+            Err(error) => {
+                tracing::warn!(%error, "media request failed");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    } else {
+        // Large or unknown-length resource: stream in bounded chunks so the
+        // bridge never buffers the entire resource in memory.
+        let total_len = meta.total_len;
+        let content_type = meta.content_type;
+        struct StreamState {
+            handler: Arc<dyn MediaHandler>,
+            session_id: String,
+            route_id: RouteId,
+            headers: HeaderMap,
+            offset: u64,
+            total_len: Option<u64>,
+            done: bool,
+        }
+        let init = StreamState {
+            handler,
+            session_id,
+            route_id,
+            headers: filtered_headers,
+            offset: 0,
+            total_len,
+            done: false,
+        };
+        let stream = futures_util::stream::unfold(init, move |mut st| async move {
+            if st.done || st.total_len.is_some_and(|t| st.offset >= t) {
+                return None;
+            }
+            let end = match st.total_len {
+                Some(t) => st.offset.saturating_add(max_chunk).min(t),
+                None => st.offset.saturating_add(max_chunk),
+            };
+            let requested_len = end.saturating_sub(st.offset);
+            let req = MediaProxyRequest {
+                session_id: st.session_id.clone(),
+                route_id: st.route_id,
+                method: Method::GET,
+                headers: st.headers.clone(),
+                start: st.offset,
+                end_exclusive: Some(end),
+            };
+            match st.handler.handle_media(req).await {
+                Ok(resp) => {
+                    if resp.status >= 400 {
+                        st.done = true;
+                        return Some((
+                            Err(std::io::Error::other(format!(
+                                "media handler returned HTTP {}",
+                                resp.status
+                            ))),
+                            st,
+                        ));
+                    }
+                    let chunk_len = resp.body.len() as u64;
+                    if chunk_len > requested_len || chunk_len > max_chunk {
+                        st.done = true;
+                        return Some((
+                            Err(std::io::Error::other("media handler exceeded chunk bound")),
+                            st,
+                        ));
+                    }
+                    if chunk_len == 0 {
+                        if st.total_len.is_some_and(|t| st.offset < t) {
+                            st.done = true;
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "media source ended before advertised length",
+                                )),
+                                st,
+                            ));
+                        }
+                        return None;
+                    }
+                    st.offset = st.offset.saturating_add(chunk_len);
+                    Some((Ok(resp.body), st))
+                }
+                Err(error) => {
+                    st.done = true;
+                    Some((Err(std::io::Error::other(error.to_string())), st))
+                }
+            }
+        });
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, content_type)
+            .header(ACCEPT_RANGES, "bytes")
+            .header("x-content-type-options", "nosniff")
+            .header("cache-control", "no-store, max-age=0");
+        if let Some(total) = total_len {
+            builder = builder.header(CONTENT_LENGTH, total.to_string());
+        }
+        builder
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     }
 }
 
@@ -1893,5 +2302,201 @@ mod tests {
         cross_scheme.insert(ORIGIN, "https://localhost".parse().unwrap());
         cross_scheme.insert(HOST, "localhost".parse().unwrap());
         assert!(!is_allowed_ws_origin(&cross_scheme, "127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn media_route_serves_get_head_ranges_416_bounds_and_404_after_unregister() {
+        use vibecast_player_api::{MediaHandler, MediaProxyMeta, MediaProxyResponse};
+
+        struct MemMediaHandler {
+            data: Bytes,
+            content_type: String,
+            expose_len: bool,
+        }
+
+        #[async_trait]
+        impl MediaHandler for MemMediaHandler {
+            async fn media_meta(&self, route_id: RouteId) -> Option<MediaProxyMeta> {
+                (route_id == RouteId::media(0)).then(|| MediaProxyMeta {
+                    content_type: self.content_type.clone(),
+                    total_len: self.expose_len.then_some(self.data.len() as u64),
+                })
+            }
+
+            async fn handle_media(
+                &self,
+                request: MediaProxyRequest,
+            ) -> ProxyResult<MediaProxyResponse> {
+                if request.route_id != RouteId::media(0) {
+                    return Ok(MediaProxyResponse {
+                        body: Bytes::new(),
+                        content_type: "text/plain".into(),
+                        total_len: None,
+                        status: 404,
+                        headers: HeaderMap::new(),
+                    });
+                }
+                let start = request.start as usize;
+                let end = request
+                    .end_exclusive
+                    .map(|e| (e as usize).min(self.data.len()))
+                    .unwrap_or(self.data.len());
+                if start >= self.data.len() && !self.data.is_empty() {
+                    return Ok(MediaProxyResponse {
+                        body: Bytes::new(),
+                        content_type: "text/plain".into(),
+                        total_len: self.expose_len.then_some(self.data.len() as u64),
+                        status: 416,
+                        headers: HeaderMap::new(),
+                    });
+                }
+                Ok(MediaProxyResponse {
+                    body: self.data.slice(start..end),
+                    content_type: self.content_type.clone(),
+                    total_len: self.expose_len.then_some(self.data.len() as u64),
+                    status: 200,
+                    headers: HeaderMap::new(),
+                })
+            }
+        }
+
+        let (b, _rx) = bridge().await;
+        let payload = Bytes::from_static(b"0123456789abcdef");
+        let url_base = b.register_media_handler(
+            "sess1",
+            Arc::new(MemMediaHandler {
+                data: payload.clone(),
+                content_type: "audio/ogg".into(),
+                expose_len: true,
+            }),
+        );
+        assert_eq!(url_base, "http://127.0.0.1:0/media/sess1");
+        let send = |method: Method, uri: &str, range: Option<&str>| {
+            let state = b.state.clone();
+            let uri = uri.to_string();
+            let range = range.map(str::to_string);
+            async move {
+                let mut builder = Request::builder().method(method).uri(uri);
+                if let Some(r) = range {
+                    builder = builder.header(RANGE, r);
+                }
+                let req = builder.body(Body::empty()).unwrap();
+                tower::ServiceExt::oneshot(router(state), req)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 200 full GET.
+        let full = send(Method::GET, "/media/sess1/b0?v=1", None).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers().get(ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(full.headers().get(CONTENT_TYPE).unwrap(), "audio/ogg");
+        assert_eq!(full.headers().get(CONTENT_LENGTH).unwrap(), "16");
+        assert_eq!(
+            to_bytes(full.into_body(), usize::MAX).await.unwrap(),
+            payload
+        );
+
+        // HEAD without Range.
+        let head = send(Method::HEAD, "/media/sess1/b0?v=1", None).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers().get(ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(head.headers().get(CONTENT_LENGTH).unwrap(), "16");
+        assert!(to_bytes(head.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 206 partial GET.
+        let partial = send(Method::GET, "/media/sess1/b0?v=1", Some("bytes=2-5")).await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial.headers().get(CONTENT_RANGE).unwrap(),
+            "bytes 2-5/16"
+        );
+        assert_eq!(partial.headers().get(CONTENT_LENGTH).unwrap(), "4");
+        assert_eq!(
+            to_bytes(partial.into_body(), usize::MAX).await.unwrap(),
+            Bytes::from_static(b"2345")
+        );
+
+        // 206 suffix range.
+        let suffix = send(Method::GET, "/media/sess1/b0?v=1", Some("bytes=-4")).await;
+        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            suffix.headers().get(CONTENT_RANGE).unwrap(),
+            "bytes 12-15/16"
+        );
+        assert_eq!(
+            to_bytes(suffix.into_body(), usize::MAX).await.unwrap(),
+            Bytes::from_static(b"cdef")
+        );
+
+        // 416 out-of-range and malformed ranges.
+        for bad in ["bytes=99-120", "bytes=5-2", "bytes=0-1,3-4", "items=0-1"] {
+            let resp = send(Method::GET, "/media/sess1/b0?v=1", Some(bad)).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "expected 416 for {bad}"
+            );
+            assert_eq!(resp.headers().get(CONTENT_RANGE).unwrap(), "bytes */16");
+        }
+
+        // 400 on wrong route kind.
+        let bad_route = send(Method::GET, "/media/sess1/m0?v=1", None).await;
+        assert_eq!(bad_route.status(), StatusCode::BAD_REQUEST);
+
+        // 404 on unknown route index.
+        let missing_route = send(Method::GET, "/media/sess1/b9?v=1", None).await;
+        assert_eq!(missing_route.status(), StatusCode::NOT_FOUND);
+
+        // Bounded hostile range on a resource larger than MAX_MEDIA_CHUNK_BYTES.
+        let large_len = MAX_MEDIA_CHUNK_BYTES + 128;
+        b.register_media_handler(
+            "sess-large",
+            Arc::new(MemMediaHandler {
+                data: Bytes::from(vec![b'x'; large_len]),
+                content_type: "audio/mpeg".into(),
+                expose_len: true,
+            }),
+        );
+        let hostile_range = format!("bytes=0-{}", u64::MAX / 2);
+        let hostile = send(Method::GET, "/media/sess-large/b0", Some(&hostile_range)).await;
+        assert_eq!(hostile.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            hostile.headers().get(CONTENT_RANGE).unwrap(),
+            &format!("bytes 0-{}/{large_len}", MAX_MEDIA_CHUNK_BYTES - 1)
+        );
+        assert_eq!(
+            to_bytes(hostile.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .len(),
+            MAX_MEDIA_CHUNK_BYTES
+        );
+
+        // Large resource GET without Range streams all bytes cleanly.
+        let streamed = send(Method::GET, "/media/sess-large/b0", None).await;
+        assert_eq!(streamed.status(), StatusCode::OK);
+        assert_eq!(
+            streamed.headers().get(CONTENT_LENGTH).unwrap(),
+            &large_len.to_string()
+        );
+        assert_eq!(
+            to_bytes(streamed.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .len(),
+            large_len
+        );
+
+        // Unregister removes route -> 404.
+        b.unregister_media_handler("sess1");
+        let after = send(Method::GET, "/media/sess1/b0?v=1", None).await;
+        assert_eq!(after.status(), StatusCode::NOT_FOUND);
+
+        b.stop().await;
     }
 }

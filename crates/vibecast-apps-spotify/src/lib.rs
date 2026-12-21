@@ -1,0 +1,759 @@
+//! Bundled Spotify Cast application (`CC32E753`).
+//!
+//! Implements the Spotify Cast JSON handshake on
+//! `urn:x-cast:com.spotify.chromecast.secure.v1` and delegates actual Spotify
+//! Connect authentication and audio streaming to a pluggable
+//! [`SpotifyConnectBackend`]. By default [`UnconfiguredConnectBackend`] is used
+//! so the receiver pulls in neither `librespot` nor `rsa`.
+
+#![forbid(unsafe_code)]
+
+mod backend;
+mod protocol;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::task::JoinHandle;
+use vibecast_sdk::{
+    AppContext, AppManifest, AppProvider, AppSession, LaunchCredentials, LaunchError, LoadRequest,
+    MediaResolveCode, MediaResolveError, MessageDisposition, PlaybackController, PlaybackMedia,
+    PlaybackState, VolumeState,
+};
+
+pub use backend::{
+    SpotifyAddUserRequest, SpotifyBackendEvent, SpotifyConnectBackend, SpotifyConnectError,
+    SpotifyConnectInfo, SpotifyConnectSession, SpotifyTrack, UnconfiguredConnectBackend,
+};
+pub use protocol::{SPOTIFY_APP_ID, SPOTIFY_APP_KEY, SPOTIFY_DISPLAY_NAME, SPOTIFY_NAMESPACE};
+
+/// Spotify Cast application provider.
+pub struct SpotifyApp {
+    backend: Arc<dyn SpotifyConnectBackend>,
+}
+
+impl std::fmt::Debug for SpotifyApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpotifyApp").finish_non_exhaustive()
+    }
+}
+
+impl Default for SpotifyApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpotifyApp {
+    /// Construct a provider using the default [`UnconfiguredConnectBackend`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            backend: Arc::new(UnconfiguredConnectBackend),
+        }
+    }
+
+    /// Construct a provider wired to a custom [`SpotifyConnectBackend`].
+    #[must_use]
+    pub fn with_backend(backend: Arc<dyn SpotifyConnectBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+#[async_trait]
+impl AppProvider for SpotifyApp {
+    fn manifest(&self) -> AppManifest {
+        AppManifest::without_settings(SPOTIFY_APP_KEY, &[SPOTIFY_APP_ID], SPOTIFY_DISPLAY_NAME)
+            .with_namespaces(&[SPOTIFY_NAMESPACE])
+            .with_mdns_subtypes(&[SPOTIFY_APP_ID])
+    }
+
+    async fn launch(
+        &self,
+        _ctx: &AppContext,
+        _credentials: LaunchCredentials,
+    ) -> Result<Arc<dyn AppSession>, LaunchError> {
+        Ok(Arc::new(SpotifySession {
+            backend: Arc::clone(&self.backend),
+            active: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+        }))
+    }
+}
+
+struct ActiveConnectSession {
+    session: Arc<dyn SpotifyConnectSession>,
+    cancel_tx: watch::Sender<bool>,
+    pump_task: JoinHandle<()>,
+}
+
+struct SpotifySession {
+    backend: Arc<dyn SpotifyConnectBackend>,
+    active: Mutex<Option<ActiveConnectSession>>,
+    stopped: AtomicBool,
+}
+
+impl SpotifySession {
+    async fn replace_active(
+        &self,
+        next: Option<ActiveConnectSession>,
+    ) -> Option<ActiveConnectSession> {
+        let mut guard = self.active.lock().await;
+        if self.stopped.load(Ordering::SeqCst) {
+            return next;
+        }
+        std::mem::replace(&mut *guard, next)
+    }
+
+    async fn shutdown_active(active: ActiveConnectSession) {
+        let _ = active.cancel_tx.send(true);
+        active.session.on_stop().await;
+        let _ = active.pump_task.await;
+    }
+
+    async fn handle_add_user(&self, ctx: &AppContext, req: SpotifyAddUserRequest) {
+        let interaction_ids = req.interaction_ids.clone();
+        let (event_tx, event_rx) = mpsc::channel(32);
+        match self.backend.add_user(req, event_tx).await {
+            Ok(connect_session) => {
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let session_id = ctx.session_id.clone();
+                let playback = ctx.playback_controller();
+                let pump_task = tokio::spawn(pump_backend_events(
+                    session_id, event_rx, playback, cancel_rx,
+                ));
+                let candidate = ActiveConnectSession {
+                    session: connect_session,
+                    cancel_tx,
+                    pump_task,
+                };
+                if let Some(old_or_rejected) = self.replace_active(Some(candidate)).await {
+                    Self::shutdown_active(old_or_rejected).await;
+                }
+                if self.stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                ctx.send_custom(
+                    SPOTIFY_NAMESPACE,
+                    protocol::add_user_response(&interaction_ids),
+                )
+                .await;
+                ctx.send_custom(
+                    SPOTIFY_NAMESPACE,
+                    protocol::transfer_success(&interaction_ids),
+                )
+                .await;
+            }
+            Err(error @ SpotifyConnectError::TransferFailed(_)) => {
+                tracing::warn!(code = error.wire_code(), "Spotify Connect transfer failed");
+                ctx.send_custom(
+                    SPOTIFY_NAMESPACE,
+                    protocol::add_user_response(&interaction_ids),
+                )
+                .await;
+                ctx.send_custom(
+                    SPOTIFY_NAMESPACE,
+                    protocol::transfer_error(&error, &interaction_ids),
+                )
+                .await;
+            }
+            Err(error) => {
+                tracing::warn!(code = error.wire_code(), "Spotify Connect addUser failed");
+                ctx.send_custom(
+                    SPOTIFY_NAMESPACE,
+                    protocol::add_user_error(&error, &interaction_ids),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+async fn pump_backend_events(
+    session_id: String,
+    mut event_rx: mpsc::Receiver<SpotifyBackendEvent>,
+    playback: Arc<dyn PlaybackController>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    loop {
+        let event = tokio::select! {
+            _ = cancel_rx.wait_for(|&stopped| stopped) => break,
+            event = event_rx.recv() => event,
+        };
+        let Some(event) = event else { break };
+        match event {
+            SpotifyBackendEvent::Load(track) => {
+                playback.load(track.into_playback_media(&session_id)).await;
+            }
+            SpotifyBackendEvent::Play => playback.play().await,
+            SpotifyBackendEvent::Pause => playback.pause().await,
+            SpotifyBackendEvent::Seek(position) => playback.seek(position).await,
+            SpotifyBackendEvent::Stop => playback.stop().await,
+            SpotifyBackendEvent::SetVolume { level, muted } => {
+                playback.set_volume(level.clamp(0.0, 1.0), muted).await;
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl AppSession for SpotifySession {
+    async fn resolve_media(
+        &self,
+        _ctx: &AppContext,
+        _request: &LoadRequest,
+    ) -> Result<PlaybackMedia, MediaResolveError> {
+        Err(MediaResolveError::new(
+            MediaResolveCode::InvalidRequest,
+            "Spotify playback is driven through Spotify Connect",
+        ))
+    }
+
+    async fn on_message(
+        &self,
+        ctx: &AppContext,
+        namespace: &str,
+        data: &Value,
+    ) -> MessageDisposition {
+        if namespace != SPOTIFY_NAMESPACE {
+            return MessageDisposition::Unhandled;
+        }
+        match protocol::parse_inbound(data) {
+            Ok(protocol::InboundMessage::GetInfo { interaction_ids }) => {
+                let info = self.backend.info(&ctx.receiver);
+                ctx.send_custom(
+                    SPOTIFY_NAMESPACE,
+                    protocol::get_info_response(&info, &interaction_ids),
+                )
+                .await;
+                MessageDisposition::Handled
+            }
+            Ok(protocol::InboundMessage::AddUser(request)) => {
+                self.handle_add_user(ctx, request).await;
+                MessageDisposition::Handled
+            }
+            Ok(protocol::InboundMessage::Unknown { message_type }) => {
+                tracing::debug!(message_type, "ignoring unhandled Spotify Cast message type");
+                MessageDisposition::Unhandled
+            }
+            Err(protocol::ParseError::InvalidAddUserPayload) => {
+                tracing::warn!("rejected malformed Spotify addUser payload");
+                let ids = data
+                    .get("payload")
+                    .and_then(|p| p.get("interactionIDs"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                ctx.send_custom(SPOTIFY_NAMESPACE, protocol::invalid_add_user_error(&ids))
+                    .await;
+                MessageDisposition::Handled
+            }
+            Err(protocol::ParseError::InvalidEnvelope) => {
+                tracing::warn!("rejected malformed Spotify Cast message envelope");
+                MessageDisposition::Handled
+            }
+        }
+    }
+
+    async fn on_playback_update(&self, _ctx: &AppContext, state: PlaybackState) {
+        let session = self
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .map(|active| Arc::clone(&active.session));
+        if let Some(session) = session {
+            session.on_playback_update(state).await;
+        }
+    }
+
+    async fn on_volume_update(&self, _ctx: &AppContext, volume: VolumeState) {
+        let session = self
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .map(|active| Arc::clone(&active.session));
+        if let Some(session) = session {
+            session.on_volume_update(volume).await;
+        }
+    }
+
+    async fn on_stop(&self, _ctx: &AppContext) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let active = self.active.lock().await.take();
+        if let Some(active) = active {
+            Self::shutdown_active(active).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use serde_json::json;
+    use vibecast_sdk::{
+        MediaByteError, MediaByteSource, MediaImage, NoopSenderChannel, PlayerState,
+        ReceiverContext, SenderChannel, StreamSource,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct CapturingSender {
+        sent: Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait]
+    impl SenderChannel for CapturingSender {
+        async fn send_custom(&self, namespace: &str, data: Value) {
+            self.sent.lock().await.push((namespace.to_string(), data));
+        }
+
+        async fn broadcast_custom(&self, namespace: &str, data: Value) {
+            self.sent.lock().await.push((namespace.to_string(), data));
+        }
+    }
+
+    #[derive(Default)]
+    struct CapturingPlayback {
+        loads: Mutex<Vec<PlaybackMedia>>,
+        ops: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl PlaybackController for CapturingPlayback {
+        async fn load(&self, media: PlaybackMedia) {
+            self.loads.lock().await.push(media);
+            self.ops.lock().await.push("load".into());
+        }
+        async fn play(&self) {
+            self.ops.lock().await.push("play".into());
+        }
+        async fn pause(&self) {
+            self.ops.lock().await.push("pause".into());
+        }
+        async fn seek(&self, position: f64) {
+            self.ops.lock().await.push(format!("seek:{position}"));
+        }
+        async fn stop(&self) {
+            self.ops.lock().await.push("stop".into());
+        }
+        async fn set_volume(&self, level: f64, muted: bool) {
+            self.ops.lock().await.push(format!("vol:{level}:{muted}"));
+        }
+    }
+
+    #[derive(Debug)]
+    struct StaticBytes(Bytes);
+
+    #[async_trait]
+    impl MediaByteSource for StaticBytes {
+        fn len(&self) -> Option<u64> {
+            Some(self.0.len() as u64)
+        }
+        async fn read_range(
+            &self,
+            start: u64,
+            end_exclusive: Option<u64>,
+        ) -> Result<Bytes, MediaByteError> {
+            let s = start as usize;
+            let e = end_exclusive
+                .map(|x| (x as usize).min(self.0.len()))
+                .unwrap_or(self.0.len());
+            Ok(self.0.slice(s..e))
+        }
+    }
+
+    struct MockConnectSession {
+        playback_updates: Mutex<Vec<PlaybackState>>,
+        volume_updates: Mutex<Vec<VolumeState>>,
+        stopped: AtomicBool,
+    }
+
+    #[async_trait]
+    impl SpotifyConnectSession for MockConnectSession {
+        async fn on_playback_update(&self, state: PlaybackState) {
+            self.playback_updates.lock().await.push(state);
+        }
+        async fn on_volume_update(&self, volume: VolumeState) {
+            self.volume_updates.lock().await.push(volume);
+        }
+        async fn on_stop(&self) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct MockBackend {
+        session: Arc<MockConnectSession>,
+        events_out: Mutex<Option<mpsc::Sender<SpotifyBackendEvent>>>,
+        fail_with: Mutex<Option<SpotifyConnectError>>,
+        last_request: Mutex<Option<SpotifyAddUserRequest>>,
+    }
+
+    #[async_trait]
+    impl SpotifyConnectBackend for MockBackend {
+        fn info(&self, receiver: &ReceiverContext) -> SpotifyConnectInfo {
+            let mut info = SpotifyConnectInfo::from_receiver(receiver);
+            info.public_key = "BASE64PUBKEY".into();
+            info.client_id = "CLIENTID123".into();
+            info
+        }
+
+        async fn add_user(
+            &self,
+            request: SpotifyAddUserRequest,
+            events: mpsc::Sender<SpotifyBackendEvent>,
+        ) -> Result<Arc<dyn SpotifyConnectSession>, SpotifyConnectError> {
+            *self.last_request.lock().await = Some(request);
+            if let Some(err) = self.fail_with.lock().await.take() {
+                return Err(err);
+            }
+            *self.events_out.lock().await = Some(events);
+            Ok(Arc::clone(&self.session) as Arc<dyn SpotifyConnectSession>)
+        }
+    }
+
+    fn make_ctx(
+        sender: Arc<dyn SenderChannel>,
+        playback: Arc<dyn PlaybackController>,
+    ) -> AppContext {
+        let mut receiver =
+            ReceiverContext::new("Living Room", "Vibecast Box", "device-abc", PathBuf::new());
+        receiver.user_agent = "vibecast-test".into();
+        AppContext::new(
+            "sess-sp",
+            "tr-sp",
+            SPOTIFY_APP_ID,
+            Default::default(),
+            receiver,
+            sender,
+        )
+        .with_playback_controller(playback)
+    }
+
+    #[tokio::test]
+    async fn manifest_declares_app_id_namespace_and_mdns_subtype() {
+        let app = SpotifyApp::default();
+        let manifest = app.manifest();
+        assert_eq!(manifest.app_key, "spotify");
+        assert_eq!(manifest.app_ids, &["CC32E753"]);
+        assert_eq!(manifest.display_name, "Spotify");
+        assert_eq!(manifest.namespaces, &[SPOTIFY_NAMESPACE]);
+        assert_eq!(manifest.mdns_subtypes, &["CC32E753"]);
+    }
+
+    #[tokio::test]
+    async fn get_info_and_unconfigured_add_user_return_protocol_envelopes() {
+        let app = SpotifyApp::default();
+        let sender = Arc::new(CapturingSender::default());
+        let ctx = make_ctx(sender.clone(), Arc::new(CapturingPlayback::default()));
+        let session = app
+            .launch(&ctx, LaunchCredentials::default())
+            .await
+            .unwrap();
+
+        let disp = session
+            .on_message(
+                &ctx,
+                SPOTIFY_NAMESPACE,
+                &json!({"type": "getInfo", "payload": {"interactionIDs": ["id-1"]}}),
+            )
+            .await;
+        assert_eq!(disp, MessageDisposition::Handled);
+
+        let disp = session
+            .on_message(
+                &ctx,
+                SPOTIFY_NAMESPACE,
+                &json!({
+                    "type": "addUser",
+                    "payload": {
+                        "userName": "secret-user",
+                        "hashedUserName": "secret-hash",
+                        "blob": "super-secret-blob",
+                        "tokenType": "default",
+                        "interactionIDs": ["id-2"]
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(disp, MessageDisposition::Handled);
+
+        let sent = sender.sent.lock().await;
+        assert_eq!(sent.len(), 2);
+
+        let info = &sent[0].1;
+        assert_eq!(sent[0].0, SPOTIFY_NAMESPACE);
+        assert_eq!(info["type"], "getInfoResponse");
+        assert_eq!(info["payload"]["deviceID"], "device-abc");
+        assert_eq!(info["payload"]["remoteName"], "Living Room");
+        assert_eq!(info["payload"]["modelDisplayName"], "Vibecast Box");
+        assert_eq!(info["payload"]["deviceAPI_isGroup"], false);
+        assert_eq!(info["payload"]["status"], 101);
+        assert_eq!(info["payload"]["spotifyError"], 0);
+        assert_eq!(info["payload"]["interactionIDs"], json!(["id-1"]));
+        for field in [
+            "publicKey",
+            "clientID",
+            "tokenType",
+            "scope",
+            "brandDisplayName",
+            "deviceType",
+            "libraryVersion",
+            "version",
+            "resolverVersion",
+            "productID",
+            "availability",
+            "groupStatus",
+            "statusString",
+        ] {
+            assert!(info["payload"].get(field).is_some(), "missing {field}");
+        }
+
+        let err_msg = &sent[1].1;
+        assert_eq!(err_msg["type"], "addUserError");
+        assert_eq!(err_msg["payload"]["spotifyError"], 601);
+        assert_eq!(err_msg["payload"]["interactionIDs"], json!(["id-2"]));
+        let serialized = serde_json::to_string(err_msg).unwrap();
+        assert!(!serialized.contains("super-secret-blob"));
+        assert!(!serialized.contains("secret-user"));
+        assert!(!serialized.contains("secret-hash"));
+    }
+
+    #[tokio::test]
+    async fn debug_format_redacts_add_user_credentials() {
+        let req = SpotifyAddUserRequest {
+            user_name: Some("alice-secret".into()),
+            hashed_user_name: Some("hash-secret".into()),
+            blob: Some("blob-secret".into()),
+            token_type: Some("default".into()),
+            interaction_ids: vec!["i1".into()],
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("alice-secret"));
+        assert!(!dbg.contains("hash-secret"));
+        assert!(!dbg.contains("blob-secret"));
+        assert!(dbg.contains("has_blob: true"));
+    }
+
+    #[tokio::test]
+    async fn malformed_and_foreign_messages_are_handled_safely() {
+        let app = SpotifyApp::default();
+        let sender = Arc::new(CapturingSender::default());
+        let ctx = make_ctx(sender.clone(), Arc::new(CapturingPlayback::default()));
+        let session = app
+            .launch(&ctx, LaunchCredentials::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            session
+                .on_message(&ctx, "urn:x-cast:other", &json!({"type": "getInfo"}))
+                .await,
+            MessageDisposition::Unhandled
+        );
+        assert_eq!(
+            session
+                .on_message(&ctx, SPOTIFY_NAMESPACE, &json!({"payload": {}}))
+                .await,
+            MessageDisposition::Handled
+        );
+        assert_eq!(
+            session
+                .on_message(
+                    &ctx,
+                    SPOTIFY_NAMESPACE,
+                    &json!({"type": "addUser", "payload": {"interactionIDs": ["bad-1"]}})
+                )
+                .await,
+            MessageDisposition::Handled
+        );
+        let sent = sender.sent.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1["type"], "addUserError");
+        assert_eq!(sent[0].1["payload"]["interactionIDs"], json!(["bad-1"]));
+    }
+
+    #[tokio::test]
+    async fn mock_backend_add_user_streams_track_and_mirrors_state_and_stop() {
+        let connect_session = Arc::new(MockConnectSession {
+            playback_updates: Mutex::new(Vec::new()),
+            volume_updates: Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
+        });
+        let backend = Arc::new(MockBackend {
+            session: connect_session.clone(),
+            events_out: Mutex::new(None),
+            fail_with: Mutex::new(None),
+            last_request: Mutex::new(None),
+        });
+        let app = SpotifyApp::with_backend(backend.clone());
+        let sender = Arc::new(CapturingSender::default());
+        let playback = Arc::new(CapturingPlayback::default());
+        let ctx = make_ctx(sender.clone(), playback.clone());
+        let session = app
+            .launch(&ctx, LaunchCredentials::default())
+            .await
+            .unwrap();
+
+        session
+            .on_message(
+                &ctx,
+                SPOTIFY_NAMESPACE,
+                &json!({
+                    "type": "addUser",
+                    "payload": {
+                        "userName": "u",
+                        "blob": "b",
+                        "tokenType": "default",
+                        "interactionIDs": ["tx-1"]
+                    }
+                }),
+            )
+            .await;
+
+        {
+            let sent = sender.sent.lock().await;
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].1["type"], "addUserResponse");
+            assert_eq!(sent[0].1["payload"]["interactionIDs"], json!(["tx-1"]));
+            assert_eq!(sent[1].1["type"], "transferSuccess");
+            assert_eq!(sent[1].1["payload"]["interactionIDs"], json!(["tx-1"]));
+        }
+
+        // Push playback and volume events from the backend.
+        let events_tx = backend.events_out.lock().await.clone().unwrap();
+        let bytes: Arc<dyn MediaByteSource> = Arc::new(StaticBytes(Bytes::from_static(b"oggdata")));
+        events_tx
+            .send(SpotifyBackendEvent::Load(Box::new(SpotifyTrack {
+                uri: Some("spotify:track:123".into()),
+                source: bytes.clone(),
+                content_type: "audio/ogg".into(),
+                title: Some("Song".into()),
+                artist: Some("Artist".into()),
+                album_artist: Some("Album Artist".into()),
+                album_name: Some("Album".into()),
+                images: vec![MediaImage {
+                    url: "https://img.example/cover.jpg".into(),
+                    width: None,
+                    height: None,
+                }],
+                duration: Some(180.0),
+                start_time: 5.0,
+                autoplay: true,
+            })))
+            .await
+            .unwrap();
+        events_tx.send(SpotifyBackendEvent::Play).await.unwrap();
+        events_tx.send(SpotifyBackendEvent::Pause).await.unwrap();
+        events_tx
+            .send(SpotifyBackendEvent::Seek(42.0))
+            .await
+            .unwrap();
+        events_tx
+            .send(SpotifyBackendEvent::SetVolume {
+                level: 1.5,
+                muted: false,
+            })
+            .await
+            .unwrap();
+        events_tx.send(SpotifyBackendEvent::Stop).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if playback.ops.lock().await.len() == 6 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        {
+            let loads = playback.loads.lock().await;
+            assert_eq!(loads.len(), 1);
+            let media = &loads[0];
+            assert_eq!(media.content_id.as_deref(), Some("spotify:track:123"));
+            assert_eq!(media.title.as_deref(), Some("Song"));
+            assert_eq!(media.artist.as_deref(), Some("Artist"));
+            assert_eq!(media.album_name.as_deref(), Some("Album"));
+            assert_eq!(media.duration, Some(180.0));
+            assert_eq!(media.start_time, 5.0);
+            assert_eq!(media.images.len(), 1);
+            assert!(
+                matches!(&media.streams[0].source, StreamSource::ByteSource(s) if Arc::ptr_eq(s, &bytes))
+            );
+        }
+        assert_eq!(
+            *playback.ops.lock().await,
+            vec!["load", "play", "pause", "seek:42", "vol:1:false", "stop"]
+        );
+
+        // Mirror playback/volume back to backend session.
+        let pb_state = PlaybackState {
+            player_state: PlayerState::Playing,
+            current_time: 12.0,
+            duration: Some(180.0),
+            idle_reason: None,
+        };
+        let vol_state = VolumeState {
+            level: 0.7,
+            muted: true,
+        };
+        session.on_playback_update(&ctx, pb_state.clone()).await;
+        session.on_volume_update(&ctx, vol_state).await;
+        assert_eq!(
+            *connect_session.playback_updates.lock().await,
+            vec![pb_state]
+        );
+        assert_eq!(
+            *connect_session.volume_updates.lock().await,
+            vec![vol_state]
+        );
+
+        // Transfer error emits addUserResponse + transferError.
+        *backend.fail_with.lock().await = Some(SpotifyConnectError::TransferFailed("busy".into()));
+        session
+            .on_message(
+                &ctx,
+                SPOTIFY_NAMESPACE,
+                &json!({
+                    "type": "addUser",
+                    "payload": {"blob": "b2", "interactionIDs": ["tx-2"]}
+                }),
+            )
+            .await;
+        let sent = sender.sent.lock().await;
+        assert_eq!(sent[2].1["type"], "addUserResponse");
+        assert_eq!(sent[3].1["type"], "transferError");
+        assert_eq!(sent[3].1["payload"]["interactionIDs"], json!(["tx-2"]));
+        drop(sent);
+
+        // Stop tears down active Connect session.
+        session.on_stop(&ctx).await;
+        assert!(connect_session.stopped.load(Ordering::SeqCst));
+
+        // Verify resolve_media is cleanly rejected.
+        let ctx_noop = make_ctx(
+            Arc::new(NoopSenderChannel),
+            Arc::new(CapturingPlayback::default()),
+        );
+        let dummy_req: LoadRequest = serde_json::from_value(
+            json!({"type": "LOAD", "requestId": 1, "media": {"contentId": "x"}}),
+        )
+        .unwrap();
+        assert!(session.resolve_media(&ctx_noop, &dummy_req).await.is_err());
+    }
+}
