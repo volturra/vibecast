@@ -2306,3 +2306,172 @@ async fn queue_get_item_ids_and_items_match_current_item_id_across_loads() {
         assert_eq!(matched_items["items"][0]["itemId"], current_item_id);
     }
 }
+
+#[tokio::test]
+async fn queue_update_jump_returns_status_and_current_time_seeks() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await; // connect status
+
+    // LOAD and drain the 3 initial status messages (LOADING, resolved LOADING, BUFFERING).
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"abc","contentType":"video/mp4"}}"#,
+    )
+    .await;
+    for _ in 0..3 {
+        let _ = next_json(client).await;
+    }
+
+    // jump: 1 returns current MEDIA_STATUS with echoed requestId (not INVALID_REQUEST).
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"QUEUE_UPDATE","requestId":10,"mediaSessionId":2,"jump":1}"#,
+    )
+    .await;
+    let next_status = next_json(client).await;
+    assert_eq!(next_status["type"], "MEDIA_STATUS");
+    assert_eq!(next_status["requestId"], 10);
+    assert_eq!(next_status["status"][0]["mediaSessionId"], 2);
+
+    // jump: -1 returns current MEDIA_STATUS with echoed requestId (not INVALID_REQUEST).
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"QUEUE_UPDATE","requestId":11,"mediaSessionId":2,"jump":-1}"#,
+    )
+    .await;
+    let prev_status = next_json(client).await;
+    assert_eq!(prev_status["type"], "MEDIA_STATUS");
+    assert_eq!(prev_status["requestId"], 11);
+    assert_eq!(prev_status["status"][0]["mediaSessionId"], 2);
+
+    // Neither jump should trigger a player seek.
+    assert!(!harness
+        .player
+        .commands()
+        .iter()
+        .any(|cmd| matches!(cmd, PlayerCommand::Seek { .. })));
+
+    // currentTime without jump seeks and emits PlayerCommand::Seek.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"QUEUE_UPDATE","requestId":12,"mediaSessionId":2,"currentTime":45.5}"#,
+    )
+    .await;
+    let seek_status = next_json(client).await;
+    assert_eq!(seek_status["type"], "MEDIA_STATUS");
+    assert_eq!(seek_status["requestId"], 12);
+    assert_eq!(seek_status["status"][0]["currentTime"], 45.5);
+    assert!(harness
+        .player
+        .commands()
+        .iter()
+        .any(|cmd| matches!(cmd, PlayerCommand::Seek { position, .. } if *position == 45.5)));
+
+    // Negative currentTime clamps to 0.0.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"QUEUE_UPDATE","requestId":13,"mediaSessionId":2,"currentTime":-5.0}"#,
+    )
+    .await;
+    let clamped_status = next_json(client).await;
+    assert_eq!(clamped_status["type"], "MEDIA_STATUS");
+    assert_eq!(clamped_status["requestId"], 13);
+    assert_eq!(clamped_status["status"][0]["currentTime"], 0.0);
+    assert!(harness
+        .player
+        .commands()
+        .iter()
+        .any(|cmd| matches!(cmd, PlayerCommand::Seek { position, .. } if *position == 0.0)));
+}
+
+#[tokio::test]
+async fn queue_update_current_time_without_media_returns_empty_status() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await; // connect status
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"QUEUE_UPDATE","requestId":20,"mediaSessionId":1,"currentTime":15.0}"#,
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "MEDIA_STATUS");
+    assert_eq!(status["requestId"], 20);
+    assert_eq!(status["status"], serde_json::json!([]));
+    assert!(harness.player.commands().is_empty());
+}
+
+#[tokio::test]
+async fn queue_update_current_time_while_idle_with_media_does_not_seek() {
+    let mut harness = setup().await;
+    let transport = {
+        let client = &mut harness.client;
+        let transport = launch(client).await;
+        send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+        let _ = next_json(client).await; // connect status
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            r#"{"type":"LOAD","requestId":2,"media":{"contentId":"abc","contentType":"video/mp4"}}"#,
+        )
+        .await;
+        for _ in 0..3 {
+            let _ = next_json(client).await;
+        }
+        transport
+    };
+
+    // Player reports Idle/Finished; apply_state retains current_media.
+    harness
+        .hub
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 120.0,
+            duration: Some(120.0),
+            idle_reason: Some(vibecast_messages::IdleReason::Finished),
+        })
+        .await
+        .unwrap();
+    let finished = next_json(&mut harness.client).await;
+    assert_eq!(finished["status"][0]["playerState"], "IDLE");
+    assert_eq!(finished["status"][0]["idleReason"], "FINISHED");
+
+    send(
+        &mut harness.client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"QUEUE_UPDATE","requestId":21,"mediaSessionId":2,"currentTime":30.0}"#,
+    )
+    .await;
+    let reply = next_json(&mut harness.client).await;
+    assert_eq!(reply["type"], "MEDIA_STATUS");
+    assert_eq!(reply["requestId"], 21);
+    assert_eq!(reply["status"][0]["playerState"], "IDLE");
+    assert_eq!(reply["status"][0]["idleReason"], "FINISHED");
+    assert_eq!(reply["status"][0]["currentTime"], 120.0);
+    assert!(!harness
+        .player
+        .commands()
+        .iter()
+        .any(|cmd| matches!(cmd, PlayerCommand::Seek { .. })));
+}

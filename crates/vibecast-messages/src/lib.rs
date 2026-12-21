@@ -33,7 +33,7 @@ pub use media::{
     MediaInvalidRequestResponse, MediaRequest, MediaSetVolumeRequest, MediaStatus,
     MediaStatusResponse, MediaStopRequest, PauseRequest, PlayRequest, QueueGetItemIdsRequest,
     QueueGetItemsRequest, QueueItem, QueueItemIdsResponse, QueueItemsResponse, QueueLoadRequest,
-    RepeatMode, SeekRequest,
+    QueueUpdateRequest, RepeatMode, SeekRequest,
 };
 pub use multizone::{MultizoneGetStatusRequest, MultizoneStatus, MultizoneStatusResponse};
 pub use patch::Patch;
