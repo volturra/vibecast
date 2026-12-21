@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.4.2](https://github.com/volturra/vibecast/compare/v0.4.1...v0.4.2) (2026-12-21)
+
+
+### Features
+
+* **messages:** support Cast music track metadata fields ([#32](https://github.com/volturra/vibecast/issues/32)) ([4d16261](https://github.com/volturra/vibecast/commit/4d162619683e1bb50ab3fa1a8e963df88144999a))
+* **spotify:** add ByteSource range relay, mDNS subtypes, and Cast adapter ([#36](https://github.com/volturra/vibecast/issues/36)) ([a6a5cdd](https://github.com/volturra/vibecast/commit/a6a5cdd84c433a65c878ffbb4a8e43de7aa291f3))
+* **youtube:** handle Lounge setVolume and queue editing commands ([#35](https://github.com/volturra/vibecast/issues/35)) ([5734266](https://github.com/volturra/vibecast/commit/5734266c037017eba76ecbc6ca32275c7c885647))
+
+
+### Bug Fixes
+
+* **core:** accept receiver STOP without sessionId ([#25](https://github.com/volturra/vibecast/issues/25)) ([f4bfdcb](https://github.com/volturra/vibecast/commit/f4bfdcbb4024b494c8fa3301b4bcae22f1272a95))
+* **core:** align QUEUE_GET_ITEM_IDS with currentItemId and handle QUEUE_GET_ITEMS ([#27](https://github.com/volturra/vibecast/issues/27)) ([d9cd94e](https://github.com/volturra/vibecast/commit/d9cd94efb8a22c7f33bac164ed1fd05e60422b2a))
+* **core:** echo requestId only to requesting sender on status broadcasts ([#34](https://github.com/volturra/vibecast/issues/34)) ([ea41721](https://github.com/volturra/vibecast/commit/ea41721fcadeedbdbb176132aa900c8826ac3354))
+* **core:** handle QUEUE_UPDATE on media namespace ([#29](https://github.com/volturra/vibecast/issues/29)) ([3967441](https://github.com/volturra/vibecast/commit/3967441ec19fdda5764837cebd6ed68714b21fd6))
+* **core:** include detailedErrorCode in LOAD_FAILED responses ([#30](https://github.com/volturra/vibecast/issues/30)) ([8dd309d](https://github.com/volturra/vibecast/commit/8dd309d88c90735970a43362e1e314e4a4d62ae8))
+* **core:** keep receiver-0 subscription when a sender joins an app ([#23](https://github.com/volturra/vibecast/issues/23)) ([bb5badf](https://github.com/volturra/vibecast/commit/bb5badf3f490e13d26e86f783a1ff8423a956016))
+* **core:** send tp.connection CLOSE on session teardown and unknown transports ([#33](https://github.com/volturra/vibecast/issues/33)) ([789caf9](https://github.com/volturra/vibecast/commit/789caf9c3fa74cbdd07aef0bfaa7e26c33d1433f))
+* **core:** validate mediaSessionId and loaded state and honor SEEK resumeState ([#31](https://github.com/volturra/vibecast/issues/31)) ([d62cf1d](https://github.com/volturra/vibecast/commit/d62cf1df0fd9345586c20f908f87bcc0c4c14198))
+* **discovery:** stop advertising Cast Connect capability ([#28](https://github.com/volturra/vibecast/issues/28)) ([76d2a7f](https://github.com/volturra/vibecast/commit/76d2a7fa3f509a2f9f29fac08caa97c35ef6543f))
+* **youtube:** address PR [#37](https://github.com/volturra/vibecast/issues/37) deferred lows ([#38](https://github.com/volturra/vibecast/issues/38)) ([8f59437](https://github.com/volturra/vibecast/commit/8f594375e13fc5595e5eacc1b5ba518598f26e6f))
+* **youtube:** answer CUSTOM_DATA requests on com.google.cast.customdata ([#26](https://github.com/volturra/vibecast/issues/26)) ([83d14a3](https://github.com/volturra/vibecast/commit/83d14a31b477b3524d0e751e5c5f624e3bc3d4b8))
+* **youtube:** auto-advance Lounge playlists and filter stale playback reports ([#37](https://github.com/volturra/vibecast/issues/37)) ([fb9ed00](https://github.com/volturra/vibecast/commit/fb9ed0089286192516f5e3a31069cfac39d11fdc))
+
 ## [0.4.1](https://github.com/volturra/vibecast/compare/v0.4.0...v0.4.1) (2026-12-21)
 
 
