@@ -1178,7 +1178,7 @@ async fn app_hears_a_volume_sent_to_an_output_that_never_reports_it() {
         &mut harness.client,
         ns::MEDIA,
         &transport,
-        r#"{"type":"SET_VOLUME","requestId":8,"mediaSessionId":1,"volume":{"level":0.3}}"#,
+        r#"{"type":"SET_VOLUME","requestId":8,"mediaSessionId":2,"volume":{"level":0.3}}"#,
     )
     .await;
     // The output was set to 0.3, so that is its level.
@@ -1276,7 +1276,7 @@ async fn media_set_volume_updates_receiver_status() {
         client,
         ns::MEDIA,
         &transport,
-        r#"{"type":"SET_VOLUME","requestId":8,"mediaSessionId":1,"volume":{"muted":true}}"#,
+        r#"{"type":"SET_VOLUME","requestId":8,"mediaSessionId":2,"volume":{"muted":true}}"#,
     )
     .await;
     let receiver = next_json(client).await;
@@ -2420,6 +2420,44 @@ async fn queue_update_current_time_without_media_returns_empty_status() {
 }
 
 #[tokio::test]
+async fn media_commands_without_loaded_media_return_invalid_player_state() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await; // connect status
+
+    let cases = [
+        (10, r#"{"type":"PLAY","requestId":10,"mediaSessionId":1}"#),
+        (11, r#"{"type":"PAUSE","requestId":11,"mediaSessionId":1}"#),
+        (
+            12,
+            r#"{"type":"SEEK","requestId":12,"mediaSessionId":1,"currentTime":15.0}"#,
+        ),
+        (13, r#"{"type":"STOP","requestId":13,"mediaSessionId":1}"#),
+        (
+            14,
+            r#"{"type":"SET_VOLUME","requestId":14,"mediaSessionId":1,"volume":{"level":0.2,"muted":true}}"#,
+        ),
+    ];
+
+    for (request_id, payload) in cases {
+        send(client, ns::MEDIA, &transport, payload).await;
+        let msg = client.next().await.unwrap().unwrap();
+        assert_eq!(msg.destination_id, "sender-1");
+        let reply: Value = serde_json::from_str(msg.payload_utf8.as_deref().unwrap()).unwrap();
+        assert_eq!(reply["type"], "INVALID_PLAYER_STATE");
+        assert_eq!(reply["requestId"], request_id);
+        assert_eq!(reply["reason"], "No media loaded");
+    }
+
+    let receiver = hub_barrier(client, 15).await;
+    assert_eq!(receiver["status"]["volume"]["level"], 1.0);
+    assert_eq!(receiver["status"]["volume"]["muted"], false);
+    assert!(harness.player.commands().is_empty());
+}
+
+#[tokio::test]
 async fn queue_update_current_time_while_idle_with_media_does_not_seek() {
     let mut harness = setup().await;
     let transport = {
@@ -2474,4 +2512,191 @@ async fn queue_update_current_time_while_idle_with_media_does_not_seek() {
         .commands()
         .iter()
         .any(|cmd| matches!(cmd, PlayerCommand::Seek { .. })));
+}
+
+#[tokio::test]
+async fn media_commands_with_wrong_session_id_return_invalid_request() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch_and_load(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let loaded = next_json(client).await;
+    let active_session_id = loaded["status"][0]["mediaSessionId"].as_i64().unwrap();
+    assert_eq!(active_session_id, 2);
+    let initial_state = loaded["status"][0]["playerState"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let initial_time = loaded["status"][0]["currentTime"].as_f64().unwrap();
+
+    let stale_id = active_session_id - 1;
+    let cases = [
+        (
+            20,
+            format!(r#"{{"type":"PLAY","requestId":20,"mediaSessionId":{stale_id}}}"#),
+        ),
+        (
+            21,
+            format!(r#"{{"type":"PAUSE","requestId":21,"mediaSessionId":{stale_id}}}"#),
+        ),
+        (
+            22,
+            format!(
+                r#"{{"type":"SEEK","requestId":22,"mediaSessionId":{stale_id},"currentTime":45.0}}"#
+            ),
+        ),
+        (
+            23,
+            format!(r#"{{"type":"STOP","requestId":23,"mediaSessionId":{stale_id}}}"#),
+        ),
+        (
+            24,
+            format!(
+                r#"{{"type":"SET_VOLUME","requestId":24,"mediaSessionId":{stale_id},"volume":{{"level":0.2,"muted":true}}}}"#
+            ),
+        ),
+    ];
+
+    for (request_id, payload) in cases {
+        send(client, ns::MEDIA, &transport, &payload).await;
+        let msg = client.next().await.unwrap().unwrap();
+        assert_eq!(msg.destination_id, "sender-1");
+        let reply: Value = serde_json::from_str(msg.payload_utf8.as_deref().unwrap()).unwrap();
+        assert_eq!(reply["type"], "INVALID_REQUEST");
+        assert_eq!(reply["requestId"], request_id);
+        assert_eq!(reply["reason"], "INVALID_MEDIA_SESSION_ID");
+    }
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"GET_STATUS","requestId":25}"#,
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "MEDIA_STATUS");
+    assert_eq!(status["requestId"], 25);
+    assert_eq!(status["status"][0]["mediaSessionId"], active_session_id);
+    assert_eq!(status["status"][0]["playerState"], initial_state);
+    assert_eq!(status["status"][0]["currentTime"], initial_time);
+    assert_eq!(status["status"][0]["volume"]["level"], 1.0);
+    assert_eq!(status["status"][0]["volume"]["muted"], false);
+
+    let commands = harness.player.commands();
+    assert_eq!(commands.len(), 1);
+    assert!(matches!(commands[0], PlayerCommand::Load { .. }));
+}
+
+#[tokio::test]
+async fn media_seek_honors_resume_state() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch_and_load(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let loaded = next_json(client).await;
+    let media_session_id = loaded["status"][0]["mediaSessionId"].as_i64().unwrap();
+
+    // PLAYBACK_START seeks and transitions to Playing.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"SEEK","requestId":30,"mediaSessionId":{media_session_id},"currentTime":25.0,"resumeState":"PLAYBACK_START"}}"#
+        ),
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "MEDIA_STATUS");
+    assert_eq!(status["requestId"], 30);
+    assert_eq!(status["status"][0]["currentTime"], 25.0);
+    assert_eq!(status["status"][0]["playerState"], "PLAYING");
+
+    // PLAYBACK_PAUSE seeks and transitions to Paused.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"SEEK","requestId":31,"mediaSessionId":{media_session_id},"currentTime":50.0,"resumeState":"PLAYBACK_PAUSE"}}"#
+        ),
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "MEDIA_STATUS");
+    assert_eq!(status["requestId"], 31);
+    assert_eq!(status["status"][0]["currentTime"], 50.0);
+    assert_eq!(status["status"][0]["playerState"], "PAUSED");
+
+    // Omitted resumeState seeks without changing state.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"SEEK","requestId":32,"mediaSessionId":{media_session_id},"currentTime":60.0}}"#
+        ),
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["requestId"], 32);
+    assert_eq!(status["status"][0]["currentTime"], 60.0);
+    assert_eq!(status["status"][0]["playerState"], "PAUSED");
+
+    // PLAYBACK_UNCHANGED seeks without changing state.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"SEEK","requestId":33,"mediaSessionId":{media_session_id},"currentTime":70.0,"resumeState":"PLAYBACK_UNCHANGED"}}"#
+        ),
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["requestId"], 33);
+    assert_eq!(status["status"][0]["currentTime"], 70.0);
+    assert_eq!(status["status"][0]["playerState"], "PAUSED");
+
+    // Unknown resumeState is ignored (seek only).
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"SEEK","requestId":34,"mediaSessionId":{media_session_id},"currentTime":80.0,"resumeState":"UNKNOWN_STATE"}}"#
+        ),
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["requestId"], 34);
+    assert_eq!(status["status"][0]["currentTime"], 80.0);
+    assert_eq!(status["status"][0]["playerState"], "PAUSED");
+
+    let commands = harness.player.commands();
+    assert_eq!(commands.len(), 8);
+    assert!(matches!(commands[0], PlayerCommand::Load { .. }));
+    assert!(matches!(
+        commands[1],
+        PlayerCommand::Seek { position: 25.0, .. }
+    ));
+    assert!(matches!(commands[2], PlayerCommand::Play { .. }));
+    assert!(matches!(
+        commands[3],
+        PlayerCommand::Seek { position: 50.0, .. }
+    ));
+    assert!(matches!(commands[4], PlayerCommand::Pause { .. }));
+    assert!(matches!(
+        commands[5],
+        PlayerCommand::Seek { position: 60.0, .. }
+    ));
+    assert!(matches!(
+        commands[6],
+        PlayerCommand::Seek { position: 70.0, .. }
+    ));
+    assert!(matches!(
+        commands[7],
+        PlayerCommand::Seek { position: 80.0, .. }
+    ));
 }

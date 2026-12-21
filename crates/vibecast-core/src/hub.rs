@@ -24,9 +24,10 @@ use vibecast_cast::{namespace as ns, ConnectionHandle, ServerEvent};
 use vibecast_messages::{
     extract_request_id, ApplicationStatus, CastNamespace, ConnectionMessage, DeviceInfoResponse,
     GetDeviceInfoRequest, IdleReason, InvalidRequestResponse, LaunchErrorResponse, LaunchRequest,
-    LoadFailedResponse, LoadRequest, MediaInvalidRequestResponse, MediaRequest,
-    MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState, QueueItemIdsResponse,
-    QueueItemsResponse, ReceiverRequest, ReceiverStatus, ReceiverStatusResponse, SetupRequest,
+    LoadFailedResponse, LoadRequest, MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse,
+    MediaRequest, MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState,
+    QueueItemIdsResponse, QueueItemsResponse, ReceiverRequest, ReceiverStatus,
+    ReceiverStatusResponse, SetupRequest,
     SetupResponse, Volume,
 };
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
@@ -997,23 +998,90 @@ impl DeviceHub {
         match request {
             MediaRequest::Load(load) => self.media_load(conn_id, transport, source, load).await,
             MediaRequest::Play(r) => {
+                if !self
+                    .validate_media_session(
+                        conn_id,
+                        transport,
+                        source,
+                        r.request_id,
+                        r.media_session_id,
+                    )
+                    .await
+                {
+                    return;
+                }
                 tracing::debug!(session_id = %transport, request_id = r.request_id, "PLAY");
                 self.play(transport, r.request_id).await;
             }
             MediaRequest::Pause(r) => {
+                if !self
+                    .validate_media_session(
+                        conn_id,
+                        transport,
+                        source,
+                        r.request_id,
+                        r.media_session_id,
+                    )
+                    .await
+                {
+                    return;
+                }
                 tracing::debug!(session_id = %transport, request_id = r.request_id, "PAUSE");
                 self.pause(transport, r.request_id).await;
             }
             MediaRequest::Seek(r) => {
+                if !self
+                    .validate_media_session(
+                        conn_id,
+                        transport,
+                        source,
+                        r.request_id,
+                        r.media_session_id,
+                    )
+                    .await
+                {
+                    return;
+                }
                 let position = r.current_time;
-                tracing::debug!(session_id = %transport, request_id = r.request_id, position, "SEEK");
-                self.seek(transport, r.request_id, position).await;
+                tracing::debug!(
+                    session_id = %transport,
+                    request_id = r.request_id,
+                    position,
+                    resume_state = ?r.resume_state,
+                    "SEEK"
+                );
+                self.seek(transport, r.request_id, position, r.resume_state.as_deref())
+                    .await;
             }
             MediaRequest::Stop(r) => {
+                if !self
+                    .validate_media_session(
+                        conn_id,
+                        transport,
+                        source,
+                        r.request_id,
+                        r.media_session_id,
+                    )
+                    .await
+                {
+                    return;
+                }
                 tracing::debug!(session_id = %transport, request_id = r.request_id, "STOP");
                 self.stop_playback(transport, r.request_id).await;
             }
             MediaRequest::SetVolume(r) => {
+                if !self
+                    .validate_media_session(
+                        conn_id,
+                        transport,
+                        source,
+                        r.request_id,
+                        r.media_session_id,
+                    )
+                    .await
+                {
+                    return;
+                }
                 tracing::debug!(
                     session_id = %transport,
                     sender = %source,
@@ -1088,7 +1156,7 @@ impl DeviceHub {
                     .current_time
                     .filter(|pos| pos.is_finite() && jump == 0 && has_media)
                 {
-                    self.seek(transport, r.request_id, pos.max(0.0)).await;
+                    self.seek(transport, r.request_id, pos.max(0.0), None).await;
                 } else {
                     let response = session.coordinator.status_response(r.request_id);
                     self.send_to(conn_id, transport, source, ns::MEDIA, &response)
@@ -1096,6 +1164,32 @@ impl DeviceHub {
                 }
             }
         }
+    }
+
+    async fn validate_media_session(
+        &self,
+        conn_id: u64,
+        transport: &str,
+        source: &str,
+        request_id: i64,
+        media_session_id: i64,
+    ) -> bool {
+        let Some(session) = self.sessions.get(transport) else {
+            return false;
+        };
+        if session.coordinator.current_media.is_none() {
+            let response = MediaInvalidPlayerStateResponse::new(request_id, "No media loaded");
+            self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                .await;
+            return false;
+        }
+        if media_session_id != session.coordinator.media_session_id {
+            let response = MediaInvalidRequestResponse::new(request_id, "INVALID_MEDIA_SESSION_ID");
+            self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                .await;
+            return false;
+        }
+        true
     }
 
     /// Apply a coordinator mutation and broadcast the resulting status. The
@@ -1144,10 +1238,25 @@ impl DeviceHub {
         self.notify_app(session_id).await;
     }
 
-    async fn seek(&mut self, session_id: &str, request_id: i64, position: f64) {
+    async fn seek(
+        &mut self,
+        session_id: &str,
+        request_id: i64,
+        position: f64,
+        resume_state: Option<&str>,
+    ) {
+        let target_state = match resume_state {
+            Some("PLAYBACK_START") => Some(PlayerState::Playing),
+            Some("PLAYBACK_PAUSE") => Some(PlayerState::Paused),
+            // PLAYBACK_UNCHANGED, omitted, and unknown values are seek-only.
+            _ => None,
+        };
         self.transition(session_id, request_id, |coordinator| {
             coordinator.current_time = position;
             coordinator.idle_reason = None;
+            if let Some(state) = target_state {
+                coordinator.player_state = state;
+            }
         })
         .await;
         self.player
@@ -1156,6 +1265,23 @@ impl DeviceHub {
                 position,
             })
             .await;
+        match target_state {
+            Some(PlayerState::Playing) => {
+                self.player
+                    .send(PlayerCommand::Play {
+                        session_id: session_id.to_string(),
+                    })
+                    .await;
+            }
+            Some(PlayerState::Paused) => {
+                self.player
+                    .send(PlayerCommand::Pause {
+                        session_id: session_id.to_string(),
+                    })
+                    .await;
+            }
+            _ => {}
+        }
         self.notify_app(session_id).await;
     }
 
@@ -1382,7 +1508,7 @@ impl DeviceHub {
             }
             AppPlaybackCommand::Play => self.play(&session_id, 0).await,
             AppPlaybackCommand::Pause => self.pause(&session_id, 0).await,
-            AppPlaybackCommand::Seek(position) => self.seek(&session_id, 0, position).await,
+            AppPlaybackCommand::Seek(position) => self.seek(&session_id, 0, position, None).await,
             AppPlaybackCommand::Stop => {
                 tracing::debug!(session_id = %session_id, "app requested STOP");
                 self.stop_playback(&session_id, 0).await;

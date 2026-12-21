@@ -1,7 +1,7 @@
 //! Media namespace messages (`urn:x-cast:com.google.cast.media`).
 //!
 //! Inbound: GET_STATUS, LOAD, PLAY, PAUSE, SEEK, STOP, SET_VOLUME, QUEUE_*.
-//! Outbound: MEDIA_STATUS, LOAD_FAILED, INVALID_REQUEST, QUEUE_ITEM_IDS, QUEUE_ITEMS.
+//! Outbound: MEDIA_STATUS, LOAD_FAILED, INVALID_REQUEST, INVALID_PLAYER_STATE, QUEUE_ITEM_IDS, QUEUE_ITEMS.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -411,6 +411,31 @@ pub struct QueueItem {
     pub start_time: Option<f64>,
 }
 
+/// INVALID_PLAYER_STATE response for the media namespace.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInvalidPlayerStateResponse {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// Request id.
+    pub request_id: i64,
+    /// Failure reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl MediaInvalidPlayerStateResponse {
+    /// Build an INVALID_PLAYER_STATE response.
+    #[must_use]
+    pub fn new(request_id: i64, reason: impl Into<String>) -> Self {
+        Self {
+            kind: "INVALID_PLAYER_STATE",
+            request_id,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
 /// QUEUE_ITEM_IDS response.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -670,5 +695,15 @@ mod tests {
         let parsed_start: QueueItem = serde_json::from_value(with_start_json).unwrap();
         assert_eq!(parsed_start.start_time, Some(30.5));
         assert!(!parsed_start.autoplay);
+    }
+
+    #[test]
+    fn invalid_player_state_serializes() {
+        let value =
+            serde_json::to_value(MediaInvalidPlayerStateResponse::new(9, "No media loaded"))
+                .unwrap();
+        assert_eq!(value["type"], "INVALID_PLAYER_STATE");
+        assert_eq!(value["requestId"], 9);
+        assert_eq!(value["reason"], "No media loaded");
     }
 }
