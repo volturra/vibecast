@@ -1069,6 +1069,31 @@ impl DeviceHub {
                 self.send_to(conn_id, transport, source, ns::MEDIA, &response)
                     .await;
             }
+            MediaRequest::QueueUpdate(r) => {
+                let has_media = self
+                    .sessions
+                    .get(transport)
+                    .is_some_and(|session| session.coordinator.current_media.is_some());
+                let jump = r.jump.unwrap_or(0);
+                tracing::debug!(
+                    session_id = %transport,
+                    request_id = r.request_id,
+                    jump,
+                    has_media,
+                    has_current_time = r.current_time.is_some(),
+                    "QUEUE_UPDATE"
+                );
+                if let Some(pos) = r
+                    .current_time
+                    .filter(|pos| pos.is_finite() && jump == 0 && has_media)
+                {
+                    self.seek(transport, r.request_id, pos.max(0.0)).await;
+                } else if let Some(session) = self.sessions.get(transport) {
+                    let response = session.coordinator.status_response(r.request_id);
+                    self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                        .await;
+                }
+            }
         }
     }
 

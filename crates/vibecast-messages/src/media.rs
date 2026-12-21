@@ -168,6 +168,35 @@ pub struct QueueGetItemsRequest {
     pub item_ids: Vec<i64>,
 }
 
+/// QUEUE_UPDATE request (single-item playback — seeks when `currentTime` is
+/// set without a non-zero `jump`, otherwise acknowledged with current status).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueUpdateRequest {
+    /// Request id.
+    pub request_id: i64,
+    /// Media session id.
+    pub media_session_id: i64,
+    /// Target queue item id, if specified.
+    #[serde(default)]
+    pub current_item_id: Option<i64>,
+    /// Target position in seconds, if specified.
+    #[serde(default)]
+    pub current_time: Option<f64>,
+    /// Relative item jump offset (e.g. `1` next, `-1` previous).
+    #[serde(default)]
+    pub jump: Option<i64>,
+    /// Queue repeat mode update, if specified.
+    #[serde(default)]
+    pub repeat_mode: Option<RepeatMode>,
+    /// Queue sequence number for concurrency checks.
+    #[serde(default)]
+    pub sequence_number: Option<i64>,
+    /// App-specific custom data.
+    #[serde(default)]
+    pub custom_data: Option<Value>,
+}
+
 /// Discriminated union of inbound media namespace requests.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
@@ -192,6 +221,8 @@ pub enum MediaRequest {
     QueueGetItemIds(QueueGetItemIdsRequest),
     /// QUEUE_GET_ITEMS.
     QueueGetItems(QueueGetItemsRequest),
+    /// QUEUE_UPDATE.
+    QueueUpdate(QueueUpdateRequest),
 }
 
 impl MediaRequest {
@@ -209,6 +240,7 @@ impl MediaRequest {
             MediaRequest::QueueLoad(r) => r.request_id,
             MediaRequest::QueueGetItemIds(r) => r.request_id,
             MediaRequest::QueueGetItems(r) => r.request_id,
+            MediaRequest::QueueUpdate(r) => r.request_id,
         }
     }
 }
@@ -489,6 +521,71 @@ mod tests {
         assert_eq!(value["status"][0]["supportedMediaCommands"], 15);
         assert_eq!(value["status"][0]["repeatMode"], "REPEAT_OFF");
         assert!(value["status"][0].get("media").is_none());
+    }
+
+    #[test]
+    fn parses_queue_update_variants_and_reports_request_id() {
+        let next: MediaRequest = serde_json::from_value(json!({
+            "type": "QUEUE_UPDATE",
+            "requestId": 11,
+            "mediaSessionId": 2,
+            "jump": 1,
+            "sequenceNumber": 42
+        }))
+        .unwrap();
+        assert_eq!(next.request_id(), 11);
+        match next {
+            MediaRequest::QueueUpdate(r) => {
+                assert_eq!(r.media_session_id, 2);
+                assert_eq!(r.jump, Some(1));
+                assert_eq!(r.sequence_number, Some(42));
+                assert_eq!(r.current_time, None);
+                assert_eq!(r.current_item_id, None);
+                assert_eq!(r.repeat_mode, None);
+                assert_eq!(r.custom_data, None);
+            }
+            _ => panic!("expected QUEUE_UPDATE"),
+        }
+
+        let prev: MediaRequest = serde_json::from_value(json!({
+            "type": "QUEUE_UPDATE",
+            "requestId": 12,
+            "mediaSessionId": 2,
+            "jump": -1
+        }))
+        .unwrap();
+        assert_eq!(prev.request_id(), 12);
+        match prev {
+            MediaRequest::QueueUpdate(r) => {
+                assert_eq!(r.jump, Some(-1));
+                assert_eq!(r.sequence_number, None);
+            }
+            _ => panic!("expected QUEUE_UPDATE"),
+        }
+
+        let seek: MediaRequest = serde_json::from_value(json!({
+            "type": "QUEUE_UPDATE",
+            "requestId": 13,
+            "mediaSessionId": 2,
+            "currentTime": 27.5,
+            "currentItemId": 1,
+            "repeatMode": "REPEAT_OFF",
+            "sequenceNumber": 7,
+            "customData": {"source": "remote"}
+        }))
+        .unwrap();
+        assert_eq!(seek.request_id(), 13);
+        match seek {
+            MediaRequest::QueueUpdate(r) => {
+                assert_eq!(r.current_time, Some(27.5));
+                assert_eq!(r.current_item_id, Some(1));
+                assert_eq!(r.jump, None);
+                assert_eq!(r.repeat_mode, Some(RepeatMode::RepeatOff));
+                assert_eq!(r.sequence_number, Some(7));
+                assert_eq!(r.custom_data, Some(json!({"source": "remote"})));
+            }
+            _ => panic!("expected QUEUE_UPDATE"),
+        }
     }
 
     #[test]
