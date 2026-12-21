@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.1](https://github.com/volturra/vibecast/compare/v0.4.0...v0.4.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **signer:** start serving when the donor is unreachable at boot ([#19](https://github.com/volturra/vibecast/issues/19)) ([e870085](https://github.com/volturra/vibecast/commit/e870085e5c27bc68862e29ce18f3a4e09181b688))
+* **sinks-audio:** batch bursts of volume commands into fewer output writes ([#22](https://github.com/volturra/vibecast/issues/22)) ([ef0b1f0](https://github.com/volturra/vibecast/commit/ef0b1f01408923d57a71e499afdea21709182cc4))
+* **youtube:** report the real receiver volume to the Lounge remote ([#21](https://github.com/volturra/vibecast/issues/21)) ([2a56e16](https://github.com/volturra/vibecast/commit/2a56e16ce269f1511a0642409b126348f44ef04d))
+
 ## [0.4.0](https://github.com/volturra/vibecast/compare/v0.3.1...v0.4.0) (2026-12-20)
 
 
