@@ -47,6 +47,8 @@ pub trait PlaybackController: Send + Sync {
     async fn seek(&self, position: f64);
     /// Stop playback and clear the current media.
     async fn stop(&self);
+    /// Set the receiver output volume (`level` in `0.0..=1.0`) and mute state.
+    async fn set_volume(&self, _level: f64, _muted: bool) {}
 }
 
 struct NoopPlaybackController;

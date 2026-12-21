@@ -131,6 +131,11 @@ impl PlaybackController for HubPlaybackController {
     async fn stop(&self) {
         self.send(AppPlaybackCommand::Stop).await;
     }
+
+    async fn set_volume(&self, level: f64, muted: bool) {
+        self.send(AppPlaybackCommand::SetVolume { level, muted })
+            .await;
+    }
 }
 
 impl HubPlaybackController {
@@ -187,6 +192,7 @@ enum AppPlaybackCommand {
     Pause,
     Seek(f64),
     Stop,
+    SetVolume { level: f64, muted: bool },
 }
 
 /// The (spawned) result of resolving & processing media for one LOAD request.
@@ -1627,6 +1633,16 @@ impl DeviceHub {
             AppPlaybackCommand::Stop => {
                 tracing::debug!(session_id = %session_id, "app requested STOP");
                 self.stop_playback(&session_id, None, 0).await;
+            }
+            AppPlaybackCommand::SetVolume { level, muted } => {
+                if !level.is_finite() {
+                    return;
+                }
+                let mut volume = self.volume.clone();
+                volume.level = level.clamp(0.0, 1.0);
+                volume.muted = muted;
+                self.set_device_volume(volume, 0, None).await;
+                self.command_player_volume(vec![session_id]).await;
             }
         }
     }
