@@ -167,19 +167,38 @@ impl AppSession for YouTubeSession {
         namespace: &str,
         data: &serde_json::Value,
     ) -> MessageDisposition {
-        if namespace != MDX_NAMESPACE {
-            return MessageDisposition::Unhandled;
+        match namespace {
+            CUSTOM_DATA_NAMESPACE => {
+                if data.get("type").and_then(serde_json::Value::as_str) != Some("CUSTOM_DATA") {
+                    return MessageDisposition::Unhandled;
+                }
+                // Echo an empty `data` object; senders read `type`, `requestId`
+                // (defaulting to -1 when absent), and `data`.
+                let mut reply = serde_json::json!({
+                    "type": "CUSTOM_DATA",
+                    "data": {},
+                });
+                if let Some(request_id) = data.get("requestId").and_then(serde_json::Value::as_i64)
+                {
+                    reply["requestId"] = request_id.into();
+                }
+                ctx.send_custom(CUSTOM_DATA_NAMESPACE, reply).await;
+                MessageDisposition::Handled
+            }
+            MDX_NAMESPACE => {
+                // The sender asks for the Lounge it should join; mirror the YouTube TV
+                // receiver's c2n replies (`mdxSessionStatus` / `loungeToken`).
+                let reply: fn(&LoungeIdentity) -> serde_json::Value =
+                    match data.get("type").and_then(serde_json::Value::as_str) {
+                        Some("getMdxSessionStatus") => mdx_session_status,
+                        Some("getLoungeToken") => lounge_token_message,
+                        _ => return MessageDisposition::Unhandled,
+                    };
+                self.reply_with_identity(ctx, reply);
+                MessageDisposition::Handled
+            }
+            _ => MessageDisposition::Unhandled,
         }
-        // The sender asks for the Lounge it should join; mirror the YouTube TV
-        // receiver's c2n replies (`mdxSessionStatus` / `loungeToken`).
-        let reply: fn(&LoungeIdentity) -> serde_json::Value =
-            match data.get("type").and_then(serde_json::Value::as_str) {
-                Some("getMdxSessionStatus") => mdx_session_status,
-                Some("getLoungeToken") => lounge_token_message,
-                _ => return MessageDisposition::Unhandled,
-            };
-        self.reply_with_identity(ctx, reply);
-        MessageDisposition::Handled
     }
 
     async fn on_sender_connected(&self, ctx: &AppContext, _sender_id: &str) {
@@ -814,15 +833,15 @@ mod tests {
         assert!(playback.operations.lock().unwrap().is_empty());
     }
 
-    struct RecordingSender(mpsc::UnboundedSender<serde_json::Value>);
+    struct RecordingSender(mpsc::UnboundedSender<(String, serde_json::Value)>);
 
     #[async_trait]
     impl vibecast_sdk::SenderChannel for RecordingSender {
-        async fn send_custom(&self, _namespace: &str, data: serde_json::Value) {
-            let _ = self.0.send(data);
+        async fn send_custom(&self, namespace: &str, data: serde_json::Value) {
+            let _ = self.0.send((namespace.to_owned(), data));
         }
-        async fn broadcast_custom(&self, _namespace: &str, data: serde_json::Value) {
-            let _ = self.0.send(data);
+        async fn broadcast_custom(&self, namespace: &str, data: serde_json::Value) {
+            let _ = self.0.send((namespace.to_owned(), data));
         }
     }
 
@@ -874,15 +893,18 @@ mod tests {
             .unwrap();
         assert_eq!(
             sent.recv().await.unwrap(),
-            serde_json::json!({
-                "type": "mdxSessionStatus",
-                "data": {
-                    "screenId": "screen",
-                    "deviceId": "device",
-                    "loungeToken": "token",
-                    "loungeTokenRefreshIntervalMs": 1_123_200_000u64,
-                }
-            })
+            (
+                MDX_NAMESPACE.to_owned(),
+                serde_json::json!({
+                    "type": "mdxSessionStatus",
+                    "data": {
+                        "screenId": "screen",
+                        "deviceId": "device",
+                        "loungeToken": "token",
+                        "loungeTokenRefreshIntervalMs": 1_123_200_000u64,
+                    }
+                })
+            )
         );
 
         let token_request = serde_json::json!({"type": "getLoungeToken"});
@@ -891,10 +913,13 @@ mod tests {
             .await;
         assert_eq!(
             sent.recv().await.unwrap(),
-            serde_json::json!({
-                "type": "loungeToken",
-                "data": {"loungeToken": "token", "loungeTokenRefreshIntervalMs": 1_123_200_000u64}
-            })
+            (
+                MDX_NAMESPACE.to_owned(),
+                serde_json::json!({
+                    "type": "loungeToken",
+                    "data": {"loungeToken": "token", "loungeTokenRefreshIntervalMs": 1_123_200_000u64}
+                })
+            )
         );
 
         assert_eq!(
@@ -902,6 +927,74 @@ mod tests {
                 .on_message(&ctx, CUSTOM_DATA_NAMESPACE, &token_request)
                 .await,
             MessageDisposition::Unhandled
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_data_requests_are_answered_with_empty_data() {
+        let (_identity_tx, identity) = watch::channel(None);
+        let (playback_tx, _playback_rx) = mpsc::channel(1);
+        let (cancel, _) = watch::channel(false);
+        let session = YouTubeSession {
+            resolver: Resolver::new(reqwest::Client::new(), Arc::default()),
+            capabilities: vibecast_sdk::PlayerCapabilities::default(),
+            identity,
+            playback_tx,
+            volume_tx: watch::channel(None).0,
+            playback: Arc::new(RecordingPlayback::default()),
+            sponsorblock: SponsorBlock::new(reqwest::Client::new()),
+            cancel,
+        };
+        let (sent_tx, mut sent) = mpsc::unbounded_channel();
+        let ctx = vibecast_sdk::AppContext::new(
+            "session",
+            "transport",
+            APP_IDS[0],
+            reqwest::Client::new(),
+            vibecast_sdk::ReceiverContext::new(
+                "YouTube test",
+                "Test",
+                "test-device",
+                std::path::PathBuf::new(),
+            ),
+            Arc::new(RecordingSender(sent_tx)),
+        );
+
+        let request = serde_json::json!({"type": "CUSTOM_DATA", "requestId": 7});
+        assert_eq!(
+            session
+                .on_message(&ctx, CUSTOM_DATA_NAMESPACE, &request)
+                .await,
+            MessageDisposition::Handled
+        );
+        assert_eq!(
+            sent.recv().await.unwrap(),
+            (
+                CUSTOM_DATA_NAMESPACE.to_owned(),
+                serde_json::json!({
+                    "type": "CUSTOM_DATA",
+                    "requestId": 7,
+                    "data": {},
+                })
+            )
+        );
+
+        let without_id = serde_json::json!({"type": "CUSTOM_DATA"});
+        assert_eq!(
+            session
+                .on_message(&ctx, CUSTOM_DATA_NAMESPACE, &without_id)
+                .await,
+            MessageDisposition::Handled
+        );
+        assert_eq!(
+            sent.recv().await.unwrap(),
+            (
+                CUSTOM_DATA_NAMESPACE.to_owned(),
+                serde_json::json!({
+                    "type": "CUSTOM_DATA",
+                    "data": {},
+                })
+            )
         );
     }
 
