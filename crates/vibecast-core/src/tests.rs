@@ -4109,7 +4109,7 @@ async fn hub_forwards_content_id_in_playback_updates() {
             ),
         )
         .await;
-        // Loading over an existing track emits Idle(Interrupted) before the new Buffering update.
+        // Loading over an existing track replaces it; wait for the new track's Buffering update.
         let update = loop {
             let candidate = tokio::time::timeout(
                 std::time::Duration::from_secs(2),

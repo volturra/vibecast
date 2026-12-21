@@ -486,6 +486,7 @@ impl QueueState {
             LoungeCommand::Previous => {
                 if self.selected && self.current_index > 0 {
                     self.current_index -= 1;
+                    self.next_pending = false;
                     self.credential = None;
                     self.video_ids
                         .get(self.current_index)
@@ -1642,13 +1643,25 @@ mod tests {
         assert_eq!(queue.credential("b"), None);
 
         queue.credential = Some(("b".into(), "ctt-b".into()));
+        assert_eq!(queue.advance(&LoungeCommand::Next), QueueAction::None);
+        assert!(queue.next_pending);
         assert_eq!(
             queue.advance(&LoungeCommand::Previous),
             QueueAction::Load("a".into(), 0.0)
         );
         assert_eq!(queue.current_index, 0);
+        assert!(!queue.next_pending);
         assert_eq!(queue.credential("a"), None);
         assert_eq!(queue.credential("b"), None);
+
+        // Appending after Previous must not consume a stale next_pending flag.
+        assert_eq!(
+            queue.advance(&LoungeCommand::AddVideo {
+                video_id: "c".into(),
+            }),
+            QueueAction::None
+        );
+        assert_eq!(queue.current_index, 0);
     }
 
     #[tokio::test]

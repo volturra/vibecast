@@ -767,8 +767,10 @@ fn playback_media(
         stream_type: StreamType::Buffered,
         content_id: details
             .as_ref()
-            .and_then(|details| details.video_id.clone())
-            .filter(|id| !id.trim().is_empty())
+            .and_then(|details| details.video_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
             .or_else(|| Some(video_id.to_string())),
         title: details.as_ref().and_then(|details| details.title.clone()),
         subtitle: author.clone(),
@@ -1484,7 +1486,7 @@ pub(crate) fn extract_video_id(content_id: &str) -> Option<String> {
     valid_video_id(&id).then_some(id)
 }
 
-fn valid_video_id(value: &str) -> bool {
+pub(crate) fn valid_video_id(value: &str) -> bool {
     value.len() == 11
         && value
             .bytes()
@@ -1555,7 +1557,7 @@ mod tests {
         }
 
         let present = playback_media(
-            make_response(serde_json::json!({"videoId": "explicit-id"})),
+            make_response(serde_json::json!({"videoId": "  explicit-id  "})),
             "fallback-id",
             0.0,
             &audio_caps(),

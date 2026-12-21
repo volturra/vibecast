@@ -26,8 +26,8 @@ struct PlaybackQueueInner {
 }
 
 /// Bounded FIFO playback-state sender that never blocks. When full, it evicts
-/// the oldest non-`Idle` report, or the oldest queued report if every slot is
-/// already `Idle`.
+/// the oldest non-`Idle` report, else the oldest non-terminal `Idle` report
+/// (not `Finished`/`Cancelled`/`Error`), else the oldest queued report.
 pub(crate) struct PlaybackSender {
     inner: Arc<PlaybackQueueInner>,
 }
@@ -59,9 +59,9 @@ impl PlaybackSender {
                 return;
             }
             if state.queue.len() >= self.inner.capacity {
-                // Evict the oldest non-Idle report first, then a non-terminal Idle
-                // report (bare/Interrupted), and only drop terminal Idle transitions
-                // (Finished/Cancelled/Error) when the entire queue consists of them.
+                // Evict the oldest non-Idle report first, then the oldest non-terminal
+                // Idle report (bare/Interrupted), and only drop the oldest terminal Idle
+                // transition (Finished/Cancelled/Error) when every slot is one.
                 let evict = state
                     .queue
                     .iter()
@@ -330,8 +330,8 @@ pub(crate) struct LoungeConnection {
     /// the current level if it differs from this, which covers a failed push
     /// or a change while unbound.
     pushed_volume: Option<(u8, bool)>,
-    /// True when the queue's previous/next state changed or failed to push and
-    /// must be included in the opening batch of the next bind.
+    /// True when an auto-advance started or a previous `Outbound::HasPreviousNext`
+    /// post failed, so the next bind's opening batch resends it.
     pending_has_previous_next: bool,
 }
 
@@ -387,7 +387,7 @@ impl CurrentMedia {
         self.next_pending = false;
         self.reported_active = false;
         self.state = Some(PlaybackState {
-            content_id: self.video_id.clone(),
+            content_id: None,
             player_state: PlayerState::Buffering,
             current_time,
             duration: None,
@@ -396,17 +396,7 @@ impl CurrentMedia {
     }
 
     fn clear(&mut self) {
-        self.video_ids.clear();
-        self.current_index = 0;
-        self.selected = false;
-        self.video_id = None;
-        self.list_id = None;
-        self.ctt = None;
-        self.player_params = None;
-        self.cpn.clear();
-        self.state = None;
-        self.next_pending = false;
-        self.reported_active = false;
+        *self = Self::default();
     }
 
     fn has_previous(&self) -> bool {
@@ -428,13 +418,14 @@ fn new_cpn() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes[..12])
 }
 
-/// Strips URL paths and query/fragment parameters before logging a player-reported
-/// `content_id` (which during Phase 1 `LOAD` may be a signed URL).
+/// Returns `id` only when it matches the 11-character YouTube video-id format
+/// (`[A-Za-z0-9_-]{11}`); otherwise returns `"<redacted>"` so URLs, paths,
+/// query strings, and tokens from `LOAD` or Lounge responses never hit logs.
 fn sanitize_content_id_for_log(id: &str) -> &str {
-    if id.contains("://") {
-        "<url>"
+    if crate::resolver::valid_video_id(id) {
+        id
     } else {
-        id.split(['?', '#']).next().unwrap_or(id)
+        "<redacted>"
     }
 }
 
@@ -608,9 +599,9 @@ impl LoungeConnection {
         identity_tx: &watch::Sender<Option<LoungeIdentity>>,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<(), LoungeError> {
-        // Same opening batch as the Shield, plus the latest level if the
-        // remote has not heard it (a change while unbound, or a push that
-        // failed).
+        // Same opening batch as the Shield, plus `HasPreviousNext` if an
+        // auto-advance or prior push did not reach the remote, and the latest
+        // volume if the remote has not heard it.
         let heard = self.pushed_volume;
         let mut opening = vec![
             Outbound::AutoplayMode,
@@ -933,7 +924,7 @@ impl LoungeConnection {
             if reported != expected {
                 tracing::debug!(
                     reported = sanitize_content_id_for_log(reported),
-                    expected,
+                    expected = sanitize_content_id_for_log(expected),
                     player_state = ?state.player_state,
                     "ignoring stale YouTube playback report"
                 );
@@ -3354,6 +3345,7 @@ mod tests {
 
         assert_eq!(connection.current.current_index, 1);
         assert_eq!(connection.current.video_id.as_deref(), Some("vid-2"));
+        assert!(!connection.pending_has_previous_next);
         assert!(connection.current.ctt.is_none());
         assert!(connection.current.player_params.is_none());
         let new_cpn = connection.current.cpn.clone();
@@ -3506,6 +3498,7 @@ mod tests {
         assert!(command_rx.try_recv().is_err());
         assert_eq!(connection.current.current_index, 1);
         assert_eq!(connection.current.video_id.as_deref(), Some("vid-2"));
+        assert!(!connection.pending_has_previous_next);
         assert!(posted_forms(&server).await.is_empty());
         assert_eq!(
             connection.current.state.as_ref().unwrap().player_state,
@@ -3649,6 +3642,11 @@ mod tests {
     async fn rebind_opening_batch_resends_has_previous_next_after_failed_advance() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
@@ -3660,19 +3658,42 @@ mod tests {
         let mut connection = bound_connection(&server);
         connection.handle_internal(&Incoming::Command(LoungeCommand::SetPlaylist {
             video_ids: vec!["vid-1".into(), "vid-2".into()],
-            current_index: 1,
+            current_index: 0,
             current_time: 0.0,
             list_id: None,
             ctt: None,
             player_params: None,
         }));
-        connection.pending_has_previous_next = true;
+        connection.current.reported_active = true;
+        connection.current.state = Some(PlaybackState {
+            content_id: None,
+            player_state: PlayerState::Playing,
+            current_time: 100.0,
+            duration: Some(100.0),
+            idle_reason: None,
+        });
 
-        let (command_tx, _command_rx) = mpsc::channel(4);
+        let (command_tx, mut command_rx) = mpsc::channel(4);
         let (_playback_tx, mut playback_rx) = playback_channel(4);
         let (_volume_tx, mut volume_rx) = watch::channel(None);
         let (identity_tx, _identity_rx) = watch::channel(None);
         let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        let advance = connection
+            .process_playback(
+                PlaybackState {
+                    content_id: Some("vid-1".into()),
+                    player_state: PlayerState::Idle,
+                    current_time: 100.0,
+                    duration: Some(100.0),
+                    idle_reason: Some(IdleReason::Finished),
+                },
+                &command_tx,
+            )
+            .await;
+        assert!(advance.is_err());
+        assert_eq!(command_rx.try_recv().unwrap(), LoungeCommand::Next);
+        assert!(connection.pending_has_previous_next);
 
         let result = connection
             .run_bound(
@@ -3687,8 +3708,29 @@ mod tests {
         assert!(!connection.pending_has_previous_next);
 
         let posts = posted_forms(&server).await;
-        assert_eq!(posts.len(), 1);
-        assert!(posts[0].values().any(|v| v == "onHasPreviousNextChanged"));
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[1]["req4__sc"], "onHasPreviousNextChanged");
+        assert_eq!(posts[1]["req4_hasPrevious"], "true");
+        assert_eq!(posts[1]["req4_hasNext"], "false");
+    }
+
+    #[test]
+    fn sanitize_content_id_for_log_allowlists_video_ids() {
+        assert_eq!(sanitize_content_id_for_log("dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+        assert_eq!(sanitize_content_id_for_log("abc_123-XYZ"), "abc_123-XYZ");
+        for sensitive in [
+            "https://cdn.example/video.mpd?sig=secret",
+            "//cdn.example/secret-token/manifest.mpd",
+            "data:application/dash+xml;base64,AAAA",
+            "dQw4w9WgXcQ?sig=secret",
+            "opaque-bearer-token-value",
+        ] {
+            assert_eq!(
+                sanitize_content_id_for_log(sensitive),
+                "<redacted>",
+                "{sensitive}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3720,8 +3762,8 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap(), finished);
         assert_eq!(rx.recv().await.unwrap().current_time, 0.0);
 
-        // When the queue is full of Idle reports, non-terminal Idle (None/Interrupted)
-        // is evicted before terminal Idle (Finished/Cancelled/Error).
+        // When every slot is Idle, evict non-terminal Idle (None/Interrupted) before
+        // terminal Idle (Finished/Cancelled/Error).
         let bare_idle = idle(1.0, None);
         let interrupted = idle(2.0, Some(IdleReason::Interrupted));
         let cancelled = idle(3.0, Some(IdleReason::Cancelled));
@@ -3931,6 +3973,7 @@ mod tests {
         }));
         assert_eq!(connection.current.current_index, 1);
         assert_eq!(connection.current.video_id.as_deref(), Some("vid-2"));
+        assert!(!connection.pending_has_previous_next);
 
         connection.handle_internal(&Incoming::Command(LoungeCommand::SetPlaylist {
             video_ids: vec!["vid-1".into(), "vid-2".into()],
@@ -3940,9 +3983,11 @@ mod tests {
             ctt: Some("ctt-1".into()),
             player_params: Some("pp-1".into()),
         }));
+        connection.current.reported_active = true;
         connection.handle_internal(&Incoming::Command(LoungeCommand::Next));
         assert_eq!(connection.current.current_index, 1);
         assert_eq!(connection.current.video_id.as_deref(), Some("vid-2"));
+        assert!(!connection.pending_has_previous_next);
         assert!(connection.current.ctt.is_none());
         assert!(connection.current.player_params.is_none());
         assert!(!connection.current.reported_active);
