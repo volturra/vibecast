@@ -85,22 +85,19 @@ pub(crate) enum RemoveOutcome {
 pub(crate) fn insert_video(
     video_ids: &mut Vec<String>,
     current_index: &mut usize,
+    selected: bool,
     video_id: String,
     index: Option<usize>,
     insert_before: Option<&str>,
 ) {
-    let was_empty = video_ids.is_empty();
     let pos = insert_before
         .and_then(|target| video_ids.iter().position(|id| id == target))
         .or_else(|| index.map(|i| i.min(video_ids.len())))
         .unwrap_or(video_ids.len());
-    if !was_empty && pos <= *current_index {
+    if selected && pos <= *current_index {
         *current_index += 1;
     }
     video_ids.insert(pos, video_id);
-    if was_empty {
-        *current_index = 0;
-    }
 }
 
 fn find_video_index(
@@ -121,6 +118,7 @@ fn find_video_index(
 pub(crate) fn remove_video(
     video_ids: &mut Vec<String>,
     current_index: &mut usize,
+    selected: bool,
     video_id: Option<&str>,
     index: Option<usize>,
 ) -> RemoveOutcome {
@@ -131,6 +129,8 @@ pub(crate) fn remove_video(
     if video_ids.is_empty() {
         *current_index = 0;
         RemoveOutcome::Emptied
+    } else if !selected {
+        RemoveOutcome::Updated
     } else if remove_idx < *current_index {
         *current_index -= 1;
         RemoveOutcome::Updated
@@ -145,6 +145,7 @@ pub(crate) fn remove_video(
 pub(crate) fn move_video(
     video_ids: &mut Vec<String>,
     current_index: &mut usize,
+    selected: bool,
     video_id: Option<&str>,
     index: Option<usize>,
     new_index: usize,
@@ -158,17 +159,29 @@ pub(crate) fn move_video(
     }
     let item = video_ids.remove(from);
     video_ids.insert(to, item);
-    if from == *current_index {
-        *current_index = to;
-    } else if from < *current_index && to >= *current_index {
-        *current_index -= 1;
-    } else if from > *current_index && to <= *current_index {
-        *current_index += 1;
+    if selected {
+        if from == *current_index {
+            *current_index = to;
+        } else if from < *current_index && to >= *current_index {
+            *current_index -= 1;
+        } else if from > *current_index && to <= *current_index {
+            *current_index += 1;
+        }
     }
     true
 }
 
+pub(crate) fn next_video_index(selected: bool, current_index: usize, len: usize) -> Option<usize> {
+    let next = if selected { current_index + 1 } else { 0 };
+    (next < len).then_some(next)
+}
+
 /// Resolve a Lounge `setVolume` payload against the last known output volume.
+///
+/// Returns `None` when both `base` and `volume` are `None` (even if `muted` is
+/// set). When both `volume` and `delta` are supplied, applies `delta` on top
+/// of `volume`. When `muted` is omitted, preserves `base.muted` if known and
+/// defaults to `false` otherwise.
 pub(crate) fn resolve_volume(
     base: Option<VolumeState>,
     volume: Option<u8>,
@@ -238,6 +251,7 @@ struct CurrentMedia {
     /// Client playback nonce, fresh per video like the TV client's.
     cpn: String,
     current_index: usize,
+    selected: bool,
     next_pending: bool,
     state: Option<PlaybackState>,
 }
@@ -246,7 +260,29 @@ impl CurrentMedia {
     fn select(&mut self, index: usize) {
         self.current_index = index;
         self.video_id = self.video_ids.get(index).cloned();
+        self.selected = self.video_id.is_some();
         self.cpn = new_cpn();
+    }
+
+    fn select_fresh(&mut self, index: usize, current_time: f64) {
+        self.select(index);
+        self.ctt = None;
+        self.player_params = None;
+        self.next_pending = false;
+        self.state = Some(PlaybackState {
+            player_state: PlayerState::Buffering,
+            current_time,
+            duration: None,
+            idle_reason: None,
+        });
+    }
+
+    fn has_previous(&self) -> bool {
+        self.selected && self.current_index > 0
+    }
+
+    fn has_next(&self) -> bool {
+        next_video_index(self.selected, self.current_index, self.video_ids.len()).is_some()
     }
 }
 
@@ -576,14 +612,7 @@ impl LoungeConnection {
             Incoming::Command(LoungeCommand::UpdatePlaylist { video_ids, list_id }) => {
                 self.current.video_ids.clone_from(video_ids);
                 self.current.list_id.clone_from(list_id);
-                if self.current.next_pending
-                    && self.current.current_index + 1 < self.current.video_ids.len()
-                {
-                    self.current.select(self.current.current_index + 1);
-                    self.current.next_pending = false;
-                    return vec![Outbound::HasPreviousNext, Outbound::NowPlaying];
-                }
-                vec![Outbound::HasPreviousNext]
+                self.advance_if_next_pending()
             }
             Incoming::Command(LoungeCommand::SetVideo {
                 video_id,
@@ -608,14 +637,7 @@ impl LoungeConnection {
             }
             Incoming::Command(LoungeCommand::AddVideo { video_id }) => {
                 self.current.video_ids.push(video_id.clone());
-                if self.current.next_pending
-                    && self.current.current_index + 1 < self.current.video_ids.len()
-                {
-                    self.current.select(self.current.current_index + 1);
-                    self.current.next_pending = false;
-                    return vec![Outbound::HasPreviousNext, Outbound::NowPlaying];
-                }
-                vec![Outbound::HasPreviousNext]
+                self.advance_if_next_pending()
             }
             Incoming::Command(LoungeCommand::InsertVideo {
                 video_id,
@@ -625,43 +647,31 @@ impl LoungeConnection {
                 insert_video(
                     &mut self.current.video_ids,
                     &mut self.current.current_index,
+                    self.current.selected,
                     video_id.clone(),
                     *index,
                     insert_before.as_deref(),
                 );
-                if self.current.next_pending
-                    && self.current.current_index + 1 < self.current.video_ids.len()
-                {
-                    self.current.select(self.current.current_index + 1);
-                    self.current.next_pending = false;
-                    return vec![Outbound::HasPreviousNext, Outbound::NowPlaying];
-                }
-                vec![Outbound::HasPreviousNext]
+                self.advance_if_next_pending()
             }
             Incoming::Command(LoungeCommand::RemoveVideo { video_id, index }) => {
                 match remove_video(
                     &mut self.current.video_ids,
                     &mut self.current.current_index,
+                    self.current.selected,
                     video_id.as_deref(),
                     *index,
                 ) {
                     RemoveOutcome::Unchanged => Vec::new(),
                     RemoveOutcome::Updated => vec![Outbound::HasPreviousNext],
                     RemoveOutcome::LoadCurrent => {
-                        self.current.select(self.current.current_index);
-                        self.current.ctt = None;
-                        self.current.player_params = None;
-                        self.current.next_pending = false;
-                        self.current.state = Some(PlaybackState {
-                            player_state: PlayerState::Buffering,
-                            current_time: 0.0,
-                            duration: None,
-                            idle_reason: None,
-                        });
+                        self.current.select_fresh(self.current.current_index, 0.0);
                         vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
                     }
                     RemoveOutcome::Emptied => {
+                        self.current.selected = false;
                         self.current.video_id = None;
+                        self.current.list_id = None;
                         self.current.ctt = None;
                         self.current.player_params = None;
                         self.current.cpn.clear();
@@ -679,6 +689,7 @@ impl LoungeConnection {
                 if move_video(
                     &mut self.current.video_ids,
                     &mut self.current.current_index,
+                    self.current.selected,
                     video_id.as_deref(),
                     *index,
                     *new_index,
@@ -691,6 +702,7 @@ impl LoungeConnection {
             Incoming::Command(LoungeCommand::ClearPlaylist) => {
                 self.current.video_ids.clear();
                 self.current.current_index = 0;
+                self.current.selected = false;
                 self.current.video_id = None;
                 self.current.list_id = None;
                 self.current.ctt = None;
@@ -701,8 +713,12 @@ impl LoungeConnection {
                 vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
             }
             Incoming::Command(LoungeCommand::Next) => {
-                if self.current.current_index + 1 < self.current.video_ids.len() {
-                    self.current.select(self.current.current_index + 1);
+                if let Some(next_idx) = next_video_index(
+                    self.current.selected,
+                    self.current.current_index,
+                    self.current.video_ids.len(),
+                ) {
+                    self.current.select(next_idx);
                     vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
                 } else {
                     self.current.next_pending = true;
@@ -710,7 +726,7 @@ impl LoungeConnection {
                 }
             }
             Incoming::Command(LoungeCommand::Previous) => {
-                if self.current.current_index > 0 {
+                if self.current.selected && self.current.current_index > 0 {
                     self.current.select(self.current.current_index - 1);
                     vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
                 } else {
@@ -729,6 +745,20 @@ impl LoungeConnection {
             }
             Incoming::Command(_) | Incoming::Ignored => Vec::new(),
         }
+    }
+
+    fn advance_if_next_pending(&mut self) -> Vec<Outbound> {
+        if self.current.next_pending {
+            if let Some(next_idx) = next_video_index(
+                self.current.selected,
+                self.current.current_index,
+                self.current.video_ids.len(),
+            ) {
+                self.current.select_fresh(next_idx, 0.0);
+                return vec![Outbound::HasPreviousNext, Outbound::NowPlaying];
+            }
+        }
+        vec![Outbound::HasPreviousNext]
     }
 
     /// Like the TV receiver, push `onVolumeChanged` when the output volume
@@ -943,10 +973,9 @@ impl Outbound {
                     .append_pair(&key("playabilityStatus"), "OK");
             }
             Self::HasPreviousNext => {
-                let has_next = current.current_index + 1 < current.video_ids.len();
                 form.append_pair(&key("_sc"), "onHasPreviousNextChanged")
-                    .append_pair(&key("hasPrevious"), bool_str(current.current_index > 0))
-                    .append_pair(&key("hasNext"), bool_str(has_next));
+                    .append_pair(&key("hasPrevious"), bool_str(current.has_previous()))
+                    .append_pair(&key("hasNext"), bool_str(current.has_next()));
             }
             Self::CastMatchResolved => {
                 form.append_pair(&key("_sc"), "castMatchResolved");
@@ -980,7 +1009,7 @@ impl Outbound {
 }
 
 /// The Lounge's volume: a whole percentage plus the mute flag.
-fn lounge_volume(volume: VolumeState) -> (u8, bool) {
+pub(crate) fn lounge_volume(volume: VolumeState) -> (u8, bool) {
     let level = if volume.level.is_finite() {
         volume.level.clamp(0.0, 1.0)
     } else {
@@ -1160,8 +1189,8 @@ enum Incoming {
 }
 
 impl Incoming {
-    /// Describes the message for debug logs. Omits `setPlaylist`'s `ctt`
-    /// (a credential transfer token) and `playerParams`.
+    /// Describes the message for debug logs. Omits `setPlaylist`/`setVideo`
+    /// `ctt` (a credential transfer token) and `playerParams`.
     fn summary(&self) -> String {
         match self {
             Self::Command(LoungeCommand::SetPlaylist {
@@ -1344,8 +1373,8 @@ fn parse_insert_video(params: Option<&Value>) -> Option<LoungeCommand> {
     let video_id = non_empty_string_param(params, "videoId")?;
     let index = params
         .get("currentIndex")
-        .or_else(|| params.get("index"))
-        .and_then(value_as_usize);
+        .and_then(value_as_usize)
+        .or_else(|| params.get("index").and_then(value_as_usize));
     let insert_before = non_empty_string_param(params, "insertBefore");
     Some(LoungeCommand::InsertVideo {
         video_id,
@@ -2918,6 +2947,55 @@ mod tests {
         assert!(!values.contains_key("req1_videoId"));
         assert!(connection.current.video_ids.is_empty());
         assert_eq!(connection.current.current_index, 0);
+        assert!(!connection.current.selected);
+
+        // Adding videos to an empty queue keeps index 0 unselected so Next
+        // loads the first video rather than skipping to the second.
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::AddVideo {
+            video_id: "first".into(),
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req0_hasPrevious"], "false");
+        assert_eq!(values["req0_hasNext"], "true");
+        assert!(connection.current.video_id.is_none());
+
+        connection.handle_internal(&Incoming::Command(LoungeCommand::AddVideo {
+            video_id: "second".into(),
+        }));
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::RemoveVideo {
+            video_id: Some("first".into()),
+            index: None,
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["count"], "1");
+        assert_eq!(values["req0__sc"], "onHasPreviousNextChanged");
+        assert!(!connection.current.selected);
+
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::Next));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req1_videoId"], "second");
+        assert!(connection.current.selected);
+
+        // next_pending fulfillment clears stale ctt/playerParams/state.
+        connection.handle_internal(&Incoming::Command(LoungeCommand::SetVideo {
+            video_id: "tok".into(),
+            current_time: 42.0,
+            list_id: None,
+            ctt: Some("stale-ctt".into()),
+            player_params: Some("stale-pp".into()),
+        }));
+        assert!(connection
+            .handle_internal(&Incoming::Command(LoungeCommand::Next))
+            .is_empty());
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::AddVideo {
+            video_id: "after".into(),
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req1__sc"], "nowPlaying");
+        assert_eq!(values["req1_videoId"], "after");
+        assert_eq!(values["req1_currentTime"], "0");
+        assert!(!values.contains_key("req1_ctt"));
+        assert!(!values.contains_key("req1_playerParams"));
     }
 
     #[test]

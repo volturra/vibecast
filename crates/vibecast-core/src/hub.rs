@@ -1638,11 +1638,18 @@ impl DeviceHub {
                 if !level.is_finite() {
                     return;
                 }
+                let clamped = level.clamp(0.0, 1.0);
                 let mut volume = self.volume.clone();
-                volume.level = level.clamp(0.0, 1.0);
+                volume.level = if clamped == 0.0 { 0.0 } else { clamped };
                 volume.muted = muted;
-                self.set_device_volume(volume, 0, None).await;
-                self.command_player_volume(vec![session_id]).await;
+                self.set_device_volume(volume, 0, None, None).await;
+                if self
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|session| session.coordinator.playback_media.is_some())
+                {
+                    self.command_player_volume(vec![session_id]).await;
+                }
             }
         }
     }
@@ -2038,7 +2045,9 @@ impl DeviceHub {
     /// reported its volume (until a report the hub's level may be the
     /// configured default, and key steps computed from it would jump the
     /// output, e.g. 30% to 95%; slider moves share the same receiver message,
-    /// so they are held too); a media SET_VOLUME passes its own session.
+    /// so they are held too); a media SET_VOLUME passes its own session; an app
+    /// `set_volume` passes its own session once `PlayerCommand::Load` has
+    /// started (`playback_media.is_some()`).
     async fn command_player_volume(&mut self, targets: Vec<String>) {
         let (level, muted) = (self.volume.level, self.volume.muted);
         if targets.is_empty() {

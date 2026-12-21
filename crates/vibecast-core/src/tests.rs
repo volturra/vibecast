@@ -162,6 +162,9 @@ impl AppSession for FakeSession {
             "fail-internal" => return Err(MediaResolveError::internal("BOOM")),
             _ => {}
         }
+        if request.media.content_id == "slow" {
+            self.hold.notified().await;
+        }
         let mut media = PlaybackMedia::new(
             ctx.session_id.clone(),
             vec![PlaybackStream::url(
@@ -759,7 +762,7 @@ async fn app_driven_playback_uses_canonical_media_path() {
 }
 
 #[tokio::test]
-async fn app_set_volume_updates_device_volume_and_clamps_or_ignores_nan() {
+async fn app_set_volume_updates_device_volume_and_clamps() {
     let mut harness = setup().await;
     let transport = launch_and_load(&mut harness.client).await;
 
@@ -911,6 +914,67 @@ async fn app_set_volume_ignores_non_finite_level() {
     assert_eq!(status["status"]["volume"]["level"], 1.0);
     assert_eq!(status["status"]["volume"]["muted"], false);
     assert!(volume_commands(&player).is_empty());
+}
+
+#[tokio::test]
+async fn app_set_volume_before_load_updates_receiver_without_commanding_player() {
+    let mut harness = setup().await;
+    let transport = launch(&mut harness.client).await;
+
+    send(
+        &mut harness.client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"APP_SET_VOLUME","level":0.4,"muted":false}"#,
+    )
+    .await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["level"], 0.4);
+    assert_eq!(receiver["status"]["volume"]["muted"], false);
+
+    hub_barrier(&mut harness.client, 21).await;
+    assert!(volume_commands(&harness.player).is_empty());
+
+    // Phase 1 of LOAD: current_media is already Some while resolve_media is in
+    // flight, but playback_media is still None so PlayerCommand::Volume must
+    // still not be sent.
+    send(
+        &mut harness.client,
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    let _ = next_json(&mut harness.client).await; // connect status
+    send(
+        &mut harness.client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":22,"media":{"contentId":"slow"}}"#,
+    )
+    .await;
+    let loading = next_json(&mut harness.client).await;
+    assert_eq!(
+        loading["status"][0]["extendedStatus"]["playerState"],
+        "LOADING"
+    );
+    send(
+        &mut harness.client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"APP_SET_VOLUME","level":0.6,"muted":false}"#,
+    )
+    .await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["level"], 0.6);
+    let media = next_json(&mut harness.client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["status"][0]["volume"]["level"], 0.6);
+    hub_barrier(&mut harness.client, 23).await;
+    assert!(volume_commands(&harness.player).is_empty());
+    harness.app_hold.notify_one();
 }
 
 /// An app session whose `resolve_license` reverses the challenge instead of

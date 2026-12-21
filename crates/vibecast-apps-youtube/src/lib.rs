@@ -21,8 +21,8 @@ use vibecast_sdk::{
 };
 
 use lounge::{
-    insert_video, move_video, remove_video, resolve_volume, LoungeCommand, LoungeConnection,
-    LoungeIdentity, RemoveOutcome,
+    insert_video, lounge_volume, move_video, next_video_index, remove_video, resolve_volume,
+    LoungeCommand, LoungeConnection, LoungeIdentity, RemoveOutcome,
 };
 use player::PlayerCache;
 use resolver::{PreferredVideoCodec, ResolveError, Resolver, PREFERRED_VIDEO_CODEC_KEY};
@@ -331,10 +331,11 @@ async fn run_lounge(
 struct QueueState {
     video_ids: Vec<String>,
     current_index: usize,
+    selected: bool,
     list_id: Option<String>,
     next_pending: bool,
     /// The sender's credential transfer token (`ctt`) and the video its
-    /// `setPlaylist` picked. It vouches for that video only.
+    /// `setPlaylist` or `setVideo` picked. It vouches for that video only.
     credential: Option<(String, String)>,
 }
 
@@ -346,8 +347,8 @@ enum QueueAction {
 }
 
 impl QueueState {
-    /// Moves the queue for a playlist command, returning the playback action
-    /// (load a video, stop, or nothing) the command calls for.
+    /// Applies a queue command, returning the resulting playback action
+    /// (load a video, stop, or nothing).
     fn advance(&mut self, command: &LoungeCommand) -> QueueAction {
         match command {
             LoungeCommand::SetPlaylist {
@@ -360,6 +361,7 @@ impl QueueState {
             } => {
                 self.video_ids.clone_from(video_ids);
                 self.current_index = (*current_index).min(self.video_ids.len().saturating_sub(1));
+                self.selected = !self.video_ids.is_empty();
                 self.list_id.clone_from(list_id);
                 self.next_pending = false;
                 let video = self.video_ids.get(self.current_index).cloned();
@@ -377,6 +379,7 @@ impl QueueState {
             } => {
                 self.video_ids = vec![video_id.clone()];
                 self.current_index = 0;
+                self.selected = true;
                 self.list_id.clone_from(list_id);
                 self.next_pending = false;
                 self.credential = ctt
@@ -402,6 +405,7 @@ impl QueueState {
                 insert_video(
                     &mut self.video_ids,
                     &mut self.current_index,
+                    self.selected,
                     video_id.clone(),
                     *index,
                     insert_before.as_deref(),
@@ -412,6 +416,7 @@ impl QueueState {
                 match remove_video(
                     &mut self.video_ids,
                     &mut self.current_index,
+                    self.selected,
                     video_id.as_deref(),
                     *index,
                 ) {
@@ -427,6 +432,8 @@ impl QueueState {
                             })
                     }
                     RemoveOutcome::Emptied => {
+                        self.selected = false;
+                        self.list_id = None;
                         self.next_pending = false;
                         self.credential = None;
                         QueueAction::Stop
@@ -441,6 +448,7 @@ impl QueueState {
                 move_video(
                     &mut self.video_ids,
                     &mut self.current_index,
+                    self.selected,
                     video_id.as_deref(),
                     *index,
                     *new_index,
@@ -450,14 +458,18 @@ impl QueueState {
             LoungeCommand::ClearPlaylist => {
                 self.video_ids.clear();
                 self.current_index = 0;
+                self.selected = false;
                 self.list_id = None;
                 self.next_pending = false;
                 self.credential = None;
                 QueueAction::Stop
             }
             LoungeCommand::Next => {
-                if self.current_index + 1 < self.video_ids.len() {
-                    self.current_index += 1;
+                if let Some(next_idx) =
+                    next_video_index(self.selected, self.current_index, self.video_ids.len())
+                {
+                    self.current_index = next_idx;
+                    self.selected = true;
                     self.video_ids
                         .get(self.current_index)
                         .cloned()
@@ -470,7 +482,7 @@ impl QueueState {
                 }
             }
             LoungeCommand::Previous => {
-                if self.current_index > 0 {
+                if self.selected && self.current_index > 0 {
                     self.current_index -= 1;
                     self.video_ids
                         .get(self.current_index)
@@ -487,26 +499,79 @@ impl QueueState {
     }
 
     fn advance_if_next_pending(&mut self) -> QueueAction {
-        if self.next_pending && self.current_index + 1 < self.video_ids.len() {
-            self.current_index += 1;
-            self.next_pending = false;
-            self.video_ids
-                .get(self.current_index)
-                .cloned()
-                .map_or(QueueAction::None, |video_id| {
-                    QueueAction::Load(video_id, 0.0)
-                })
-        } else {
-            QueueAction::None
+        if self.next_pending {
+            if let Some(next_idx) =
+                next_video_index(self.selected, self.current_index, self.video_ids.len())
+            {
+                self.current_index = next_idx;
+                self.selected = true;
+                self.next_pending = false;
+                self.credential = None;
+                return self
+                    .video_ids
+                    .get(self.current_index)
+                    .cloned()
+                    .map_or(QueueAction::None, |video_id| {
+                        QueueAction::Load(video_id, 0.0)
+                    });
+            }
         }
+        QueueAction::None
     }
 
-    /// The sender's credential for `video_id`, if its `setPlaylist` gave one.
+    /// The sender's credential for `video_id`, if its `setPlaylist` or
+    /// `setVideo` gave one.
     fn credential(&self, video_id: &str) -> Option<&str> {
         self.credential
             .as_ref()
             .filter(|(video, _)| video == video_id)
             .map(|(_, ctt)| ctt.as_str())
+    }
+}
+
+const PENDING_VOLUME_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+async fn apply_set_volume(
+    last_volume: &mut Option<VolumeState>,
+    pending_volumes: &mut VecDeque<(VolumeState, tokio::time::Instant)>,
+    volume_rx: &mut watch::Receiver<Option<VolumeState>>,
+    playback: &Arc<dyn PlaybackController>,
+    volume: Option<u8>,
+    delta: Option<i16>,
+    muted: Option<bool>,
+) {
+    let now = tokio::time::Instant::now();
+    while pending_volumes
+        .front()
+        .is_some_and(|(_, deadline)| now >= *deadline)
+    {
+        pending_volumes.pop_front();
+    }
+    if volume_rx.has_changed().unwrap_or(false) {
+        if let Some(latest) = *volume_rx.borrow_and_update() {
+            let latest_lounge = lounge_volume(latest);
+            if let Some(pos) = pending_volumes
+                .iter()
+                .position(|(pending, _)| lounge_volume(*pending) == latest_lounge)
+            {
+                pending_volumes.drain(..=pos);
+                if pending_volumes.is_empty() {
+                    *last_volume = Some(latest);
+                }
+            } else {
+                // Treat non-matching updates as external changes (e.g. a Cast slider
+                // move): `VolumeState` carries no source or sequence id to
+                // distinguish them from an in-flight hardware report arriving
+                // before the hub processes our command.
+                pending_volumes.clear();
+                *last_volume = Some(latest);
+            }
+        }
+    }
+    if let Some(resolved) = resolve_volume(*last_volume, volume, delta, muted) {
+        *last_volume = Some(resolved);
+        pending_volumes.push_back((resolved, now + PENDING_VOLUME_TTL));
+        playback.set_volume(resolved.level, resolved.muted).await;
     }
 }
 
@@ -523,6 +588,7 @@ async fn run_commands(
 ) {
     let mut queue = QueueState::default();
     let mut last_volume = *volume_rx.borrow_and_update();
+    let mut pending_volumes = VecDeque::new();
     // Commands that arrived while a video was resolving, in order.
     let mut backlog = VecDeque::new();
     loop {
@@ -565,15 +631,16 @@ async fn run_commands(
                 delta,
                 muted,
             } => {
-                if volume_rx.has_changed().unwrap_or(false) {
-                    if let Some(latest) = *volume_rx.borrow_and_update() {
-                        last_volume = Some(latest);
-                    }
-                }
-                if let Some(resolved) = resolve_volume(last_volume, volume, delta, muted) {
-                    last_volume = Some(resolved);
-                    playback.set_volume(resolved.level, resolved.muted).await;
-                }
+                apply_set_volume(
+                    &mut last_volume,
+                    &mut pending_volumes,
+                    &mut volume_rx,
+                    &playback,
+                    volume,
+                    delta,
+                    muted,
+                )
+                .await;
                 None
             }
             command => match queue.advance(&command) {
@@ -604,8 +671,8 @@ async fn run_commands(
             let mut listening = true;
             // Resolving can wait out a pre-roll ad or a first player load. A
             // command that picks another video or stops playback supersedes
-            // it; others run, in order, once the resolve ends or is
-            // superseded.
+            // it; SetVolume runs immediately; others run, in order, once the
+            // resolve ends or is superseded.
             let resolved = loop {
                 tokio::select! {
                     resolved = &mut resolved => break Some(resolved),
@@ -617,6 +684,19 @@ async fn run_commands(
                             listening = false;
                             continue;
                         };
+                        if let LoungeCommand::SetVolume { volume, delta, muted } = command {
+                            apply_set_volume(
+                                &mut last_volume,
+                                &mut pending_volumes,
+                                &mut volume_rx,
+                                &playback,
+                                volume,
+                                delta,
+                                muted,
+                            )
+                            .await;
+                            continue;
+                        }
                         let supersedes = !matches!(upcoming.advance(&command), QueueAction::None)
                             || matches!(command, LoungeCommand::Stop);
                         backlog.push_back(command);
@@ -966,6 +1046,24 @@ mod tests {
         assert!(queue.video_ids.is_empty());
         assert_eq!(queue.current_index, 0);
         assert_eq!(queue.list_id, None);
+
+        // next_pending fulfillment clears stale credential even for the same videoId.
+        queue.advance(&LoungeCommand::SetVideo {
+            video_id: "tok".into(),
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("stale-ctt".into()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential("tok"), Some("stale-ctt"));
+        assert_eq!(queue.advance(&LoungeCommand::Next), QueueAction::None);
+        assert_eq!(
+            queue.advance(&LoungeCommand::AddVideo {
+                video_id: "tok".into(),
+            }),
+            QueueAction::Load("tok".into(), 0.0)
+        );
+        assert_eq!(queue.credential("tok"), None);
     }
 
     #[tokio::test]
@@ -978,7 +1076,7 @@ mod tests {
             volume_rx,
         );
 
-        // No base volume yet: delta-only and muted-only are ignored cleanly.
+        // No base volume yet: ignore delta-only and muted-only commands.
         tx.send(LoungeCommand::SetVolume {
             volume: None,
             delta: Some(5),
@@ -1017,7 +1115,6 @@ mod tests {
         })
         .await
         .unwrap();
-        // Once the hub reports a new base volume, subsequent deltas use it.
         tx.send(LoungeCommand::Pause).await.unwrap();
         drop(tx);
         worker.await.unwrap();
@@ -1032,13 +1129,56 @@ mod tests {
             ]
         );
 
-        // Verify hub update supersedes cached volume.
+        // Verify a hub volume update overwrites a previously cached last_volume,
+        // while a stale echo of an earlier pending command does not rewind it.
         let playback = Arc::new(RecordingPlayback::default());
         let (tx, _cancel, worker) = spawn_commands_with_volume(
             Resolver::new(reqwest::Client::new(), Arc::default()),
             playback.clone(),
             volume_tx.subscribe(),
         );
+        // Seed last_volume = 0.40 and wait until the worker has processed it.
+        tx.send(LoungeCommand::SetVolume {
+            volume: Some(40),
+            delta: None,
+            muted: None,
+        })
+        .await
+        .unwrap();
+        tx.send(LoungeCommand::SetVolume {
+            volume: None,
+            delta: Some(5),
+            muted: None,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while playback.operations.lock().unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial setVolume commands processed");
+        // Stale echo of the first command (0.40) must not rewind last_volume (0.45).
+        volume_tx.send_replace(Some(VolumeState {
+            level: 0.4,
+            muted: false,
+        }));
+        tx.send(LoungeCommand::SetVolume {
+            volume: None,
+            delta: Some(5),
+            muted: None,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while playback.operations.lock().unwrap().len() < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("delta after stale echo processed");
+        // External hub update (0.20) supersedes cached 0.50.
         volume_tx.send_replace(Some(VolumeState {
             level: 0.2,
             muted: false,
@@ -1052,7 +1192,50 @@ mod tests {
         .unwrap();
         drop(tx);
         worker.await.unwrap();
-        assert_eq!(*playback.operations.lock().unwrap(), ["volume:0.15:false"]);
+        assert_eq!(
+            *playback.operations.lock().unwrap(),
+            [
+                "volume:0.4:false",
+                "volume:0.45:false",
+                "volume:0.5:false",
+                "volume:0.15:false",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn set_volume_runs_immediately_while_a_video_is_resolving() {
+        let (server, resolver) = stalled_resolver().await;
+        let playback = Arc::new(RecordingPlayback::default());
+        let (tx, _cancel, worker) = spawn_commands(resolver, playback.clone());
+
+        tx.send(play_video("dQw4w9WgXcQ")).await.unwrap();
+        while server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tx.send(LoungeCommand::SetVolume {
+            volume: Some(30),
+            delta: None,
+            muted: Some(false),
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while playback.operations.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("SetVolume executed without waiting for resolve");
+        assert_eq!(*playback.operations.lock().unwrap(), ["volume:0.3:false"]);
+        tx.send(LoungeCommand::Stop).await.unwrap();
+        drop(tx);
+        worker.await.unwrap();
     }
 
     #[tokio::test]
