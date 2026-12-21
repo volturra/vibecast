@@ -3078,3 +3078,83 @@ async fn app_load_keeps_active_media_session_id_until_pipeline_completes() {
     let buffering3 = next_json(&mut harness.client).await;
     assert_eq!(buffering3["status"][0]["mediaSessionId"], 4);
 }
+
+#[tokio::test]
+async fn stop_session_sends_close_to_app_subscribers_before_receiver_status() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+
+    // Subscribe a dedicated app sender id so receiver-0 stays subscribed under sender-1.
+    client
+        .send(message::build_string(
+            "sender-app",
+            &transport,
+            ns::CONNECTION,
+            r#"{"type":"CONNECT"}"#.to_string(),
+        ))
+        .await
+        .unwrap();
+    let _ = next_json(client).await; // connect status
+
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        &format!(r#"{{"type":"STOP","requestId":15,"sessionId":"{transport}"}}"#),
+    )
+    .await;
+
+    let close_msg = client.next().await.unwrap().unwrap();
+    assert_eq!(close_msg.namespace, ns::CONNECTION);
+    assert_eq!(close_msg.source_id, transport);
+    assert_eq!(close_msg.destination_id, "sender-app");
+    let close_json: Value =
+        serde_json::from_str(close_msg.payload_utf8.as_deref().unwrap()).unwrap();
+    assert_eq!(close_json, serde_json::json!({"type": "CLOSE"}));
+
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "RECEIVER_STATUS");
+    assert_eq!(status["requestId"], 15);
+    assert_eq!(status["status"]["applications"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn unknown_transport_replies_with_close_except_for_close() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    send(
+        client,
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+
+    // Non-CLOSE message on an unknown transport receives CLOSE from that transport.
+    send(
+        client,
+        ns::MEDIA,
+        "ghost-transport",
+        r#"{"type":"GET_STATUS","requestId":1}"#,
+    )
+    .await;
+    let reply = client.next().await.unwrap().unwrap();
+    assert_eq!(reply.namespace, ns::CONNECTION);
+    assert_eq!(reply.source_id, "ghost-transport");
+    assert_eq!(reply.destination_id, "sender-1");
+    let reply_json: Value = serde_json::from_str(reply.payload_utf8.as_deref().unwrap()).unwrap();
+    assert_eq!(reply_json, serde_json::json!({"type": "CLOSE"}));
+
+    // Sending CLOSE to an unknown transport must NOT reply with CLOSE (no loop).
+    send(
+        client,
+        ns::CONNECTION,
+        "ghost-transport",
+        r#"{"type":"CLOSE"}"#,
+    )
+    .await;
+    // Barrier reply must arrive directly with no intervening CLOSE frame.
+    let status = hub_barrier(client, 22).await;
+    assert_eq!(status["requestId"], 22);
+}

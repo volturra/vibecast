@@ -22,12 +22,13 @@ use uuid::Uuid;
 
 use vibecast_cast::{namespace as ns, ConnectionHandle, ServerEvent};
 use vibecast_messages::{
-    extract_request_id, ApplicationStatus, CastNamespace, ConnectionMessage, DeviceInfoResponse,
-    GetDeviceInfoRequest, IdleReason, InvalidRequestResponse, LaunchErrorResponse, LaunchRequest,
-    LoadFailedResponse, LoadRequest, MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse,
-    MediaRequest, MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState,
-    QueueItemIdsResponse, QueueItemsResponse, ReceiverRequest, ReceiverStatus,
-    ReceiverStatusResponse, SetupRequest, SetupResponse, Volume,
+    extract_request_id, ApplicationStatus, CastNamespace, CloseMessage, ConnectionMessage,
+    DeviceInfoResponse, GetDeviceInfoRequest, IdleReason, InvalidRequestResponse,
+    LaunchErrorResponse, LaunchRequest, LoadFailedResponse, LoadRequest,
+    MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse, MediaRequest,
+    MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState, QueueItemIdsResponse,
+    QueueItemsResponse, ReceiverRequest, ReceiverStatus, ReceiverStatusResponse, SetupRequest,
+    SetupResponse, Volume,
 };
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
 use vibecast_proto::CastMessage;
@@ -537,7 +538,24 @@ impl DeviceHub {
         } else if self.sessions.contains_key(&destination) {
             self.handle_session_message(handle, message).await;
         } else {
-            tracing::debug!(dest = %destination, "message for unknown transport");
+            let is_close = message.namespace == ns::CONNECTION
+                && parse_payload(&message)
+                    .and_then(|payload| serde_json::from_value::<ConnectionMessage>(payload).ok())
+                    .is_some_and(|msg| matches!(msg, ConnectionMessage::Close(_)));
+            if is_close {
+                tracing::debug!(dest = %destination, "CLOSE for unknown transport");
+                return;
+            }
+            tracing::debug!(dest = %destination, "message for unknown transport; sending CLOSE");
+            let close = CloseMessage::new();
+            self.send_to(
+                handle.id(),
+                &destination,
+                &message.source_id,
+                ns::CONNECTION,
+                &close,
+            )
+            .await;
         }
     }
 
@@ -849,6 +867,18 @@ impl DeviceHub {
             &session.pipeline_entered,
             &mut session.last_pipeline_stop,
         );
+        let mut subscribers: Vec<(u64, String)> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, _, transport)| transport == session_id)
+            .map(|(conn_id, sender, _)| (*conn_id, sender.clone()))
+            .collect();
+        subscribers.sort();
+        let close = CloseMessage::new();
+        for (conn_id, sender) in subscribers {
+            self.send_to(conn_id, session_id, &sender, ns::CONNECTION, &close)
+                .await;
+        }
         self.subscriptions
             .retain(|(_, _, transport)| transport != session_id);
     }

@@ -1,6 +1,6 @@
 //! Connection namespace messages (CONNECT / CLOSE).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Metadata about the connecting sender (embedded in CONNECT).
@@ -44,6 +44,34 @@ pub struct ConnectRequest {
 pub struct CloseRequest {
     /// Reason code.
     pub reason_code: Option<i64>,
+}
+
+/// Virtual connection close sent by the receiver.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseMessage {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// Optional reason code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<i64>,
+}
+
+impl CloseMessage {
+    /// Build a CLOSE message with no reason code.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            kind: "CLOSE",
+            reason_code: None,
+        }
+    }
+}
+
+impl Default for CloseMessage {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Discriminated union of connection namespace messages.
