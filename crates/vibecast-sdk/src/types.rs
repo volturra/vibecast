@@ -209,6 +209,8 @@ impl PlaybackMedia {
 /// Canonical playback state reported to apps via `on_playback_update`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackState {
+    /// Content identifier of the media this report belongs to, if known.
+    pub content_id: Option<String>,
     /// Playback state.
     pub player_state: PlayerState,
     /// Current position in seconds.

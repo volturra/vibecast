@@ -4034,3 +4034,165 @@ async fn other_connections_deduplicated_and_subscriptions_capped_per_connection(
 
     harness.hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn hub_forwards_content_id_in_playback_updates() {
+    struct RecordingApp {
+        updates: mpsc::UnboundedSender<vibecast_sdk::PlaybackState>,
+    }
+
+    struct RecordingSession {
+        updates: mpsc::UnboundedSender<vibecast_sdk::PlaybackState>,
+    }
+
+    #[async_trait]
+    impl AppProvider for RecordingApp {
+        fn manifest(&self) -> AppManifest {
+            fake_manifest()
+        }
+
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            Ok(Arc::new(RecordingSession {
+                updates: self.updates.clone(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl AppSession for RecordingSession {
+        async fn resolve_media(
+            &self,
+            ctx: &AppContext,
+            request: &LoadRequest,
+        ) -> Result<PlaybackMedia, MediaResolveError> {
+            let mut media = PlaybackMedia::new(
+                ctx.session_id.clone(),
+                vec![PlaybackStream::url(
+                    "https://cdn.example/manifest.mpd",
+                    "application/dash+xml",
+                )],
+                StreamType::Buffered,
+            );
+            media.content_id = Some(request.media.content_id.clone());
+            media.duration = Some(120.0);
+            Ok(media)
+        }
+
+        async fn on_playback_update(&self, _ctx: &AppContext, state: vibecast_sdk::PlaybackState) {
+            let _ = self.updates.send(state);
+        }
+    }
+
+    let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
+    let catalog = SettingsCatalog::new(vec![fake_manifest().settings]).expect("settings catalog");
+    let service = SettingsService::new(catalog, Arc::new(MemorySettingsPersistence::default()))
+        .await
+        .expect("settings service");
+    let player_settings = service.player("player-1").expect("player settings");
+
+    let registry = AppRegistry::new(vec![Arc::new(RecordingApp {
+        updates: updates_tx,
+    })])
+    .expect("registry");
+    let player = Arc::new(FakePlayer::default());
+    let proxy = Arc::new(FakeProxy::default());
+    let hub = DeviceHub::new(HubConfig {
+        identity: DeviceIdentity::new("Test".into(), "Chromecast".into(), "test-device".into()),
+        registry,
+        player,
+        proxy,
+        http: reqwest::Client::new(),
+        data_dir: std::env::temp_dir().join("vibecast-core-tests"),
+        volume: attenuation_volume(),
+        user_agent: "test".into(),
+        cast_device_capabilities: "0".into(),
+        capabilities: PlayerCapabilities::default(),
+        pipeline: MediaPipeline::with_default_processors(),
+        player_settings,
+    });
+    let hub_handle = hub.handle();
+    tokio::spawn(hub.run());
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let mut client = Framed::new(client_io, CastCodec);
+    let (event_tx, mut event_rx) = mpsc::channel(32);
+    let hub_fwd = hub_handle.clone();
+    tokio::spawn(async move {
+        while let Some(event) = event_rx.recv().await {
+            if hub_fwd.send_server_event(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(run_connection(
+        server_io,
+        1,
+        Arc::from("peer"),
+        Arc::new(dummy_auth()),
+        event_tx,
+    ));
+
+    send(
+        &mut client,
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    send(
+        &mut client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":1,"appId":"APP1"}"#,
+    )
+    .await;
+    let status = next_json(&mut client).await;
+    let transport = status["status"]["applications"][0]["transportId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    send(
+        &mut client,
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"vid-123","contentType":"application/dash+xml"}}"#,
+    )
+    .await;
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), updates_rx.recv())
+        .await
+        .expect("playback update")
+        .expect("channel open");
+    assert_eq!(first.content_id.as_deref(), Some("vid-123"));
+
+    hub_handle
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Playing,
+            current_time: 1.5,
+            duration: Some(120.0),
+            idle_reason: None,
+        })
+        .await
+        .unwrap();
+    let second = tokio::time::timeout(std::time::Duration::from_secs(2), updates_rx.recv())
+        .await
+        .expect("playing update")
+        .expect("channel open");
+    assert_eq!(second.content_id.as_deref(), Some("vid-123"));
+    assert_eq!(second.player_state, PlayerState::Playing);
+
+    hub_handle.shutdown().await;
+}
