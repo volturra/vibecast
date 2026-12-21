@@ -162,6 +162,9 @@ impl AppSession for FakeSession {
             "fail-internal" => return Err(MediaResolveError::internal("BOOM")),
             _ => {}
         }
+        if request.media.content_id == "slow" {
+            self.hold.notified().await;
+        }
         let mut media = PlaybackMedia::new(
             ctx.session_id.clone(),
             vec![PlaybackStream::url(
@@ -205,6 +208,11 @@ impl AppSession for FakeSession {
                 Some("APP_PAUSE") => ctx.playback_controller().pause().await,
                 Some("APP_SEEK") => ctx.playback_controller().seek(33.0).await,
                 Some("APP_STOP") => ctx.playback_controller().stop().await,
+                Some("APP_SET_VOLUME") => {
+                    let level = data.get("level").and_then(Value::as_f64).unwrap_or(0.0);
+                    let muted = data.get("muted").and_then(Value::as_bool).unwrap_or(false);
+                    ctx.playback_controller().set_volume(level, muted).await;
+                }
                 // A slow callback, e.g. one waiting on the network.
                 Some("APP_HOLD") => self.hold.notified().await,
                 message_type => {
@@ -751,6 +759,222 @@ async fn app_driven_playback_uses_canonical_media_path() {
     ));
     assert!(matches!(commands[3], PlayerCommand::Play { .. }));
     assert!(matches!(commands[4], PlayerCommand::Stop { .. }));
+}
+
+#[tokio::test]
+async fn app_set_volume_updates_device_volume_and_clamps() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+
+    // Normal app-driven volume update broadcasts RECEIVER_STATUS + MEDIA_STATUS
+    // and forwards PlayerCommand::Volume.
+    send(
+        &mut harness.client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"APP_SET_VOLUME","level":0.35,"muted":true}"#,
+    )
+    .await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["requestId"], 0);
+    assert_eq!(receiver["status"]["volume"]["level"], 0.35);
+    assert_eq!(receiver["status"]["volume"]["muted"], true);
+    assert_eq!(receiver["status"]["volume"]["controlType"], "attenuation");
+    assert_eq!(receiver["status"]["volume"]["stepInterval"], 0.05);
+    let media = next_json(&mut harness.client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["status"][0]["volume"]["level"], 0.35);
+    assert_eq!(media["status"][0]["volume"]["muted"], true);
+
+    hub_barrier(&mut harness.client, 10).await;
+    assert_eq!(
+        volume_commands(&harness.player),
+        vec![(transport.clone(), 0.35, true)]
+    );
+
+    // Out-of-range values clamp to 0.0..=1.0.
+    send(
+        &mut harness.client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"APP_SET_VOLUME","level":1.8,"muted":false}"#,
+    )
+    .await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["status"]["volume"]["level"], 1.0);
+    assert_eq!(receiver["status"]["volume"]["muted"], false);
+    let media = next_json(&mut harness.client).await;
+    assert_eq!(media["status"][0]["volume"]["level"], 1.0);
+
+    send(
+        &mut harness.client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"APP_SET_VOLUME","level":-0.4,"muted":false}"#,
+    )
+    .await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["status"]["volume"]["level"], 0.0);
+    let media = next_json(&mut harness.client).await;
+    assert_eq!(media["status"][0]["volume"]["level"], 0.0);
+
+    hub_barrier(&mut harness.client, 11).await;
+    assert_eq!(
+        volume_commands(&harness.player),
+        vec![
+            (transport.clone(), 0.35, true),
+            (transport.clone(), 1.0, false),
+            (transport.clone(), 0.0, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn app_set_volume_ignores_non_finite_level() {
+    struct CaptureController {
+        controller: Arc<tokio::sync::Mutex<Option<Arc<dyn vibecast_sdk::PlaybackController>>>>,
+    }
+
+    #[async_trait]
+    impl AppProvider for CaptureController {
+        fn manifest(&self) -> AppManifest {
+            fake_manifest()
+        }
+
+        async fn launch(
+            &self,
+            ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            *self.controller.lock().await = Some(ctx.playback_controller());
+            Ok(Arc::new(FakeSession {
+                volumes: mpsc::unbounded_channel().0,
+                hold: Arc::new(tokio::sync::Notify::new()),
+            }))
+        }
+    }
+
+    let controller_slot = Arc::new(tokio::sync::Mutex::new(None));
+    let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+    let (events_tx, mut events_rx) = mpsc::channel::<ServerEvent>(32);
+    tokio::spawn(run_connection(
+        server_end,
+        1,
+        Arc::from("peer"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+    let player = Arc::new(FakePlayer::default());
+    let catalog = SettingsCatalog::new(vec![fake_manifest().settings]).expect("settings catalog");
+    let service = SettingsService::new(catalog, Arc::new(MemorySettingsPersistence::default()))
+        .await
+        .expect("settings service");
+    let player_settings = service.player("player-1").expect("player settings");
+    let hub = DeviceHub::new(HubConfig {
+        identity: DeviceIdentity::new("Living Room".into(), "Chromecast".into(), "dev-1".into()),
+        registry: AppRegistry::new(vec![Arc::new(CaptureController {
+            controller: controller_slot.clone(),
+        })])
+        .expect("registry"),
+        player: player.clone(),
+        proxy: Arc::new(FakeProxy::default()),
+        http: reqwest::Client::new(),
+        data_dir: std::env::temp_dir().join("vibecast-core-tests"),
+        volume: attenuation_volume(),
+        user_agent: String::new(),
+        cast_device_capabilities: String::new(),
+        capabilities: PlayerCapabilities::default(),
+        pipeline: MediaPipeline::with_default_processors(),
+        player_settings,
+    });
+    let hub_handle = hub.handle();
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            if hub_handle.send_server_event(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(hub.run());
+
+    let mut client = Framed::new(client_end, CastCodec);
+    let _transport = launch_and_load(&mut client).await;
+    let controller = controller_slot
+        .lock()
+        .await
+        .clone()
+        .expect("controller captured");
+
+    controller.set_volume(f64::NAN, true).await;
+    controller.set_volume(f64::INFINITY, true).await;
+    controller.set_volume(f64::NEG_INFINITY, true).await;
+
+    let status = hub_barrier(&mut client, 20).await;
+    assert_eq!(status["status"]["volume"]["level"], 1.0);
+    assert_eq!(status["status"]["volume"]["muted"], false);
+    assert!(volume_commands(&player).is_empty());
+}
+
+#[tokio::test]
+async fn app_set_volume_before_load_updates_receiver_without_commanding_player() {
+    let mut harness = setup().await;
+    let transport = launch(&mut harness.client).await;
+
+    send(
+        &mut harness.client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"APP_SET_VOLUME","level":0.4,"muted":false}"#,
+    )
+    .await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["level"], 0.4);
+    assert_eq!(receiver["status"]["volume"]["muted"], false);
+
+    hub_barrier(&mut harness.client, 21).await;
+    assert!(volume_commands(&harness.player).is_empty());
+
+    // Phase 1 of LOAD: current_media is already Some while resolve_media is in
+    // flight, but playback_media is still None so PlayerCommand::Volume must
+    // still not be sent.
+    send(
+        &mut harness.client,
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    let _ = next_json(&mut harness.client).await; // connect status
+    send(
+        &mut harness.client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":22,"media":{"contentId":"slow"}}"#,
+    )
+    .await;
+    let loading = next_json(&mut harness.client).await;
+    assert_eq!(
+        loading["status"][0]["extendedStatus"]["playerState"],
+        "LOADING"
+    );
+    send(
+        &mut harness.client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"APP_SET_VOLUME","level":0.6,"muted":false}"#,
+    )
+    .await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["level"], 0.6);
+    let media = next_json(&mut harness.client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["status"][0]["volume"]["level"], 0.6);
+    hub_barrier(&mut harness.client, 23).await;
+    assert!(volume_commands(&harness.player).is_empty());
+    harness.app_hold.notify_one();
 }
 
 /// An app session whose `resolve_license` reverses the challenge instead of

@@ -36,12 +36,170 @@ pub(crate) enum LoungeCommand {
         video_ids: Vec<String>,
         list_id: Option<String>,
     },
+    SetVideo {
+        video_id: String,
+        current_time: f64,
+        list_id: Option<String>,
+        ctt: Option<String>,
+        player_params: Option<String>,
+    },
+    AddVideo {
+        video_id: String,
+    },
+    InsertVideo {
+        video_id: String,
+        index: Option<usize>,
+        insert_before: Option<String>,
+    },
+    RemoveVideo {
+        video_id: Option<String>,
+        index: Option<usize>,
+    },
+    MoveVideo {
+        video_id: Option<String>,
+        index: Option<usize>,
+        new_index: usize,
+    },
+    ClearPlaylist,
+    SetVolume {
+        volume: Option<u8>,
+        delta: Option<i16>,
+        muted: Option<bool>,
+    },
     Play,
     Pause,
     Seek(f64),
     Next,
     Previous,
     Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoveOutcome {
+    Unchanged,
+    Updated,
+    LoadCurrent,
+    Emptied,
+}
+
+pub(crate) fn insert_video(
+    video_ids: &mut Vec<String>,
+    current_index: &mut usize,
+    selected: bool,
+    video_id: String,
+    index: Option<usize>,
+    insert_before: Option<&str>,
+) {
+    let pos = insert_before
+        .and_then(|target| video_ids.iter().position(|id| id == target))
+        .or_else(|| index.map(|i| i.min(video_ids.len())))
+        .unwrap_or(video_ids.len());
+    if selected && pos <= *current_index {
+        *current_index += 1;
+    }
+    video_ids.insert(pos, video_id);
+}
+
+fn find_video_index(
+    video_ids: &[String],
+    video_id: Option<&str>,
+    index: Option<usize>,
+) -> Option<usize> {
+    if let Some(i) = index.filter(|i| *i < video_ids.len()) {
+        match video_id {
+            Some(id) if video_ids[i] != id => video_ids.iter().position(|v| v == id),
+            _ => Some(i),
+        }
+    } else {
+        video_id.and_then(|id| video_ids.iter().position(|v| v == id))
+    }
+}
+
+pub(crate) fn remove_video(
+    video_ids: &mut Vec<String>,
+    current_index: &mut usize,
+    selected: bool,
+    video_id: Option<&str>,
+    index: Option<usize>,
+) -> RemoveOutcome {
+    let Some(remove_idx) = find_video_index(video_ids, video_id, index) else {
+        return RemoveOutcome::Unchanged;
+    };
+    video_ids.remove(remove_idx);
+    if video_ids.is_empty() {
+        *current_index = 0;
+        RemoveOutcome::Emptied
+    } else if !selected {
+        RemoveOutcome::Updated
+    } else if remove_idx < *current_index {
+        *current_index -= 1;
+        RemoveOutcome::Updated
+    } else if remove_idx == *current_index {
+        *current_index = (*current_index).min(video_ids.len() - 1);
+        RemoveOutcome::LoadCurrent
+    } else {
+        RemoveOutcome::Updated
+    }
+}
+
+pub(crate) fn move_video(
+    video_ids: &mut Vec<String>,
+    current_index: &mut usize,
+    selected: bool,
+    video_id: Option<&str>,
+    index: Option<usize>,
+    new_index: usize,
+) -> bool {
+    let Some(from) = find_video_index(video_ids, video_id, index) else {
+        return false;
+    };
+    let to = new_index.min(video_ids.len() - 1);
+    if from == to {
+        return false;
+    }
+    let item = video_ids.remove(from);
+    video_ids.insert(to, item);
+    if selected {
+        if from == *current_index {
+            *current_index = to;
+        } else if from < *current_index && to >= *current_index {
+            *current_index -= 1;
+        } else if from > *current_index && to <= *current_index {
+            *current_index += 1;
+        }
+    }
+    true
+}
+
+pub(crate) fn next_video_index(selected: bool, current_index: usize, len: usize) -> Option<usize> {
+    let next = if selected { current_index + 1 } else { 0 };
+    (next < len).then_some(next)
+}
+
+/// Resolve a Lounge `setVolume` payload against the last known output volume.
+///
+/// Returns `None` when both `base` and `volume` are `None` (even if `muted` is
+/// set). When both `volume` and `delta` are supplied, applies `delta` on top
+/// of `volume`. When `muted` is omitted, preserves `base.muted` if known and
+/// defaults to `false` otherwise.
+pub(crate) fn resolve_volume(
+    base: Option<VolumeState>,
+    volume: Option<u8>,
+    delta: Option<i16>,
+    muted: Option<bool>,
+) -> Option<VolumeState> {
+    let percent = if let Some(v) = volume {
+        i16::from(v.min(100))
+    } else {
+        i16::from(lounge_volume(base?).0)
+    };
+    let percent = match delta {
+        Some(d) => percent.saturating_add(d).clamp(0, 100),
+        None => percent.clamp(0, 100),
+    };
+    let level = f64::from(percent) / 100.0;
+    let muted = muted.unwrap_or_else(|| base.is_some_and(|b| b.muted));
+    Some(VolumeState { level, muted })
 }
 
 pub(crate) struct LoungeConnection {
@@ -93,6 +251,7 @@ struct CurrentMedia {
     /// Client playback nonce, fresh per video like the TV client's.
     cpn: String,
     current_index: usize,
+    selected: bool,
     next_pending: bool,
     state: Option<PlaybackState>,
 }
@@ -101,7 +260,29 @@ impl CurrentMedia {
     fn select(&mut self, index: usize) {
         self.current_index = index;
         self.video_id = self.video_ids.get(index).cloned();
+        self.selected = self.video_id.is_some();
         self.cpn = new_cpn();
+    }
+
+    fn select_fresh(&mut self, index: usize, current_time: f64) {
+        self.select(index);
+        self.ctt = None;
+        self.player_params = None;
+        self.next_pending = false;
+        self.state = Some(PlaybackState {
+            player_state: PlayerState::Buffering,
+            current_time,
+            duration: None,
+            idle_reason: None,
+        });
+    }
+
+    fn has_previous(&self) -> bool {
+        self.selected && self.current_index > 0
+    }
+
+    fn has_next(&self) -> bool {
+        next_video_index(self.selected, self.current_index, self.video_ids.len()).is_some()
     }
 }
 
@@ -431,18 +612,113 @@ impl LoungeConnection {
             Incoming::Command(LoungeCommand::UpdatePlaylist { video_ids, list_id }) => {
                 self.current.video_ids.clone_from(video_ids);
                 self.current.list_id.clone_from(list_id);
-                if self.current.next_pending
-                    && self.current.current_index + 1 < self.current.video_ids.len()
-                {
-                    self.current.select(self.current.current_index + 1);
-                    self.current.next_pending = false;
-                    return vec![Outbound::HasPreviousNext, Outbound::NowPlaying];
+                self.advance_if_next_pending()
+            }
+            Incoming::Command(LoungeCommand::SetVideo {
+                video_id,
+                current_time,
+                list_id,
+                ctt,
+                player_params,
+            }) => {
+                self.current.video_ids = vec![video_id.clone()];
+                self.current.select(0);
+                self.current.list_id.clone_from(list_id);
+                self.current.ctt.clone_from(ctt);
+                self.current.player_params.clone_from(player_params);
+                self.current.next_pending = false;
+                self.current.state = Some(PlaybackState {
+                    player_state: PlayerState::Buffering,
+                    current_time: *current_time,
+                    duration: None,
+                    idle_reason: None,
+                });
+                vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
+            }
+            Incoming::Command(LoungeCommand::AddVideo { video_id }) => {
+                self.current.video_ids.push(video_id.clone());
+                self.advance_if_next_pending()
+            }
+            Incoming::Command(LoungeCommand::InsertVideo {
+                video_id,
+                index,
+                insert_before,
+            }) => {
+                insert_video(
+                    &mut self.current.video_ids,
+                    &mut self.current.current_index,
+                    self.current.selected,
+                    video_id.clone(),
+                    *index,
+                    insert_before.as_deref(),
+                );
+                self.advance_if_next_pending()
+            }
+            Incoming::Command(LoungeCommand::RemoveVideo { video_id, index }) => {
+                match remove_video(
+                    &mut self.current.video_ids,
+                    &mut self.current.current_index,
+                    self.current.selected,
+                    video_id.as_deref(),
+                    *index,
+                ) {
+                    RemoveOutcome::Unchanged => Vec::new(),
+                    RemoveOutcome::Updated => vec![Outbound::HasPreviousNext],
+                    RemoveOutcome::LoadCurrent => {
+                        self.current.select_fresh(self.current.current_index, 0.0);
+                        vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
+                    }
+                    RemoveOutcome::Emptied => {
+                        self.current.selected = false;
+                        self.current.video_id = None;
+                        self.current.list_id = None;
+                        self.current.ctt = None;
+                        self.current.player_params = None;
+                        self.current.cpn.clear();
+                        self.current.state = None;
+                        self.current.next_pending = false;
+                        vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
+                    }
                 }
-                vec![Outbound::HasPreviousNext]
+            }
+            Incoming::Command(LoungeCommand::MoveVideo {
+                video_id,
+                index,
+                new_index,
+            }) => {
+                if move_video(
+                    &mut self.current.video_ids,
+                    &mut self.current.current_index,
+                    self.current.selected,
+                    video_id.as_deref(),
+                    *index,
+                    *new_index,
+                ) {
+                    vec![Outbound::HasPreviousNext]
+                } else {
+                    Vec::new()
+                }
+            }
+            Incoming::Command(LoungeCommand::ClearPlaylist) => {
+                self.current.video_ids.clear();
+                self.current.current_index = 0;
+                self.current.selected = false;
+                self.current.video_id = None;
+                self.current.list_id = None;
+                self.current.ctt = None;
+                self.current.player_params = None;
+                self.current.cpn.clear();
+                self.current.state = None;
+                self.current.next_pending = false;
+                vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
             }
             Incoming::Command(LoungeCommand::Next) => {
-                if self.current.current_index + 1 < self.current.video_ids.len() {
-                    self.current.select(self.current.current_index + 1);
+                if let Some(next_idx) = next_video_index(
+                    self.current.selected,
+                    self.current.current_index,
+                    self.current.video_ids.len(),
+                ) {
+                    self.current.select(next_idx);
                     vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
                 } else {
                     self.current.next_pending = true;
@@ -450,7 +726,7 @@ impl LoungeConnection {
                 }
             }
             Incoming::Command(LoungeCommand::Previous) => {
-                if self.current.current_index > 0 {
+                if self.current.selected && self.current.current_index > 0 {
                     self.current.select(self.current.current_index - 1);
                     vec![Outbound::HasPreviousNext, Outbound::NowPlaying]
                 } else {
@@ -469,6 +745,20 @@ impl LoungeConnection {
             }
             Incoming::Command(_) | Incoming::Ignored => Vec::new(),
         }
+    }
+
+    fn advance_if_next_pending(&mut self) -> Vec<Outbound> {
+        if self.current.next_pending {
+            if let Some(next_idx) = next_video_index(
+                self.current.selected,
+                self.current.current_index,
+                self.current.video_ids.len(),
+            ) {
+                self.current.select_fresh(next_idx, 0.0);
+                return vec![Outbound::HasPreviousNext, Outbound::NowPlaying];
+            }
+        }
+        vec![Outbound::HasPreviousNext]
     }
 
     /// Like the TV receiver, push `onVolumeChanged` when the output volume
@@ -683,10 +973,9 @@ impl Outbound {
                     .append_pair(&key("playabilityStatus"), "OK");
             }
             Self::HasPreviousNext => {
-                let has_next = current.current_index + 1 < current.video_ids.len();
                 form.append_pair(&key("_sc"), "onHasPreviousNextChanged")
-                    .append_pair(&key("hasPrevious"), bool_str(current.current_index > 0))
-                    .append_pair(&key("hasNext"), bool_str(has_next));
+                    .append_pair(&key("hasPrevious"), bool_str(current.has_previous()))
+                    .append_pair(&key("hasNext"), bool_str(current.has_next()));
             }
             Self::CastMatchResolved => {
                 form.append_pair(&key("_sc"), "castMatchResolved");
@@ -720,7 +1009,7 @@ impl Outbound {
 }
 
 /// The Lounge's volume: a whole percentage plus the mute flag.
-fn lounge_volume(volume: VolumeState) -> (u8, bool) {
+pub(crate) fn lounge_volume(volume: VolumeState) -> (u8, bool) {
     let level = if volume.level.is_finite() {
         volume.level.clamp(0.0, 1.0)
     } else {
@@ -900,8 +1189,8 @@ enum Incoming {
 }
 
 impl Incoming {
-    /// Describes the message for debug logs. Omits `setPlaylist`'s `ctt`
-    /// (a credential transfer token) and `playerParams`.
+    /// Describes the message for debug logs. Omits `setPlaylist`/`setVideo`
+    /// `ctt` (a credential transfer token) and `playerParams`.
     fn summary(&self) -> String {
         match self {
             Self::Command(LoungeCommand::SetPlaylist {
@@ -916,6 +1205,11 @@ impl Incoming {
             Self::Command(LoungeCommand::UpdatePlaylist { video_ids, .. }) => {
                 format!("updatePlaylist videoIds={}", video_ids.join(","))
             }
+            Self::Command(LoungeCommand::SetVideo {
+                video_id,
+                current_time,
+                ..
+            }) => format!("setVideo videoId={video_id} currentTime={current_time}"),
             Self::Command(command) => format!("{command:?}"),
             Self::GetNowPlaying => "getNowPlaying".to_owned(),
             Self::GetPlaybackSpeed => "getPlaybackSpeed".to_owned(),
@@ -957,6 +1251,13 @@ fn parse_message(message: &[Value]) -> Incoming {
     let command = match name {
         "setPlaylist" => parse_set_playlist(params),
         "updatePlaylist" => parse_update_playlist(params),
+        "setVideo" => parse_set_video(params),
+        "addVideo" => parse_add_video(params),
+        "insertVideo" => parse_insert_video(params),
+        "removeVideo" => parse_remove_video(params),
+        "moveVideo" => parse_move_video(params),
+        "clearPlaylist" => Some(LoungeCommand::ClearPlaylist),
+        "setVolume" => parse_set_volume(params),
         "play" => Some(LoungeCommand::Play),
         "pause" => Some(LoungeCommand::Pause),
         "next" => Some(LoungeCommand::Next),
@@ -1025,6 +1326,14 @@ fn string_param(params: &Value, key: &str) -> Option<String> {
     params.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+fn non_empty_string_param(params: &Value, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 fn parse_update_playlist(params: Option<&Value>) -> Option<LoungeCommand> {
     let params = params?;
     let video_ids = parse_video_ids(params);
@@ -1034,6 +1343,117 @@ fn parse_update_playlist(params: Option<&Value>) -> Option<LoungeCommand> {
             .get("listId")
             .and_then(Value::as_str)
             .map(str::to_string),
+    })
+}
+
+fn parse_set_video(params: Option<&Value>) -> Option<LoungeCommand> {
+    let params = params?;
+    let video_id = non_empty_string_param(params, "videoId")?;
+    let current_time = params
+        .get("currentTime")
+        .and_then(value_as_f64)
+        .filter(|time| time.is_finite() && *time >= 0.0)
+        .unwrap_or_default();
+    Some(LoungeCommand::SetVideo {
+        video_id,
+        current_time,
+        list_id: string_param(params, "listId"),
+        ctt: string_param(params, "ctt"),
+        player_params: string_param(params, "playerParams"),
+    })
+}
+
+fn parse_add_video(params: Option<&Value>) -> Option<LoungeCommand> {
+    let video_id = non_empty_string_param(params?, "videoId")?;
+    Some(LoungeCommand::AddVideo { video_id })
+}
+
+fn parse_insert_video(params: Option<&Value>) -> Option<LoungeCommand> {
+    let params = params?;
+    let video_id = non_empty_string_param(params, "videoId")?;
+    let index = params
+        .get("currentIndex")
+        .and_then(value_as_usize)
+        .or_else(|| params.get("index").and_then(value_as_usize));
+    let insert_before = non_empty_string_param(params, "insertBefore");
+    Some(LoungeCommand::InsertVideo {
+        video_id,
+        index,
+        insert_before,
+    })
+}
+
+fn parse_remove_video(params: Option<&Value>) -> Option<LoungeCommand> {
+    let params = params?;
+    let video_id = non_empty_string_param(params, "videoId");
+    let index = params.get("index").and_then(value_as_usize);
+    if video_id.is_none() && index.is_none() {
+        return None;
+    }
+    Some(LoungeCommand::RemoveVideo { video_id, index })
+}
+
+fn parse_move_video(params: Option<&Value>) -> Option<LoungeCommand> {
+    let params = params?;
+    let video_id = non_empty_string_param(params, "videoId");
+    let (index, new_index) = match params.get("newIndex") {
+        Some(target) => {
+            let index = params.get("index").and_then(value_as_usize);
+            if video_id.is_none() && index.is_none() {
+                return None;
+            }
+            (index, value_as_usize(target)?)
+        }
+        None => {
+            video_id.as_ref()?;
+            (None, params.get("index").and_then(value_as_usize)?)
+        }
+    };
+    Some(LoungeCommand::MoveVideo {
+        video_id,
+        index,
+        new_index,
+    })
+}
+
+fn parse_set_volume(params: Option<&Value>) -> Option<LoungeCommand> {
+    let params = params?;
+    let volume = params.get("volume").and_then(parse_volume_percent);
+    let delta = params.get("delta").and_then(parse_volume_delta);
+    let muted = params.get("muted").and_then(value_as_bool);
+    if volume.is_none() && delta.is_none() && muted.is_none() {
+        return None;
+    }
+    Some(LoungeCommand::SetVolume {
+        volume,
+        delta,
+        muted,
+    })
+}
+
+fn parse_volume_percent(value: &Value) -> Option<u8> {
+    let raw = value_as_f64(value)?;
+    if !raw.is_finite() {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some(raw.round().clamp(0.0, 100.0) as u8)
+}
+
+fn parse_volume_delta(value: &Value) -> Option<i16> {
+    let raw = value_as_f64(value)?;
+    if !raw.is_finite() {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(raw.round().clamp(-100.0, 100.0) as i16)
+}
+
+fn value_as_bool(value: &Value) -> Option<bool> {
+    value.as_bool().or_else(|| match value.as_str()? {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
     })
 }
 
@@ -2286,5 +2706,348 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(sequence, &["opening", "poll", "setDiscoveryDeviceId"]);
+    }
+
+    #[test]
+    fn parses_set_volume_variants() {
+        let abs_str = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["setVolume",{"volume":"42","muted":"true"}]"#)
+                .unwrap(),
+        );
+        assert!(matches!(
+            abs_str,
+            Incoming::Command(LoungeCommand::SetVolume {
+                volume: Some(42),
+                delta: None,
+                muted: Some(true),
+            })
+        ));
+
+        let abs_num = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["setVolume",{"volume":150,"muted":false}]"#)
+                .unwrap(),
+        );
+        assert!(matches!(
+            abs_num,
+            Incoming::Command(LoungeCommand::SetVolume {
+                volume: Some(100),
+                delta: None,
+                muted: Some(false),
+            })
+        ));
+
+        let delta_neg = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["setVolume",{"delta":"-5"}]"#).unwrap(),
+        );
+        assert!(matches!(
+            delta_neg,
+            Incoming::Command(LoungeCommand::SetVolume {
+                volume: None,
+                delta: Some(-5),
+                muted: None,
+            })
+        ));
+
+        let mute_only = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["setVolume",{"muted":"true"}]"#).unwrap(),
+        );
+        assert!(matches!(
+            mute_only,
+            Incoming::Command(LoungeCommand::SetVolume {
+                volume: None,
+                delta: None,
+                muted: Some(true),
+            })
+        ));
+
+        let empty =
+            parse_message(&serde_json::from_str::<Vec<Value>>(r#"["setVolume",{}]"#).unwrap());
+        assert!(matches!(empty, Incoming::Ignored));
+    }
+
+    #[test]
+    fn parses_queue_editing_commands() {
+        let set_video = parse_message(
+            &serde_json::from_str::<Vec<Value>>(
+                r#"["setVideo",{"videoId":"vid1","currentTime":"12.5","listId":"PL1","ctt":"secret-ctt","playerParams":"pp"}]"#,
+            )
+            .unwrap(),
+        );
+        let summary = set_video.summary();
+        assert!(!summary.contains("secret-ctt"), "ctt leaked: {summary}");
+        assert!(!summary.contains("pp"), "playerParams leaked: {summary}");
+        assert!(matches!(
+            set_video,
+            Incoming::Command(LoungeCommand::SetVideo {
+                video_id,
+                current_time,
+                list_id: Some(list_id),
+                ctt: Some(ctt),
+                player_params: Some(player_params),
+            }) if video_id == "vid1" && current_time == 12.5 && list_id == "PL1" && ctt == "secret-ctt" && player_params == "pp"
+        ));
+
+        let add = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["addVideo",{"videoId":"vid2"}]"#).unwrap(),
+        );
+        assert!(matches!(
+            add,
+            Incoming::Command(LoungeCommand::AddVideo { video_id }) if video_id == "vid2"
+        ));
+
+        let insert = parse_message(
+            &serde_json::from_str::<Vec<Value>>(
+                r#"["insertVideo",{"videoId":"vid3","currentIndex":"1","insertBefore":"vid2"}]"#,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            insert,
+            Incoming::Command(LoungeCommand::InsertVideo {
+                video_id,
+                index: Some(1),
+                insert_before: Some(before),
+            }) if video_id == "vid3" && before == "vid2"
+        ));
+
+        let remove_by_id = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["removeVideo",{"videoId":"vid2"}]"#).unwrap(),
+        );
+        assert!(matches!(
+            remove_by_id,
+            Incoming::Command(LoungeCommand::RemoveVideo {
+                video_id: Some(id),
+                index: None,
+            }) if id == "vid2"
+        ));
+
+        let remove_by_idx = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["removeVideo",{"index":"2"}]"#).unwrap(),
+        );
+        assert!(matches!(
+            remove_by_idx,
+            Incoming::Command(LoungeCommand::RemoveVideo {
+                video_id: None,
+                index: Some(2),
+            })
+        ));
+
+        let move_with_new_index = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["moveVideo",{"index":"1","newIndex":"3"}]"#)
+                .unwrap(),
+        );
+        assert!(matches!(
+            move_with_new_index,
+            Incoming::Command(LoungeCommand::MoveVideo {
+                video_id: None,
+                index: Some(1),
+                new_index: 3,
+            })
+        ));
+
+        let move_by_id_target_index = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["moveVideo",{"videoId":"vid2","index":"0"}]"#)
+                .unwrap(),
+        );
+        assert!(matches!(
+            move_by_id_target_index,
+            Incoming::Command(LoungeCommand::MoveVideo {
+                video_id: Some(id),
+                index: None,
+                new_index: 0,
+            }) if id == "vid2"
+        ));
+
+        let clear =
+            parse_message(&serde_json::from_str::<Vec<Value>>(r#"["clearPlaylist"]"#).unwrap());
+        assert!(matches!(
+            clear,
+            Incoming::Command(LoungeCommand::ClearPlaylist)
+        ));
+    }
+
+    #[test]
+    fn current_media_tracks_queue_edits_and_emits_lounge_events() {
+        let mut connection = test_connection();
+
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::SetVideo {
+            video_id: "a".into(),
+            current_time: 5.0,
+            list_id: Some("L1".into()),
+            ctt: Some("ctt-a".into()),
+            player_params: Some("pp-a".into()),
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req0__sc"], "onHasPreviousNextChanged");
+        assert_eq!(values["req0_hasPrevious"], "false");
+        assert_eq!(values["req0_hasNext"], "false");
+        assert_eq!(values["req1__sc"], "nowPlaying");
+        assert_eq!(values["req1_videoId"], "a");
+        assert_eq!(values["req1_currentTime"], "5");
+        assert_eq!(values["req1_ctt"], "ctt-a");
+
+        // addVideo appends and flips hasNext to true.
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::AddVideo {
+            video_id: "b".into(),
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req0__sc"], "onHasPreviousNextChanged");
+        assert_eq!(values["req0_hasPrevious"], "false");
+        assert_eq!(values["req0_hasNext"], "true");
+        assert_eq!(connection.current.video_ids, ["a", "b"]);
+
+        // insertVideo before current shifts current_index right and flips hasPrevious to true.
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::InsertVideo {
+            video_id: "z".into(),
+            index: None,
+            insert_before: Some("a".into()),
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req0__sc"], "onHasPreviousNextChanged");
+        assert_eq!(values["req0_hasPrevious"], "true");
+        assert_eq!(values["req0_hasNext"], "true");
+        assert_eq!(connection.current.video_ids, ["z", "a", "b"]);
+        assert_eq!(connection.current.current_index, 1);
+
+        // moveVideo moves "b" before "z" and shifts current_index to 2.
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::MoveVideo {
+            video_id: Some("b".into()),
+            index: None,
+            new_index: 0,
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req0__sc"], "onHasPreviousNextChanged");
+        assert_eq!(values["req0_hasPrevious"], "true");
+        assert_eq!(values["req0_hasNext"], "false");
+        assert_eq!(connection.current.video_ids, ["b", "z", "a"]);
+        assert_eq!(connection.current.current_index, 2);
+
+        // removeVideo on currently playing "a" selects remaining "z" and emits nowPlaying.
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::RemoveVideo {
+            video_id: Some("a".into()),
+            index: None,
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req0__sc"], "onHasPreviousNextChanged");
+        assert_eq!(values["req0_hasPrevious"], "true");
+        assert_eq!(values["req0_hasNext"], "false");
+        assert_eq!(values["req1__sc"], "nowPlaying");
+        assert_eq!(values["req1_videoId"], "z");
+        assert!(!values.contains_key("req1_ctt"));
+        assert_eq!(connection.current.video_ids, ["b", "z"]);
+        assert_eq!(connection.current.current_index, 1);
+
+        // clearPlaylist empties queue and emits empty nowPlaying.
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::ClearPlaylist));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req0__sc"], "onHasPreviousNextChanged");
+        assert_eq!(values["req0_hasPrevious"], "false");
+        assert_eq!(values["req0_hasNext"], "false");
+        assert_eq!(values["req1__sc"], "nowPlaying");
+        assert!(!values.contains_key("req1_videoId"));
+        assert!(connection.current.video_ids.is_empty());
+        assert_eq!(connection.current.current_index, 0);
+        assert!(!connection.current.selected);
+
+        // Adding videos to an empty queue keeps index 0 unselected so Next
+        // loads the first video rather than skipping to the second.
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::AddVideo {
+            video_id: "first".into(),
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req0_hasPrevious"], "false");
+        assert_eq!(values["req0_hasNext"], "true");
+        assert!(connection.current.video_id.is_none());
+
+        connection.handle_internal(&Incoming::Command(LoungeCommand::AddVideo {
+            video_id: "second".into(),
+        }));
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::RemoveVideo {
+            video_id: Some("first".into()),
+            index: None,
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["count"], "1");
+        assert_eq!(values["req0__sc"], "onHasPreviousNextChanged");
+        assert!(!connection.current.selected);
+
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::Next));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req1_videoId"], "second");
+        assert!(connection.current.selected);
+
+        // next_pending fulfillment clears stale ctt/playerParams/state.
+        connection.handle_internal(&Incoming::Command(LoungeCommand::SetVideo {
+            video_id: "tok".into(),
+            current_time: 42.0,
+            list_id: None,
+            ctt: Some("stale-ctt".into()),
+            player_params: Some("stale-pp".into()),
+        }));
+        assert!(connection
+            .handle_internal(&Incoming::Command(LoungeCommand::Next))
+            .is_empty());
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::AddVideo {
+            video_id: "after".into(),
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req1__sc"], "nowPlaying");
+        assert_eq!(values["req1_videoId"], "after");
+        assert_eq!(values["req1_currentTime"], "0");
+        assert!(!values.contains_key("req1_ctt"));
+        assert!(!values.contains_key("req1_playerParams"));
+    }
+
+    #[test]
+    fn resolve_volume_handles_absolute_delta_mute_and_missing_base() {
+        let base = Some(VolumeState {
+            level: 0.4,
+            muted: false,
+        });
+        assert_eq!(
+            resolve_volume(None, Some(50), None, None),
+            Some(VolumeState {
+                level: 0.5,
+                muted: false,
+            })
+        );
+        assert_eq!(resolve_volume(None, None, Some(5), None), None);
+        assert_eq!(resolve_volume(None, None, None, Some(true)), None);
+        assert_eq!(
+            resolve_volume(base, None, Some(-15), None),
+            Some(VolumeState {
+                level: 0.25,
+                muted: false,
+            })
+        );
+        assert_eq!(
+            resolve_volume(base, None, Some(90), None),
+            Some(VolumeState {
+                level: 1.0,
+                muted: false,
+            })
+        );
+        assert_eq!(
+            resolve_volume(base, None, None, Some(true)),
+            Some(VolumeState {
+                level: 0.4,
+                muted: true,
+            })
+        );
+        assert_eq!(
+            resolve_volume(
+                Some(VolumeState {
+                    level: 0.4,
+                    muted: true,
+                }),
+                Some(20),
+                None,
+                None,
+            ),
+            Some(VolumeState {
+                level: 0.2,
+                muted: true,
+            })
+        );
     }
 }
