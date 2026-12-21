@@ -625,7 +625,13 @@ impl DeviceHub {
             }
             ReceiverRequest::Launch(r) => self.handle_launch(conn_id, source, r).await,
             ReceiverRequest::Stop(r) => {
-                self.stop_session(&r.session_id).await;
+                if let Some(id) = r.session_id.as_deref().filter(|s| !s.is_empty()) {
+                    self.stop_session(id).await;
+                } else {
+                    for id in self.sessions.keys().cloned().collect::<Vec<_>>() {
+                        self.stop_session(&id).await;
+                    }
+                }
                 let response = self.receiver_status(r.request_id);
                 self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
             }
