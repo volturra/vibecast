@@ -25,8 +25,9 @@ use vibecast_messages::{
     extract_request_id, ApplicationStatus, CastNamespace, ConnectionMessage, DeviceInfoResponse,
     GetDeviceInfoRequest, IdleReason, InvalidRequestResponse, LaunchErrorResponse, LaunchRequest,
     LoadFailedResponse, LoadRequest, MediaInvalidRequestResponse, MediaRequest,
-    MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState, QueueItemIdsResponse,
-    ReceiverRequest, ReceiverStatus, ReceiverStatusResponse, SetupRequest, SetupResponse, Volume,
+    MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState, QueueItem,
+    QueueItemIdsResponse, QueueItemsResponse, ReceiverRequest, ReceiverStatus,
+    ReceiverStatusResponse, SetupRequest, SetupResponse, Volume,
 };
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
 use vibecast_proto::CastMessage;
@@ -37,7 +38,7 @@ use vibecast_sdk::{
 };
 use vibecast_settings::PlayerSettings;
 
-use crate::coordinator::{loading_media_info, media_info, Coordinator};
+use crate::coordinator::{loading_media_info, media_info, Coordinator, SINGLE_ITEM_ID};
 use crate::identity::DeviceIdentity;
 use crate::pipeline::{MediaPipeline, ProcessingContext};
 use crate::proxy::{
@@ -1044,11 +1045,37 @@ impl DeviceHub {
                         if session.coordinator.current_media.is_some()
                             && session.coordinator.player_state != PlayerState::Idle =>
                     {
-                        vec![session.coordinator.media_session_id]
+                        vec![SINGLE_ITEM_ID]
                     }
                     _ => Vec::new(),
                 };
                 let response = QueueItemIdsResponse::new(r.request_id, item_ids);
+                self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                    .await;
+            }
+            MediaRequest::QueueGetItems(r) => {
+                let items = match self.sessions.get(transport) {
+                    Some(session)
+                        if session.coordinator.player_state != PlayerState::Idle
+                            && r.item_ids.contains(&SINGLE_ITEM_ID) =>
+                    {
+                        session
+                            .coordinator
+                            .current_media
+                            .clone()
+                            .map(|media| {
+                                vec![QueueItem {
+                                    item_id: SINGLE_ITEM_ID,
+                                    media,
+                                    autoplay: true,
+                                    start_time: None,
+                                }]
+                            })
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                let response = QueueItemsResponse::new(r.request_id, items);
                 self.send_to(conn_id, transport, source, ns::MEDIA, &response)
                     .await;
             }

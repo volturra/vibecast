@@ -14,6 +14,8 @@ use vibecast_sdk::PlaybackMedia;
 const LOADING_PLAYER_STATE: &str = "LOADING";
 const METADATA_TYPE_GENERIC: u8 = 0;
 const METADATA_TYPE_MUSIC_TRACK: u8 = 3;
+/// Queue item id reported for single-item playback.
+pub(crate) const SINGLE_ITEM_ID: i64 = 1;
 
 /// Serialized playback state for one app session.
 pub(crate) struct Coordinator {
@@ -96,7 +98,7 @@ impl Coordinator {
             idle_reason: self.idle_reason,
             custom_data: None,
             playback_rate: Some(playback_rate),
-            current_item_id: Some(1),
+            current_item_id: Some(SINGLE_ITEM_ID),
             repeat_mode: if is_active {
                 Some(RepeatMode::RepeatOff)
             } else {
@@ -122,7 +124,7 @@ impl Coordinator {
             idle_reason: None,
             custom_data: None,
             playback_rate: Some(1.0),
-            current_item_id: Some(1),
+            current_item_id: Some(SINGLE_ITEM_ID),
             repeat_mode: Some(RepeatMode::RepeatOff),
             extended_status: Some(ExtendedStatus {
                 player_state: LOADING_PLAYER_STATE.to_string(),
