@@ -2224,7 +2224,7 @@ async fn status_broadcasts_echo_request_id_only_to_requesting_sender() {
         r#"{"type":"CONNECT"}"#,
     )
     .await;
-    // Barrier ensures client_b's CONNECT is processed before client_a's LAUNCH.
+    // Barrier ensures the hub processes client_b's CONNECT before client_a's LAUNCH.
     send_as(
         &mut client_b,
         "sender-b",
@@ -2412,7 +2412,8 @@ async fn status_broadcasts_echo_request_id_only_to_requesting_sender() {
     assert_eq!(b_err["type"], "MEDIA_STATUS");
     assert_eq!(b_err["requestId"], 0);
 
-    // 8. Receiver STOP -> A gets 45, B gets 0.
+    // 8. Receiver STOP -> PR #33 sends tp.connection CLOSE to both app subscribers
+    //    before RECEIVER_STATUS; A gets requestId 45, B gets 0.
     send_as(
         &mut client_a,
         "sender-a",
@@ -2421,6 +2422,10 @@ async fn status_broadcasts_echo_request_id_only_to_requesting_sender() {
         &format!(r#"{{"type":"STOP","requestId":45,"sessionId":"{transport}"}}"#),
     )
     .await;
+    let a_close = next_json(&mut client_a).await;
+    let b_close = next_json(&mut client_b).await;
+    assert_eq!(a_close["type"], "CLOSE");
+    assert_eq!(b_close["type"], "CLOSE");
     let a_stop = next_json(&mut client_a).await;
     let b_stop = next_json(&mut client_b).await;
     assert_eq!(a_stop["type"], "RECEIVER_STATUS");
@@ -2876,13 +2881,21 @@ async fn media_seek_honors_resume_state() {
     let mut harness = setup().await;
     let client = &mut harness.client;
     let transport = launch_and_load(client).await;
-    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    send_as(
+        client,
+        "sender-app",
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"GET_STATUS","requestId":29}"#,
+    )
+    .await;
     let loaded = next_json(client).await;
     let media_session_id = loaded["status"][0]["mediaSessionId"].as_i64().unwrap();
 
     // PLAYBACK_START seeks and transitions to Playing.
-    send(
+    send_as(
         client,
+        "sender-app",
         ns::MEDIA,
         &transport,
         &format!(
@@ -2897,8 +2910,9 @@ async fn media_seek_honors_resume_state() {
     assert_eq!(status["status"][0]["playerState"], "PLAYING");
 
     // PLAYBACK_PAUSE seeks and transitions to Paused.
-    send(
+    send_as(
         client,
+        "sender-app",
         ns::MEDIA,
         &transport,
         &format!(
@@ -2913,8 +2927,9 @@ async fn media_seek_honors_resume_state() {
     assert_eq!(status["status"][0]["playerState"], "PAUSED");
 
     // Omitted resumeState seeks without changing state.
-    send(
+    send_as(
         client,
+        "sender-app",
         ns::MEDIA,
         &transport,
         &format!(
@@ -2928,8 +2943,9 @@ async fn media_seek_honors_resume_state() {
     assert_eq!(status["status"][0]["playerState"], "PAUSED");
 
     // PLAYBACK_UNCHANGED seeks without changing state.
-    send(
+    send_as(
         client,
+        "sender-app",
         ns::MEDIA,
         &transport,
         &format!(
@@ -2943,8 +2959,9 @@ async fn media_seek_honors_resume_state() {
     assert_eq!(status["status"][0]["playerState"], "PAUSED");
 
     // Unknown resumeState seeks without changing state.
-    send(
+    send_as(
         client,
+        "sender-app",
         ns::MEDIA,
         &transport,
         &format!(
@@ -3499,11 +3516,13 @@ async fn stalled_peer_close_paths_do_not_stall_hub() {
         .await
         .expect("unknown-transport CLOSE flood stalled hub");
 
-    // 2. Subscribe >64 distinct source_ids on the active session plus receiver-0
-    //    on a second peer, draining the CONNECT MEDIA_STATUS replies so the peer
-    //    stays connected with all 81 subscriptions registered. Then stop reading
-    //    and send STOP from the healthy peer: stop_session's CLOSE fan-out must
-    //    disconnect the slow peer without stalling the hub or RECEIVER_STATUS.
+    // 2. Subscribe MAX_SENDERS_PER_CONN_TRANSPORT (32) distinct source_ids on the
+    //    active session plus receiver-0 on a second peer, draining the CONNECT
+    //    MEDIA_STATUS replies. Then stop reading, pre-fill part of its 64-slot
+    //    outbound queue with GET_STATUS replies (<64 so the peer stays alive),
+    //    and send STOP from the healthy peer: stop_session's 32 CLOSE frames must
+    //    overflow the queue and disconnect the slow peer without stalling the hub
+    //    or RECEIVER_STATUS.
     let (stalled_server2, stalled_client2) = tokio::io::duplex(1024);
     let (events_tx2, mut events_rx2) = mpsc::channel::<ServerEvent>(128);
     tokio::spawn(run_connection(
@@ -3540,7 +3559,7 @@ async fn stalled_peer_close_paths_do_not_stall_hub() {
             ))
             .await
             .unwrap();
-        for i in 0..80 {
+        for i in 0..crate::hub::MAX_SENDERS_PER_CONN_TRANSPORT {
             stalled2
                 .send(message::build_string(
                     &format!("stalled-app-{i}"),
@@ -3553,11 +3572,28 @@ async fn stalled_peer_close_paths_do_not_stall_hub() {
             let ack = next_json(&mut stalled2).await;
             assert_eq!(ack["type"], "MEDIA_STATUS");
         }
+        // Stop reading and queue 40 GET_STATUS replies (fits in the 64-slot
+        // outbound queue on its own, but leaves <32 slots free for the 32 CLOSE
+        // frames emitted by stop_session).
+        for i in 0..40 {
+            stalled2
+                .send(message::build_string(
+                    "stalled-r0",
+                    "receiver-0",
+                    ns::RECEIVER,
+                    format!(r#"{{"type":"GET_STATUS","requestId":{}}}"#, 100 + i),
+                ))
+                .await
+                .unwrap();
+        }
     })
     .await
     .expect("subscribing second peer timed out");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), hub_barrier(healthy, 31))
+        .await
+        .expect("pre-filling stalled peer timed out");
 
-    // Stop reading from stalled2 and issue STOP from healthy.
+    // Issue STOP from healthy while stalled2 is still not reading.
     send(
         healthy,
         ns::RECEIVER,
@@ -3616,7 +3652,7 @@ async fn launch_without_receiver_connect_still_replies_to_requester_with_request
     assert_eq!(a_dest, "sender-a");
     assert_eq!(a_msg["type"], "RECEIVER_STATUS");
     assert_eq!(a_msg["requestId"], 77);
-    assert_eq!(b_dest, "sender-b");
+    assert_eq!(b_dest, "*");
     assert_eq!(b_msg["type"], "RECEIVER_STATUS");
     assert_eq!(b_msg["requestId"], 0);
 
@@ -3661,6 +3697,116 @@ async fn two_senders_on_same_connection_receive_distinct_request_ids() {
     assert_eq!(d2, "sender-2");
     assert_eq!(m2["type"], "RECEIVER_STATUS");
     assert_eq!(m2["requestId"], 0);
+
+    harness.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn other_connections_deduplicated_and_subscriptions_capped_per_connection() {
+    let harness = setup().await;
+    let mut client_a = harness.client;
+    let mut client_b = connect_client(&harness.hub, 2).await;
+
+    // Register more distinct sender IDs on client_b than the per-connection cap allows.
+    for i in 0..(crate::hub::MAX_SENDERS_PER_CONN_TRANSPORT + 8) {
+        send_as(
+            &mut client_b,
+            &format!("b-{i}"),
+            ns::CONNECTION,
+            "receiver-0",
+            r#"{"type":"CONNECT"}"#,
+        )
+        .await;
+    }
+    // Re-connecting an existing sender ID stays accepted.
+    send_as(
+        &mut client_b,
+        "b-0",
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    // Barrier ensures the hub processes all CONNECTs from client_b before LAUNCH.
+    send_as(
+        &mut client_b,
+        "b-0",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"GET_STATUS","requestId":102}"#,
+    )
+    .await;
+    let b_init = next_json(&mut client_b).await;
+    assert_eq!(b_init["requestId"], 102);
+
+    // Client A sends LAUNCH: client_b receives a single wildcard frame with requestId 0.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":91,"appId":"APP1"}"#,
+    )
+    .await;
+    let (a_dest, a_msg) = next_json_with_dest(&mut client_a).await;
+    let (b_dest, b_msg) = next_json_with_dest(&mut client_b).await;
+    assert_eq!(a_dest, "sender-a");
+    assert_eq!(a_msg["requestId"], 91);
+    assert_eq!(b_dest, "*");
+    assert_eq!(b_msg["requestId"], 0);
+
+    // A second request from client_a proves no extra fanout frames were queued on client_b.
+    send_as(
+        &mut client_a,
+        "sender-a",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":92,"appId":"APP1"}"#,
+    )
+    .await;
+    let (a_dest2, a_msg2) = next_json_with_dest(&mut client_a).await;
+    let (b_dest2, b_msg2) = next_json_with_dest(&mut client_b).await;
+    assert_eq!(a_dest2, "sender-a");
+    assert_eq!(a_msg2["requestId"], 92);
+    assert_eq!(b_dest2, "*");
+    assert_eq!(b_msg2["requestId"], 0);
+
+    // When client_b itself sends LAUNCH from b-0, sibling fanout is capped to MAX - 1.
+    send_as(
+        &mut client_b,
+        "b-0",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":93,"appId":"APP1"}"#,
+    )
+    .await;
+    let mut b_count = 0usize;
+    let mut saw_correlated = false;
+    for _ in 0..crate::hub::MAX_SENDERS_PER_CONN_TRANSPORT {
+        let (dest, msg) = next_json_with_dest(&mut client_b).await;
+        assert_eq!(msg["type"], "RECEIVER_STATUS");
+        if dest == "b-0" {
+            assert_eq!(msg["requestId"], 93);
+            saw_correlated = true;
+        } else {
+            assert_eq!(msg["requestId"], 0);
+        }
+        b_count += 1;
+    }
+    assert!(saw_correlated);
+    assert_eq!(b_count, crate::hub::MAX_SENDERS_PER_CONN_TRANSPORT);
+
+    // Barrier proves no overflow frames beyond the cap were sent to client_b.
+    send_as(
+        &mut client_b,
+        "b-0",
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"GET_STATUS","requestId":103}"#,
+    )
+    .await;
+    let (_, b_after) = next_json_with_dest(&mut client_b).await;
+    assert_eq!(b_after["requestId"], 103);
 
     harness.hub.shutdown().await;
 }

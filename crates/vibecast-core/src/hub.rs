@@ -49,6 +49,9 @@ use crate::registry::AppRegistry;
 use vibecast_player_api::ProxyRegistrar;
 
 const RECEIVER_0: &str = "receiver-0";
+/// Maximum distinct virtual senders (`source_id`s) accepted from one Cast
+/// connection on a single transport, bounding per-connection status fanout.
+pub(crate) const MAX_SENDERS_PER_CONN_TRANSPORT: usize = 32;
 /// A volume report within this of the current level, with the same mute
 /// state, is an echo and is not broadcast. It is also the tolerance at which
 /// a report confirms a pending volume command.
@@ -570,8 +573,7 @@ impl DeviceHub {
         match message.namespace.as_str() {
             ns::CONNECTION => match serde_json::from_value::<ConnectionMessage>(payload) {
                 Ok(ConnectionMessage::Connect(_)) => {
-                    self.subscriptions
-                        .insert((conn_id, source, RECEIVER_0.to_string()));
+                    self.subscribe(conn_id, source, RECEIVER_0.to_string());
                 }
                 _ => {
                     self.subscriptions
@@ -658,7 +660,7 @@ impl DeviceHub {
                     ns::RECEIVER,
                     Some((conn_id, source)),
                     r.request_id,
-                    |request_id| self.receiver_status(request_id),
+                    |hub, request_id| hub.receiver_status(request_id),
                 )
                 .await;
             }
@@ -736,7 +738,7 @@ impl DeviceHub {
                 ns::RECEIVER,
                 Some((conn_id, source)),
                 request.request_id,
-                |request_id| self.receiver_status(request_id),
+                |hub, request_id| hub.receiver_status(request_id),
             )
             .await;
             return;
@@ -853,7 +855,7 @@ impl DeviceHub {
             ns::RECEIVER,
             Some((conn_id, source)),
             request.request_id,
-            |request_id| self.receiver_status(request_id),
+            |hub, request_id| hub.receiver_status(request_id),
         )
         .await;
     }
@@ -970,8 +972,9 @@ impl DeviceHub {
         match message.namespace.as_str() {
             ns::CONNECTION => match serde_json::from_value::<ConnectionMessage>(payload) {
                 Ok(ConnectionMessage::Connect(_)) => {
-                    self.subscriptions
-                        .insert((conn_id, source.clone(), transport.clone()));
+                    if !self.subscribe(conn_id, source.clone(), transport.clone()) {
+                        return;
+                    }
                     let (ctx, response, jobs) = match self.sessions.get(&transport) {
                         Some(session) => {
                             // Logs which sender drives each Cast app id; Android
@@ -1289,7 +1292,7 @@ impl DeviceHub {
             }
             None => return,
         };
-        self.broadcast_with_request_id(transport, ns::MEDIA, requester, request_id, |id| {
+        self.broadcast_with_request_id(transport, ns::MEDIA, requester, request_id, |_, id| {
             let mut response = response.clone();
             response.request_id = id;
             response
@@ -1472,7 +1475,7 @@ impl DeviceHub {
             ns::MEDIA,
             Some((conn_id, source)),
             load.request_id,
-            |id| {
+            |_, id| {
                 let mut response = response.clone();
                 response.request_id = id;
                 response
@@ -1696,13 +1699,13 @@ impl DeviceHub {
             }
             None => return,
         };
-        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |id| {
+        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |_, id| {
             let mut response = loading.clone();
             response.request_id = id;
             response
         })
         .await;
-        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |id| {
+        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |_, id| {
             let mut response = buffering.clone();
             response.request_id = id;
             response
@@ -1770,7 +1773,7 @@ impl DeviceHub {
         };
         self.unregister_proxies(session_id);
         self.schedule_pipeline_stop(session_id);
-        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |id| {
+        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |_, id| {
             let mut response = status.clone();
             response.request_id = id;
             response
@@ -1961,7 +1964,7 @@ impl DeviceHub {
             ns::RECEIVER,
             requester,
             receiver_request_id,
-            |request_id| self.receiver_status(request_id),
+            |hub, request_id| hub.receiver_status(request_id),
         )
         .await;
 
@@ -1985,7 +1988,7 @@ impl DeviceHub {
             })
             .collect();
         for (session_id, req, request_id, response) in media_statuses {
-            self.broadcast_with_request_id(&session_id, ns::MEDIA, req, request_id, |id| {
+            self.broadcast_with_request_id(&session_id, ns::MEDIA, req, request_id, |_, id| {
                 let mut response = response.clone();
                 response.request_id = id;
                 response
@@ -2300,87 +2303,124 @@ impl DeviceHub {
         }
     }
 
+    /// Register a virtual connection `(conn_id, source, transport)`. Returns
+    /// `false` if `conn_id` already has [`MAX_SENDERS_PER_CONN_TRANSPORT`]
+    /// distinct senders subscribed to `transport`.
+    fn subscribe(&mut self, conn_id: u64, source: String, transport: String) -> bool {
+        let key = (conn_id, source, transport);
+        if self.subscriptions.contains(&key) {
+            return true;
+        }
+        let count = self
+            .subscriptions
+            .iter()
+            .filter(|(c, _, t)| *c == key.0 && *t == key.2)
+            .count();
+        if count >= MAX_SENDERS_PER_CONN_TRANSPORT {
+            tracing::warn!(
+                conn_id = key.0,
+                transport = %key.2,
+                limit = MAX_SENDERS_PER_CONN_TRANSPORT,
+                "subscription cap reached; ignoring CONNECT"
+            );
+            return false;
+        }
+        self.subscriptions.insert(key);
+        true
+    }
+
     /// Broadcast a status message on `transport`, echoing `request_id` only to
     /// `requester` and sending `0` to all other subscribers. If `requester` is
     /// not yet subscribed to `transport`, it still receives the correlated
-    /// reply directly.
+    /// reply directly. Other connections receive a single wildcard (`"*"`)
+    /// frame per connection; sibling senders sharing `requester`'s connection
+    /// are addressed individually (bounded by
+    /// [`MAX_SENDERS_PER_CONN_TRANSPORT`]).
     async fn broadcast_with_request_id<T: Serialize>(
         &mut self,
         transport: &str,
         namespace: &str,
         requester: Option<(u64, &str)>,
         request_id: i64,
-        build: impl Fn(i64) -> T,
+        build: impl Fn(&Self, i64) -> T,
     ) {
         let Some((req_conn, req_sender)) = requester.filter(|_| request_id != 0) else {
-            self.broadcast(transport, namespace, &build(0)).await;
+            let msg = build(self, 0);
+            self.broadcast(transport, namespace, &msg).await;
             return;
         };
 
+        let req_payload = self
+            .connections
+            .contains_key(&req_conn)
+            .then(|| serde_json::to_value(build(self, request_id)).ok())
+            .flatten();
+        let other_payload = serde_json::to_value(build(self, 0)).ok();
+
         let mut drop_ids = Vec::new();
-        if let Some(handle) = self.connections.get(&req_conn) {
-            if let Ok(value) = serde_json::to_value(build(request_id)) {
-                match handle.try_send_json(transport, req_sender, namespace, &value) {
-                    SendStatus::Sent => {}
+        let mut try_send =
+            |handle: &ConnectionHandle, dest: &str, value: &serde_json::Value| -> bool {
+                match handle.try_send_json(transport, dest, namespace, value) {
+                    SendStatus::Sent => true,
                     SendStatus::Full => {
                         tracing::warn!(
-                            conn_id = req_conn,
+                            conn_id = handle.id(),
                             transport = %transport,
                             namespace = %namespace,
                             "disconnecting slow peer (outbound queue full)"
                         );
-                        drop_ids.push(req_conn);
+                        drop_ids.push(handle.id());
+                        false
                     }
                     SendStatus::Closed => {
-                        drop_ids.push(req_conn);
+                        drop_ids.push(handle.id());
+                        false
                     }
                     SendStatus::SerializeFailed => {
                         tracing::warn!(
-                            conn_id = req_conn,
+                            conn_id = handle.id(),
                             transport = %transport,
                             namespace = %namespace,
                             "failed to serialize broadcast message"
                         );
+                        true
                     }
                 }
-            }
-        }
+            };
 
-        let mut others = Vec::new();
+        let req_handle = self.connections.get(&req_conn);
+        let mut same_conn_others: Vec<&str> = Vec::new();
+        let mut other_conns: HashSet<u64> = HashSet::new();
         for (conn_id, sender, target) in &self.subscriptions {
             if target != transport || (*conn_id == req_conn && sender == req_sender) {
                 continue;
             }
-            if let Some(handle) = self.connections.get(conn_id) {
-                others.push((handle.clone(), sender.as_str()));
+            if *conn_id == req_conn {
+                if req_handle.is_some() {
+                    same_conn_others.push(sender.as_str());
+                }
+            } else if self.connections.contains_key(conn_id) {
+                other_conns.insert(*conn_id);
             }
         }
-        if !others.is_empty() {
-            if let Ok(value) = serde_json::to_value(build(0)) {
-                for (handle, sender) in others {
-                    match handle.try_send_json(transport, sender, namespace, &value) {
-                        SendStatus::Sent => {}
-                        SendStatus::Full => {
-                            tracing::warn!(
-                                conn_id = handle.id(),
-                                transport = %transport,
-                                namespace = %namespace,
-                                "disconnecting slow peer (outbound queue full)"
-                            );
-                            drop_ids.push(handle.id());
-                        }
-                        SendStatus::Closed => {
-                            drop_ids.push(handle.id());
-                        }
-                        SendStatus::SerializeFailed => {
-                            tracing::warn!(
-                                conn_id = handle.id(),
-                                transport = %transport,
-                                namespace = %namespace,
-                                "failed to serialize broadcast message"
-                            );
+
+        let mut req_ok = req_handle.is_some();
+        if let (Some(handle), Some(value)) = (req_handle, req_payload.as_ref()) {
+            req_ok = try_send(handle, req_sender, value);
+        }
+        if let Some(value) = other_payload.as_ref() {
+            if req_ok {
+                if let Some(handle) = req_handle {
+                    for sender in same_conn_others {
+                        if !try_send(handle, sender, value) {
+                            break;
                         }
                     }
+                }
+            }
+            for conn_id in other_conns {
+                if let Some(handle) = self.connections.get(&conn_id) {
+                    try_send(handle, "*", value);
                 }
             }
         }
