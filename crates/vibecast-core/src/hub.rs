@@ -31,9 +31,9 @@ use vibecast_messages::{
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
 use vibecast_proto::CastMessage;
 use vibecast_sdk::{
-    AppContext, AppSession, LaunchCredentials, MediaResolveError, MessageDisposition,
-    NoopSenderChannel, PlaybackController, PlaybackMedia, PlaybackState, PlayerCapabilities,
-    ReceiverContext, SenderChannel, VolumeState,
+    AppContext, AppSession, LaunchCredentials, MediaResolveCode, MediaResolveError,
+    MessageDisposition, NoopSenderChannel, PlaybackController, PlaybackMedia, PlaybackState,
+    PlayerCapabilities, ReceiverContext, SenderChannel, VolumeState,
 };
 use vibecast_settings::PlayerSettings;
 
@@ -1486,7 +1486,8 @@ impl DeviceHub {
             retryable = failure.retryable,
             "load failed"
         );
-        let failed = LoadFailedResponse::new(request_id, failure.reason());
+        let failed = LoadFailedResponse::new(request_id, failure.reason())
+            .with_detailed_error_code(Some(detailed_error_code(failure.code)));
         self.send_to(conn_id, session_id, sender_id, ns::MEDIA, &failed)
             .await;
         self.fail_to_idle(session_id, request_id).await;
@@ -1982,6 +1983,25 @@ async fn run_pipeline_stage(
         )),
         Ok(processed) => Ok(processed),
         Err(err) => Err(MediaResolveError::from(err)),
+    }
+}
+
+/// Map a canonical [`MediaResolveCode`] to a standard Google Cast
+/// `MediaError.DetailedErrorCode` integer for `LOAD_FAILED`.
+fn detailed_error_code(code: MediaResolveCode) -> i32 {
+    match code {
+        // MEDIA_NETWORK
+        MediaResolveCode::UpstreamFailure => 103,
+        // MEDIA_SRC_NOT_SUPPORTED
+        MediaResolveCode::PlayerFailure => 104,
+        // LOAD_FAILED
+        MediaResolveCode::InvalidRequest | MediaResolveCode::ContentUnavailable => 905,
+        // APP
+        MediaResolveCode::AuthRequired
+        | MediaResolveCode::AccessDenied
+        | MediaResolveCode::MissingContext => 900,
+        // GENERIC
+        MediaResolveCode::InternalError => 999,
     }
 }
 

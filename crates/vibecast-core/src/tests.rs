@@ -16,8 +16,9 @@ use vibecast_player_api::{LicenseHandler, ManifestHandler, Player, PlayerCommand
 use vibecast_proto::CastCodec;
 use vibecast_sdk::{
     AppContext, AppManifest, AppProvider, AppSession, AppSettingsSchema, LaunchCredentials,
-    LaunchError, LoadRequest, MediaResolveError, PlaybackMedia, PlaybackStream, PlayerCapabilities,
-    ReceiverContext, SettingDescriptor, SettingKey, SettingScope, StreamType, VolumeState,
+    LaunchError, LoadRequest, MediaResolveCode, MediaResolveError, PlaybackMedia, PlaybackStream,
+    PlayerCapabilities, ReceiverContext, SettingDescriptor, SettingKey, SettingScope, StreamType,
+    VolumeState,
 };
 use vibecast_security::CertificateBundle;
 use vibecast_settings::{
@@ -150,8 +151,16 @@ impl AppSession for FakeSession {
         ctx: &AppContext,
         request: &LoadRequest,
     ) -> Result<PlaybackMedia, MediaResolveError> {
-        if request.media.content_id == "fail" {
-            return Err(MediaResolveError::content_unavailable("NO_CONTENT"));
+        match request.media.content_id.as_str() {
+            "fail" => return Err(MediaResolveError::content_unavailable("NO_CONTENT")),
+            "fail-upstream" => {
+                return Err(MediaResolveError::new(
+                    MediaResolveCode::UpstreamFailure,
+                    "UPSTREAM_503",
+                ));
+            }
+            "fail-internal" => return Err(MediaResolveError::internal("BOOM")),
+            _ => {}
         }
         let mut media = PlaybackMedia::new(
             ctx.session_id.clone(),
@@ -547,10 +556,46 @@ async fn load_failure_sends_load_failed() {
     assert_eq!(failed["type"], "LOAD_FAILED");
     assert_eq!(failed["requestId"], 9);
     assert_eq!(failed["reason"], "CONTENT_UNAVAILABLE");
+    assert_eq!(failed["detailedErrorCode"], 905);
 
     let idle = next_json(client).await;
     assert_eq!(idle["type"], "MEDIA_STATUS");
     assert_eq!(idle["status"][0]["idleReason"], "ERROR");
+}
+
+#[tokio::test]
+async fn load_failure_maps_detailed_error_code() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await; // connect status
+
+    for (request_id, content_id, expected_reason, expected_code) in [
+        (10, "fail-upstream", "UPSTREAM_FAILURE", 103),
+        (11, "fail-internal", "INTERNAL_ERROR", 999),
+    ] {
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"LOAD","requestId":{request_id},"media":{{"contentId":"{content_id}","contentType":"video/mp4"}}}}"#
+            ),
+        )
+        .await;
+
+        let _loading = next_json(client).await;
+        let failed = next_json(client).await;
+        assert_eq!(failed["type"], "LOAD_FAILED");
+        assert_eq!(failed["requestId"], request_id);
+        assert_eq!(failed["reason"], expected_reason);
+        assert_eq!(failed["detailedErrorCode"], expected_code);
+
+        let idle = next_json(client).await;
+        assert_eq!(idle["type"], "MEDIA_STATUS");
+        assert_eq!(idle["status"][0]["idleReason"], "ERROR");
+    }
 }
 
 #[tokio::test]
