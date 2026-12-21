@@ -484,46 +484,13 @@ fn dlna_features(mime: &str, converted: bool) -> String {
 }
 
 /// Parse single byte range `bytes=START-END`, `bytes=START-`, or `bytes=-SUFFIX`
-/// (`bytes=` matched safely across UTF-8 boundaries and case-insensitively).
+/// using the shared strict parser in `vibecast-sdk`.
 fn parse_byte_range(raw: &str, total: u64) -> Result<(u64, u64), ()> {
     if total == 0 {
         return Err(());
     }
-    let trimmed = raw.trim();
-    let Some(prefix) = trimmed.get(..6) else {
-        return Err(());
-    };
-    if !prefix.eq_ignore_ascii_case("bytes=") {
-        return Err(());
-    }
-    let spec = trimmed.get(6..).ok_or(())?;
-    if spec.contains(',') {
-        return Err(());
-    }
-    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
-    let start_s = start_s.trim();
-    let end_s = end_s.trim();
-    if start_s.is_empty() {
-        let suffix: u64 = end_s.parse().map_err(|_| ())?;
-        if suffix == 0 {
-            return Err(());
-        }
-        let start = total.saturating_sub(suffix);
-        return Ok((start, total - 1));
-    }
-    let start: u64 = start_s.parse().map_err(|_| ())?;
-    if start >= total {
-        return Err(());
-    }
-    let end = if end_s.is_empty() {
-        total - 1
-    } else {
-        let parsed_end: u64 = end_s.parse().map_err(|_| ())?;
-        if parsed_end < start {
-            return Err(());
-        }
-        parsed_end.min(total - 1)
-    };
+    let (start, end_exclusive) = vibecast_sdk::parse_byte_range(raw, Some(total)).ok_or(())?;
+    let end = end_exclusive.ok_or(())?.checked_sub(1).ok_or(())?;
     Ok((start, end))
 }
 

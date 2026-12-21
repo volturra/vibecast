@@ -263,6 +263,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
     } else {
         DEFAULT_AUDIO_CAPS
     };
+    let adv_subtypes = registry.mdns_subtypes();
 
     // TLS configs backed by the shared resolver, so a single rotation updates all.
     let cast_tls = server_config(resolver.clone())?;
@@ -312,7 +313,8 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
     // thread) before spawning background server/hub tasks so an mDNS failure
     // cleanly drops the bound listeners with zero orphaned tasks.
     let advertisement = CastAdvertisement::new(&adv_name, &adv_model, &adv_id, cast_port)
-        .with_capabilities(adv_caps);
+        .with_capabilities(adv_caps)
+        .with_subtypes(adv_subtypes);
     let instance_name = advertisement.instance().to_string();
     let txt = txt_pairs(&advertisement);
     #[cfg(feature = "mdns")]

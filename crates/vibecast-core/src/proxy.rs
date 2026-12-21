@@ -1,4 +1,4 @@
-//! Session-scoped DRM-license and manifest proxy handler.
+//! Session-scoped DRM-license, manifest, and byte-source media proxy handler.
 //!
 //! Handles the proxied license/manifest requests and the stream-URL rewriting.
 //! Registered with the player bridge under the session id, it runs inside the
@@ -23,12 +23,14 @@ use vibecast_player_api::{
     manifest_route_suffix, normalize_manifest_bytes, proxy_hls_children, DrmPayload,
     DrmSystem as WireDrmSystem, LicenseHandler, LicenseRequest as WireLicenseRequest,
     LicenseResponse as WireLicenseResponse, ManifestHandler, ManifestKind, ManifestProxyRequest,
-    ManifestProxyResponse, PlaybackMediaPayload, PlaybackStreamPayload, ProxyResult, RouteId,
+    ManifestProxyResponse, MediaHandler, MediaProxyMeta, MediaProxyRequest, MediaProxyResponse,
+    PlaybackMediaPayload, PlaybackStreamPayload, ProxyResult, RouteId,
 };
 use vibecast_sdk::{
     base_mime, build_hardened_http_client, read_body_bounded, validate_outbound_url, AppContext,
     AppSession, DrmSystem, LicenseForwarder, LicenseRequest, LicenseResponse,
-    LicenseRoute as SdkLicenseRoute, PlaybackMedia, PlaybackStream, StreamSource,
+    LicenseRoute as SdkLicenseRoute, MediaByteError, MediaByteSource, PlaybackMedia,
+    PlaybackStream, StreamSource,
 };
 
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
@@ -152,7 +154,13 @@ fn sanitize_manifest_content_type(raw: &str) -> String {
     }
 }
 
-/// Session-scoped proxy handler backing the bridge's license/manifest routes.
+/// A resolved raw media byte-source target.
+pub(crate) struct MediaRoute {
+    pub content_type: String,
+    pub source: Arc<dyn MediaByteSource>,
+}
+
+/// Session-scoped proxy handler backing the bridge's license/manifest/media routes.
 pub(crate) struct SessionProxy {
     app: Arc<dyn AppSession>,
     ctx: AppContext,
@@ -160,6 +168,7 @@ pub(crate) struct SessionProxy {
     allow_loopback: bool,
     license_routes: HashMap<RouteId, LicenseRoute>,
     manifest_routes: HashMap<RouteId, ManifestRoute>,
+    media_routes: HashMap<RouteId, MediaRoute>,
 }
 
 impl SessionProxy {
@@ -178,6 +187,7 @@ impl SessionProxy {
             false,
             manifest_routes,
             license_routes,
+            HashMap::new(),
         )
     }
 
@@ -188,6 +198,7 @@ impl SessionProxy {
         allow_loopback: bool,
         manifest_routes: HashMap<RouteId, ManifestRoute>,
         license_routes: HashMap<RouteId, LicenseRoute>,
+        media_routes: HashMap<RouteId, MediaRoute>,
     ) -> Self {
         Self {
             app,
@@ -196,6 +207,7 @@ impl SessionProxy {
             allow_loopback,
             license_routes,
             manifest_routes,
+            media_routes,
         }
     }
 
@@ -214,6 +226,7 @@ impl SessionProxy {
             true,
             manifest_routes,
             license_routes,
+            HashMap::new(),
         )
     }
 }
@@ -411,6 +424,67 @@ impl ManifestHandler for SessionProxy {
     }
 }
 
+fn media_content_type(raw: &str) -> String {
+    if raw.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+#[async_trait]
+impl MediaHandler for SessionProxy {
+    async fn media_meta(&self, route_id: RouteId) -> Option<MediaProxyMeta> {
+        self.media_routes
+            .get(&route_id)
+            .map(|route| MediaProxyMeta {
+                content_type: media_content_type(&route.content_type),
+                total_len: route.source.len(),
+            })
+    }
+
+    async fn handle_media(&self, request: MediaProxyRequest) -> ProxyResult<MediaProxyResponse> {
+        let Some(route) = self.media_routes.get(&request.route_id) else {
+            return Ok(error_media(404, "unknown media route"));
+        };
+        let content_type = media_content_type(&route.content_type);
+        let total_len = route.source.len();
+        if request.method == http::Method::HEAD {
+            return Ok(MediaProxyResponse {
+                body: bytes::Bytes::new(),
+                content_type,
+                total_len,
+                status: 200,
+                headers: HeaderMap::new(),
+            });
+        }
+        match route
+            .source
+            .read_range(request.start, request.end_exclusive)
+            .await
+        {
+            Ok(body) => Ok(MediaProxyResponse {
+                body,
+                content_type,
+                total_len,
+                status: 200,
+                headers: HeaderMap::new(),
+            }),
+            Err(MediaByteError::InvalidRange) => Ok(MediaProxyResponse {
+                body: bytes::Bytes::new(),
+                content_type: "text/plain".to_string(),
+                total_len,
+                status: 416,
+                headers: HeaderMap::new(),
+            }),
+            Err(error) => {
+                tracing::warn!(%error, route = %request.route_id, "media byte source read failed");
+                Ok(error_media(502, "media source read failed"))
+            }
+        }
+    }
+}
+
 /// The default license behavior: merge headers and POST to the upstream URL.
 struct DefaultLicenseForwarder {
     http: reqwest::Client,
@@ -499,6 +573,16 @@ fn error_manifest(status: u16, message: &str) -> ManifestProxyResponse {
     }
 }
 
+fn error_media(status: u16, message: &str) -> MediaProxyResponse {
+    MediaProxyResponse {
+        body: bytes::Bytes::copy_from_slice(message.as_bytes()),
+        content_type: "text/plain".to_string(),
+        total_len: None,
+        status,
+        headers: HeaderMap::new(),
+    }
+}
+
 /// Convert an app's string-keyed header config into a validated [`HeaderMap`],
 /// silently dropping any entries with invalid header names or values.
 fn header_map(map: &HashMap<String, String>) -> HeaderMap {
@@ -530,6 +614,7 @@ fn manifest_kind_for(stream: &PlaybackStream) -> Option<ManifestKind> {
         StreamSource::InlineManifest(_) => {
             Some(infer_manifest_kind(Some(&stream.content_type), ""))
         }
+        StreamSource::ByteSource(_) => None,
     }
 }
 
@@ -539,15 +624,29 @@ pub(crate) fn collect_routes(
 ) -> (
     HashMap<RouteId, ManifestRoute>,
     HashMap<RouteId, LicenseRoute>,
+    HashMap<RouteId, MediaRoute>,
 ) {
     let mut manifest_routes = HashMap::new();
     let mut license_routes = HashMap::new();
+    let mut media_routes = HashMap::new();
     for (index, stream) in media.streams.iter().enumerate() {
+        if let StreamSource::ByteSource(source) = &stream.source {
+            media_routes.insert(
+                RouteId::media(index),
+                MediaRoute {
+                    content_type: stream.content_type.clone(),
+                    source: Arc::clone(source),
+                },
+            );
+        }
         if let Some(kind) = manifest_kind_for(stream) {
             let source = match &stream.source {
                 StreamSource::Url(url) => ManifestSource::Upstream(url.clone()),
                 StreamSource::InlineManifest(body) => {
                     ManifestSource::Inline(body.clone().into_bytes())
+                }
+                StreamSource::ByteSource(_) => {
+                    unreachable!("manifest_kind_for excludes ByteSource")
                 }
             };
             manifest_routes.insert(
@@ -573,25 +672,31 @@ pub(crate) fn collect_routes(
             );
         }
     }
-    (manifest_routes, license_routes)
+    (manifest_routes, license_routes, media_routes)
 }
 
 /// Rewrite stream URLs to point at the bridge proxy routes.
 ///
-/// `media_session_id` is appended to each manifest proxy URL as a cache-buster
+/// Appends `media_session_id` to each manifest and media proxy URL as a cache-buster
 /// (`?v=...`). Without it, two LOADs against the same session produce identical
-/// proxy URLs (`/manifest/{session}/m0.mpd`), and players (browser Shaka,
-/// Kodi InputStream) serve the first stream's cached manifest for every
-/// subsequent stream switch. Bumping the version per load makes each load a
-/// distinct resource so the manifest is always re-fetched.
+/// proxy URLs (`/manifest/{session}/m0.mpd`, `/media/{session}/b0`), and players
+/// (browser Shaka, Kodi InputStream) serve the first stream's cached response for
+/// every subsequent stream switch. Bumping the version per load makes each load a
+/// distinct resource so the stream is always re-fetched.
 pub(crate) fn rewrite_streams(
     media: &mut PlaybackMedia,
     manifest_base: Option<&str>,
     license_base: Option<&str>,
+    media_base: Option<&str>,
     media_session_id: i64,
 ) {
     for (index, stream) in media.streams.iter_mut().enumerate() {
-        if let (Some(kind), Some(base)) = (manifest_kind_for(stream), manifest_base) {
+        if let (StreamSource::ByteSource(_), Some(base)) = (&stream.source, media_base) {
+            stream.source = StreamSource::Url(format!(
+                "{base}/{route}?v={media_session_id}",
+                route = RouteId::media(index),
+            ));
+        } else if let (Some(kind), Some(base)) = (manifest_kind_for(stream), manifest_base) {
             stream.source = StreamSource::Url(format!(
                 "{base}/{route}{}?v={media_session_id}",
                 manifest_route_suffix(kind),
@@ -615,11 +720,12 @@ pub(crate) fn to_payload(media: &PlaybackMedia) -> PlaybackMediaPayload {
             .iter()
             .map(|stream| PlaybackStreamPayload {
                 // Proxied streams are rewritten to `Url` before this point; an
-                // inline manifest that reached here unrewritten (no proxy base)
-                // has no player-facing URL, so it is dropped to an empty string.
+                // inline manifest or byte source that reached here unrewritten
+                // (no proxy base) has no player-facing URL, so it is dropped to
+                // an empty string.
                 url: match &stream.source {
                     StreamSource::Url(url) => url.clone(),
-                    StreamSource::InlineManifest(_) => String::new(),
+                    StreamSource::InlineManifest(_) | StreamSource::ByteSource(_) => String::new(),
                 },
                 content_type: stream.content_type.clone(),
                 drm: stream.drm.as_ref().map(|drm| DrmPayload {
@@ -696,8 +802,9 @@ mod tests {
 
     #[test]
     fn inline_stream_registers_inline_manifest_route() {
-        let (manifest_routes, license_routes) = collect_routes(&inline_media());
+        let (manifest_routes, license_routes, media_routes) = collect_routes(&inline_media());
         assert!(license_routes.is_empty());
+        assert!(media_routes.is_empty());
         let route = manifest_routes
             .get(&RouteId::manifest(0))
             .expect("inline stream should register a manifest route");
@@ -710,7 +817,13 @@ mod tests {
     #[test]
     fn rewrite_and_payload_expose_the_proxy_url_for_inline() {
         let mut media = inline_media();
-        rewrite_streams(&mut media, Some("http://proxy/manifest/sess"), None, 7);
+        rewrite_streams(
+            &mut media,
+            Some("http://proxy/manifest/sess"),
+            None,
+            None,
+            7,
+        );
         assert_eq!(
             media.streams[0].source.as_url(),
             Some("http://proxy/manifest/sess/m0.mpd?v=7")
@@ -731,12 +844,18 @@ mod tests {
             ],
             StreamType::Live,
         );
-        let (manifest_routes, _) = collect_routes(&media);
+        let (manifest_routes, _, _) = collect_routes(&media);
         assert_eq!(
             manifest_routes[&RouteId::manifest(0)].request_headers["user-agent"],
             "Agent/1"
         );
-        rewrite_streams(&mut media, Some("http://proxy/manifest/sess"), None, 1);
+        rewrite_streams(
+            &mut media,
+            Some("http://proxy/manifest/sess"),
+            None,
+            None,
+            1,
+        );
         assert_eq!(
             to_payload(&media).streams[0].headers,
             HashMap::from([("User-Agent".to_string(), "Agent/1".to_string())])
@@ -769,7 +888,7 @@ mod tests {
             .with_request_header("User-Agent", "Agent/1")],
             StreamType::Live,
         );
-        let (manifest_routes, _) = collect_routes(&media);
+        let (manifest_routes, _, _) = collect_routes(&media);
         let proxy = SessionProxy::for_test(
             Arc::new(UnreachableSession),
             test_context(),
@@ -829,7 +948,7 @@ mod tests {
             .with_segment_query("t=1")],
             StreamType::Live,
         );
-        let (manifest_routes, _) = collect_routes(&media);
+        let (manifest_routes, _, _) = collect_routes(&media);
         let proxy = SessionProxy::for_test(
             Arc::new(UnreachableSession),
             test_context(),
@@ -871,7 +990,7 @@ mod tests {
             .with_segment_query("t=1")],
             StreamType::Live,
         );
-        let (manifest_routes, _) = collect_routes(&media);
+        let (manifest_routes, _, _) = collect_routes(&media);
         let proxy = SessionProxy::new(
             Arc::new(UnreachableSession),
             test_context(),
@@ -1060,7 +1179,7 @@ mod tests {
             )],
             StreamType::Buffered,
         );
-        let (direct_routes, _) = collect_routes(&direct_media);
+        let (direct_routes, _, _) = collect_routes(&direct_media);
         let prod_proxy = SessionProxy::new(
             Arc::new(UnreachableSession),
             test_context(),
@@ -1098,7 +1217,7 @@ mod tests {
         assert_eq!(lic_resp.status, 502);
 
         // Even with loopback allowed in test, a 302 redirect to link-local metadata must be blocked.
-        let (redir_routes, _) = collect_routes(&direct_media);
+        let (redir_routes, _, _) = collect_routes(&direct_media);
         let redir_proxy = SessionProxy::for_test(
             Arc::new(UnreachableSession),
             test_context(),
@@ -1117,7 +1236,7 @@ mod tests {
             )],
             StreamType::Buffered,
         );
-        let (loop_routes, _) = collect_routes(&loop_media);
+        let (loop_routes, _, _) = collect_routes(&loop_media);
         let loop_proxy = SessionProxy::for_test(
             Arc::new(UnreachableSession),
             test_context(),
@@ -1136,7 +1255,7 @@ mod tests {
             )],
             StreamType::Buffered,
         );
-        let (html_routes, _) = collect_routes(&html_media);
+        let (html_routes, _, _) = collect_routes(&html_media);
         let html_proxy = SessionProxy::for_test(
             Arc::new(UnreachableSession),
             test_context(),
@@ -1156,7 +1275,7 @@ mod tests {
             )],
             StreamType::Buffered,
         );
-        let (inline_routes, _) = collect_routes(&inline_media);
+        let (inline_routes, _, _) = collect_routes(&inline_media);
         let inline_proxy = SessionProxy::for_test(
             Arc::new(UnreachableSession),
             test_context(),
@@ -1191,5 +1310,89 @@ mod tests {
             cap_route.child("https://cdn.example/overflow.m3u8"),
             usize::MAX
         );
+    }
+
+    #[derive(Debug)]
+    struct MemByteSource(bytes::Bytes);
+
+    #[async_trait]
+    impl MediaByteSource for MemByteSource {
+        fn len(&self) -> Option<u64> {
+            Some(self.0.len() as u64)
+        }
+
+        async fn read_range(
+            &self,
+            start: u64,
+            end_exclusive: Option<u64>,
+        ) -> Result<bytes::Bytes, MediaByteError> {
+            let start = usize::try_from(start).map_err(|_| MediaByteError::InvalidRange)?;
+            if start > self.0.len() {
+                return Err(MediaByteError::InvalidRange);
+            }
+            let end = match end_exclusive {
+                Some(end) => usize::try_from(end)
+                    .map_err(|_| MediaByteError::InvalidRange)?
+                    .min(self.0.len()),
+                None => self.0.len(),
+            };
+            Ok(self.0.slice(start..end))
+        }
+    }
+
+    #[tokio::test]
+    async fn byte_source_collects_rewrites_and_serves_ranges() {
+        let source: Arc<dyn MediaByteSource> =
+            Arc::new(MemByteSource(bytes::Bytes::from_static(b"0123456789")));
+        let mut media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::byte_source(source, "audio/ogg")],
+            StreamType::Buffered,
+        );
+        let (manifest_routes, license_routes, media_routes) = collect_routes(&media);
+        assert!(manifest_routes.is_empty());
+        assert!(license_routes.is_empty());
+        assert!(media_routes.contains_key(&RouteId::media(0)));
+
+        // Unrewritten byte source produces empty URL rather than panicking.
+        assert_eq!(to_payload(&media).streams[0].url, "");
+
+        rewrite_streams(&mut media, None, None, Some("http://proxy/media/sess"), 42);
+        assert_eq!(
+            media.streams[0].source.as_url(),
+            Some("http://proxy/media/sess/b0?v=42")
+        );
+        assert_eq!(
+            to_payload(&media).streams[0].url,
+            "http://proxy/media/sess/b0?v=42"
+        );
+
+        let proxy = SessionProxy::with_client(
+            Arc::new(UnreachableSession),
+            test_context(),
+            None,
+            false,
+            manifest_routes,
+            license_routes,
+            media_routes,
+        );
+        let meta = proxy.media_meta(RouteId::media(0)).await.unwrap();
+        assert_eq!(meta.content_type, "audio/ogg");
+        assert_eq!(meta.total_len, Some(10));
+        assert!(proxy.media_meta(RouteId::media(1)).await.is_none());
+
+        let resp = proxy
+            .handle_media(MediaProxyRequest {
+                session_id: "sess".into(),
+                route_id: RouteId::media(0),
+                method: http::Method::GET,
+                headers: HeaderMap::new(),
+                start: 2,
+                end_exclusive: Some(6),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, bytes::Bytes::from_static(b"2345"));
     }
 }

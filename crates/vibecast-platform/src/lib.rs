@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use vibecast_apps_dazn::Dazn;
 use vibecast_apps_default_media::DefaultMedia;
 use vibecast_apps_primevideo::PrimeVideo;
+use vibecast_apps_spotify::SpotifyApp;
 use vibecast_apps_svtplay::SvtPlay;
 use vibecast_apps_tv4play::Tv4Play;
 use vibecast_apps_viaplay::Viaplay;
@@ -770,6 +771,7 @@ fn build_app_providers() -> Vec<Arc<dyn AppProvider>> {
         Arc::new(Tv4Play::new()),
         Arc::new(Viaplay::new()),
         Arc::new(PrimeVideo::new()),
+        Arc::new(SpotifyApp::default()),
         Arc::new(YouTube::new()),
         Arc::new(Dazn::new()),
         Arc::new(DefaultMedia::new()),
@@ -1387,5 +1389,18 @@ mod tests {
         drop(fallback);
         // After fallback release, claiming with epoch >= 8 is no longer blocked or stale.
         assert!(bridge.claim_inproc_player("fallback-id", 6).is_some());
+    }
+
+    #[test]
+    fn spotify_app_is_registered_in_builtin_providers() {
+        let registry = AppRegistry::new(build_app_providers()).expect("valid builtin registry");
+        let app = registry
+            .get("CC32E753")
+            .expect("Spotify app CC32E753 must be registered");
+        assert_eq!(app.manifest.app_key, "spotify");
+        assert_eq!(app.manifest.display_name, "Spotify");
+        // Unconfigured built-in backend must not advertise _CC32E753._sub over mDNS.
+        assert!(app.manifest.mdns_subtypes.is_empty());
+        assert!(registry.mdns_subtypes().is_empty());
     }
 }

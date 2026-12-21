@@ -1,5 +1,10 @@
 //! Owned data types exchanged between apps and the coordinator.
 
+use std::fmt;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
 use serde_json::Value;
 use vibecast_messages::{IdleReason, MediaImage, PlayerState, StreamType};
 
@@ -39,6 +44,62 @@ impl DrmInfo {
     }
 }
 
+/// Error returned by a [`MediaByteSource`] read.
+#[derive(Debug, thiserror::Error)]
+pub enum MediaByteError {
+    /// The requested byte range is invalid or outside the available media bounds.
+    #[error("invalid or out-of-range byte request")]
+    InvalidRange,
+    /// The byte source is temporarily or permanently unavailable.
+    #[error("media byte source unavailable: {0}")]
+    Unavailable(String),
+    /// Reading bytes from the source failed.
+    #[error("media byte source read failed: {0}")]
+    Read(String),
+}
+
+/// Object-safe async source of media bytes supporting random-access range reads.
+///
+/// Apps whose audio/video bytes come from an encrypted or non-HTTP backend
+/// (for example a Connect session rather than a direct CDN URL) wrap it in a
+/// [`StreamSource::ByteSource`]. The receiver exposes it over the local player
+/// bridge (`/media/{session}/{route}`) with HTTP byte-range support, or feeds
+/// it through a media processor for remote-pull sinks.
+#[async_trait]
+pub trait MediaByteSource: fmt::Debug + Send + Sync {
+    /// Total byte length of the media resource, if known.
+    fn len(&self) -> Option<u64>;
+
+    /// Whether the resource is known to contain zero bytes.
+    fn is_empty(&self) -> bool {
+        self.len() == Some(0)
+    }
+
+    /// Read bytes in the half-open interval `[start, end_exclusive)`.
+    ///
+    /// When `end_exclusive` is `None`, read from `start` through the end of the
+    /// source. Callers that need bounded memory supply an explicit
+    /// `end_exclusive`.
+    ///
+    /// Implementor contract:
+    /// - Return at most `end_exclusive - start` bytes when `end_exclusive` is
+    ///   `Some`; callers reject oversized responses as errors (`502` on the
+    ///   HTTP bridge, `ProcessingFailed` in `vibecast-processor-ffmpeg`).
+    /// - Short reads are allowed: ranged HTTP `GET` returns a single shorter
+    ///   `206 Partial Content` for the bytes read, while non-ranged HTTP `GET`
+    ///   and `vibecast-processor-ffmpeg` loop until `len()` or EOF.
+    /// - At or past EOF, return `Ok(Bytes::new())` (especially for
+    ///   unknown-length sources, since callers treat
+    ///   `Err(MediaByteError::InvalidRange)` as a mid-stream error rather than
+    ///   EOF). Returning `Ok(Bytes::new())` before an advertised `len()` is
+    ///   treated as an unexpected EOF.
+    async fn read_range(
+        &self,
+        start: u64,
+        end_exclusive: Option<u64>,
+    ) -> Result<Bytes, MediaByteError>;
+}
+
 /// Where a stream's manifest/media bytes come from.
 ///
 /// Most apps point at a [`Url`](StreamSource::Url) the proxy fetches (and, for
@@ -48,14 +109,33 @@ impl DrmInfo {
 /// serves verbatim from the session manifest route — so any player (browser
 /// Shaka, Kodi InputStream Adaptive, …) consumes it as an ordinary proxied
 /// manifest URL. Segment/media URLs inside an inline manifest must be absolute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Apps that produce raw media bytes in-process return a
+/// [`ByteSource`](StreamSource::ByteSource), which the receiver mounts on the
+/// bridge's HTTP range relay (`/media/{session}/{route}`).
+#[derive(Debug, Clone)]
 pub enum StreamSource {
     /// Fetch (and normalize, for DASH/HLS) the manifest/media from this URL.
     Url(String),
     /// Serve this app-generated manifest body directly. The `content_type`
     /// on the owning [`PlaybackStream`] selects the manifest kind.
     InlineManifest(String),
+    /// Serve raw media bytes from an in-process async byte source.
+    ByteSource(Arc<dyn MediaByteSource>),
 }
+
+impl PartialEq for StreamSource {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Url(a), Self::Url(b)) => a == b,
+            (Self::InlineManifest(a), Self::InlineManifest(b)) => a == b,
+            (Self::ByteSource(a), Self::ByteSource(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for StreamSource {}
 
 impl StreamSource {
     /// The fetch URL if this is a [`Url`](StreamSource::Url) source.
@@ -63,7 +143,7 @@ impl StreamSource {
     pub fn as_url(&self) -> Option<&str> {
         match self {
             StreamSource::Url(url) => Some(url),
-            StreamSource::InlineManifest(_) => None,
+            StreamSource::InlineManifest(_) | StreamSource::ByteSource(_) => None,
         }
     }
 }
@@ -105,6 +185,18 @@ impl PlaybackStream {
     pub fn inline_manifest(body: impl Into<String>, content_type: impl Into<String>) -> Self {
         Self {
             source: StreamSource::InlineManifest(body.into()),
+            content_type: content_type.into(),
+            drm: None,
+            segment_query: None,
+            request_headers: std::collections::HashMap::new(),
+        }
+    }
+
+    /// A clear stream served from an in-process async byte `source`.
+    #[must_use]
+    pub fn byte_source(source: Arc<dyn MediaByteSource>, content_type: impl Into<String>) -> Self {
+        Self {
+            source: StreamSource::ByteSource(source),
             content_type: content_type.into(),
             drm: None,
             segment_query: None,
@@ -243,4 +335,97 @@ pub struct LaunchCredentials {
     pub credentials: Option<String>,
     /// Credentials type discriminator.
     pub credentials_type: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct MemorySource(Bytes);
+
+    #[async_trait]
+    impl MediaByteSource for MemorySource {
+        fn len(&self) -> Option<u64> {
+            Some(self.0.len() as u64)
+        }
+
+        async fn read_range(
+            &self,
+            start: u64,
+            end_exclusive: Option<u64>,
+        ) -> Result<Bytes, MediaByteError> {
+            let start = usize::try_from(start).map_err(|_| MediaByteError::InvalidRange)?;
+            if start > self.0.len() {
+                return Err(MediaByteError::InvalidRange);
+            }
+            let end = match end_exclusive {
+                Some(end) => usize::try_from(end)
+                    .map_err(|_| MediaByteError::InvalidRange)?
+                    .min(self.0.len()),
+                None => self.0.len(),
+            };
+            if end < start {
+                return Err(MediaByteError::InvalidRange);
+            }
+            Ok(self.0.slice(start..end))
+        }
+    }
+
+    #[tokio::test]
+    async fn byte_source_stream_supports_clone_ptr_eq_and_no_url() {
+        let a: Arc<dyn MediaByteSource> = Arc::new(MemorySource(Bytes::from_static(b"abcdef")));
+        let b: Arc<dyn MediaByteSource> = Arc::new(MemorySource(Bytes::from_static(b"abcdef")));
+
+        let stream_a = PlaybackStream::byte_source(Arc::clone(&a), "audio/ogg");
+        let stream_a_clone = stream_a.clone();
+        let stream_b = PlaybackStream::byte_source(b, "audio/ogg");
+
+        assert_eq!(stream_a, stream_a_clone);
+        assert_ne!(stream_a, stream_b);
+        assert_eq!(stream_a.source.as_url(), None);
+        assert!(!a.is_empty());
+        assert_eq!(a.len(), Some(6));
+        assert_eq!(
+            a.read_range(2, Some(5)).await.unwrap(),
+            Bytes::from_static(b"cde")
+        );
+    }
+
+    #[test]
+    fn parse_byte_range_enforces_strict_rfc_bounds() {
+        use crate::parse_byte_range;
+        assert_eq!(parse_byte_range("bytes=2-5", Some(16)), Some((2, Some(6))));
+        assert_eq!(
+            parse_byte_range("BYTES= 2 - ", Some(16)),
+            Some((2, Some(16)))
+        );
+        assert_eq!(parse_byte_range("bytes=-4", Some(16)), Some((12, Some(16))));
+        assert_eq!(
+            parse_byte_range("bytes=0-100", Some(16)),
+            Some((0, Some(16)))
+        );
+        assert_eq!(
+            parse_byte_range(&format!("bytes=0-{}", u64::MAX), None),
+            Some((0, None))
+        );
+        for bad in [
+            "",
+            "bytes=",
+            "bytes=+0-3",
+            "bytes=-+4",
+            "bytes=-0",
+            "bytes=5-2",
+            "bytes=0-1,3-4",
+            "bytes=16-20",
+            "items=0-1",
+        ] {
+            assert!(
+                parse_byte_range(bad, Some(16)).is_none(),
+                "accepted {bad:?}"
+            );
+        }
+        assert!(parse_byte_range("bytes=-4", None).is_none());
+        assert!(parse_byte_range("bytes=0-0", Some(0)).is_none());
+    }
 }

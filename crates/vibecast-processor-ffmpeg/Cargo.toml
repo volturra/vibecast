@@ -23,5 +23,6 @@ uuid = { workspace = true }
 xot = { workspace = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

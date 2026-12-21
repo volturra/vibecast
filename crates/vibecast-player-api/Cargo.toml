@@ -13,6 +13,7 @@ vibecast-messages = { path = "../vibecast-messages" }
 vibecast-settings = { path = "../vibecast-settings" }
 
 http = { workspace = true }
+bytes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

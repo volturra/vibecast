@@ -97,7 +97,7 @@ pub use error::{LaunchError, MediaResolveCode, MediaResolveError};
 pub use license::{LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRoute};
 pub use net::{
     build_hardened_http_client, filter_resolved_addrs, format_url_host, is_loopback_host_str,
-    is_loopback_ip, is_restricted_ip, read_body_bounded, validate_outbound_dns,
+    is_loopback_ip, is_restricted_ip, parse_byte_range, read_body_bounded, validate_outbound_dns,
     validate_outbound_parsed_url, validate_outbound_url, SsrfSafeResolver,
 };
 pub use pipeline::{
@@ -105,8 +105,8 @@ pub use pipeline::{
     MediaProcessor, ProcessingContext, ProfileNegotiator,
 };
 pub use types::{
-    DrmInfo, DrmSystem, LaunchCredentials, PlaybackMedia, PlaybackState, PlaybackStream,
-    StreamSource, VolumeState,
+    DrmInfo, DrmSystem, LaunchCredentials, MediaByteError, MediaByteSource, PlaybackMedia,
+    PlaybackState, PlaybackStream, StreamSource, VolumeState,
 };
 
 // Re-export the Cast protocol types apps need so they depend on this crate only.
@@ -153,6 +153,9 @@ pub struct AppManifest {
     pub icon_url: Option<&'static str>,
     /// Custom namespaces (besides media) this app handles.
     pub namespaces: &'static [&'static str],
+    /// Optional Cast app-id subtypes to advertise via mDNS (`_<ID>._sub._googlecast._tcp.local.`).
+    /// Empty by default because standard Cast senders discover apps over CastV2.
+    pub mdns_subtypes: &'static [&'static str],
     /// Validated settings exposed by this app.
     pub settings: AppSettingsSchema,
 }
@@ -177,6 +180,7 @@ impl AppManifest {
             display_name,
             icon_url: None,
             namespaces: &[],
+            mdns_subtypes: &[],
             settings,
         }
     }
@@ -204,6 +208,13 @@ impl AppManifest {
     #[must_use]
     pub fn with_namespaces(mut self, namespaces: &'static [&'static str]) -> Self {
         self.namespaces = namespaces;
+        self
+    }
+
+    /// Opt into advertising Cast app-ID mDNS subtypes (`_<ID>._sub._googlecast._tcp.local.`).
+    #[must_use]
+    pub fn with_mdns_subtypes(mut self, subtypes: &'static [&'static str]) -> Self {
+        self.mdns_subtypes = subtypes;
         self
     }
 }
