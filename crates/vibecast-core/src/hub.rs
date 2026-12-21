@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
-use vibecast_cast::{namespace as ns, ConnectionHandle, ServerEvent};
+use vibecast_cast::{namespace as ns, ConnectionHandle, SendStatus, ServerEvent};
 use vibecast_messages::{
     extract_request_id, ApplicationStatus, CastNamespace, CloseMessage, ConnectionMessage,
     DeviceInfoResponse, GetDeviceInfoRequest, IdleReason, InvalidRequestResponse,
@@ -1204,7 +1204,7 @@ impl DeviceHub {
     }
 
     async fn validate_media_session(
-        &self,
+        &mut self,
         conn_id: u64,
         transport: &str,
         source: &str,
@@ -2107,8 +2107,15 @@ impl DeviceHub {
         self.proxy.unregister_license(session_id);
     }
 
+    fn drop_connection(&mut self, conn_id: u64) {
+        if let Some(handle) = self.connections.remove(&conn_id) {
+            handle.disconnect();
+        }
+        self.subscriptions.retain(|(conn, _, _)| *conn != conn_id);
+    }
+
     async fn send_to<T: Serialize>(
-        &self,
+        &mut self,
         conn_id: u64,
         source: &str,
         dest: &str,
@@ -2119,17 +2126,67 @@ impl DeviceHub {
             return;
         };
         let Ok(value) = serde_json::to_value(message) else {
+            tracing::warn!(conn_id, dest = %dest, namespace = %namespace, "failed to serialize outbound message");
             return;
         };
-        let _ = handle.send_json(source, dest, namespace, &value).await;
+        match handle.try_send_json(source, dest, namespace, &value) {
+            SendStatus::Sent => {}
+            SendStatus::Full => {
+                tracing::warn!(
+                    conn_id,
+                    dest = %dest,
+                    namespace = %namespace,
+                    "disconnecting slow peer (outbound queue full)"
+                );
+                self.drop_connection(conn_id);
+            }
+            SendStatus::Closed => {
+                self.drop_connection(conn_id);
+            }
+            SendStatus::SerializeFailed => {
+                tracing::warn!(
+                    conn_id,
+                    dest = %dest,
+                    namespace = %namespace,
+                    "failed to serialize outbound message"
+                );
+            }
+        }
     }
 
-    async fn broadcast<T: Serialize>(&self, transport: &str, namespace: &str, message: &T) {
+    async fn broadcast<T: Serialize>(&mut self, transport: &str, namespace: &str, message: &T) {
         let Ok(value) = serde_json::to_value(message) else {
+            tracing::warn!(transport = %transport, namespace = %namespace, "failed to serialize broadcast message");
             return;
         };
+        let mut drop_ids = Vec::new();
         for handle in self.subscriber_handles(transport) {
-            let _ = handle.send_json(transport, "*", namespace, &value).await;
+            match handle.try_send_json(transport, "*", namespace, &value) {
+                SendStatus::Sent => {}
+                SendStatus::Full => {
+                    tracing::warn!(
+                        conn_id = handle.id(),
+                        transport = %transport,
+                        namespace = %namespace,
+                        "disconnecting slow peer (outbound queue full)"
+                    );
+                    drop_ids.push(handle.id());
+                }
+                SendStatus::Closed => {
+                    drop_ids.push(handle.id());
+                }
+                SendStatus::SerializeFailed => {
+                    tracing::warn!(
+                        conn_id = handle.id(),
+                        transport = %transport,
+                        namespace = %namespace,
+                        "failed to serialize broadcast message"
+                    );
+                }
+            }
+        }
+        for conn_id in drop_ids {
+            self.drop_connection(conn_id);
         }
     }
 }
