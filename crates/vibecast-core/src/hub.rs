@@ -1495,18 +1495,17 @@ impl DeviceHub {
     // -- player reports ---------------------------------------------------
 
     async fn on_report(&mut self, report: PlayerReport) {
-        let session_id = report.session_id().to_string();
-        if !self.sessions.contains_key(&session_id) {
-            return;
-        }
         match report {
             PlayerReport::State {
+                session_id,
                 player_state,
                 current_time,
                 duration,
                 idle_reason,
-                ..
             } => {
+                if !self.sessions.contains_key(&session_id) {
+                    return;
+                }
                 tracing::debug!(
                     session_id = %session_id,
                     state = ?player_state,
@@ -1524,23 +1523,39 @@ impl DeviceHub {
                 )
                 .await;
             }
-            PlayerReport::Volume { level, muted, .. } => {
+            PlayerReport::Volume {
+                session_id,
+                level,
+                muted,
+            } => {
+                if let Some(ref sid) = session_id {
+                    if !self.sessions.contains_key(sid) {
+                        return;
+                    }
+                }
                 if !level.is_finite() {
                     return;
                 }
                 let level = level.clamp(0.0, 1.0);
-                if let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.volume_reported = true;
+                if let Some(ref sid) = session_id {
+                    if let Some(session) = self.sessions.get_mut(sid) {
+                        session.volume_reported = true;
+                    }
                 }
                 if self.volume_settle.is_some() {
                     if self.volume_matches(level, muted) {
                         // The player confirmed the command.
-                        tracing::debug!(session_id = %session_id, level, muted, "player confirmed volume command");
+                        tracing::debug!(
+                            ?session_id,
+                            level,
+                            muted,
+                            "player confirmed volume command"
+                        );
                         self.volume_settle = None;
                         self.set_output_volume();
                     } else if let Some(settle) = self.volume_settle.as_mut() {
                         tracing::debug!(
-                            session_id = %session_id,
+                            ?session_id,
                             level,
                             muted,
                             commanded_level = self.volume.level,
@@ -1551,11 +1566,14 @@ impl DeviceHub {
                     }
                     return;
                 }
-                tracing::debug!(session_id = %session_id, level, muted, "player volume report");
+                tracing::debug!(?session_id, level, muted, "player volume report");
                 self.adopt_reported_volume(level, muted).await;
             }
-            PlayerReport::Error { code, message, .. } => {
-                tracing::warn!(session = %session_id, %code, %message, "player error");
+            PlayerReport::Error {
+                session_id,
+                code,
+                message,
+            } => {
                 let (current_time, duration) = match self.sessions.get(&session_id) {
                     Some(session) => (
                         session.coordinator.current_time,
@@ -1567,6 +1585,7 @@ impl DeviceHub {
                     ),
                     None => return,
                 };
+                tracing::warn!(session = %session_id, %code, %message, "player error");
                 self.apply_state(
                     &session_id,
                     PlayerState::Idle,

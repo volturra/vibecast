@@ -494,7 +494,7 @@ impl VolumeWriter {
             write_output_volume(&b_ref, &session_id, level, muted, gen).await;
             drop(done);
             // Confirm the command with the level the output reached.
-            read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, gen).await;
+            read_and_report_volume(&b_ref, &r_ref, &s_ref, Some(&session_id), gen).await;
         }));
         self.batch.write_started(write, now);
     }
@@ -654,6 +654,14 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
             ticker.tick().await;
             let mut ticks: u32 = 0;
             let mut cb_open = true;
+            if w.backend.supports_volume() {
+                let b_ref = Arc::clone(&w.backend);
+                let r_ref = w.reports.clone();
+                let s_ref = Arc::clone(&w.session);
+                w.vol_poll_task = Some(tokio::spawn(async move {
+                    read_and_report_volume(&b_ref, &r_ref, &s_ref, None, 0).await;
+                }));
+            }
             loop {
                 let batch_deadline = w.volume.batch.deadline();
                 tokio::select! {
@@ -848,13 +856,14 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
         ctrl_queue,
         load_task,
         ctrl_task,
+        vol_poll_task,
         volume,
-        ..
     } = w;
     match command {
         PlayerCommand::Load { session_id, media } => {
             abort_ctrl_queue(ctrl_queue, ctrl_task).await;
             abort_and_join(load_task).await;
+            abort_and_join(vol_poll_task).await;
             let invalid_msg = match media.streams.first() {
                 None => Some("load missing playable stream"),
                 Some(s) if s.url.trim().is_empty() => Some("stream URL is empty"),
@@ -946,7 +955,8 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
                     // accept volume commands for this session. Both flags are
                     // set together: a LOAD that replaces this one before the
                     // read finishes runs the volume step again.
-                    read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, vol_gen).await;
+                    read_and_report_volume(&b_ref, &r_ref, &s_ref, Some(&session_id), vol_gen)
+                        .await;
                     // Apply the latest level set meanwhile (a command that
                     // arrives during the write is picked up next round), then
                     // confirm it with a read-back.
@@ -969,7 +979,8 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
                             break;
                         };
                         write_output_volume(&b_ref, &session_id, level, muted, gen).await;
-                        read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, gen).await;
+                        read_and_report_volume(&b_ref, &r_ref, &s_ref, Some(&session_id), gen)
+                            .await;
                     }
                 }
 
@@ -1209,18 +1220,19 @@ fn maybe_poll_volume<B: AudioBackend + 'static>(
     let r_ref = reports.clone();
     let s_ref = Arc::clone(session);
     *vol_poll_task = Some(tokio::spawn(async move {
-        read_and_report_volume(&b_ref, &r_ref, &s_ref, &session_id, gen).await;
+        read_and_report_volume(&b_ref, &r_ref, &s_ref, Some(&session_id), gen).await;
     }));
 }
 
 /// Read the output volume and report it unless it matches the last level this
 /// driver reported. Discards the read if a volume command arrived after the
-/// caller took `gen`, or the session changed.
+/// caller took `gen`, the session changed, or (for an initial connect-time
+/// read with `session_id: None`) any load started.
 async fn read_and_report_volume<B: AudioBackend>(
     backend: &Arc<B>,
     reports: &mpsc::Sender<PlayerReport>,
     session: &Arc<Mutex<DriverSession>>,
-    session_id: &str,
+    session_id: Option<&str>,
     gen: u64,
 ) {
     let read = tokio::time::timeout(VOLUME_READ_TIMEOUT, backend.read_volume()).await;
@@ -1228,11 +1240,11 @@ async fn read_and_report_volume<B: AudioBackend>(
         Ok(Ok(Some(volume))) => volume,
         Ok(Ok(None)) => return,
         Ok(Err(err)) => {
-            tracing::debug!(%err, session_id = %session_id, "volume read-back failed");
+            tracing::debug!(%err, ?session_id, "volume read-back failed");
             return;
         }
         Err(_) => {
-            tracing::debug!(session_id = %session_id, "volume read-back timed out");
+            tracing::debug!(?session_id, "volume read-back timed out");
             return;
         }
     };
@@ -1242,9 +1254,12 @@ async fn read_and_report_volume<B: AudioBackend>(
     let level = level.clamp(0.0, 1.0);
     {
         let mut guard = session.lock().unwrap();
-        if guard.volume_gen != gen || guard.active_session_id.as_deref() != Some(session_id) {
+        let stale = guard.volume_gen != gen
+            || guard.active_session_id.as_deref() != session_id
+            || (session_id.is_none() && guard.load_gen != 0);
+        if stale {
             tracing::debug!(
-                session_id = %session_id,
+                ?session_id,
                 level,
                 muted,
                 read_gen = gen,
@@ -1260,10 +1275,10 @@ async fn read_and_report_volume<B: AudioBackend>(
         }
         guard.known_volume = Some((level, muted));
     }
-    tracing::debug!(session_id = %session_id, level, muted, gen, "reporting output volume");
+    tracing::debug!(?session_id, level, muted, gen, "reporting output volume");
     let _ = reports
         .send(PlayerReport::Volume {
-            session_id: session_id.to_string(),
+            session_id: session_id.map(str::to_string),
             level,
             muted,
         })
@@ -2594,6 +2609,7 @@ mod tests {
     #[derive(Default)]
     struct VolumeBackend {
         volume: Mutex<(f64, bool)>,
+        fixed_volume: bool,
         hold_reads: std::sync::atomic::AtomicBool,
         read_started: Notify,
         release_read: Notify,
@@ -2615,6 +2631,9 @@ mod tests {
     #[async_trait]
     impl AudioBackend for VolumeBackend {
         async fn set_status_callback(&self, _cb: StatusCallback) {}
+        fn supports_volume(&self) -> bool {
+            !self.fixed_volume
+        }
         async fn initialize_volume(&self) -> Result<(), String> {
             Ok(())
         }
@@ -2698,11 +2717,31 @@ mod tests {
         (volumes, errored)
     }
 
+    async fn start_connected(
+        backend: &Arc<VolumeBackend>,
+    ) -> (SinkDriver<VolumeBackend>, mpsc::Receiver<PlayerReport>) {
+        let (tx, mut rx) = mpsc::channel(64);
+        let driver = SinkDriver::start(Arc::clone(backend), tx).await;
+        let initial = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("connect-time volume report arrives");
+        assert!(
+            matches!(
+                initial,
+                Some(PlayerReport::Volume {
+                    session_id: None,
+                    ..
+                })
+            ),
+            "expected connect-time volume report, got {initial:?}"
+        );
+        (driver, rx)
+    }
+
     async fn start_playing(
         backend: &Arc<VolumeBackend>,
     ) -> (SinkDriver<VolumeBackend>, mpsc::Receiver<PlayerReport>) {
-        let (tx, rx) = mpsc::channel(64);
-        let driver = SinkDriver::start(Arc::clone(backend), tx).await;
+        let (driver, rx) = start_connected(backend).await;
         driver
             .send(PlayerCommand::Load {
                 session_id: "s1".into(),
@@ -3163,10 +3202,16 @@ mod tests {
     #[tokio::test]
     async fn volume_set_during_starting_level_read_is_applied_after_it() {
         let backend = VolumeBackend::with_volume(0.2);
+        let (driver, mut rx) = start_connected(&backend).await;
         backend
             .hold_reads
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let (driver, mut rx) = start_playing(&backend).await;
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s1".into(),
+                media: make_media("http://192.168.1.50/a.mp3"),
+            })
+            .await;
         tokio::time::timeout(Duration::from_secs(2), backend.read_started.notified())
             .await
             .expect("LOAD reads the starting volume");
@@ -3200,10 +3245,16 @@ mod tests {
     #[tokio::test]
     async fn reload_during_starting_volume_read_keeps_volume_control() {
         let backend = VolumeBackend::with_volume(0.2);
+        let (driver, mut rx) = start_connected(&backend).await;
         backend
             .hold_reads
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let (driver, mut rx) = start_playing(&backend).await;
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s1".into(),
+                media: make_media("http://192.168.1.50/a.mp3"),
+            })
+            .await;
         tokio::time::timeout(Duration::from_secs(2), backend.read_started.notified())
             .await
             .expect("first LOAD reads the starting volume");
@@ -3311,6 +3362,90 @@ mod tests {
         assert!(!errored);
         assert_eq!(volumes, vec![(0.4, false)]);
         assert_eq!(backend.status().state, PlayerState::Playing);
+
+        driver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn driver_reports_initial_volume_at_connect_without_load() {
+        let backend = VolumeBackend::with_volume(0.25);
+        *backend.volume.lock().unwrap() = (0.25, true);
+        let (tx, mut rx) = mpsc::channel(16);
+        let driver = SinkDriver::start(Arc::clone(&backend), tx).await;
+
+        let report = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("initial volume report arrives")
+            .expect("report channel open");
+        assert_eq!(
+            report,
+            PlayerReport::Volume {
+                session_id: None,
+                level: 0.25,
+                muted: true,
+            }
+        );
+        driver.shutdown().await;
+
+        // A fixed-volume backend does not read or report at connect.
+        let fixed = Arc::new(VolumeBackend {
+            fixed_volume: true,
+            ..VolumeBackend::default()
+        });
+        let (tx, mut rx) = mpsc::channel(16);
+        let driver = SinkDriver::start(Arc::clone(&fixed), tx).await;
+        let (volumes, _) = collect_volume_reports(&mut rx, Duration::from_millis(200)).await;
+        assert!(volumes.is_empty());
+        assert_eq!(fixed.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        driver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slow_connect_volume_read_does_not_block_start_or_race_load() {
+        let backend = VolumeBackend::with_volume(0.2);
+        backend
+            .hold_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        // Start returns without waiting for the connect-time volume read.
+        let driver = tokio::time::timeout(
+            Duration::from_millis(200),
+            SinkDriver::start(Arc::clone(&backend), tx),
+        )
+        .await
+        .expect("SinkDriver::start does not block on read_volume");
+        tokio::time::timeout(Duration::from_secs(2), backend.read_started.notified())
+            .await
+            .expect("connect-time read starts in the background");
+
+        // The speaker volume changes and a LOAD arrives while the connect-time
+        // read is still held: the connect read is aborted (without ever being
+        // released) and only the session read reports the new level.
+        *backend.volume.lock().unwrap() = (0.65, false);
+        backend
+            .hold_reads
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        driver
+            .send(PlayerCommand::Load {
+                session_id: "s1".into(),
+                media: make_media("http://192.168.1.50/a.mp3"),
+            })
+            .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mut reports = Vec::new();
+        while let Ok(Some(report)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if let PlayerReport::Volume {
+                session_id,
+                level,
+                muted,
+            } = report
+            {
+                reports.push((session_id, level, muted));
+            }
+        }
+        assert_eq!(reports, vec![(Some("s1".to_string()), 0.65, false)]);
 
         driver.shutdown().await;
     }
