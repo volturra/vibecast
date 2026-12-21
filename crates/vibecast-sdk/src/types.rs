@@ -155,6 +155,16 @@ pub struct PlaybackMedia {
     pub title: Option<String>,
     /// Display subtitle.
     pub subtitle: Option<String>,
+    /// Track artist (music).
+    pub artist: Option<String>,
+    /// Album artist (music).
+    pub album_artist: Option<String>,
+    /// Album name (music).
+    pub album_name: Option<String>,
+    /// Track number (music).
+    pub track_number: Option<u32>,
+    /// Disc number (music).
+    pub disc_number: Option<u32>,
     /// Poster / artwork images.
     pub images: Vec<MediaImage>,
     /// Duration in seconds, if known.
@@ -182,6 +192,11 @@ impl PlaybackMedia {
             content_id: None,
             title: None,
             subtitle: None,
+            artist: None,
+            album_artist: None,
+            album_name: None,
+            track_number: None,
+            disc_number: None,
             images: Vec::new(),
             duration: None,
             autoplay: true,

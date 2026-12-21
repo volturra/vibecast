@@ -180,3 +180,45 @@ fn extract_request_id_handles_both_casings() {
     assert_eq!(extract_request_id(&json!({"request_id": 12})), 12);
     assert_eq!(extract_request_id(&Value::Null), 0);
 }
+
+#[test]
+fn media_metadata_music_track_round_trips_camel_case() {
+    let input = json!({
+        "metadataType": 3,
+        "title": "Blue in Green",
+        "artist": "Miles Davis",
+        "albumArtist": "Miles Davis",
+        "albumName": "Kind of Blue",
+        "composer": "Bill Evans",
+        "trackNumber": 3,
+        "discNumber": 1,
+        "releaseDate": "1959-08-17"
+    });
+    let parsed: MediaMetadata = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(parsed.metadata_type, 3);
+    assert_eq!(parsed.title.as_deref(), Some("Blue in Green"));
+    assert_eq!(parsed.artist.as_deref(), Some("Miles Davis"));
+    assert_eq!(parsed.album_artist.as_deref(), Some("Miles Davis"));
+    assert_eq!(parsed.album_name.as_deref(), Some("Kind of Blue"));
+    assert_eq!(parsed.composer.as_deref(), Some("Bill Evans"));
+    assert_eq!(parsed.track_number, Some(3));
+    assert_eq!(parsed.disc_number, Some(1));
+    assert_eq!(parsed.release_date.as_deref(), Some("1959-08-17"));
+
+    let serialized = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(serialized, input);
+
+    let default_meta = serde_json::to_value(MediaMetadata::default()).unwrap();
+    let obj = default_meta.as_object().unwrap();
+    for key in [
+        "artist",
+        "albumArtist",
+        "albumName",
+        "composer",
+        "trackNumber",
+        "discNumber",
+        "releaseDate",
+    ] {
+        assert!(!obj.contains_key(key), "None field {key} must be omitted");
+    }
+}

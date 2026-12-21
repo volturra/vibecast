@@ -106,7 +106,7 @@ impl PlaybackController for HubPlaybackController {
             .tx
             .send(HubEvent::AppPlayback(AppPlaybackEvent {
                 session_id: self.session_id.clone(),
-                command: AppPlaybackCommand::Load(media),
+                command: AppPlaybackCommand::Load(Box::new(media)),
             }))
             .await;
     }
@@ -177,7 +177,7 @@ struct AppPlaybackEvent {
 }
 
 enum AppPlaybackCommand {
-    Load(PlaybackMedia),
+    Load(Box<PlaybackMedia>),
     Play,
     Pause,
     Seek(f64),
@@ -1320,7 +1320,7 @@ impl DeviceHub {
                         &pipeline_lock,
                         &pipeline_entered,
                         wait_prev_stop,
-                        media,
+                        *media,
                     )
                     .await;
                     let _ = self_tx

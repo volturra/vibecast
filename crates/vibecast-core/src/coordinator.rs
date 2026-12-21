@@ -12,6 +12,8 @@ use vibecast_messages::{
 use vibecast_sdk::PlaybackMedia;
 
 const LOADING_PLAYER_STATE: &str = "LOADING";
+const METADATA_TYPE_GENERIC: u8 = 0;
+const METADATA_TYPE_MUSIC_TRACK: u8 = 3;
 
 /// Serialized playback state for one app session.
 pub(crate) struct Coordinator {
@@ -179,11 +181,29 @@ pub(crate) fn loading_media_info(request: &LoadRequest, audio_sink: bool) -> Med
 /// Build a fully resolved `MediaInfo` from app-resolved media.
 pub(crate) fn media_info(media: &PlaybackMedia, audio_sink: bool) -> MediaInfo {
     let primary = media.streams.first();
-    let metadata = if media.title.is_some() || media.subtitle.is_some() || !media.images.is_empty()
+    let has_music_metadata = media.artist.is_some()
+        || media.album_artist.is_some()
+        || media.album_name.is_some()
+        || media.track_number.is_some()
+        || media.disc_number.is_some();
+    let metadata = if media.title.is_some()
+        || media.subtitle.is_some()
+        || has_music_metadata
+        || !media.images.is_empty()
     {
         Some(MediaMetadata {
+            metadata_type: if has_music_metadata {
+                METADATA_TYPE_MUSIC_TRACK
+            } else {
+                METADATA_TYPE_GENERIC
+            },
             title: media.title.clone(),
             subtitle: media.subtitle.clone(),
+            artist: media.artist.clone(),
+            album_artist: media.album_artist.clone(),
+            album_name: media.album_name.clone(),
+            track_number: media.track_number,
+            disc_number: media.disc_number,
             images: media.images.clone(),
             ..MediaMetadata::default()
         })
@@ -222,4 +242,87 @@ pub(crate) fn media_info(media: &PlaybackMedia, audio_sink: bool) -> MediaInfo {
 
 fn is_non_empty_object(value: &Value) -> bool {
     !matches!(value, Value::Object(map) if map.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibecast_sdk::PlaybackStream;
+
+    #[test]
+    fn media_info_emits_music_track_metadata_type_and_fields() {
+        let mut media = PlaybackMedia::new(
+            "sess-music",
+            vec![PlaybackStream::url(
+                "https://cdn.example/track.mp3",
+                "audio/mpeg",
+            )],
+            StreamType::Buffered,
+        );
+        media.title = Some("Song".into());
+        media.artist = Some("Artist".into());
+        media.album_artist = Some("Album Artist".into());
+        media.album_name = Some("Album".into());
+        media.track_number = Some(4);
+        media.disc_number = Some(1);
+
+        let info = media_info(&media, true);
+        let meta = info
+            .metadata
+            .as_ref()
+            .expect("music metadata should be populated");
+        assert_eq!(meta.metadata_type, 3);
+        assert_eq!(meta.title.as_deref(), Some("Song"));
+        assert_eq!(meta.artist.as_deref(), Some("Artist"));
+        assert_eq!(meta.album_artist.as_deref(), Some("Album Artist"));
+        assert_eq!(meta.album_name.as_deref(), Some("Album"));
+        assert_eq!(meta.track_number, Some(4));
+        assert_eq!(meta.disc_number, Some(1));
+
+        let mut coordinator = Coordinator::new(Volume::default());
+        coordinator.player_state = PlayerState::Playing;
+        coordinator.current_media = Some(info);
+        let status = serde_json::to_value(coordinator.status_response(7)).unwrap();
+        let wire_meta = &status["status"][0]["media"]["metadata"];
+        assert_eq!(wire_meta["metadataType"], 3);
+        assert_eq!(wire_meta["artist"], "Artist");
+        assert_eq!(wire_meta["albumArtist"], "Album Artist");
+        assert_eq!(wire_meta["albumName"], "Album");
+        assert_eq!(wire_meta["trackNumber"], 4);
+        assert_eq!(wire_meta["discNumber"], 1);
+    }
+
+    #[test]
+    fn media_info_builds_metadata_for_music_field_only_and_keeps_generic_zero() {
+        let mut music_only = PlaybackMedia::new(
+            "sess-album-only",
+            vec![PlaybackStream::url(
+                "https://cdn.example/track.mp3",
+                "audio/mpeg",
+            )],
+            StreamType::Buffered,
+        );
+        music_only.album_name = Some("Solo Album".into());
+        let music_meta = media_info(&music_only, true)
+            .metadata
+            .expect("album_name alone should create metadata");
+        assert_eq!(music_meta.metadata_type, 3);
+        assert_eq!(music_meta.album_name.as_deref(), Some("Solo Album"));
+
+        let mut generic = PlaybackMedia::new(
+            "sess-generic",
+            vec![PlaybackStream::url(
+                "https://cdn.example/video.mp4",
+                "video/mp4",
+            )],
+            StreamType::Buffered,
+        );
+        generic.title = Some("Movie".into());
+        generic.subtitle = Some("Tagline".into());
+        let generic_meta = media_info(&generic, false)
+            .metadata
+            .expect("title/subtitle should create metadata");
+        assert_eq!(generic_meta.metadata_type, 0);
+        assert_eq!(generic_meta.artist, None);
+    }
 }

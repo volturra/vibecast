@@ -148,6 +148,11 @@ impl AppSession for DefaultMediaSession {
         if let Some(meta) = &request.media.metadata {
             media.title = meta.title.clone();
             media.subtitle = meta.subtitle.clone();
+            media.artist = meta.artist.clone();
+            media.album_artist = meta.album_artist.clone();
+            media.album_name = meta.album_name.clone();
+            media.track_number = meta.track_number;
+            media.disc_number = meta.disc_number;
             for img in &meta.images {
                 match validate_media_url(&img.url, self.allow_loopback).await {
                     Ok((validated_img, _)) => media.images.push(MediaImage {
@@ -234,8 +239,14 @@ mod tests {
                 content_type: "audio/wav".into(),
                 stream_type: StreamType::None,
                 metadata: Some(MediaMetadata {
+                    metadata_type: 3,
                     title: Some("Track 1".into()),
                     subtitle: Some("Artist".into()),
+                    artist: Some("Artist".into()),
+                    album_artist: Some("Album Artist".into()),
+                    album_name: Some("Album Name".into()),
+                    track_number: Some(2),
+                    disc_number: Some(1),
                     images: vec![
                         MediaImage {
                             url: "https://93.184.216.34/cover.jpg".into(),
@@ -277,6 +288,11 @@ mod tests {
         assert_eq!(resolved.stream_type, StreamType::Buffered);
         assert_eq!(resolved.title.as_deref(), Some("Track 1"));
         assert_eq!(resolved.subtitle.as_deref(), Some("Artist"));
+        assert_eq!(resolved.artist.as_deref(), Some("Artist"));
+        assert_eq!(resolved.album_artist.as_deref(), Some("Album Artist"));
+        assert_eq!(resolved.album_name.as_deref(), Some("Album Name"));
+        assert_eq!(resolved.track_number, Some(2));
+        assert_eq!(resolved.disc_number, Some(1));
         assert_eq!(resolved.duration, Some(12.5));
         assert_eq!(resolved.start_time, 1.5);
         assert_eq!(resolved.images.len(), 1);
