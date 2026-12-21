@@ -2255,5 +2255,54 @@ async fn queue_get_item_ids_and_items_match_current_item_id_across_loads() {
         assert_eq!(unknown_resp["type"], "QUEUE_ITEMS");
         assert_eq!(unknown_resp["requestId"], base_req + 3);
         assert_eq!(unknown_resp["items"], serde_json::json!([]));
+
+        // A stale/mismatched mediaSessionId returns empty for both queue queries.
+        let stale_session_id = expected_session_id - 1;
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"QUEUE_GET_ITEM_IDS","requestId":{},"mediaSessionId":{stale_session_id}}}"#,
+                base_req + 4
+            ),
+        )
+        .await;
+        let stale_ids = next_json(client).await;
+        assert_eq!(stale_ids["type"], "QUEUE_ITEM_IDS");
+        assert_eq!(stale_ids["requestId"], base_req + 4);
+        assert_eq!(stale_ids["itemIds"], serde_json::json!([]));
+
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"QUEUE_GET_ITEMS","requestId":{},"mediaSessionId":{stale_session_id},"itemIds":[{current_item_id}]}}"#,
+                base_req + 5
+            ),
+        )
+        .await;
+        let stale_items = next_json(client).await;
+        assert_eq!(stale_items["type"], "QUEUE_ITEMS");
+        assert_eq!(stale_items["requestId"], base_req + 5);
+        assert_eq!(stale_items["items"], serde_json::json!([]));
+
+        // Matching mediaSessionId returns the active item.
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            &format!(
+                r#"{{"type":"QUEUE_GET_ITEMS","requestId":{},"mediaSessionId":{expected_session_id},"itemIds":[{current_item_id}]}}"#,
+                base_req + 6
+            ),
+        )
+        .await;
+        let matched_items = next_json(client).await;
+        assert_eq!(matched_items["type"], "QUEUE_ITEMS");
+        assert_eq!(matched_items["requestId"], base_req + 6);
+        assert_eq!(matched_items["items"].as_array().unwrap().len(), 1);
+        assert_eq!(matched_items["items"][0]["itemId"], current_item_id);
     }
 }
