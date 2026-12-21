@@ -149,7 +149,8 @@ pub struct PlaybackMedia {
     pub streams: Vec<PlaybackStream>,
     /// On-demand vs live.
     pub stream_type: StreamType,
-    /// Original content identifier from the LOAD request.
+    /// Content identifier from the LOAD request or app-resolved metadata
+    /// (for example YouTube `videoDetails.videoId` / Lounge `video_id`).
     pub content_id: Option<String>,
     /// Display title.
     pub title: Option<String>,
@@ -210,8 +211,9 @@ impl PlaybackMedia {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackState {
     /// Content identifier copied from the hub's current media when this update
-    /// is emitted (`None` if no media is loaded or its id is empty; URL-backed
-    /// streams without an explicit id fall back to the stream URL). Because
+    /// is emitted (`None` if no media is loaded or its id is empty or
+    /// whitespace-only; URL-backed streams without an explicit id fall back to
+    /// the stream URL). Because
     /// player state reports do not carry a per-load id, this can reflect a
     /// newly started `LOAD` when an older report arrives late.
     pub content_id: Option<String>,

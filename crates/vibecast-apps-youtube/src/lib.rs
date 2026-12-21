@@ -486,6 +486,8 @@ impl QueueState {
             LoungeCommand::Previous => {
                 if self.selected && self.current_index > 0 {
                     self.current_index -= 1;
+                    self.next_pending = false;
+                    self.credential = None;
                     self.video_ids
                         .get(self.current_index)
                         .cloned()
@@ -773,6 +775,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingPlayback {
         operations: Mutex<Vec<String>>,
+        load_notify: tokio::sync::Notify,
     }
 
     #[async_trait]
@@ -782,6 +785,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("load:{}", media.content_id.unwrap_or_default()));
+            self.load_notify.notify_waiters();
         }
         async fn play(&self) {
             self.operations.lock().unwrap().push("play".into());
@@ -885,6 +889,24 @@ mod tests {
         watch::Sender<bool>,
         tokio::task::JoinHandle<()>,
     ) {
+        spawn_commands_with_capabilities(
+            resolver,
+            playback,
+            volume_rx,
+            vibecast_sdk::PlayerCapabilities::default(),
+        )
+    }
+
+    fn spawn_commands_with_capabilities(
+        resolver: Resolver,
+        playback: Arc<RecordingPlayback>,
+        volume_rx: watch::Receiver<Option<VolumeState>>,
+        capabilities: vibecast_sdk::PlayerCapabilities,
+    ) -> (
+        mpsc::Sender<LoungeCommand>,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (tx, rx) = mpsc::channel(8);
         let (cancel, cancel_rx) = watch::channel(false);
         let worker = tokio::spawn(run_commands(
@@ -892,7 +914,7 @@ mod tests {
             volume_rx,
             resolver,
             playback,
-            vibecast_sdk::PlayerCapabilities::default(),
+            capabilities,
             vibecast_sdk::AppContext::new(
                 "session",
                 "transport",
@@ -1619,6 +1641,27 @@ mod tests {
         assert_eq!(queue.current_index, 1);
         assert_eq!(queue.credential("a"), None);
         assert_eq!(queue.credential("b"), None);
+
+        queue.credential = Some(("b".into(), "ctt-b".into()));
+        assert_eq!(queue.advance(&LoungeCommand::Next), QueueAction::None);
+        assert!(queue.next_pending);
+        assert_eq!(
+            queue.advance(&LoungeCommand::Previous),
+            QueueAction::Load("a".into(), 0.0)
+        );
+        assert_eq!(queue.current_index, 0);
+        assert!(!queue.next_pending);
+        assert_eq!(queue.credential("a"), None);
+        assert_eq!(queue.credential("b"), None);
+
+        // Appending after Previous must not consume a stale next_pending flag.
+        assert_eq!(
+            queue.advance(&LoungeCommand::AddVideo {
+                video_id: "c".into(),
+            }),
+            QueueAction::None
+        );
+        assert_eq!(queue.current_index, 0);
     }
 
     #[tokio::test]
@@ -1662,36 +1705,16 @@ mod tests {
 
         let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
         let playback = Arc::new(RecordingPlayback::default());
-        let (tx, rx) = mpsc::channel(8);
         let (_volume_tx, volume_rx) = watch::channel(None);
-        let (_cancel, cancel_rx) = watch::channel(false);
         let mut capabilities = vibecast_sdk::PlayerCapabilities::default();
         capabilities.audio_codecs.push("opus".into());
         capabilities.sink_kind = vibecast_sdk::SinkKind::Audio;
-        let worker = tokio::spawn(run_commands(
-            rx,
-            volume_rx,
-            resolver,
-            playback.clone(),
-            capabilities,
-            vibecast_sdk::AppContext::new(
-                "session",
-                "transport",
-                APP_IDS[0],
-                reqwest::Client::new(),
-                vibecast_sdk::ReceiverContext::new(
-                    "YouTube test",
-                    "Test",
-                    "test-device",
-                    std::path::PathBuf::new(),
-                ),
-                Arc::new(vibecast_sdk::NoopSenderChannel),
-            )
-            .settings,
-            SponsorBlock::new(reqwest::Client::new()),
-            cancel_rx,
-        ));
+        let (tx, _cancel, worker) =
+            spawn_commands_with_capabilities(resolver, playback.clone(), volume_rx, capabilities);
 
+        let first_loaded = playback.load_notify.notified();
+        tokio::pin!(first_loaded);
+        first_loaded.as_mut().enable();
         tx.send(LoungeCommand::SetPlaylist {
             video_ids: vec!["vid-a".into(), "vid-b".into()],
             current_index: 0,
@@ -1702,13 +1725,9 @@ mod tests {
         })
         .await
         .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while playback.operations.lock().unwrap().is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("first track loaded");
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_loaded)
+            .await
+            .expect("first track loaded");
         tx.send(LoungeCommand::Next).await.unwrap();
         drop(tx);
 
