@@ -33,7 +33,7 @@ use vibecast_proto::CastMessage;
 use vibecast_sdk::{
     AppContext, AppSession, LaunchCredentials, MediaResolveError, MessageDisposition,
     NoopSenderChannel, PlaybackController, PlaybackMedia, PlaybackState, PlayerCapabilities,
-    ReceiverContext, SenderChannel,
+    ReceiverContext, SenderChannel, VolumeState,
 };
 use vibecast_settings::PlayerSettings;
 
@@ -263,9 +263,31 @@ enum AppJob {
     Stop { ctx: AppContext },
 }
 
-/// Drive one app session's callbacks in order, off the hub mailbox.
-async fn run_app_session(app: Arc<dyn AppSession>, mut jobs: mpsc::Receiver<AppJob>) {
-    while let Some(job) = jobs.recv().await {
+/// The latest device volume for one app session, with the context to deliver
+/// it in. Volume is state, so only the newest value is kept: the hub replaces
+/// it without waiting, and a busy app hears just the latest level when free.
+type VolumeSlot = Option<(AppContext, VolumeState)>;
+
+/// Drive one app session's callbacks off the hub mailbox: queued jobs in
+/// order, and the latest volume whenever no job is waiting.
+async fn run_app_session(
+    app: Arc<dyn AppSession>,
+    mut jobs: mpsc::Receiver<AppJob>,
+    mut volume: watch::Receiver<VolumeSlot>,
+) {
+    loop {
+        let job = tokio::select! {
+            biased;
+            job = jobs.recv() => job,
+            Ok(()) = volume.changed() => {
+                let latest = volume.borrow_and_update().clone();
+                if let Some((ctx, volume)) = latest {
+                    app.on_volume_update(&ctx, volume).await;
+                }
+                continue;
+            }
+        };
+        let Some(job) = job else { break };
         match job {
             AppJob::SenderConnected { ctx, sender_id } => {
                 app.on_sender_connected(&ctx, &sender_id).await;
@@ -309,8 +331,11 @@ struct Session {
     pipeline_entered: Arc<AtomicBool>,
     /// Completion signal for the most recently queued async `on_session_stop` notification.
     last_pipeline_stop: Option<watch::Receiver<bool>>,
-    /// Ordered mailbox for this session's app callbacks (run off the hub task).
+    /// Ordered mailbox for this session's app callbacks other than volume
+    /// (run off the hub task).
     jobs: mpsc::Sender<AppJob>,
+    /// Latest device volume for the app; replaced without waiting.
+    volume_slot: watch::Sender<VolumeSlot>,
     /// The player has sent at least one volume report for this session, so
     /// it reports its real level and receiver-level volume steps may be sent
     /// to it.
@@ -357,6 +382,10 @@ pub struct DeviceHub {
     allow_loopback_proxy: bool,
     data_dir: PathBuf,
     volume: Volume,
+    /// The level the output last reported or was sent, `None` until either
+    /// happens. Apps hear only this: [`Self::volume`] can also hold the
+    /// configured default or a sender level that never reached the output.
+    output_volume: Option<(f64, bool)>,
     user_agent: String,
     cast_device_capabilities: String,
     capabilities: PlayerCapabilities,
@@ -393,6 +422,7 @@ impl DeviceHub {
             allow_loopback_proxy: false,
             data_dir: config.data_dir,
             volume: config.volume,
+            output_volume: None,
             user_agent: config.user_agent,
             cast_device_capabilities: config.cast_device_capabilities,
             capabilities: config.capabilities,
@@ -470,8 +500,19 @@ impl DeviceHub {
                     .as_ref()
                     .is_some_and(|settle| settle.generation == generation)
                 {
-                    if let Some((level, muted)) = self.volume_settle.take().and_then(|s| s.held) {
-                        self.adopt_reported_volume(level, muted).await;
+                    match self.volume_settle.take().and_then(|s| s.held) {
+                        Some((level, muted)) => {
+                            tracing::debug!(
+                                generation,
+                                level,
+                                muted,
+                                "volume settle ended unconfirmed; adopting the held player report"
+                            );
+                            self.adopt_reported_volume(level, muted).await;
+                        }
+                        None => {
+                            tracing::debug!(generation, "volume settle ended with no player report")
+                        }
                     }
                 }
             }
@@ -587,10 +628,16 @@ impl DeviceHub {
                 self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
             }
             ReceiverRequest::SetVolume(r) => {
+                tracing::debug!(
+                    sender = %source,
+                    request_id = r.request_id,
+                    update = ?r.volume,
+                    "receiver SET_VOLUME"
+                );
                 let mut volume = self.volume.clone();
                 volume.apply_update(&r.volume);
                 self.set_device_volume(volume, r.request_id, None).await;
-                let targets = self
+                let targets: Vec<String> = self
                     .sessions
                     .iter()
                     .filter(|(_, session)| {
@@ -598,6 +645,11 @@ impl DeviceHub {
                     })
                     .map(|(session_id, _)| session_id.clone())
                     .collect();
+                if targets.is_empty() && !self.sessions.is_empty() {
+                    tracing::debug!(
+                        "volume not sent to the player: no session with media has reported its level yet"
+                    );
+                }
                 self.command_player_volume(targets).await;
             }
         }
@@ -724,10 +776,12 @@ impl DeviceHub {
         namespaces.sort();
         namespaces.push(ns::MEDIA.to_string());
 
-        // Per-session callback task: app callbacks run here, in order, so a slow
-        // app never blocks the hub mailbox.
+        // Per-session callback task: app callbacks run here, off the hub
+        // mailbox. Queued jobs block the hub only once 32 are waiting; volume
+        // never blocks it (see `VolumeSlot`).
         let (jobs_tx, jobs_rx) = mpsc::channel(32);
-        tokio::spawn(run_app_session(app.clone(), jobs_rx));
+        let (volume_slot, volume_rx) = watch::channel(None);
+        tokio::spawn(run_app_session(app.clone(), jobs_rx, volume_rx));
 
         let session = Session {
             app_id: request.app_id.clone(),
@@ -745,9 +799,11 @@ impl DeviceHub {
             pipeline_entered: Arc::new(AtomicBool::new(false)),
             last_pipeline_stop: None,
             jobs: jobs_tx,
+            volume_slot,
             volume_reported: false,
         };
-        self.sessions.insert(session_id, session);
+        self.sessions.insert(session_id.clone(), session);
+        self.notify_app_volume(&session_id);
 
         let response = self.receiver_status(request.request_id);
         self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
@@ -949,6 +1005,13 @@ impl DeviceHub {
                 self.stop_playback(transport, r.request_id).await;
             }
             MediaRequest::SetVolume(r) => {
+                tracing::debug!(
+                    session_id = %transport,
+                    sender = %source,
+                    request_id = r.request_id,
+                    update = ?r.volume,
+                    "media SET_VOLUME"
+                );
                 let mut volume = match self.sessions.get(transport) {
                     Some(session) => session.coordinator.volume.clone(),
                     None => return,
@@ -1470,8 +1533,18 @@ impl DeviceHub {
                 if self.volume_settle.is_some() {
                     if self.volume_matches(level, muted) {
                         // The player confirmed the command.
+                        tracing::debug!(session_id = %session_id, level, muted, "player confirmed volume command");
                         self.volume_settle = None;
+                        self.set_output_volume();
                     } else if let Some(settle) = self.volume_settle.as_mut() {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            level,
+                            muted,
+                            commanded_level = self.volume.level,
+                            commanded_muted = self.volume.muted,
+                            "player volume report disagrees with the pending command; holding it"
+                        );
                         settle.held = Some((level, muted));
                     }
                     return;
@@ -1504,7 +1577,8 @@ impl DeviceHub {
         }
     }
 
-    /// Adopt `volume` as the device volume and tell every sender.
+    /// Adopt `volume` as the device volume and tell every sender. Apps hear
+    /// it only once it reaches the output (see [`Self::set_output_volume`]).
     ///
     /// Volume model: a per-player receiver drives exactly one output, so there
     /// is a single device volume. Receiver-level and media-level SET_VOLUME
@@ -1527,6 +1601,15 @@ impl DeviceHub {
         } else {
             self.volume.level
         };
+        let changed = !self.volume_matches(volume.level, volume.muted);
+        tracing::debug!(
+            from_level = self.volume.level,
+            from_muted = self.volume.muted,
+            level = volume.level,
+            muted = volume.muted,
+            changed,
+            "device volume set"
+        );
         self.volume = volume;
         for session in self.sessions.values_mut() {
             session.coordinator.volume = self.volume.clone();
@@ -1561,13 +1644,13 @@ impl DeviceHub {
 
     /// Adopt a level the player reported, unless it only echoes the current one.
     async fn adopt_reported_volume(&mut self, level: f64, muted: bool) {
-        if self.volume_matches(level, muted) {
-            return;
+        if !self.volume_matches(level, muted) {
+            let mut volume = self.volume.clone();
+            volume.level = level;
+            volume.muted = muted;
+            self.set_device_volume(volume, 0, None).await;
         }
-        let mut volume = self.volume.clone();
-        volume.level = level;
-        volume.muted = muted;
-        self.set_device_volume(volume, 0, None).await;
+        self.set_output_volume();
     }
 
     /// Push the device volume to the player for `targets` (each per-player
@@ -1587,6 +1670,7 @@ impl DeviceHub {
             return;
         }
         for session_id in targets {
+            tracing::debug!(session_id = %session_id, level, muted, "volume command to player");
             self.player
                 .send(PlayerCommand::Volume {
                     session_id,
@@ -1601,6 +1685,11 @@ impl DeviceHub {
             generation,
             held: None,
         });
+        // The output was sent this level, so count it as the output's level
+        // even for outputs that never read their volume back (e.g. AirPlay);
+        // a later report overwrites it. A sink may still drop the command
+        // (fixed volume, or before its LOAD read the output level).
+        self.set_output_volume();
         let tx = self.self_tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(VOLUME_SETTLE).await;
@@ -1627,6 +1716,19 @@ impl DeviceHub {
                     && !pipeline_in_flight
                     && (coordinator.player_state != PlayerState::Idle
                         || idle_reason == Some(IdleReason::Error));
+                if coordinator.player_state != player_state
+                    || coordinator.idle_reason != idle_reason
+                {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        from = ?coordinator.player_state,
+                        to = ?player_state,
+                        ?idle_reason,
+                        current_time,
+                        stops_pipeline = stopped_from_active,
+                        "player state transition"
+                    );
+                }
                 coordinator.player_state = player_state;
                 coordinator.current_time = current_time;
                 coordinator.idle_reason = idle_reason;
@@ -1712,6 +1814,46 @@ impl DeviceHub {
             None => return,
         };
         let _ = jobs.send(AppJob::PlaybackUpdate { ctx, state }).await;
+    }
+
+    /// [`Self::volume`] reached the output: a player reported or confirmed
+    /// it, or was sent it. Tell every app if it differs from the level last
+    /// sent to them (or none was sent).
+    fn set_output_volume(&mut self) {
+        let (level, muted) = (self.volume.level, self.volume.muted);
+        let heard = self
+            .output_volume
+            .is_some_and(|(heard_level, heard_muted)| {
+                (heard_level - level).abs() < VOLUME_EPSILON && heard_muted == muted
+            });
+        if !heard {
+            self.output_volume = Some((level, muted));
+            self.notify_all_app_volumes();
+        }
+    }
+
+    /// Tell every session's app the output volume.
+    fn notify_all_app_volumes(&self) {
+        for session_id in self.sessions.keys() {
+            self.notify_app_volume(session_id);
+        }
+    }
+
+    /// Tell `session_id`'s app the output volume, once there is one (see
+    /// [`Self::output_volume`]): the device volume may be the configured
+    /// default or a sender level the output never got, and an app such as the
+    /// YouTube remote would show it as the real level. Never waits: the value
+    /// replaces any level the app has not heard yet.
+    fn notify_app_volume(&self, session_id: &str) {
+        let Some((level, muted)) = self.output_volume else {
+            return;
+        };
+        let Some(session) = self.sessions.get(session_id) else {
+            return;
+        };
+        let volume = VolumeState { level, muted };
+        let ctx = self.callback_context(session, None);
+        session.volume_slot.send_replace(Some((ctx, volume)));
     }
 
     fn unregister_proxies(&self, session_id: &str) {

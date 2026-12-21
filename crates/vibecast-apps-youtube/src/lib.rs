@@ -17,7 +17,7 @@ use vibecast_sdk::{
     AppContext, AppManifest, AppProvider, AppSession, AppSettingsReader, AppSettingsSchema,
     ChoiceOption, LaunchCredentials, LaunchError, LoadRequest, MediaResolveCode, MediaResolveError,
     MessageDisposition, PlaybackController, PlaybackMedia, PlaybackState, SettingDescriptor,
-    SettingScope,
+    SettingScope, VolumeState,
 };
 
 use lounge::{LoungeCommand, LoungeConnection, LoungeIdentity};
@@ -86,6 +86,7 @@ impl AppProvider for YouTube {
 
         let (command_tx, command_rx) = mpsc::channel(32);
         let (playback_tx, playback_rx) = mpsc::channel(32);
+        let (volume_tx, volume_rx) = watch::channel(None);
         let (identity_tx, identity) = watch::channel(None);
         let (cancel, _) = watch::channel(false);
         tokio::spawn(run_commands(
@@ -102,6 +103,7 @@ impl AppProvider for YouTube {
             ctx.receiver.clone(),
             command_tx,
             playback_rx,
+            volume_rx,
             identity_tx,
             cancel.subscribe(),
         ));
@@ -111,6 +113,7 @@ impl AppProvider for YouTube {
             capabilities: ctx.receiver.capabilities.clone(),
             identity,
             playback_tx,
+            volume_tx,
             playback,
             sponsorblock,
             cancel,
@@ -123,6 +126,8 @@ struct YouTubeSession {
     capabilities: vibecast_sdk::PlayerCapabilities,
     identity: watch::Receiver<Option<LoungeIdentity>>,
     playback_tx: mpsc::Sender<PlaybackState>,
+    /// The receiver's output volume, which the Lounge reports to the remote.
+    volume_tx: watch::Sender<Option<VolumeState>>,
     playback: Arc<dyn PlaybackController>,
     sponsorblock: SponsorBlock,
     cancel: watch::Sender<bool>,
@@ -194,6 +199,10 @@ impl AppSession for YouTubeSession {
         }
     }
 
+    async fn on_volume_update(&self, _ctx: &AppContext, volume: VolumeState) {
+        self.volume_tx.send_replace(Some(volume));
+    }
+
     async fn on_stop(&self, _ctx: &AppContext) {
         let _ = self.cancel.send(true);
     }
@@ -261,6 +270,7 @@ async fn run_lounge(
     receiver: vibecast_sdk::ReceiverContext,
     command_tx: mpsc::Sender<LoungeCommand>,
     playback_rx: mpsc::Receiver<PlaybackState>,
+    volume_rx: watch::Receiver<Option<VolumeState>>,
     identity_tx: watch::Sender<Option<LoungeIdentity>>,
     mut cancel: watch::Receiver<bool>,
 ) {
@@ -290,7 +300,7 @@ async fn run_lounge(
     };
 
     lounge
-        .run(command_tx, playback_rx, identity_tx, cancel)
+        .run(command_tx, playback_rx, volume_rx, identity_tx, cancel)
         .await;
 }
 
@@ -826,6 +836,7 @@ mod tests {
             capabilities: vibecast_sdk::PlayerCapabilities::default(),
             identity,
             playback_tx,
+            volume_tx: watch::channel(None).0,
             playback: Arc::new(RecordingPlayback::default()),
             sponsorblock: SponsorBlock::new(reqwest::Client::new()),
             cancel,
@@ -907,6 +918,7 @@ mod tests {
             capabilities: vibecast_sdk::PlayerCapabilities::default(),
             identity,
             playback_tx,
+            volume_tx: watch::channel(None).0,
             playback: playback.clone(),
             sponsorblock,
             cancel,

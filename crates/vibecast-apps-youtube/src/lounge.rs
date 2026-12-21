@@ -9,7 +9,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use url::Url;
-use vibecast_sdk::{IdleReason, PlaybackState, PlayerState, ReceiverContext};
+use vibecast_sdk::{IdleReason, PlaybackState, PlayerState, ReceiverContext, VolumeState};
 
 const LOUNGE_BASE: &str = "https://www.youtube.com/api/lounge";
 const USER_AGENT: &str =
@@ -58,6 +58,12 @@ pub(crate) struct LoungeConnection {
     discovery_device_id: String,
     current: CurrentMedia,
     pending_incoming: Vec<Incoming>,
+    /// The receiver's output volume, once the hub has reported it.
+    volume: Option<VolumeState>,
+    /// The Lounge volume the remote last heard pushed. The next bind pushes
+    /// the current level if it differs from this, which covers a failed push
+    /// or a change while unbound.
+    pushed_volume: Option<(u8, bool)>,
 }
 
 #[derive(Clone)]
@@ -201,6 +207,8 @@ impl LoungeConnection {
             discovery_device_id,
             current: CurrentMedia::default(),
             pending_incoming,
+            volume: None,
+            pushed_volume: None,
         })
     }
 
@@ -219,6 +227,7 @@ impl LoungeConnection {
         mut self,
         command_tx: mpsc::Sender<LoungeCommand>,
         mut playback_rx: mpsc::Receiver<PlaybackState>,
+        mut volume_rx: watch::Receiver<Option<VolumeState>>,
         identity_tx: watch::Sender<Option<LoungeIdentity>>,
         mut cancel: watch::Receiver<bool>,
     ) {
@@ -229,7 +238,13 @@ impl LoungeConnection {
             }
 
             match self
-                .run_bound(&command_tx, &mut playback_rx, &identity_tx, &mut cancel)
+                .run_bound(
+                    &command_tx,
+                    &mut playback_rx,
+                    &mut volume_rx,
+                    &identity_tx,
+                    &mut cancel,
+                )
                 .await
             {
                 Ok(()) => return,
@@ -261,17 +276,25 @@ impl LoungeConnection {
         &mut self,
         command_tx: &mpsc::Sender<LoungeCommand>,
         playback_rx: &mut mpsc::Receiver<PlaybackState>,
+        volume_rx: &mut watch::Receiver<Option<VolumeState>>,
         identity_tx: &watch::Sender<Option<LoungeIdentity>>,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<(), LoungeError> {
-        // Same opening batch as the Shield.
-        self.post(&[
+        // Same opening batch as the Shield, plus the latest level if the
+        // remote has not heard it (a change while unbound, or a push that
+        // failed).
+        let heard = self.pushed_volume;
+        let mut opening = vec![
             Outbound::AutoplayMode,
             Outbound::NowPlaying,
             Outbound::NowPlayingShorts,
             Outbound::DiscoveryDeviceId,
-        ])
-        .await?;
+        ];
+        opening.extend(self.handle_volume(*volume_rx.borrow_and_update()));
+        if let Err(error) = self.post(&opening).await {
+            self.pushed_volume = heard;
+            return Err(error);
+        }
 
         // The server delivers loungeStatus/getNowPlaying/getDiscoveryDeviceId inside the
         // bind response and never resends them, so drain those before the poll loop.
@@ -281,8 +304,10 @@ impl LoungeConnection {
             }
         }
 
+        // One long-poll stays open across the other arms: dropping it on every
+        // volume or playback push would reconnect and delay remote commands.
+        let mut poll = Box::pin(self.next_poll());
         loop {
-            let poll = poll_commands(&self.http, &self.headers, &self.bind_url, &self.bound);
             tokio::select! {
                 () = tokio::time::sleep_until(self.token_refresh_at) => {
                     self.refresh_token(identity_tx).await;
@@ -299,21 +324,46 @@ impl LoungeConnection {
                         self.post(&outbound).await?;
                     }
                 }
-                result = poll => {
-                    let batch = match result {
-                        Ok(batch) => batch,
-                        Err(LoungeError::Http(error)) if error.is_timeout() => continue,
-                        Err(error) => return Err(error),
-                    };
-                    self.bound.aid = self.bound.aid.max(batch.aid);
-                    for incoming in batch.messages {
-                        if self.dispatch(&incoming, command_tx).await?.is_break() {
-                            return Ok(());
+                result = volume_rx.changed() => {
+                    if result.is_err() {
+                        return Ok(());
+                    }
+                    let heard = self.pushed_volume;
+                    let outbound = self.handle_volume(*volume_rx.borrow_and_update());
+                    if !outbound.is_empty() {
+                        if let Err(error) = self.post(&outbound).await {
+                            // Not heard: the next bind pushes it again.
+                            self.pushed_volume = heard;
+                            return Err(error);
                         }
                     }
                 }
+                result = &mut poll => {
+                    match result {
+                        Ok(batch) => {
+                            self.bound.aid = self.bound.aid.max(batch.aid);
+                            for incoming in batch.messages {
+                                if self.dispatch(&incoming, command_tx).await?.is_break() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Err(LoungeError::Http(error)) if error.is_timeout() => {}
+                        Err(error) => return Err(error),
+                    }
+                    poll = Box::pin(self.next_poll());
+                }
             }
         }
+    }
+
+    /// The next long-poll for remote commands, owning what it needs so it can
+    /// stay open while `run_bound` handles other events. Posts change only
+    /// `rid`/`ofs`, which the poll does not send.
+    fn next_poll(&self) -> impl std::future::Future<Output = Result<IncomingBatch, LoungeError>> {
+        let (http, headers) = (self.http.clone(), self.headers.clone());
+        let (bind_url, bound) = (self.bind_url.clone(), self.bound.clone());
+        async move { poll_commands(&http, &headers, &bind_url, &bound).await }
     }
 
     /// Renews the lounge token before it expires, as the TV receiver does, so a
@@ -409,7 +459,7 @@ impl LoungeConnection {
             }
             Incoming::GetNowPlaying => vec![Outbound::NowPlaying, Outbound::NowPlayingShorts],
             Incoming::GetPlaybackSpeed => vec![Outbound::PlaybackSpeed],
-            Incoming::GetVolume => vec![Outbound::Volume],
+            Incoming::GetVolume => vec![Outbound::Volume(self.volume)],
             Incoming::GetPartyGamesMode => vec![Outbound::PartyGamesMode],
             Incoming::SetDiscoveryDeviceId => vec![Outbound::DiscoveryDeviceId],
             // The Shield answers a remote joining with its queue state and
@@ -419,6 +469,24 @@ impl LoungeConnection {
             }
             Incoming::Command(_) | Incoming::Ignored => Vec::new(),
         }
+    }
+
+    /// Like the TV receiver, push `onVolumeChanged` when the output volume
+    /// changes, so the remote's volume control tracks the real level. Pushes
+    /// only when the whole percentage or the mute flag differs from what the
+    /// remote last heard pushed, and records it as heard; a caller whose post
+    /// fails restores [`Self::pushed_volume`].
+    fn handle_volume(&mut self, volume: Option<VolumeState>) -> Vec<Outbound> {
+        let Some(volume) = volume else {
+            return Vec::new();
+        };
+        self.volume = Some(volume);
+        let lounge = lounge_volume(volume);
+        if self.pushed_volume == Some(lounge) {
+            return Vec::new();
+        }
+        self.pushed_volume = Some(lounge);
+        vec![Outbound::Volume(Some(volume))]
     }
 
     fn handle_playback(&mut self, state: PlaybackState) -> Vec<Outbound> {
@@ -499,7 +567,8 @@ enum Outbound {
     HasPreviousNext,
     CastMatchResolved,
     PlaybackSpeed,
-    Volume,
+    /// The output volume; `None` until the hub reports it.
+    Volume(Option<VolumeState>),
     PartyGamesMode,
     DiscoveryDeviceId,
 }
@@ -537,7 +606,7 @@ impl Outbound {
             Self::HasPreviousNext => "onHasPreviousNextChanged",
             Self::CastMatchResolved => "castMatchResolved",
             Self::PlaybackSpeed => "onPlaybackSpeedChanged",
-            Self::Volume => "onVolumeChanged",
+            Self::Volume(_) => "onVolumeChanged",
             Self::PartyGamesMode => "onPartyGamesModeChanged",
             Self::DiscoveryDeviceId => "setDiscoveryDeviceId",
         }
@@ -551,6 +620,10 @@ impl Outbound {
             Self::NowPlaying => current.state.as_ref(),
             _ => None,
         };
+        if let Self::Volume(volume) = self {
+            let (level, muted) = lounge_volume_fields(*volume);
+            return format!("{} volume={level} muted={muted}", self.name());
+        }
         match state {
             Some(state) => format!(
                 "{} state={} currentTime={} duration={} loadedTime={}",
@@ -626,10 +699,11 @@ impl Outbound {
                         r#"{"playbackSpeed":1,"isContentSupportVSP":false}"#,
                     );
             }
-            Self::Volume => {
+            Self::Volume(volume) => {
+                let (level, muted) = lounge_volume_fields(*volume);
                 form.append_pair(&key("_sc"), "onVolumeChanged")
-                    .append_pair(&key("volume"), "100")
-                    .append_pair(&key("muted"), "false");
+                    .append_pair(&key("volume"), &level.to_string())
+                    .append_pair(&key("muted"), bool_str(muted));
             }
             Self::PartyGamesMode => {
                 form.append_pair(&key("_sc"), "onPartyGamesModeChanged")
@@ -643,6 +717,24 @@ impl Outbound {
             }
         }
     }
+}
+
+/// The Lounge's volume: a whole percentage plus the mute flag.
+fn lounge_volume(volume: VolumeState) -> (u8, bool) {
+    let level = if volume.level.is_finite() {
+        volume.level.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    // `level` is in [0, 1], so `level * 100` fits in u8.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let percent = (level * 100.0).round() as u8;
+    (percent, volume.muted)
+}
+
+/// [`lounge_volume`], or full and unmuted before the hub reports a level.
+fn lounge_volume_fields(volume: Option<VolumeState>) -> (u8, bool) {
+    volume.map_or((100, false), lounge_volume)
 }
 
 fn bool_str(value: bool) -> &'static str {
@@ -1462,6 +1554,8 @@ mod tests {
             discovery_device_id: String::new(),
             current: CurrentMedia::default(),
             pending_incoming: Vec::new(),
+            volume: None,
+            pushed_volume: None,
         }
     }
 
@@ -1576,6 +1670,63 @@ mod tests {
         assert_eq!(values["req2__sc"], "nowPlayingShorts");
         assert_eq!(values["req3__sc"], "setDiscoveryDeviceId");
         assert_eq!(values["req3_castCloudDeviceId"], "CAST-ID");
+    }
+
+    fn volume_body(batch: &[Outbound]) -> std::collections::HashMap<String, String> {
+        form(&form_body(
+            batch,
+            0,
+            &CurrentMedia::default(),
+            "CAST-ID",
+            "lounge-id",
+        ))
+    }
+
+    #[test]
+    fn get_volume_reports_the_receiver_volume() {
+        let mut connection = test_connection();
+
+        // Before the hub reports a level, the TV receiver's default.
+        let values = volume_body(&connection.handle_internal(&Incoming::GetVolume));
+        assert_eq!(values["req0__sc"], "onVolumeChanged");
+        assert_eq!(values["req0_volume"], "100");
+        assert_eq!(values["req0_muted"], "false");
+
+        connection.handle_volume(Some(VolumeState {
+            level: 0.48,
+            muted: false,
+        }));
+        let values = volume_body(&connection.handle_internal(&Incoming::GetVolume));
+        assert_eq!(values["req0_volume"], "48");
+        assert_eq!(values["req0_muted"], "false");
+
+        connection.handle_volume(Some(VolumeState {
+            level: 0.48,
+            muted: true,
+        }));
+        let values = volume_body(&connection.handle_internal(&Incoming::GetVolume));
+        assert_eq!(values["req0_muted"], "true");
+    }
+
+    #[test]
+    fn volume_changes_are_pushed_once_per_whole_percent() {
+        let mut connection = test_connection();
+        let at = |level: f64, muted: bool| Some(VolumeState { level, muted });
+
+        let pushed = connection.handle_volume(at(0.48, false));
+        assert_eq!(volume_body(&pushed)["req0_volume"], "48");
+        // Rounds to the same percentage: nothing new for the remote.
+        assert!(connection.handle_volume(at(0.4810, false)).is_empty());
+        let pushed = connection.handle_volume(at(0.52, false));
+        assert_eq!(volume_body(&pushed)["req0_volume"], "52");
+        let pushed = connection.handle_volume(at(0.52, true));
+        assert_eq!(volume_body(&pushed)["req0_muted"], "true");
+        // Out-of-range levels clamp to [0, 100]; non-finite levels read as 100.
+        let pushed = connection.handle_volume(at(1.7, true));
+        assert_eq!(volume_body(&pushed)["req0_volume"], "100");
+        let pushed = connection.handle_volume(at(f64::NAN, false));
+        assert_eq!(volume_body(&pushed)["req0_volume"], "100");
+        assert!(connection.handle_volume(None).is_empty());
     }
 
     #[test]
@@ -1760,14 +1911,23 @@ mod tests {
             discovery_device_id: "CAST-ID".to_string(),
             current: CurrentMedia::default(),
             pending_incoming: Vec::new(),
+            volume: None,
+            pushed_volume: None,
         };
         let (command_tx, _command_rx) = mpsc::channel(1);
         let (_playback_tx, mut playback_rx) = mpsc::channel(1);
+        let (_volume_tx, mut volume_rx) = watch::channel(None);
         let (identity_tx, mut identity_rx) = watch::channel(None);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
             let result = connection
-                .run_bound(&command_tx, &mut playback_rx, &identity_tx, &mut cancel_rx)
+                .run_bound(
+                    &command_tx,
+                    &mut playback_rx,
+                    &mut volume_rx,
+                    &identity_tx,
+                    &mut cancel_rx,
+                )
                 .await;
             (result, connection)
         });
@@ -1801,6 +1961,240 @@ mod tests {
             ]
         );
         assert!(connection.token_refresh_at > tokio::time::Instant::now() + MIN_TOKEN_REFRESH);
+    }
+
+    fn bound_connection(server: &MockServer) -> LoungeConnection {
+        let mut connection = test_connection();
+        connection.base = Url::parse(&format!("{}/api/lounge", server.uri())).unwrap();
+        connection.bind_url = Url::parse(&format!("{}/api/lounge/bc/bind", server.uri())).unwrap();
+        connection
+    }
+
+    async fn posted_volumes(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .flat_map(|request| {
+                form(std::str::from_utf8(&request.body).unwrap())
+                    .into_iter()
+                    .filter(|(key, _)| key.ends_with("_volume"))
+                    .map(|(_, value)| value)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_volume_change_while_unbound_is_pushed_at_the_next_bind() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        // The poll fails, so run_bound returns once the opening batch is sent.
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let mut connection = bound_connection(&server);
+        let (command_tx, _command_rx) = mpsc::channel(1);
+        let (_playback_tx, mut playback_rx) = mpsc::channel(1);
+        let (identity_tx, _identity_rx) = watch::channel(None);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let at = |level| {
+            Some(VolumeState {
+                level,
+                muted: false,
+            })
+        };
+
+        // The remote heard 48%, then the level moved to 30% while unbound.
+        connection.handle_volume(at(0.48));
+        let (_volume_tx, mut volume_rx) = watch::channel(at(0.3));
+        let bind = connection
+            .run_bound(
+                &command_tx,
+                &mut playback_rx,
+                &mut volume_rx,
+                &identity_tx,
+                &mut cancel_rx,
+            )
+            .await;
+        assert!(bind.is_err(), "the failing poll ends the bind");
+        assert_eq!(posted_volumes(&server).await, ["30"]);
+
+        // Already heard: the next bind does not push it again.
+        let _ = connection
+            .run_bound(
+                &command_tx,
+                &mut playback_rx,
+                &mut volume_rx,
+                &identity_tx,
+                &mut cancel_rx,
+            )
+            .await;
+        assert_eq!(posted_volumes(&server).await, ["30"]);
+    }
+
+    #[tokio::test]
+    async fn volume_pushes_keep_the_long_poll_open() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        let count = |method_name: &'static str| {
+            let server = &server;
+            async move {
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|request| request.method.as_str() == method_name)
+                    .count()
+            }
+        };
+        let mut connection = bound_connection(&server);
+        let at = |level| {
+            Some(VolumeState {
+                level,
+                muted: false,
+            })
+        };
+        let (volume_tx, mut volume_rx) = watch::channel(at(0.48));
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let (command_tx, _command_rx) = mpsc::channel(1);
+            let (_playback_tx, mut playback_rx) = mpsc::channel(1);
+            let (identity_tx, _identity_rx) = watch::channel(None);
+            connection
+                .run_bound(
+                    &command_tx,
+                    &mut playback_rx,
+                    &mut volume_rx,
+                    &identity_tx,
+                    &mut cancel_rx,
+                )
+                .await
+        });
+        let wait_for = |method_name: &'static str, n: usize| {
+            let count = &count;
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while count(method_name).await < n {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("request sent");
+            }
+        };
+        wait_for("GET", 1).await;
+        for (pushes, level) in [(2, 0.3), (3, 0.5), (4, 0.7)] {
+            volume_tx.send_replace(at(level));
+            wait_for("POST", pushes).await;
+            // Time for a reopened poll to reach the server.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        cancel_tx.send_replace(true);
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            count("GET").await,
+            1,
+            "a volume push reopened the long-poll"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_volume_push_is_pushed_again_at_the_next_bind() {
+        let server = MockServer::start().await;
+        // The opening batch succeeds; the volume push after it fails.
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        // The poll hangs, so only the volume push can end the bind.
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        let mut connection = bound_connection(&server);
+        let at = |level| {
+            Some(VolumeState {
+                level,
+                muted: false,
+            })
+        };
+        connection.handle_volume(at(0.48));
+        let (volume_tx, mut volume_rx) = watch::channel(at(0.48));
+        let task = tokio::spawn(async move {
+            let (command_tx, _command_rx) = mpsc::channel(1);
+            let (_playback_tx, mut playback_rx) = mpsc::channel(1);
+            let (identity_tx, _identity_rx) = watch::channel(None);
+            let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+            let result = connection
+                .run_bound(
+                    &command_tx,
+                    &mut playback_rx,
+                    &mut volume_rx,
+                    &identity_tx,
+                    &mut cancel_rx,
+                )
+                .await;
+            (result, connection, volume_rx)
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the opening batch was posted");
+        volume_tx.send_replace(at(0.3));
+        let (result, mut connection, mut volume_rx) =
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the failed push ends the bind")
+                .unwrap();
+        assert!(result.is_err());
+
+        // The rebind pushes the level the remote never heard.
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let (command_tx, _command_rx) = mpsc::channel(1);
+        let (_playback_tx, mut playback_rx) = mpsc::channel(1);
+        let (identity_tx, _identity_rx) = watch::channel(None);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let _ = connection
+            .run_bound(
+                &command_tx,
+                &mut playback_rx,
+                &mut volume_rx,
+                &identity_tx,
+                &mut cancel_rx,
+            )
+            .await;
+        assert_eq!(posted_volumes(&server).await, ["30"]);
     }
 
     #[tokio::test]
@@ -1840,14 +2234,23 @@ mod tests {
             discovery_device_id: "CAST-ID".to_string(),
             current: CurrentMedia::default(),
             pending_incoming: Vec::new(),
+            volume: None,
+            pushed_volume: None,
         };
         let (command_tx, _command_rx) = mpsc::channel(1);
         let (_playback_tx, mut playback_rx) = mpsc::channel(1);
+        let (_volume_tx, mut volume_rx) = watch::channel(None);
         let (identity_tx, _identity_rx) = watch::channel(None);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
             connection
-                .run_bound(&command_tx, &mut playback_rx, &identity_tx, &mut cancel_rx)
+                .run_bound(
+                    &command_tx,
+                    &mut playback_rx,
+                    &mut volume_rx,
+                    &identity_tx,
+                    &mut cancel_rx,
+                )
                 .await
         });
 

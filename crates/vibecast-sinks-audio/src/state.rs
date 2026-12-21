@@ -441,6 +441,13 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                             }
                         };
                         if let Some(session_id) = emit_session {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                state = ?snap.state,
+                                idle_reason = ?snap.idle_reason,
+                                current_time = snap.current_time,
+                                "audio output state changed"
+                            );
                             send_state_report(&worker_reports, session_id, snap).await;
                         }
                     }
@@ -853,12 +860,32 @@ async fn handle_command<B: AudioBackend + 'static>(
                 guard.known_volume = None;
                 guard.volume_gen
             };
+            let superseded = vol_task.as_ref().is_some_and(|t| !t.is_finished());
+            tracing::debug!(
+                session_id = %session_id,
+                level = clamped,
+                muted,
+                gen,
+                superseded,
+                "volume command accepted"
+            );
             abort_and_join(vol_task).await;
             let b_ref = Arc::clone(backend);
             let r_ref = reports.clone();
             let s_ref = Arc::clone(session);
             *vol_task = Some(tokio::spawn(async move {
-                if let Err(err) = b_ref.set_volume(clamped, muted).await {
+                let started = std::time::Instant::now();
+                let written = b_ref.set_volume(clamped, muted).await;
+                tracing::debug!(
+                    session_id = %session_id,
+                    level = clamped,
+                    muted,
+                    gen,
+                    ok = written.is_ok(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "volume write finished"
+                );
+                if let Err(err) = written {
                     // A failed volume write is not a playback failure: keep
                     // playing. The read-back below reports the level the
                     // output kept (on backends that can read it).
@@ -917,8 +944,17 @@ async fn read_and_report_volume<B: AudioBackend>(
     gen: u64,
 ) {
     let read = tokio::time::timeout(VOLUME_READ_TIMEOUT, backend.read_volume()).await;
-    let Ok(Ok(Some((level, muted)))) = read else {
-        return;
+    let (level, muted) = match read {
+        Ok(Ok(Some(volume))) => volume,
+        Ok(Ok(None)) => return,
+        Ok(Err(err)) => {
+            tracing::debug!(%err, session_id = %session_id, "volume read-back failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(session_id = %session_id, "volume read-back timed out");
+            return;
+        }
     };
     if !level.is_finite() {
         return;
@@ -927,6 +963,14 @@ async fn read_and_report_volume<B: AudioBackend>(
     {
         let mut guard = session.lock().unwrap();
         if guard.volume_gen != gen || guard.active_session_id.as_deref() != Some(session_id) {
+            tracing::debug!(
+                session_id = %session_id,
+                level,
+                muted,
+                read_gen = gen,
+                current_gen = guard.volume_gen,
+                "volume read-back superseded; discarding"
+            );
             return;
         }
         if guard.known_volume.is_some_and(|(k_level, k_muted)| {
@@ -936,6 +980,7 @@ async fn read_and_report_volume<B: AudioBackend>(
         }
         guard.known_volume = Some((level, muted));
     }
+    tracing::debug!(session_id = %session_id, level, muted, gen, "reporting output volume");
     let _ = reports
         .send(PlayerReport::Volume {
             session_id: session_id.to_string(),

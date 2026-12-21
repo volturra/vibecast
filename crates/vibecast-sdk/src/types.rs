@@ -204,6 +204,15 @@ pub struct PlaybackState {
     pub idle_reason: Option<IdleReason>,
 }
 
+/// The receiver's output volume, reported to apps via `on_volume_update`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolumeState {
+    /// Level in `[0.0, 1.0]`.
+    pub level: f64,
+    /// Whether the output is muted.
+    pub muted: bool,
+}
+
 /// Credentials supplied with a `LAUNCH` request.
 #[derive(Debug, Clone, Default)]
 pub struct LaunchCredentials {
