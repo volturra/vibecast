@@ -739,6 +739,23 @@ impl AirPlaySink {
 
         *self.cli_stdin.lock().await = stdin;
         *self.cmd_pipe.lock().await = Some(cmd_pipe);
+        // set_volume skips the pipe until it is installed, so a level set while
+        // cliairplay was starting never reached it; resend the current level if
+        // it differs from argv. Read it under the command lock: a set_volume
+        // that stores a newer level after this read then writes after us.
+        {
+            let _cmd_guard = self.cmd_lock.lock().await;
+            let current = {
+                let st = self.state.lock().unwrap();
+                (st.volume, st.muted)
+            };
+            if current != (vol, muted) {
+                let cmd = format!("VOLUME={}\n", volume_pct(current.0, current.1));
+                if let Err(err) = write_pipe_cmd_locked(&self.cmd_pipe, &cmd).await {
+                    tracing::warn!(%err, "resending AirPlay volume after start failed");
+                }
+            }
+        }
         let mut rt = self.rt.lock().await;
         rt.temp_dir = Some(temp_dir);
         rt.cli = Some(child);
@@ -818,6 +835,15 @@ async fn write_pipe_cmd_locked(
         .map_err(|e| format!("AirPlay command pipe write failed: {e}"))?;
     let _ = tokio::time::timeout(FLUSH_TIMEOUT, pipe.flush()).await;
     Ok(())
+}
+
+/// The `VOLUME=` percentage cliairplay takes for `level` (0.0-1.0); 0 when `muted`.
+fn volume_pct(level: f64, muted: bool) -> u32 {
+    if muted {
+        0
+    } else {
+        (level * 100.0).round() as u32
+    }
 }
 
 async fn send_pipe_cmd_on(
@@ -1855,11 +1881,7 @@ impl AudioBackend for AirPlaySink {
             st.volume = clamped;
             st.muted = muted;
         }
-        let pct = if muted {
-            0u32
-        } else {
-            (clamped * 100.0).round() as u32
-        };
+        let pct = volume_pct(clamped, muted);
         if self.cmd_pipe.lock().await.is_some() {
             self.send_pipe_cmd(&format!("VOLUME={pct}\n")).await?;
         }
@@ -2438,6 +2460,78 @@ mod tests {
 
         sink.shutdown().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_volume_set_while_cliairplay_starts_is_sent_once_its_pipe_opens() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spawned = dir.path().join("spawned");
+        let pipe_go = dir.path().join("pipe.go");
+        let cmd_log = dir.path().join("cmds.log");
+        let mock_cli = dir.path().join("mock-cli.sh");
+        let mock_ff = dir.path().join("mock-ff.sh");
+        // Mock cliairplay: signals it has started, then waits for the test
+        // before opening --cmdpipe, logging every command it reads.
+        let cli_script = format!(
+            "#!/bin/sh\ncmd=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--cmdpipe\" ]; then cmd=\"$2\"; shift 2; else shift; fi\ndone\ncat >/dev/null &\ntouch \"{spawned}\"\nwhile [ ! -f \"{pipe_go}\" ]; do sleep 0.01; done\nwhile IFS= read -r line; do\n  echo \"$line\" >> \"{cmd_log}\"\ndone < \"$cmd\"\n",
+            spawned = spawned.display(),
+            pipe_go = pipe_go.display(),
+            cmd_log = cmd_log.display(),
+        );
+        std::fs::write(&mock_cli, cli_script).unwrap();
+        std::fs::write(&mock_ff, "#!/bin/sh\nhead -c 65536 /dev/zero\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&mock_ff, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opts = AirPlayOptions {
+            cliairplay_bin: mock_cli.to_string_lossy().into_owned(),
+            ffmpeg_bin: mock_ff.to_string_lossy().into_owned(),
+            allow_loopback: true,
+            ..Default::default()
+        };
+        let target = AirPlayTarget {
+            host: "192.168.1.50".into(),
+            ..Default::default()
+        };
+        let sink = Arc::new(AirPlaySink::new(target, opts));
+        let sink_load = Arc::clone(&sink);
+        let load_task = tokio::spawn(async move {
+            sink_load
+                .load(
+                    "http://127.0.0.1:9/dummy.mp3",
+                    "audio/mpeg",
+                    &HashMap::new(),
+                    true,
+                    0.0,
+                    SinkMetadata::default(),
+                )
+                .await
+        });
+
+        // cliairplay is running with the old level in its argv, and its
+        // command pipe is not open yet: this level has nowhere to go.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !spawned.exists() {
+            assert!(Instant::now() < deadline, "mock cliairplay never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sink.set_volume(0.8, false).await.unwrap();
+        std::fs::write(&pipe_go, b"1").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let cmds = std::fs::read_to_string(&cmd_log).unwrap_or_default();
+            if cmds.contains("VOLUME=80\n") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected VOLUME=80 in {cmds:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        load_task.abort();
+        sink.shutdown().await;
     }
 
     #[tokio::test]
