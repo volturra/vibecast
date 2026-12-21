@@ -20,7 +20,8 @@ mod mdns;
 pub use error::DiscoveryError;
 pub use eureka::{cloud_device_id, DeviceCapabilities, EurekaIdentity, EurekaServer};
 pub use mdns::{
-    CastAdvertisement, CastServiceTxt, CAP_VIDEO_OUT, DEFAULT_AUDIO_CAPS, DEFAULT_VIDEO_CAPS,
+    CastAdvertisement, CastServiceTxt, CAP_CAST_CONNECT, CAP_VIDEO_OUT, DEFAULT_AUDIO_CAPS,
+    DEFAULT_VIDEO_CAPS,
 };
 
 #[cfg(feature = "mdns")]

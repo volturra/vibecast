@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(config.network.player_port, 8010);
         assert_eq!(config.volume.level, 1.0);
         assert!(config.cast.user_agent.contains("CrKey"));
-        assert!(config.device.capabilities.cast_connect_supported);
+        assert!(!config.device.capabilities.cast_connect_supported);
     }
 
     #[test]
@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(config.device.model, "Nest Hub");
         assert_eq!(config.device.manufacturer, "Google Inc."); // default preserved
         assert!(!config.device.capabilities.multizone_supported); // overridden
-        assert!(config.device.capabilities.cast_connect_supported); // default preserved
+        assert!(!config.device.capabilities.cast_connect_supported); // default preserved
         assert_eq!(config.network.player_port, 9010);
     }
 

@@ -49,6 +49,10 @@ impl DeviceInfoResponse {
     }
 
     /// Build a DEVICE_INFO response honoring whether the sink supports video out.
+    ///
+    /// Keeps parity with `CAP_CAST_CONNECT` and
+    /// `DeviceCapabilities::default().cast_connect_supported`: neither `4101` nor
+    /// `4100` sets the Cast Connect bit (`0x40000`).
     #[must_use]
     pub fn with_video_support(
         request_id: i64,

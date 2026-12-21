@@ -72,8 +72,8 @@ A single `vibecast` instance can advertise and drive any mix of video and audio 
   }
 }
 ```
-- `kind: "audio"` clears `VIDEO_OUT` (`ca = 463364` in mDNS) and sets `display_supported: false` in `/setup/eureka_info` and `CAST-DEVICE-CAPABILITIES`.
-- `kind: "video"` (default when omitted) sets `VIDEO_OUT` (`ca = 463365`) and `display_supported: true`.
+- `kind: "audio"` clears `VIDEO_OUT` (`ca = 201220` in mDNS) and sets `display_supported: false` in `/setup/eureka_info` and `CAST-DEVICE-CAPABILITIES`.
+- `kind: "video"` (default when omitted) sets `VIDEO_OUT` (`ca = 201221`) and `display_supported: true`.
 
 ### In-Process Rust Sink
 Implement `vibecast_player_api::Player` and register directly without WebSockets:

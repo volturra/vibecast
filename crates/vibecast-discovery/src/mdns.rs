@@ -23,8 +23,11 @@ const MAX_LABEL_LENGTH: usize = 63;
 
 /// Cast capability bit indicating video output (`VIDEO_OUT`).
 pub const CAP_VIDEO_OUT: u32 = 1 << 0;
-/// Default mDNS `ca` bitfield advertised by video receivers (`VIDEO_OUT` set).
-pub const DEFAULT_VIDEO_CAPS: u32 = 463_365;
+/// Cast capability bit indicating Cast Connect support (`0x40000`).
+pub const CAP_CAST_CONNECT: u32 = 1 << 18;
+/// Default mDNS `ca` bitfield advertised by video receivers (`CAP_VIDEO_OUT` set,
+/// `CAP_CAST_CONNECT` cleared).
+pub const DEFAULT_VIDEO_CAPS: u32 = 463_365 & !CAP_CAST_CONNECT;
 /// Default mDNS `ca` bitfield advertised by audio-only receivers (`VIDEO_OUT` cleared).
 pub const DEFAULT_AUDIO_CAPS: u32 = DEFAULT_VIDEO_CAPS & !CAP_VIDEO_OUT;
 
@@ -353,7 +356,7 @@ mod tests {
         assert_eq!(txt.id, "12345678123412341234123456789abc");
         // cd is the per-receiver cloud id, matching eureka_info's cloud_device_id.
         assert_eq!(txt.cd, "12345678123412341234123456789ABC");
-        assert_eq!(txt.ca, "463365");
+        assert_eq!(txt.ca, "201221");
         assert_eq!(txt.st, "0");
         assert_eq!(txt.ic, "/setup/icon.png");
         assert_eq!(
@@ -388,10 +391,13 @@ mod tests {
 
     #[test]
     fn capability_masks_toggle_video_out_bit() {
+        assert_eq!(DEFAULT_VIDEO_CAPS, 201_221);
         assert_ne!(DEFAULT_VIDEO_CAPS & CAP_VIDEO_OUT, 0);
         assert_eq!(DEFAULT_AUDIO_CAPS & CAP_VIDEO_OUT, 0);
+        assert_eq!(DEFAULT_VIDEO_CAPS & CAP_CAST_CONNECT, 0);
+        assert_eq!(DEFAULT_AUDIO_CAPS & CAP_CAST_CONNECT, 0);
         let ad = CastAdvertisement::new("Kitchen", "Cast Audio", "dev-audio", 8009)
             .with_capabilities(DEFAULT_AUDIO_CAPS);
-        assert_eq!(ad.txt().ca, "463364");
+        assert_eq!(ad.txt().ca, "201220");
     }
 }
