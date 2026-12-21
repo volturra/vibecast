@@ -393,8 +393,9 @@ pub struct DeviceHub {
     pipeline_stops: JoinSet<()>,
     player_settings: PlayerSettings,
     connections: HashMap<u64, ConnectionHandle>,
-    /// `(connection, sender)` -> transport id.
-    subscriptions: HashMap<(u64, String), String>,
+    /// `(connection, sender, transport id)` for every virtual connection. A
+    /// sender often uses one id for receiver-0 and an app transport at once.
+    subscriptions: HashSet<(u64, String, String)>,
     /// session id (== transport id) -> session.
     sessions: HashMap<String, Session>,
     volume_settle: Option<VolumeSettle>,
@@ -430,7 +431,7 @@ impl DeviceHub {
             pipeline_stops: JoinSet::new(),
             player_settings: config.player_settings,
             connections: HashMap::new(),
-            subscriptions: HashMap::new(),
+            subscriptions: HashSet::new(),
             sessions: HashMap::new(),
             volume_settle: None,
             volume_generation: 0,
@@ -477,7 +478,7 @@ impl DeviceHub {
                 self.connections.insert(handle.id(), handle);
             }
             HubEvent::Server(ServerEvent::Disconnected { id, .. }) => {
-                self.subscriptions.retain(|(conn, _), _| *conn != id);
+                self.subscriptions.retain(|(conn, _, _)| *conn != id);
                 self.connections.remove(&id);
             }
             HubEvent::Server(ServerEvent::Message { handle, message }) => {
@@ -549,10 +550,11 @@ impl DeviceHub {
             ns::CONNECTION => match serde_json::from_value::<ConnectionMessage>(payload) {
                 Ok(ConnectionMessage::Connect(_)) => {
                     self.subscriptions
-                        .insert((conn_id, source), RECEIVER_0.to_string());
+                        .insert((conn_id, source, RECEIVER_0.to_string()));
                 }
                 _ => {
-                    self.subscriptions.remove(&(conn_id, source));
+                    self.subscriptions
+                        .remove(&(conn_id, source, RECEIVER_0.to_string()));
                 }
             },
             ns::RECEIVER => self.handle_receiver(conn_id, &source, payload).await,
@@ -838,7 +840,7 @@ impl DeviceHub {
             &mut session.last_pipeline_stop,
         );
         self.subscriptions
-            .retain(|_, transport| transport != session_id);
+            .retain(|(_, _, transport)| transport != session_id);
     }
 
     fn schedule_pipeline_stop(&mut self, session_id: &str) {
@@ -863,8 +865,8 @@ impl DeviceHub {
             .map(|(session_id, session)| {
                 let sender_connected = self
                     .subscriptions
-                    .values()
-                    .any(|transport| transport == session_id);
+                    .iter()
+                    .any(|(_, _, transport)| transport == session_id);
                 ApplicationStatus {
                     app_id: session.app_id.clone(),
                     display_name: session.display_name.clone(),
@@ -910,7 +912,7 @@ impl DeviceHub {
             ns::CONNECTION => match serde_json::from_value::<ConnectionMessage>(payload) {
                 Ok(ConnectionMessage::Connect(_)) => {
                     self.subscriptions
-                        .insert((conn_id, source.clone()), transport.clone());
+                        .insert((conn_id, source.clone(), transport.clone()));
                     let (ctx, response, jobs) = match self.sessions.get(&transport) {
                         Some(session) => {
                             // Logs which sender drives each Cast app id; Android
@@ -939,7 +941,7 @@ impl DeviceHub {
                         .await;
                 }
                 _ => {
-                    self.subscriptions.remove(&(conn_id, source));
+                    self.subscriptions.remove(&(conn_id, source, transport));
                 }
             },
             ns::MEDIA => {
@@ -1616,6 +1618,13 @@ impl DeviceHub {
         }
 
         let response = self.receiver_status(receiver_request_id);
+        tracing::debug!(
+            level = self.volume.level,
+            muted = self.volume.muted,
+            request_id = receiver_request_id,
+            connections = self.subscriber_handles(RECEIVER_0).len(),
+            "broadcasting receiver volume"
+        );
         self.broadcast(RECEIVER_0, ns::RECEIVER, &response).await;
 
         let media_statuses: Vec<_> = self
@@ -1759,8 +1768,8 @@ impl DeviceHub {
         let connection_ids: HashSet<u64> = self
             .subscriptions
             .iter()
-            .filter(|(_, target)| target.as_str() == transport)
-            .map(|((conn, _), _)| *conn)
+            .filter(|(_, _, target)| target.as_str() == transport)
+            .map(|(conn, _, _)| *conn)
             .collect();
         connection_ids
             .iter()

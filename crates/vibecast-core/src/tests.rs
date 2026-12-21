@@ -1293,6 +1293,54 @@ async fn player_volume_report_updates_senders_without_echoing_to_player() {
     assert!(volume_commands(&harness.player).is_empty());
 }
 
+/// Real senders (e.g. YouTube Music) use one sender id for both receiver-0
+/// and the app transport. Joining the app must not drop the receiver-0
+/// subscription, or the sender never hears the output's volume.
+#[tokio::test]
+async fn a_sender_joined_to_the_app_with_its_receiver_id_still_hears_receiver_status() {
+    let mut harness = setup().await;
+    let transport = launch(&mut harness.client).await;
+    send(
+        &mut harness.client,
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    let _ = next_json(&mut harness.client).await; // connect status
+    send(
+        &mut harness.client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"abc"}}"#,
+    )
+    .await;
+    for _ in 0..3 {
+        let _ = next_json(&mut harness.client).await;
+    }
+
+    report_volume(&harness, &transport, 0.42).await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["level"], 0.42);
+    let media = next_json(&mut harness.client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["status"][0]["volume"]["level"], 0.42);
+
+    // Leaving the app keeps the receiver-0 subscription.
+    send(
+        &mut harness.client,
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CLOSE"}"#,
+    )
+    .await;
+    report_volume(&harness, &transport, 0.3).await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["level"], 0.3);
+}
+
 #[tokio::test]
 async fn player_volume_report_for_unknown_session_is_ignored() {
     let mut harness = setup().await;
