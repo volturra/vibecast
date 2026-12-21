@@ -2418,3 +2418,60 @@ async fn queue_update_current_time_without_media_returns_empty_status() {
     assert_eq!(status["status"], serde_json::json!([]));
     assert!(harness.player.commands().is_empty());
 }
+
+#[tokio::test]
+async fn queue_update_current_time_while_idle_with_media_does_not_seek() {
+    let mut harness = setup().await;
+    let transport = {
+        let client = &mut harness.client;
+        let transport = launch(client).await;
+        send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+        let _ = next_json(client).await; // connect status
+        send(
+            client,
+            ns::MEDIA,
+            &transport,
+            r#"{"type":"LOAD","requestId":2,"media":{"contentId":"abc","contentType":"video/mp4"}}"#,
+        )
+        .await;
+        for _ in 0..3 {
+            let _ = next_json(client).await;
+        }
+        transport
+    };
+
+    // Player reports Idle/Finished; apply_state retains current_media.
+    harness
+        .hub
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 120.0,
+            duration: Some(120.0),
+            idle_reason: Some(vibecast_messages::IdleReason::Finished),
+        })
+        .await
+        .unwrap();
+    let finished = next_json(&mut harness.client).await;
+    assert_eq!(finished["status"][0]["playerState"], "IDLE");
+    assert_eq!(finished["status"][0]["idleReason"], "FINISHED");
+
+    send(
+        &mut harness.client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"QUEUE_UPDATE","requestId":21,"mediaSessionId":2,"currentTime":30.0}"#,
+    )
+    .await;
+    let reply = next_json(&mut harness.client).await;
+    assert_eq!(reply["type"], "MEDIA_STATUS");
+    assert_eq!(reply["requestId"], 21);
+    assert_eq!(reply["status"][0]["playerState"], "IDLE");
+    assert_eq!(reply["status"][0]["idleReason"], "FINISHED");
+    assert_eq!(reply["status"][0]["currentTime"], 120.0);
+    assert!(!harness
+        .player
+        .commands()
+        .iter()
+        .any(|cmd| matches!(cmd, PlayerCommand::Seek { .. })));
+}

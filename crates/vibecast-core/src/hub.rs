@@ -1070,10 +1070,11 @@ impl DeviceHub {
                     .await;
             }
             MediaRequest::QueueUpdate(r) => {
-                let has_media = self
-                    .sessions
-                    .get(transport)
-                    .is_some_and(|session| session.coordinator.current_media.is_some());
+                let Some(session) = self.sessions.get(transport) else {
+                    return;
+                };
+                let has_media = session.coordinator.current_media.is_some()
+                    && session.coordinator.player_state != PlayerState::Idle;
                 let jump = r.jump.unwrap_or(0);
                 tracing::debug!(
                     session_id = %transport,
@@ -1088,7 +1089,7 @@ impl DeviceHub {
                     .filter(|pos| pos.is_finite() && jump == 0 && has_media)
                 {
                     self.seek(transport, r.request_id, pos.max(0.0)).await;
-                } else if let Some(session) = self.sessions.get(transport) {
+                } else {
                     let response = session.coordinator.status_response(r.request_id);
                     self.send_to(conn_id, transport, source, ns::MEDIA, &response)
                         .await;

@@ -168,8 +168,15 @@ pub struct QueueGetItemsRequest {
     pub item_ids: Vec<i64>,
 }
 
-/// QUEUE_UPDATE request (single-item playback — seeks when `currentTime` is
-/// set without a non-zero `jump`, otherwise acknowledged with current status).
+/// QUEUE_UPDATE request.
+///
+/// Under single-item playback, the receiver seeks to `current_time.max(0.0)`
+/// when `current_time` is finite, `jump.unwrap_or(0)` is `0`, and the session
+/// has non-idle media (`player_state != Idle`), broadcasting `MEDIA_STATUS`
+/// with `request_id`. Otherwise, it replies to the requesting sender with the
+/// session's current `MEDIA_STATUS` carrying `request_id` (empty `status` when
+/// idle with no media and no idle reason). The receiver ignores unknown
+/// sessions.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueUpdateRequest {
@@ -189,7 +196,7 @@ pub struct QueueUpdateRequest {
     /// Queue repeat mode update, if specified.
     #[serde(default)]
     pub repeat_mode: Option<RepeatMode>,
-    /// Queue sequence number for concurrency checks.
+    /// Queue sequence number (accepted on the wire, not checked under single-item playback).
     #[serde(default)]
     pub sequence_number: Option<i64>,
     /// App-specific custom data.
