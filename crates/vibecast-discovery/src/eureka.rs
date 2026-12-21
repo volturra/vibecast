@@ -58,7 +58,7 @@ impl Default for DeviceCapabilities {
         Self {
             audio_hdr_supported: false,
             audio_surround_mode_supported: false,
-            cast_connect_supported: true,
+            cast_connect_supported: false,
             cloud_groups_supported: false,
             cloudcast_supported: true,
             display_supported: true,
@@ -529,7 +529,7 @@ mod tests {
             .as_str()
             .unwrap()
             .is_empty());
-        assert_eq!(device_info["capabilities"]["cast_connect_supported"], true);
+        assert_eq!(device_info["capabilities"]["cast_connect_supported"], false);
 
         assert_eq!(body["multizone"]["max_static_groups"], 100);
     }

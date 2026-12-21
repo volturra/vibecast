@@ -155,7 +155,19 @@ fn device_info_response_has_defaults_and_camel_case() {
     assert_eq!(value["type"], "DEVICE_INFO");
     assert_eq!(value["deviceId"], "dev-id");
     assert_eq!(value["deviceCapabilities"], 4101);
+    assert_eq!(value["deviceCapabilities"].as_i64().unwrap() & 0x40000, 0);
     assert_eq!(value["controlNotifications"], 1);
+
+    let audio = serde_json::to_value(DeviceInfoResponse::with_video_support(
+        5,
+        "dev-id".into(),
+        "Cast Audio".into(),
+        "Kitchen".into(),
+        false,
+    ))
+    .unwrap();
+    assert_eq!(audio["deviceCapabilities"], 4100);
+    assert_eq!(audio["deviceCapabilities"].as_i64().unwrap() & 0x40000, 0);
 }
 
 #[test]
