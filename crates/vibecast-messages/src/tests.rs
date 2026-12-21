@@ -27,6 +27,50 @@ fn parses_receiver_requests_and_ignores_unknown_fields() {
 }
 
 #[test]
+fn stop_request_accepts_present_missing_empty_and_null_session_id() {
+    let with_id: ReceiverRequest =
+        serde_json::from_value(json!({"type": "STOP", "requestId": 1, "sessionId": "abc"}))
+            .unwrap();
+    match with_id {
+        ReceiverRequest::Stop(r) => {
+            assert_eq!(r.request_id, 1);
+            assert_eq!(r.session_id.as_deref(), Some("abc"));
+        }
+        _ => panic!("expected STOP"),
+    }
+
+    let missing: ReceiverRequest =
+        serde_json::from_value(json!({"type": "STOP", "requestId": 2})).unwrap();
+    match missing {
+        ReceiverRequest::Stop(r) => {
+            assert_eq!(r.request_id, 2);
+            assert_eq!(r.session_id, None);
+        }
+        _ => panic!("expected STOP"),
+    }
+
+    let empty: ReceiverRequest =
+        serde_json::from_value(json!({"type": "STOP", "requestId": 3, "sessionId": ""})).unwrap();
+    match empty {
+        ReceiverRequest::Stop(r) => {
+            assert_eq!(r.request_id, 3);
+            assert_eq!(r.session_id.as_deref(), Some(""));
+        }
+        _ => panic!("expected STOP"),
+    }
+
+    let null: ReceiverRequest =
+        serde_json::from_value(json!({"type": "STOP", "requestId": 4, "sessionId": null})).unwrap();
+    match null {
+        ReceiverRequest::Stop(r) => {
+            assert_eq!(r.request_id, 4);
+            assert_eq!(r.session_id, None);
+        }
+        _ => panic!("expected STOP"),
+    }
+}
+
+#[test]
 fn launch_resolves_nested_credentials() {
     let req: LaunchRequest = serde_json::from_value(json!({
         "requestId": 1,

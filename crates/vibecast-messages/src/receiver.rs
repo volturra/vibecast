@@ -96,8 +96,9 @@ impl LaunchRequest {
 pub struct StopRequest {
     /// Request id.
     pub request_id: i64,
-    /// Session id to stop.
-    pub session_id: String,
+    /// Session id to stop. When omitted, null, or empty, stops the active session(s).
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// GET_APP_AVAILABILITY request.

@@ -2028,3 +2028,77 @@ async fn stale_error_does_not_abort_inflight_load_and_pipeline_stops_keep_order(
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(stops.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn receiver_stop_without_or_with_empty_session_id_stops_running_app() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+
+    // Launch app and STOP without sessionId.
+    let _transport1 = launch(client).await;
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"STOP","requestId":10}"#,
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "RECEIVER_STATUS");
+    assert_eq!(status["requestId"], 10);
+    assert_eq!(status["status"]["applications"], serde_json::json!([]));
+
+    // Re-launch app and STOP with empty sessionId.
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":11,"appId":"APP1"}"#,
+    )
+    .await;
+    let launched = next_json(client).await;
+    assert_eq!(
+        launched["status"]["applications"].as_array().unwrap().len(),
+        1
+    );
+
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"STOP","requestId":12,"sessionId":""}"#,
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "RECEIVER_STATUS");
+    assert_eq!(status["requestId"], 12);
+    assert_eq!(status["status"]["applications"], serde_json::json!([]));
+
+    // Re-launch app and STOP with null sessionId.
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":13,"appId":"APP1"}"#,
+    )
+    .await;
+    let launched = next_json(client).await;
+    assert_eq!(
+        launched["status"]["applications"].as_array().unwrap().len(),
+        1
+    );
+
+    send(
+        client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"STOP","requestId":14,"sessionId":null}"#,
+    )
+    .await;
+    let status = next_json(client).await;
+    assert_eq!(status["type"], "RECEIVER_STATUS");
+    assert_eq!(status["requestId"], 14);
+    assert_eq!(status["status"]["applications"], serde_json::json!([]));
+
+    harness.hub.shutdown().await;
+}
