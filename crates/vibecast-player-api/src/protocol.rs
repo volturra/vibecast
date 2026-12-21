@@ -218,14 +218,18 @@ pub enum PlayerReport {
     /// media-level volume changes, not receiver-level SET_VOLUME (phone volume
     /// keys, device volume slider), to the player.
     ///
-    /// A player that sends it must report its starting level for each
-    /// session, and after applying a [`PlayerCommand::Volume`] report the
-    /// level it reached, even if it equals the commanded one (only the latest
-    /// command needs confirming): the receiver holds disagreeing reports for a
-    /// few seconds after a command and takes that report as the confirmation.
+    /// A player that sends it may report its current output level at connect
+    /// (`session_id: None`, before any session exists), must report its
+    /// starting level for each session, and after applying a
+    /// [`PlayerCommand::Volume`] must report the level it reached, even if it
+    /// equals the commanded one (only the latest command needs confirming):
+    /// the receiver holds disagreeing reports for a few seconds after a
+    /// command and takes that report as the confirmation.
     Volume {
-        /// Owning session id.
-        session_id: String,
+        /// Owning session id, or `None` for a device-level report (e.g.
+        /// initial output level read at sink connect).
+        #[serde(default)]
+        session_id: Option<String>,
         /// Level in `[0.0, 1.0]`.
         level: f64,
         /// Mute state.
@@ -234,13 +238,14 @@ pub enum PlayerReport {
 }
 
 impl PlayerReport {
-    /// The session this report concerns.
+    /// The session this report concerns, or `None` for device-level reports.
     #[must_use]
-    pub fn session_id(&self) -> &str {
+    pub fn session_id(&self) -> Option<&str> {
         match self {
-            PlayerReport::State { session_id, .. }
-            | PlayerReport::Error { session_id, .. }
-            | PlayerReport::Volume { session_id, .. } => session_id,
+            PlayerReport::State { session_id, .. } | PlayerReport::Error { session_id, .. } => {
+                Some(session_id)
+            }
+            PlayerReport::Volume { session_id, .. } => session_id.as_deref(),
         }
     }
 }
@@ -466,7 +471,8 @@ pub enum ClientMessage {
     },
     #[serde(rename = "volume")]
     Volume {
-        session_id: String,
+        #[serde(default)]
+        session_id: Option<String>,
         level: f64,
         muted: bool,
     },
@@ -672,7 +678,7 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(report, PlayerReport::Error { .. }));
-        assert_eq!(report.session_id(), "s1");
+        assert_eq!(report.session_id(), Some("s1"));
     }
 
     #[test]
@@ -728,9 +734,24 @@ mod tests {
         assert_eq!(
             message.into_report(),
             Some(PlayerReport::Volume {
-                session_id: "s1".into(),
+                session_id: Some("s1".into()),
                 level: 0.35,
                 muted: true,
+            })
+        );
+
+        let device_level: ClientMessage = serde_json::from_value(json!({
+            "type": "volume",
+            "level": 0.25,
+            "muted": false
+        }))
+        .unwrap();
+        assert_eq!(
+            device_level.into_report(),
+            Some(PlayerReport::Volume {
+                session_id: None,
+                level: 0.25,
+                muted: false,
             })
         );
     }

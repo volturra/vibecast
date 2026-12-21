@@ -1006,7 +1006,7 @@ async fn app_hears_the_device_volume_once_the_player_reports_it() {
     harness
         .hub
         .send_player_report(PlayerReport::Volume {
-            session_id: transport,
+            session_id: Some(transport),
             level: 0.42,
             muted: false,
         })
@@ -1051,7 +1051,7 @@ async fn app_hears_only_levels_that_reach_the_output() {
     harness
         .hub
         .send_player_report(PlayerReport::Volume {
-            session_id: transport.clone(),
+            session_id: Some(transport.clone()),
             level: 0.42,
             muted: false,
         })
@@ -1109,7 +1109,7 @@ async fn a_first_player_report_at_the_default_level_still_reaches_the_app() {
     harness
         .hub
         .send_player_report(PlayerReport::Volume {
-            session_id: transport,
+            session_id: Some(transport),
             level: 1.0,
             muted: false,
         })
@@ -1150,7 +1150,7 @@ async fn app_hears_a_volume_sent_to_an_output_that_never_reports_it() {
     harness
         .hub
         .send_player_report(PlayerReport::Volume {
-            session_id: transport,
+            session_id: Some(transport),
             level: 0.6,
             muted: false,
         })
@@ -1168,7 +1168,7 @@ async fn volume_burst_while_the_app_is_busy_never_stalls_the_hub() {
     harness
         .hub
         .send_player_report(PlayerReport::Volume {
-            session_id: transport.clone(),
+            session_id: Some(transport.clone()),
             level: 1.0,
             muted: false,
         })
@@ -1260,7 +1260,7 @@ async fn player_volume_report_updates_senders_without_echoing_to_player() {
     harness
         .hub
         .send_player_report(PlayerReport::Volume {
-            session_id: transport.clone(),
+            session_id: Some(transport.clone()),
             level: 0.42,
             muted: false,
         })
@@ -1281,7 +1281,7 @@ async fn player_volume_report_updates_senders_without_echoing_to_player() {
     harness
         .hub
         .send_player_report(PlayerReport::Volume {
-            session_id: transport,
+            session_id: Some(transport),
             level: 0.42,
             muted: false,
         })
@@ -1293,6 +1293,140 @@ async fn player_volume_report_updates_senders_without_echoing_to_player() {
     assert!(volume_commands(&harness.player).is_empty());
 }
 
+/// Real senders (e.g. YouTube Music) use one sender id for both receiver-0
+/// and the app transport. Joining the app must not drop the receiver-0
+/// subscription, or the sender never hears the output's volume.
+#[tokio::test]
+async fn a_sender_joined_to_the_app_with_its_receiver_id_still_hears_receiver_status() {
+    let mut harness = setup().await;
+    let transport = launch(&mut harness.client).await;
+    send(
+        &mut harness.client,
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    let _ = next_json(&mut harness.client).await; // connect status
+    send(
+        &mut harness.client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"abc"}}"#,
+    )
+    .await;
+    for _ in 0..3 {
+        let _ = next_json(&mut harness.client).await;
+    }
+
+    report_volume(&harness, &transport, 0.42).await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["level"], 0.42);
+    let media = next_json(&mut harness.client).await;
+    assert_eq!(media["type"], "MEDIA_STATUS");
+    assert_eq!(media["status"][0]["volume"]["level"], 0.42);
+
+    // Leaving the app keeps the receiver-0 subscription.
+    send(
+        &mut harness.client,
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CLOSE"}"#,
+    )
+    .await;
+    report_volume(&harness, &transport, 0.3).await;
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["status"]["volume"]["level"], 0.3);
+}
+
+#[tokio::test]
+async fn device_volume_report_before_launch_seeds_receiver_status_and_app_volume() {
+    let mut harness = setup().await;
+    // Connect the sender on receiver-0 before any app launches and wait until
+    // the hub has processed CONNECT before sending the player report directly.
+    send(
+        &mut harness.client,
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    let initial = hub_barrier(&mut harness.client, 99).await;
+    assert_eq!(initial["status"]["volume"]["level"], 1.0);
+
+    // A connect-time read from an audio sink reports the real output level
+    // with no session yet.
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: None,
+            level: 0.25,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    let receiver = next_json(&mut harness.client).await;
+    assert_eq!(receiver["type"], "RECEIVER_STATUS");
+    assert_eq!(receiver["requestId"], 0);
+    assert_eq!(receiver["status"]["volume"]["level"], 0.25);
+    assert_eq!(receiver["status"]["volume"]["controlType"], "attenuation");
+
+    // Launching an app immediately tells it the real output volume before any LOAD.
+    send(
+        &mut harness.client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":1,"appId":"APP1"}"#,
+    )
+    .await;
+    let status = next_json(&mut harness.client).await;
+    assert_eq!(status["type"], "RECEIVER_STATUS");
+    assert_eq!(status["status"]["volume"]["level"], 0.25);
+    assert_eq!(
+        next_app_volume(&mut harness).await,
+        VolumeState {
+            level: 0.25,
+            muted: false,
+        }
+    );
+
+    // Receiver SET_VOLUME before LOAD still does not forward to the player.
+    send(
+        &mut harness.client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"SET_VOLUME","requestId":2,"volume":{"level":0.3}}"#,
+    )
+    .await;
+    let _ = next_json(&mut harness.client).await;
+    hub_barrier(&mut harness.client, 3).await;
+    assert!(volume_commands(&harness.player).is_empty());
+}
+
+#[tokio::test]
+async fn device_volume_report_at_default_level_before_launch_still_reaches_app() {
+    let mut harness = setup().await;
+    harness
+        .hub
+        .send_player_report(PlayerReport::Volume {
+            session_id: None,
+            level: 1.0,
+            muted: false,
+        })
+        .await
+        .unwrap();
+    launch(&mut harness.client).await;
+    assert_eq!(
+        next_app_volume(&mut harness).await,
+        VolumeState {
+            level: 1.0,
+            muted: false,
+        }
+    );
+}
+
 #[tokio::test]
 async fn player_volume_report_for_unknown_session_is_ignored() {
     let mut harness = setup().await;
@@ -1300,7 +1434,7 @@ async fn player_volume_report_for_unknown_session_is_ignored() {
     harness
         .hub
         .send_player_report(PlayerReport::Volume {
-            session_id: "not-a-session".into(),
+            session_id: Some("not-a-session".into()),
             level: 0.1,
             muted: true,
         })
@@ -1380,7 +1514,7 @@ async fn report_volume(harness: &Harness, session_id: &str, level: f64) {
     harness
         .hub
         .send_player_report(PlayerReport::Volume {
-            session_id: session_id.to_string(),
+            session_id: Some(session_id.to_string()),
             level,
             muted: false,
         })
