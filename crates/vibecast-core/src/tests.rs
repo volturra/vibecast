@@ -4194,5 +4194,23 @@ async fn hub_forwards_content_id_in_playback_updates() {
     assert_eq!(second.content_id.as_deref(), Some("vid-123"));
     assert_eq!(second.player_state, PlayerState::Playing);
 
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"STOP","requestId":3,"mediaSessionId":2}"#,
+    )
+    .await;
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), updates_rx.recv())
+        .await
+        .expect("stopped update")
+        .expect("channel open");
+    assert_eq!(stopped.content_id, None);
+    assert_eq!(stopped.player_state, PlayerState::Idle);
+    assert_eq!(
+        stopped.idle_reason,
+        Some(vibecast_messages::IdleReason::Cancelled)
+    );
+
     hub_handle.shutdown().await;
 }
