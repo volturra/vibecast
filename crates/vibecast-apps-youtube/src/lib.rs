@@ -21,8 +21,9 @@ use vibecast_sdk::{
 };
 
 use lounge::{
-    insert_video, lounge_volume, move_video, next_video_index, remove_video, resolve_volume,
-    LoungeCommand, LoungeConnection, LoungeIdentity, RemoveOutcome,
+    insert_video, lounge_volume, move_video, next_video_index, playback_channel, remove_video,
+    resolve_volume, LoungeCommand, LoungeConnection, LoungeIdentity, PlaybackReceiver,
+    PlaybackSender, RemoveOutcome,
 };
 use player::PlayerCache;
 use resolver::{PreferredVideoCodec, ResolveError, Resolver, PREFERRED_VIDEO_CODEC_KEY};
@@ -88,7 +89,7 @@ impl AppProvider for YouTube {
         let sponsorblock = SponsorBlock::new(ctx.http.clone());
 
         let (command_tx, command_rx) = mpsc::channel(32);
-        let (playback_tx, playback_rx) = mpsc::channel(32);
+        let (playback_tx, playback_rx) = playback_channel(32);
         let (volume_tx, volume_rx) = watch::channel(None);
         let (identity_tx, identity) = watch::channel(None);
         let (cancel, _) = watch::channel(false);
@@ -129,7 +130,7 @@ struct YouTubeSession {
     resolver: Resolver,
     capabilities: vibecast_sdk::PlayerCapabilities,
     identity: watch::Receiver<Option<LoungeIdentity>>,
-    playback_tx: mpsc::Sender<PlaybackState>,
+    playback_tx: PlaybackSender,
     /// The receiver's output volume, which the Lounge reports to the remote.
     volume_tx: watch::Sender<Option<VolumeState>>,
     playback: Arc<dyn PlaybackController>,
@@ -212,7 +213,7 @@ impl AppSession for YouTubeSession {
     async fn on_playback_update(&self, _ctx: &AppContext, state: PlaybackState) {
         let player_state = state.player_state;
         let current_time = state.current_time;
-        let _ = self.playback_tx.try_send(state);
+        self.playback_tx.send(state);
         if let Some(target) = self
             .sponsorblock
             .skip_target(player_state, current_time)
@@ -292,7 +293,7 @@ async fn run_lounge(
     http: reqwest::Client,
     receiver: vibecast_sdk::ReceiverContext,
     command_tx: mpsc::Sender<LoungeCommand>,
-    playback_rx: mpsc::Receiver<PlaybackState>,
+    playback_rx: PlaybackReceiver,
     volume_rx: watch::Receiver<Option<VolumeState>>,
     identity_tx: watch::Sender<Option<LoungeIdentity>>,
     mut cancel: watch::Receiver<bool>,
@@ -470,6 +471,7 @@ impl QueueState {
                 {
                     self.current_index = next_idx;
                     self.selected = true;
+                    self.credential = None;
                     self.video_ids
                         .get(self.current_index)
                         .cloned()
@@ -1378,7 +1380,7 @@ mod tests {
     #[tokio::test]
     async fn mdx_requests_are_answered_with_the_lounge_token() {
         let (identity_tx, identity) = watch::channel(None);
-        let (playback_tx, _playback_rx) = mpsc::channel(1);
+        let (playback_tx, _playback_rx) = playback_channel(1);
         let (cancel, _) = watch::channel(false);
         let session = YouTubeSession {
             resolver: Resolver::new(reqwest::Client::new(), Arc::default()),
@@ -1463,7 +1465,7 @@ mod tests {
     #[tokio::test]
     async fn custom_data_requests_are_answered_with_empty_data() {
         let (_identity_tx, identity) = watch::channel(None);
-        let (playback_tx, _playback_rx) = mpsc::channel(1);
+        let (playback_tx, _playback_rx) = playback_channel(1);
         let (cancel, _) = watch::channel(false);
         let session = YouTubeSession {
             resolver: Resolver::new(reqwest::Client::new(), Arc::default()),
@@ -1534,7 +1536,7 @@ mod tests {
         let sponsorblock = SponsorBlock::new(reqwest::Client::new());
         sponsorblock.activate_for_test(&[(10.0, 20.0)]).await;
         let (_identity_tx, identity) = watch::channel(None);
-        let (playback_tx, mut playback_rx) = mpsc::channel(4);
+        let (playback_tx, mut playback_rx) = playback_channel(4);
         let (cancel, _) = watch::channel(false);
         let session = YouTubeSession {
             resolver: Resolver::new(reqwest::Client::new(), Arc::default()),
@@ -1560,6 +1562,7 @@ mod tests {
             Arc::new(vibecast_sdk::NoopSenderChannel),
         );
         let paused = PlaybackState {
+            content_id: None,
             player_state: PlayerState::Paused,
             current_time: 12.0,
             duration: Some(100.0),
@@ -1571,6 +1574,7 @@ mod tests {
         assert_eq!(playback_rx.try_recv().unwrap(), paused);
 
         let playing_before = PlaybackState {
+            content_id: None,
             player_state: PlayerState::Playing,
             current_time: 9.9,
             duration: Some(100.0),
@@ -1590,5 +1594,132 @@ mod tests {
         session.on_playback_update(&ctx, playing_inside).await;
 
         assert_eq!(*playback.operations.lock().unwrap(), ["seek:20", "seek:20"]);
+    }
+
+    #[test]
+    fn queue_state_next_clears_credential() {
+        let mut queue = QueueState::default();
+        assert_eq!(
+            queue.advance(&LoungeCommand::SetPlaylist {
+                video_ids: vec!["a".into(), "b".into()],
+                current_index: 0,
+                current_time: 0.0,
+                list_id: Some("list".into()),
+                ctt: Some("ctt-a".into()),
+                player_params: None,
+            }),
+            QueueAction::Load("a".into(), 0.0)
+        );
+        assert_eq!(queue.credential("a"), Some("ctt-a"));
+
+        assert_eq!(
+            queue.advance(&LoungeCommand::Next),
+            QueueAction::Load("b".into(), 0.0)
+        );
+        assert_eq!(queue.current_index, 1);
+        assert_eq!(queue.credential("a"), None);
+        assert_eq!(queue.credential("b"), None);
+    }
+
+    #[tokio::test]
+    async fn run_commands_loads_next_track_when_next_is_emitted() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/tv"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(crate::player::tests::tv_page(None)),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(crate::player::tests::PLAYER_PATH))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(crate::challenge::tests::SYNTHETIC_PLAYER),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/youtubei/v1/player"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "playabilityStatus": {"status": "OK"},
+                    "streamingData": {"adaptiveFormats": [{
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "url": "https://media.example/opus?itag=251&n=xyz",
+                        "bitrate": 130000,
+                        "initRange": {"start": "0", "end": "258"},
+                        "indexRange": {"start": "259", "end": "629"},
+                        "approxDurationMs": "180000"
+                    }]},
+                    "videoDetails": {"lengthSeconds": "180"}
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        let playback = Arc::new(RecordingPlayback::default());
+        let (tx, rx) = mpsc::channel(8);
+        let (_volume_tx, volume_rx) = watch::channel(None);
+        let (_cancel, cancel_rx) = watch::channel(false);
+        let mut capabilities = vibecast_sdk::PlayerCapabilities::default();
+        capabilities.audio_codecs.push("opus".into());
+        capabilities.sink_kind = vibecast_sdk::SinkKind::Audio;
+        let worker = tokio::spawn(run_commands(
+            rx,
+            volume_rx,
+            resolver,
+            playback.clone(),
+            capabilities,
+            vibecast_sdk::AppContext::new(
+                "session",
+                "transport",
+                APP_IDS[0],
+                reqwest::Client::new(),
+                vibecast_sdk::ReceiverContext::new(
+                    "YouTube test",
+                    "Test",
+                    "test-device",
+                    std::path::PathBuf::new(),
+                ),
+                Arc::new(vibecast_sdk::NoopSenderChannel),
+            )
+            .settings,
+            SponsorBlock::new(reqwest::Client::new()),
+            cancel_rx,
+        ));
+
+        tx.send(LoungeCommand::SetPlaylist {
+            video_ids: vec!["vid-a".into(), "vid-b".into()],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: None,
+            ctt: None,
+            player_params: None,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while playback.operations.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first track loaded");
+        tx.send(LoungeCommand::Next).await.unwrap();
+        drop(tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .expect("worker finished")
+            .unwrap();
+
+        assert_eq!(
+            *playback.operations.lock().unwrap(),
+            ["load:vid-a", "load:vid-b"]
+        );
     }
 }

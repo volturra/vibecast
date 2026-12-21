@@ -1218,6 +1218,7 @@ mod tests {
             .on_playback_update(
                 &harness.ctx,
                 PlaybackState {
+                    content_id: None,
                     player_state: PlayerState::Playing,
                     current_time: 12.7,
                     duration: Some(5400.2),
@@ -1229,6 +1230,7 @@ mod tests {
             .on_playback_update(
                 &harness.ctx,
                 PlaybackState {
+                    content_id: None,
                     player_state: PlayerState::Idle,
                     current_time: 0.0,
                     duration: None,

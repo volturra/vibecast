@@ -1128,6 +1128,7 @@ mod tests {
             .on_playback_update(
                 &ctx,
                 PlaybackState {
+                    content_id: None,
                     player_state: PlayerState::Playing,
                     current_time: 260.9,
                     duration: Some(2535.48),

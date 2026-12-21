@@ -161,7 +161,13 @@ impl Resolver {
         );
         let available_at = tokio::time::Instant::now() + preroll_wait(&response);
         decode_stream_urls(&mut response, &session.player).await?;
-        let media = playback_media(response, start_time, capabilities, preferred_video_codec)?;
+        let media = playback_media(
+            response,
+            video_id,
+            start_time,
+            capabilities,
+            preferred_video_codec,
+        )?;
         let wait = available_at.saturating_duration_since(tokio::time::Instant::now());
         if !wait.is_zero() {
             tracing::debug!(
@@ -700,6 +706,7 @@ struct Thumbnail {
 
 fn playback_media(
     response: PlayerResponse,
+    video_id: &str,
     start_time: f64,
     capabilities: &PlayerCapabilities,
     preferred_video_codec: PreferredVideoCodec,
@@ -760,7 +767,9 @@ fn playback_media(
         stream_type: StreamType::Buffered,
         content_id: details
             .as_ref()
-            .and_then(|details| details.video_id.clone()),
+            .and_then(|details| details.video_id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| Some(video_id.to_string())),
         title: details.as_ref().and_then(|details| details.title.clone()),
         subtitle: author.clone(),
         artist: author,
@@ -1502,6 +1511,56 @@ mod tests {
         Mock::given(method("GET"))
             .and(path(PLAYER_PATH))
             .respond_with(response)
+    }
+
+    #[test]
+    fn playback_media_falls_back_to_requested_video_id() {
+        let make_response = |video_details: serde_json::Value| -> PlayerResponse {
+            serde_json::from_value(serde_json::json!({
+                "playabilityStatus": {"status": "OK"},
+                "streamingData": {"adaptiveFormats": [{
+                    "itag": 251,
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "url": "https://media.example/opus?itag=251",
+                    "bitrate": 130000,
+                    "initRange": {"start": "0", "end": "258"},
+                    "indexRange": {"start": "259", "end": "629"},
+                    "approxDurationMs": "120000"
+                }]},
+                "videoDetails": video_details,
+            }))
+            .unwrap()
+        };
+
+        let absent = playback_media(
+            make_response(serde_json::json!({"title": "No ID"})),
+            "fallback-id",
+            0.0,
+            &audio_caps(),
+            PreferredVideoCodec::Auto,
+        )
+        .unwrap();
+        assert_eq!(absent.content_id.as_deref(), Some("fallback-id"));
+
+        let empty = playback_media(
+            make_response(serde_json::json!({"videoId": ""})),
+            "fallback-id",
+            0.0,
+            &audio_caps(),
+            PreferredVideoCodec::Auto,
+        )
+        .unwrap();
+        assert_eq!(empty.content_id.as_deref(), Some("fallback-id"));
+
+        let present = playback_media(
+            make_response(serde_json::json!({"videoId": "explicit-id"})),
+            "fallback-id",
+            0.0,
+            &audio_caps(),
+            PreferredVideoCodec::Auto,
+        )
+        .unwrap();
+        assert_eq!(present.content_id.as_deref(), Some("explicit-id"));
     }
 
     /// Serves the TV page and the synthetic player JavaScript, each expected

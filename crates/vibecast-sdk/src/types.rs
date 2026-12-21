@@ -209,6 +209,12 @@ impl PlaybackMedia {
 /// Canonical playback state reported to apps via `on_playback_update`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackState {
+    /// Content identifier copied from the hub's current media when this update
+    /// is emitted (`None` if no media is loaded or its id is empty; URL-backed
+    /// streams without an explicit id fall back to the stream URL). Because
+    /// player state reports do not carry a per-load id, this can reflect a
+    /// newly started `LOAD` when an older report arrives late.
+    pub content_id: Option<String>,
     /// Playback state.
     pub player_state: PlayerState,
     /// Current position in seconds.
