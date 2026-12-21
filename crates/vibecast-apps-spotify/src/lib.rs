@@ -1,7 +1,7 @@
 //! Bundled Spotify Cast application (`CC32E753`).
 //!
 //! Implements the Spotify Cast JSON handshake on
-//! `urn:x-cast:com.spotify.chromecast.secure.v1` and delegates actual Spotify
+//! `urn:x-cast:com.spotify.chromecast.secure.v1` and delegates Spotify
 //! Connect authentication and audio streaming to a pluggable
 //! [`SpotifyConnectBackend`]. By default [`UnconfiguredConnectBackend`] is used
 //! so the receiver pulls in neither `librespot` nor `rsa`.
@@ -66,9 +66,14 @@ impl SpotifyApp {
 #[async_trait]
 impl AppProvider for SpotifyApp {
     fn manifest(&self) -> AppManifest {
-        AppManifest::without_settings(SPOTIFY_APP_KEY, &[SPOTIFY_APP_ID], SPOTIFY_DISPLAY_NAME)
-            .with_namespaces(&[SPOTIFY_NAMESPACE])
-            .with_mdns_subtypes(&[SPOTIFY_APP_ID])
+        let manifest =
+            AppManifest::without_settings(SPOTIFY_APP_KEY, &[SPOTIFY_APP_ID], SPOTIFY_DISPLAY_NAME)
+                .with_namespaces(&[SPOTIFY_NAMESPACE]);
+        if self.backend.has_backend() {
+            manifest.with_mdns_subtypes(&[SPOTIFY_APP_ID])
+        } else {
+            manifest
+        }
     }
 
     async fn launch(
@@ -97,17 +102,6 @@ struct SpotifySession {
 }
 
 impl SpotifySession {
-    async fn replace_active(
-        &self,
-        next: Option<ActiveConnectSession>,
-    ) -> Option<ActiveConnectSession> {
-        let mut guard = self.active.lock().await;
-        if self.stopped.load(Ordering::SeqCst) {
-            return next;
-        }
-        std::mem::replace(&mut *guard, next)
-    }
-
     async fn shutdown_active(active: ActiveConnectSession) {
         let _ = active.cancel_tx.send(true);
         active.session.on_stop().await;
@@ -119,22 +113,39 @@ impl SpotifySession {
         let (event_tx, event_rx) = mpsc::channel(32);
         match self.backend.add_user(req, event_tx).await {
             Ok(connect_session) => {
+                // Stop any previously active session BEFORE spawning the new
+                // pump so two backend pumps can never interleave commands.
+                let previous = {
+                    let mut guard = self.active.lock().await;
+                    if self.stopped.load(Ordering::SeqCst) {
+                        drop(guard);
+                        connect_session.on_stop().await;
+                        return;
+                    }
+                    guard.take()
+                };
+                if let Some(old) = previous {
+                    Self::shutdown_active(old).await;
+                }
+
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 let session_id = ctx.session_id.clone();
                 let playback = ctx.playback_controller();
-                let pump_task = tokio::spawn(pump_backend_events(
-                    session_id, event_rx, playback, cancel_rx,
-                ));
-                let candidate = ActiveConnectSession {
-                    session: connect_session,
-                    cancel_tx,
-                    pump_task,
-                };
-                if let Some(old_or_rejected) = self.replace_active(Some(candidate)).await {
-                    Self::shutdown_active(old_or_rejected).await;
-                }
-                if self.stopped.load(Ordering::SeqCst) {
-                    return;
+                {
+                    let mut guard = self.active.lock().await;
+                    if self.stopped.load(Ordering::SeqCst) {
+                        drop(guard);
+                        connect_session.on_stop().await;
+                        return;
+                    }
+                    let pump_task = tokio::spawn(pump_backend_events(
+                        session_id, event_rx, playback, cancel_rx,
+                    ));
+                    *guard = Some(ActiveConnectSession {
+                        session: connect_session,
+                        cancel_tx,
+                        pump_task,
+                    });
                 }
                 ctx.send_custom(
                     SPOTIFY_NAMESPACE,
@@ -180,6 +191,7 @@ async fn pump_backend_events(
 ) {
     loop {
         let event = tokio::select! {
+            biased;
             _ = cancel_rx.wait_for(|&stopped| stopped) => break,
             event = event_rx.recv() => event,
         };
@@ -241,16 +253,9 @@ impl AppSession for SpotifySession {
             }
             Err(protocol::ParseError::InvalidAddUserPayload) => {
                 tracing::warn!("rejected malformed Spotify addUser payload");
-                let ids = data
-                    .get("payload")
-                    .and_then(|p| p.get("interactionIDs"))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
+                let ids = protocol::extract_interaction_ids(
+                    data.get("payload").and_then(Value::as_object),
+                );
                 ctx.send_custom(SPOTIFY_NAMESPACE, protocol::invalid_add_user_error(&ids))
                     .await;
                 MessageDisposition::Handled
@@ -443,14 +448,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manifest_declares_app_id_namespace_and_mdns_subtype() {
-        let app = SpotifyApp::default();
-        let manifest = app.manifest();
-        assert_eq!(manifest.app_key, "spotify");
-        assert_eq!(manifest.app_ids, &["CC32E753"]);
-        assert_eq!(manifest.display_name, "Spotify");
-        assert_eq!(manifest.namespaces, &[SPOTIFY_NAMESPACE]);
-        assert_eq!(manifest.mdns_subtypes, &["CC32E753"]);
+    async fn manifest_declares_app_id_namespace_and_conditional_mdns_subtype() {
+        let unconfigured = SpotifyApp::default().manifest();
+        assert_eq!(unconfigured.app_key, "spotify");
+        assert_eq!(unconfigured.app_ids, &["CC32E753"]);
+        assert_eq!(unconfigured.display_name, "Spotify");
+        assert_eq!(unconfigured.namespaces, &[SPOTIFY_NAMESPACE]);
+        assert!(unconfigured.mdns_subtypes.is_empty());
+
+        let mock_backend = Arc::new(MockBackend {
+            session: Arc::new(MockConnectSession {
+                playback_updates: Mutex::new(Vec::new()),
+                volume_updates: Mutex::new(Vec::new()),
+                stopped: AtomicBool::new(false),
+            }),
+            events_out: Mutex::new(None),
+            fail_with: Mutex::new(None),
+            last_request: Mutex::new(None),
+        });
+        let configured = SpotifyApp::with_backend(mock_backend).manifest();
+        assert_eq!(configured.mdns_subtypes, &["CC32E753"]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_pump_stops_before_draining_buffered_events() {
+        let playback = Arc::new(CapturingPlayback::default());
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let (cancel_tx, cancel_rx) = watch::channel(true);
+        let _ = cancel_tx;
+        event_tx.send(SpotifyBackendEvent::Play).await.unwrap();
+        event_tx.send(SpotifyBackendEvent::Pause).await.unwrap();
+        pump_backend_events("s".into(), event_rx, playback.clone(), cancel_rx).await;
+        assert!(playback.ops.lock().await.is_empty());
     }
 
     #[tokio::test]
@@ -707,6 +736,7 @@ mod tests {
             current_time: 12.0,
             duration: Some(180.0),
             idle_reason: None,
+            content_id: None,
         };
         let vol_state = VolumeState {
             level: 0.7,

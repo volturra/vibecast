@@ -1,7 +1,8 @@
-//! DRM license and manifest proxy contracts.
+//! DRM license, manifest, and byte-source media proxy contracts.
 //!
-//! The bridge exposes `POST /license/{session}` and
-//! `GET /manifest/{session}/{route}` routes. Resolution is delegated to
+//! The bridge exposes `POST /license/{session}`,
+//! `GET/HEAD /manifest/{session}/{route}`, and
+//! `GET/HEAD /media/{session}/{route}` routes. Resolution is delegated to
 //! session-scoped handlers registered by the coordinator. Requests and
 //! responses carry validated [`HeaderMap`]s and typed [`RouteId`] selectors so
 //! the proxy path never round-trips headers or route ids through lossy string
@@ -215,7 +216,8 @@ pub struct MediaProxyRequest {
     pub session_id: String,
     /// Route selector (parsed from the `{route}` path segment).
     pub route_id: RouteId,
-    /// HTTP method (`GET` or `HEAD`).
+    /// HTTP method (`GET` in bridge requests; the bridge answers `HEAD` from
+    /// [`MediaHandler::media_meta`] without calling `handle_media`).
     pub method: http::Method,
     /// Filtered request headers.
     pub headers: HeaderMap,
@@ -228,15 +230,20 @@ pub struct MediaProxyRequest {
 /// A byte-range media response returned by a [`MediaHandler`].
 #[derive(Debug, Clone)]
 pub struct MediaProxyResponse {
-    /// Slice bytes (empty for `HEAD` or error responses).
+    /// Slice bytes for `[start, end_exclusive)` (or optional diagnostic body on
+    /// non-416 error responses, forwarded verbatim by the bridge).
     pub body: bytes::Bytes,
     /// Content type to serve.
     pub content_type: String,
     /// Total length of the underlying media resource, if known.
     pub total_len: Option<u64>,
-    /// HTTP status (200, 206, 404, 416, 502, ...).
+    /// HTTP status. The bridge normalizes non-error codes (`< 400`) to `206`
+    /// for ranged requests and `200` for non-ranged requests; errors (`>= 400`)
+    /// are forwarded before streaming starts, or abort the stream with an I/O
+    /// error once `200 OK` headers have been sent.
     pub status: u16,
-    /// Optional additional response headers.
+    /// Optional extra headers (currently ignored by the player bridge's
+    /// `/media/` route, which generates its own range and caching headers).
     pub headers: HeaderMap,
 }
 

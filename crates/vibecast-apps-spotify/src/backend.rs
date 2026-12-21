@@ -134,8 +134,8 @@ impl SpotifyConnectInfo {
 
 /// Decoded `addUser` payload handed to [`SpotifyConnectBackend::add_user`].
 ///
-/// The custom [`fmt::Debug`] implementation redacts sensitive fields so
-/// credentials can never leak through logs or panic messages.
+/// The custom [`fmt::Debug`] implementation omits `user_name`,
+/// `hashed_user_name`, and `blob` values so they do not appear in debug output.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SpotifyAddUserRequest {
     /// Plaintext username, if supplied by the sender.
@@ -237,13 +237,20 @@ pub trait SpotifyConnectSession: Send + Sync {
     /// Mirror receiver output volume changes back to Connect.
     async fn on_volume_update(&self, _volume: VolumeState) {}
 
-    /// Tear down the Connect session before the Cast session stops.
+    /// Tear down this Connect session (called on session replacement, stop, or
+    /// shutdown race).
     async fn on_stop(&self) {}
 }
 
 /// Pluggable backend implementing Spotify Connect login, key exchange, and streaming.
 #[async_trait]
 pub trait SpotifyConnectBackend: Send + Sync {
+    /// Whether this backend can authenticate users and should advertise the
+    /// `_CC32E753._sub._googlecast._tcp.local.` mDNS subtype.
+    fn has_backend(&self) -> bool {
+        true
+    }
+
     /// Return metadata to advertise in `getInfoResponse`.
     fn info(&self, receiver: &ReceiverContext) -> SpotifyConnectInfo;
 
@@ -264,6 +271,10 @@ pub struct UnconfiguredConnectBackend;
 
 #[async_trait]
 impl SpotifyConnectBackend for UnconfiguredConnectBackend {
+    fn has_backend(&self) -> bool {
+        false
+    }
+
     fn info(&self, receiver: &ReceiverContext) -> SpotifyConnectInfo {
         let mut info = SpotifyConnectInfo::from_receiver(receiver);
         info.availability = "UNAVAILABLE".to_string();

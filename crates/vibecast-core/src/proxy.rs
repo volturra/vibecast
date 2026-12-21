@@ -1,4 +1,4 @@
-//! Session-scoped DRM-license and manifest proxy handler.
+//! Session-scoped DRM-license, manifest, and byte-source media proxy handler.
 //!
 //! Handles the proxied license/manifest requests and the stream-URL rewriting.
 //! Registered with the player bridge under the session id, it runs inside the
@@ -424,17 +424,21 @@ impl ManifestHandler for SessionProxy {
     }
 }
 
+fn media_content_type(raw: &str) -> String {
+    if raw.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 #[async_trait]
 impl MediaHandler for SessionProxy {
     async fn media_meta(&self, route_id: RouteId) -> Option<MediaProxyMeta> {
         self.media_routes
             .get(&route_id)
             .map(|route| MediaProxyMeta {
-                content_type: if route.content_type.is_empty() {
-                    "application/octet-stream".to_string()
-                } else {
-                    route.content_type.clone()
-                },
+                content_type: media_content_type(&route.content_type),
                 total_len: route.source.len(),
             })
     }
@@ -443,11 +447,7 @@ impl MediaHandler for SessionProxy {
         let Some(route) = self.media_routes.get(&request.route_id) else {
             return Ok(error_media(404, "unknown media route"));
         };
-        let content_type = if route.content_type.is_empty() {
-            "application/octet-stream".to_string()
-        } else {
-            route.content_type.clone()
-        };
+        let content_type = media_content_type(&route.content_type);
         let total_len = route.source.len();
         if request.method == http::Method::HEAD {
             return Ok(MediaProxyResponse {
@@ -677,7 +677,7 @@ pub(crate) fn collect_routes(
 
 /// Rewrite stream URLs to point at the bridge proxy routes.
 ///
-/// `media_session_id` is appended to each manifest/media proxy URL as a cache-buster
+/// Appends `media_session_id` to each manifest and media proxy URL as a cache-buster
 /// (`?v=...`). Without it, two LOADs against the same session produce identical
 /// proxy URLs (`/manifest/{session}/m0.mpd`, `/media/{session}/b0`), and players
 /// (browser Shaka, Kodi InputStream) serve the first stream's cached response for

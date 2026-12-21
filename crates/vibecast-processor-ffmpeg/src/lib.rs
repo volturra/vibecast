@@ -45,7 +45,10 @@ const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
 /// Upper bound on range requests for one relay source download.
 const MAX_RANGE_REQUESTS: usize = 256;
 /// Chunk size used when draining an in-process [`MediaByteSource`] to disk.
-const BYTE_SOURCE_CHUNK_BYTES: u64 = 256 * 1024;
+const BYTE_SOURCE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+/// In-memory buffer size for temp-file writes in `download_validated_audio` and
+/// `download_byte_source`.
+const BYTE_SOURCE_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Output encoding strategy when preparing media via `ffmpeg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,11 +489,7 @@ impl FfmpegAudioProcessor {
 
         let src_path = self.relay.allocate_temp_path("src");
         let fetched_src_guard = TempFileCleanup::new(src_path.clone());
-        let max_src_bytes = self
-            .config
-            .max_media_bytes
-            .saturating_mul(2)
-            .max(self.config.max_media_bytes);
+        let max_src_bytes = self.config.max_media_bytes.saturating_mul(2);
 
         download_byte_source(
             source,
@@ -772,9 +771,10 @@ async fn download_validated_audio(
         .filter(|(name, _)| !name.trim().eq_ignore_ascii_case("range"))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    let mut file = tokio::fs::File::create(dest_path)
+    let raw_file = tokio::fs::File::create(dest_path)
         .await
         .map_err(|e| MediaProcessError::ProcessingFailed(format!("creating source temp: {e}")))?;
+    let mut file = tokio::io::BufWriter::with_capacity(BYTE_SOURCE_WRITE_BUFFER_BYTES, raw_file);
     let mut total: u64 = 0;
     let mut cancel_watch = cancel_rx.clone();
     // `timeout` bounds the whole download, however many range requests it takes.
@@ -919,9 +919,10 @@ async fn download_byte_source(
         ));
     }
 
-    let mut file = tokio::fs::File::create(dest_path)
+    let raw_file = tokio::fs::File::create(dest_path)
         .await
         .map_err(|e| MediaProcessError::ProcessingFailed(format!("creating source temp: {e}")))?;
+    let mut file = tokio::io::BufWriter::with_capacity(BYTE_SOURCE_WRITE_BUFFER_BYTES, raw_file);
     let mut total: u64 = 0;
     let mut cancel_watch = cancel_rx.clone();
     let deadline = tokio::time::Instant::now() + timeout;

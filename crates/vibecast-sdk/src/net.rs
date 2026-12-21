@@ -89,6 +89,71 @@ pub async fn validate_outbound_dns(parsed: &Url, allow_loopback: bool) -> Result
     Ok(())
 }
 
+fn parse_ascii_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+/// Parse a single HTTP `Range: bytes=...` header value against an optional
+/// known `total_len`.
+///
+/// Accepts `bytes=START-END`, `bytes=START-`, and `bytes=-SUFFIX` (rejecting
+/// non-ASCII-digit characters such as `+`, empty specs, multi-ranges,
+/// inverted bounds, zero suffixes, and out-of-range offsets). Returns the
+/// half-open interval `(start, end_exclusive)`, where `end_exclusive: None`
+/// means open-ended through EOF (including `bytes=START-18446744073709551615`
+/// when `total_len` is `None`).
+pub fn parse_byte_range(raw: &str, total_len: Option<u64>) -> Option<(u64, Option<u64>)> {
+    let trimmed = raw.trim();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.is_empty() || spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        let suffix = parse_ascii_u64(end_str)?;
+        if suffix == 0 {
+            return None;
+        }
+        let total = total_len?;
+        if total == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, Some(total)));
+    }
+
+    let start = parse_ascii_u64(start_str)?;
+    if total_len == Some(0) || total_len.is_some_and(|total| start >= total) {
+        return None;
+    }
+    if end_str.is_empty() {
+        return Some((start, total_len));
+    }
+
+    let end = parse_ascii_u64(end_str)?;
+    if end < start {
+        return None;
+    }
+    let end_exclusive = match total_len {
+        Some(total) => {
+            let clamped = end.min(total - 1);
+            Some(clamped.checked_add(1)?)
+        }
+        None => end.checked_add(1),
+    };
+    Some((start, end_exclusive))
+}
+
 /// [`reqwest::dns::Resolve`] implementation that validates every resolved
 /// socket address via [`filter_resolved_addrs`] before connecting.
 #[derive(Debug, Clone, Copy)]

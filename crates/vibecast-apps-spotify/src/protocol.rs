@@ -33,7 +33,7 @@ pub(crate) enum ParseError {
     InvalidAddUserPayload,
 }
 
-fn extract_interaction_ids(payload: Option<&Map<String, Value>>) -> Vec<String> {
+pub(crate) fn extract_interaction_ids(payload: Option<&Map<String, Value>>) -> Vec<String> {
     let Some(Value::Array(items)) = payload.and_then(|p| p.get("interactionIDs")) else {
         return Vec::new();
     };

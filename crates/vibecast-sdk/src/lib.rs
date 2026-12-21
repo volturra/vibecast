@@ -97,7 +97,7 @@ pub use error::{LaunchError, MediaResolveCode, MediaResolveError};
 pub use license::{LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRoute};
 pub use net::{
     build_hardened_http_client, filter_resolved_addrs, format_url_host, is_loopback_host_str,
-    is_loopback_ip, is_restricted_ip, read_body_bounded, validate_outbound_dns,
+    is_loopback_ip, is_restricted_ip, parse_byte_range, read_body_bounded, validate_outbound_dns,
     validate_outbound_parsed_url, validate_outbound_url, SsrfSafeResolver,
 };
 pub use pipeline::{

@@ -110,14 +110,6 @@ impl CastServiceTxt {
             ("rm", self.rm.clone()),
         ]
     }
-
-    #[cfg(feature = "mdns")]
-    fn as_map(&self) -> std::collections::HashMap<String, String> {
-        self.pairs()
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect()
-    }
 }
 
 fn clean_device_id(device_id: &str) -> String {
@@ -166,7 +158,7 @@ fn format_uuid(clean_id: &str) -> Option<String> {
 }
 
 /// The portable identity of a Cast advertisement: the service instance label,
-/// SRV host target, port, and TXT record.
+/// SRV host target, port, TXT record, and any opted-in app-ID subtypes.
 ///
 /// This carries no networking state. On desktop it feeds `MdnsResponder`; on
 /// platforms with native discovery it feeds the frontend's own registration
@@ -229,9 +221,10 @@ impl CastAdvertisement {
         self
     }
 
-    /// Opt into advertising additional Cast app-ID mDNS subtypes
-    /// (`_<ID>._sub._googlecast._tcp.local.`). Invalid labels are dropped and
-    /// duplicates are ignored case-insensitively while preserving order.
+    /// Replace the advertised Cast app-ID mDNS subtypes
+    /// (`_<ID>._sub._googlecast._tcp.local.`). Leading/trailing whitespace is
+    /// trimmed, invalid labels are dropped, and duplicates are ignored
+    /// case-insensitively while preserving order.
     #[must_use]
     pub fn with_subtypes<I, S>(mut self, subtypes: I) -> Self
     where
@@ -309,38 +302,45 @@ impl CastAdvertisement {
 
 /// Build the mDNS `ServiceInfo` for the given service domain (either the base
 /// `_googlecast._tcp.local.` or a subtype `_<ID>._sub._googlecast._tcp.local.`).
+///
+/// TXT pairs are passed as an ordered slice (never a `HashMap`) so every
+/// daemon emits byte-identical TXT rdata and never triggers self-conflict
+/// renaming during probing when multiple subtype daemons share one fullname.
 #[cfg(feature = "mdns")]
 fn service_info_for(
     advertisement: &CastAdvertisement,
     ty_domain: &str,
 ) -> Result<mdns_sd::ServiceInfo, DiscoveryError> {
+    let pairs = advertisement.txt.pairs();
+    let ordered: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let info = mdns_sd::ServiceInfo::new(
         ty_domain,
         &advertisement.instance,
         &advertisement.server,
         "",
         advertisement.port,
-        advertisement.txt.as_map(),
+        ordered.as_slice(),
     )
     .map_err(|e| DiscoveryError::Mdns(e.to_string()))?
     .enable_addr_auto();
     Ok(info)
 }
 
-#[cfg(all(feature = "mdns", test))]
-fn service_info(advertisement: &CastAdvertisement) -> Result<mdns_sd::ServiceInfo, DiscoveryError> {
-    service_info_for(advertisement, SERVICE_TYPE)
-}
-
 #[cfg(feature = "mdns")]
-fn shutdown_daemon(daemon: mdns_sd::ServiceDaemon) {
-    match daemon.shutdown() {
-        Ok(status) => {
-            if let Err(error) = status.recv_timeout(std::time::Duration::from_secs(2)) {
-                tracing::warn!(%error, "timed out waiting for mDNS responder to stop");
-            }
+fn shutdown_daemons(daemons: impl IntoIterator<Item = mdns_sd::ServiceDaemon>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut pending = Vec::new();
+    for daemon in daemons {
+        match daemon.shutdown() {
+            Ok(status) => pending.push(status),
+            Err(error) => tracing::warn!(%error, "failed to request mDNS responder shutdown"),
         }
-        Err(error) => tracing::warn!(%error, "failed to request mDNS responder shutdown"),
+    }
+    for status in pending {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if let Err(error) = status.recv_timeout(remaining) {
+            tracing::warn!(%error, "timed out waiting for mDNS responder to stop");
+        }
     }
 }
 
@@ -356,17 +356,19 @@ pub struct MdnsResponder {
 impl MdnsResponder {
     /// Start advertising the base `_googlecast._tcp` service and any opted-in
     /// app-ID subtypes (`_<ID>._sub._googlecast._tcp.local.`).
-    ///
-    /// Because `mdns-sd` stores only one `sub_domain` per `ServiceInfo` and
-    /// keys services by lowercase `fullname`, we use:
-    /// - 0 subtypes: 1 daemon registering `_googlecast._tcp.local.`
-    /// - 1 subtype: 1 daemon registering `_<ID>._sub._googlecast._tcp.local.`
-    ///   (which answers both the base and subtype PTR records)
-    /// - 2 or more subtypes: 1 daemon per subtype, all sharing the identical
-    ///   instance name so senders never observe duplicate Chromecasts.
     pub fn start(advertisement: &CastAdvertisement) -> Result<Self, DiscoveryError> {
         use mdns_sd::ServiceDaemon;
 
+        // `mdns-sd` 0.20.1 holds only one `sub_domain` per `ServiceInfo` and
+        // keys `my_services` by lowercase `fullname`:
+        // - 0 subtypes: 1 daemon registering `_googlecast._tcp.local.`
+        // - 1 subtype: 1 daemon registering `_<ID>._sub._googlecast._tcp.local.`
+        //   (answers both base and subtype PTR records)
+        // - 2+ subtypes: 1 daemon per subtype with identical instance name and
+        //   byte-identical ordered TXT rdata so probing never triggers rename.
+        // Known `mdns-sd` 0.20.1 limits: subtype matching is case-sensitive
+        // (Cast app IDs are uppercase hex), and known-answer suppression of the
+        // base PTR also suppresses the subtype PTR additional record.
         let domains = advertisement.subtype_domains();
         let target_domains: Vec<String> = if domains.is_empty() {
             vec![SERVICE_TYPE.to_string()]
@@ -374,54 +376,38 @@ impl MdnsResponder {
             domains
         };
 
-        let mut daemons = Vec::with_capacity(target_domains.len());
-        for domain in &target_domains {
-            let daemon = match ServiceDaemon::new() {
-                Ok(d) => d,
-                Err(e) => {
-                    for started in daemons {
-                        shutdown_daemon(started);
-                    }
-                    return Err(DiscoveryError::Mdns(e.to_string()));
-                }
-            };
-            let info = match service_info_for(advertisement, domain) {
-                Ok(info) => info,
-                Err(err) => {
-                    shutdown_daemon(daemon);
-                    for started in daemons {
-                        shutdown_daemon(started);
-                    }
-                    return Err(err);
-                }
-            };
-            if let Err(e) = daemon.register(info) {
-                shutdown_daemon(daemon);
-                for started in daemons {
-                    shutdown_daemon(started);
-                }
-                return Err(DiscoveryError::Mdns(e.to_string()));
-            }
-            daemons.push(daemon);
+        // Build and validate all ServiceInfos before spawning any daemon.
+        let infos: Vec<mdns_sd::ServiceInfo> = target_domains
+            .iter()
+            .map(|domain| service_info_for(advertisement, domain))
+            .collect::<Result<_, _>>()?;
+
+        let mut responder = Self {
+            daemons: Vec::with_capacity(infos.len()),
+        };
+        for info in infos {
+            let daemon = ServiceDaemon::new().map_err(|e| DiscoveryError::Mdns(e.to_string()))?;
+            let registered = daemon.register(info);
+            responder.daemons.push(daemon);
+            registered.map_err(|e| DiscoveryError::Mdns(e.to_string()))?;
         }
 
         tracing::info!(
             service = %advertisement.fullname(),
             subtypes = ?advertisement.subtypes(),
-            daemons = daemons.len(),
+            daemons = responder.daemons.len(),
             "mDNS advertisement started"
         );
-        Ok(Self { daemons })
+        Ok(responder)
     }
 
-    /// Stop advertising and shut down every responder daemon.
-    ///
-    /// Waits (bounded) for each daemon to send its goodbye packets and exit,
-    /// so a quick restart of the same identity doesn't race cached records.
+    /// Stop advertising and shut down every responder daemon in parallel
+    /// against a single shared 2s deadline.
     pub fn stop(&mut self) {
-        for daemon in self.daemons.drain(..) {
-            shutdown_daemon(daemon);
+        if self.daemons.is_empty() {
+            return;
         }
+        shutdown_daemons(self.daemons.drain(..));
     }
 }
 
@@ -502,7 +488,7 @@ mod tests {
             8009,
         );
 
-        let base = service_info(&ad).unwrap();
+        let base = service_info_for(&ad, SERVICE_TYPE).unwrap();
         assert_eq!(base.get_type(), SERVICE_TYPE);
         assert_eq!(base.get_port(), 8009);
         assert!(base.get_fullname().starts_with("vibecast-"));
@@ -579,5 +565,22 @@ mod tests {
         assert_eq!(responder.daemons.len(), 2);
         responder.stop();
         assert!(responder.daemons.is_empty());
+    }
+
+    #[cfg(feature = "mdns")]
+    #[test]
+    fn service_info_txt_order_is_deterministic_across_daemons() {
+        let ad = CastAdvertisement::new("Living Room", "Chromecast", "dev-det", 8009)
+            .with_subtypes(["CC32E753", "DEADBEEF"]);
+        let domains = ad.subtype_domains();
+        let a = service_info_for(&ad, &domains[0]).unwrap();
+        let b = service_info_for(&ad, &domains[1]).unwrap();
+        let a_keys: Vec<_> = a.get_properties().iter().map(|p| p.key()).collect();
+        let b_keys: Vec<_> = b.get_properties().iter().map(|p| p.key()).collect();
+        assert_eq!(a_keys, b_keys);
+        assert_eq!(
+            a_keys,
+            vec!["ve", "md", "fn", "id", "cd", "ca", "bs", "st", "nf", "ic", "rs", "rm"]
+        );
     }
 }

@@ -78,8 +78,21 @@ pub trait MediaByteSource: fmt::Debug + Send + Sync {
     /// Read bytes in the half-open interval `[start, end_exclusive)`.
     ///
     /// When `end_exclusive` is `None`, read from `start` through the end of the
-    /// source. Callers that need bounded memory should supply an explicit
+    /// source. Callers that need bounded memory supply an explicit
     /// `end_exclusive`.
+    ///
+    /// Implementor contract:
+    /// - Return at most `end_exclusive - start` bytes when `end_exclusive` is
+    ///   `Some`; callers reject oversized responses as errors (`502` on the
+    ///   HTTP bridge, `ProcessingFailed` in `vibecast-processor-ffmpeg`).
+    /// - Short reads are allowed: ranged HTTP `GET` returns a single shorter
+    ///   `206 Partial Content` for the bytes read, while non-ranged HTTP `GET`
+    ///   and `vibecast-processor-ffmpeg` loop until `len()` or EOF.
+    /// - At or past EOF, return `Ok(Bytes::new())` (especially for
+    ///   unknown-length sources, since callers treat
+    ///   `Err(MediaByteError::InvalidRange)` as a mid-stream error rather than
+    ///   EOF). Returning `Ok(Bytes::new())` before an advertised `len()` is
+    ///   treated as an unexpected EOF.
     async fn read_range(
         &self,
         start: u64,
@@ -377,5 +390,42 @@ mod tests {
             a.read_range(2, Some(5)).await.unwrap(),
             Bytes::from_static(b"cde")
         );
+    }
+
+    #[test]
+    fn parse_byte_range_enforces_strict_rfc_bounds() {
+        use crate::parse_byte_range;
+        assert_eq!(parse_byte_range("bytes=2-5", Some(16)), Some((2, Some(6))));
+        assert_eq!(
+            parse_byte_range("BYTES= 2 - ", Some(16)),
+            Some((2, Some(16)))
+        );
+        assert_eq!(parse_byte_range("bytes=-4", Some(16)), Some((12, Some(16))));
+        assert_eq!(
+            parse_byte_range("bytes=0-100", Some(16)),
+            Some((0, Some(16)))
+        );
+        assert_eq!(
+            parse_byte_range(&format!("bytes=0-{}", u64::MAX), None),
+            Some((0, None))
+        );
+        for bad in [
+            "",
+            "bytes=",
+            "bytes=+0-3",
+            "bytes=-+4",
+            "bytes=-0",
+            "bytes=5-2",
+            "bytes=0-1,3-4",
+            "bytes=16-20",
+            "items=0-1",
+        ] {
+            assert!(
+                parse_byte_range(bad, Some(16)).is_none(),
+                "accepted {bad:?}"
+            );
+        }
+        assert!(parse_byte_range("bytes=-4", None).is_none());
+        assert!(parse_byte_range("bytes=0-0", Some(0)).is_none());
     }
 }

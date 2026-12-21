@@ -1399,7 +1399,8 @@ mod tests {
             .expect("Spotify app CC32E753 must be registered");
         assert_eq!(app.manifest.app_key, "spotify");
         assert_eq!(app.manifest.display_name, "Spotify");
-        assert_eq!(app.manifest.mdns_subtypes, &["CC32E753"]);
-        assert_eq!(registry.mdns_subtypes(), vec!["CC32E753"]);
+        // Unconfigured built-in backend must not advertise _CC32E753._sub over mDNS.
+        assert!(app.manifest.mdns_subtypes.is_empty());
+        assert!(registry.mdns_subtypes().is_empty());
     }
 }
