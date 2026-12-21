@@ -218,7 +218,7 @@ pub struct MediaImage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaMetadata {
-    /// Metadata schema selector (0 = generic, 1 = movie, ...).
+    /// Metadata schema selector (0 = generic, 1 = movie, 2 = TV show, 3 = music track, ...).
     #[serde(default)]
     pub metadata_type: u8,
     /// Title.
@@ -236,6 +236,27 @@ pub struct MediaMetadata {
     /// Episode number (TV).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode: Option<u32>,
+    /// Track artist (music).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    /// Album artist (music).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    /// Album name (music).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_name: Option<String>,
+    /// Composer (music).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer: Option<String>,
+    /// Track number (music).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_number: Option<u32>,
+    /// Disc number (music).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_number: Option<u32>,
+    /// ISO-8601 release date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
     /// Associated images.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<MediaImage>,

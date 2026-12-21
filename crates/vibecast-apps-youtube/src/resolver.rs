@@ -750,6 +750,7 @@ fn playback_media(
         })
         .unwrap_or_default();
 
+    let author = details.as_ref().and_then(|details| details.author.clone());
     Ok(PlaybackMedia {
         session_id: String::new(),
         streams: vec![PlaybackStream::inline_manifest(
@@ -761,7 +762,12 @@ fn playback_media(
             .as_ref()
             .and_then(|details| details.video_id.clone()),
         title: details.as_ref().and_then(|details| details.title.clone()),
-        subtitle: details.as_ref().and_then(|details| details.author.clone()),
+        subtitle: author.clone(),
+        artist: author,
+        album_artist: None,
+        album_name: None,
+        track_number: None,
+        disc_number: None,
         images,
         duration,
         autoplay: true,
@@ -2114,6 +2120,7 @@ mod tests {
         assert!(manifest.contains("<Label>English</Label>"));
         assert_eq!(media.title.as_deref(), Some("Example"));
         assert_eq!(media.subtitle.as_deref(), Some("Channel"));
+        assert_eq!(media.artist.as_deref(), Some("Channel"));
         assert!((media.duration.unwrap() - 213.04).abs() < 0.001);
         assert_eq!(media.start_time, 12.5);
     }
