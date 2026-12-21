@@ -24,10 +24,10 @@ use vibecast_cast::{namespace as ns, ConnectionHandle, ServerEvent};
 use vibecast_messages::{
     extract_request_id, ApplicationStatus, CastNamespace, ConnectionMessage, DeviceInfoResponse,
     GetDeviceInfoRequest, IdleReason, InvalidRequestResponse, LaunchErrorResponse, LaunchRequest,
-    LoadFailedResponse, LoadRequest, MediaInvalidRequestResponse, MediaRequest,
-    MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState, QueueItemIdsResponse,
-    QueueItemsResponse, ReceiverRequest, ReceiverStatus, ReceiverStatusResponse, SetupRequest,
-    SetupResponse, Volume,
+    LoadFailedResponse, LoadRequest, MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse,
+    MediaRequest, MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState,
+    QueueItemIdsResponse, QueueItemsResponse, ReceiverRequest, ReceiverStatus,
+    ReceiverStatusResponse, SetupRequest, SetupResponse, Volume,
 };
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
 use vibecast_proto::CastMessage;
@@ -328,6 +328,8 @@ struct Session {
     pipeline_lock: Arc<AsyncMutex<()>>,
     /// In-flight async resolve/pipeline task for this session.
     pipeline_task: Option<JoinHandle<()>>,
+    /// Whether a sender-announced `LOAD` is currently resolving or running the pipeline.
+    media_load_in_flight: bool,
     /// Whether `MediaPipeline::run` has been entered for the current playback lifecycle.
     pipeline_entered: Arc<AtomicBool>,
     /// Completion signal for the most recently queued async `on_session_stop` notification.
@@ -805,6 +807,7 @@ impl DeviceHub {
             media_generation: 0,
             pipeline_lock: Arc::new(AsyncMutex::new(())),
             pipeline_task: None,
+            media_load_in_flight: false,
             pipeline_entered: Arc::new(AtomicBool::new(false)),
             last_pipeline_stop: None,
             jobs: jobs_tx,
@@ -997,23 +1000,95 @@ impl DeviceHub {
         match request {
             MediaRequest::Load(load) => self.media_load(conn_id, transport, source, load).await,
             MediaRequest::Play(r) => {
+                if !self
+                    .validate_media_session(
+                        conn_id,
+                        transport,
+                        source,
+                        r.request_id,
+                        r.media_session_id,
+                        false,
+                    )
+                    .await
+                {
+                    return;
+                }
                 tracing::debug!(session_id = %transport, request_id = r.request_id, "PLAY");
                 self.play(transport, r.request_id).await;
             }
             MediaRequest::Pause(r) => {
+                if !self
+                    .validate_media_session(
+                        conn_id,
+                        transport,
+                        source,
+                        r.request_id,
+                        r.media_session_id,
+                        false,
+                    )
+                    .await
+                {
+                    return;
+                }
                 tracing::debug!(session_id = %transport, request_id = r.request_id, "PAUSE");
                 self.pause(transport, r.request_id).await;
             }
             MediaRequest::Seek(r) => {
+                if !self
+                    .validate_media_session(
+                        conn_id,
+                        transport,
+                        source,
+                        r.request_id,
+                        r.media_session_id,
+                        false,
+                    )
+                    .await
+                {
+                    return;
+                }
                 let position = r.current_time;
-                tracing::debug!(session_id = %transport, request_id = r.request_id, position, "SEEK");
-                self.seek(transport, r.request_id, position).await;
+                tracing::debug!(
+                    session_id = %transport,
+                    request_id = r.request_id,
+                    position,
+                    resume_state = ?r.resume_state,
+                    "SEEK"
+                );
+                self.seek(transport, r.request_id, position, r.resume_state.as_deref())
+                    .await;
             }
             MediaRequest::Stop(r) => {
+                if !self
+                    .validate_media_session(
+                        conn_id,
+                        transport,
+                        source,
+                        r.request_id,
+                        r.media_session_id,
+                        true,
+                    )
+                    .await
+                {
+                    return;
+                }
                 tracing::debug!(session_id = %transport, request_id = r.request_id, "STOP");
                 self.stop_playback(transport, r.request_id).await;
             }
             MediaRequest::SetVolume(r) => {
+                if !self
+                    .validate_media_session(
+                        conn_id,
+                        transport,
+                        source,
+                        r.request_id,
+                        r.media_session_id,
+                        false,
+                    )
+                    .await
+                {
+                    return;
+                }
                 tracing::debug!(
                     session_id = %transport,
                     sender = %source,
@@ -1088,7 +1163,7 @@ impl DeviceHub {
                     .current_time
                     .filter(|pos| pos.is_finite() && jump == 0 && has_media)
                 {
-                    self.seek(transport, r.request_id, pos.max(0.0)).await;
+                    self.seek(transport, r.request_id, pos.max(0.0), None).await;
                 } else {
                     let response = session.coordinator.status_response(r.request_id);
                     self.send_to(conn_id, transport, source, ns::MEDIA, &response)
@@ -1096,6 +1171,36 @@ impl DeviceHub {
                 }
             }
         }
+    }
+
+    async fn validate_media_session(
+        &self,
+        conn_id: u64,
+        transport: &str,
+        source: &str,
+        request_id: i64,
+        media_session_id: i64,
+        allow_loading: bool,
+    ) -> bool {
+        let Some(session) = self.sessions.get(transport) else {
+            return false;
+        };
+        let has_active_media = session.coordinator.current_media.is_some()
+            && (session.coordinator.player_state != PlayerState::Idle
+                || (allow_loading && session.media_load_in_flight));
+        if !has_active_media {
+            let response = MediaInvalidPlayerStateResponse::new(request_id, "No media loaded");
+            self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                .await;
+            return false;
+        }
+        if media_session_id != session.coordinator.media_session_id {
+            let response = MediaInvalidRequestResponse::new(request_id, "INVALID_MEDIA_SESSION_ID");
+            self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                .await;
+            return false;
+        }
+        true
     }
 
     /// Apply a coordinator mutation and broadcast the resulting status. The
@@ -1144,10 +1249,25 @@ impl DeviceHub {
         self.notify_app(session_id).await;
     }
 
-    async fn seek(&mut self, session_id: &str, request_id: i64, position: f64) {
+    async fn seek(
+        &mut self,
+        session_id: &str,
+        request_id: i64,
+        position: f64,
+        resume_state: Option<&str>,
+    ) {
+        let target_state = match resume_state {
+            Some("PLAYBACK_START") => Some(PlayerState::Playing),
+            Some("PLAYBACK_PAUSE") => Some(PlayerState::Paused),
+            // PLAYBACK_UNCHANGED, omitted, and unknown values are seek-only.
+            _ => None,
+        };
         self.transition(session_id, request_id, |coordinator| {
             coordinator.current_time = position;
             coordinator.idle_reason = None;
+            if let Some(state) = target_state {
+                coordinator.player_state = state;
+            }
         })
         .await;
         self.player
@@ -1156,12 +1276,30 @@ impl DeviceHub {
                 position,
             })
             .await;
+        match target_state {
+            Some(PlayerState::Playing) => {
+                self.player
+                    .send(PlayerCommand::Play {
+                        session_id: session_id.to_string(),
+                    })
+                    .await;
+            }
+            Some(PlayerState::Paused) => {
+                self.player
+                    .send(PlayerCommand::Pause {
+                        session_id: session_id.to_string(),
+                    })
+                    .await;
+            }
+            _ => {}
+        }
         self.notify_app(session_id).await;
     }
 
     async fn stop_playback(&mut self, session_id: &str, request_id: i64) {
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.media_generation = session.media_generation.wrapping_add(1);
+            session.media_load_in_flight = false;
         }
         self.transition(session_id, request_id, |coordinator| {
             coordinator.set_idle(Some(IdleReason::Cancelled));
@@ -1295,6 +1433,7 @@ impl DeviceHub {
         });
         if let Some(session) = self.sessions.get_mut(transport) {
             session.pipeline_task = Some(handle);
+            session.media_load_in_flight = true;
         } else {
             handle.abort();
         }
@@ -1315,6 +1454,7 @@ impl DeviceHub {
         }
         if let Some(session) = self.sessions.get_mut(&session_id) {
             session.pipeline_task = None;
+            session.media_load_in_flight = false;
         }
 
         let media = match result {
@@ -1345,9 +1485,6 @@ impl DeviceHub {
                 tracing::warn!(%session_id, "app tried to load media without streams");
             }
             AppPlaybackCommand::Load(media) => {
-                if let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.coordinator.media_session_id += 1;
-                }
                 let Some((proc_ctx, generation, pipeline_lock, pipeline_entered, wait_prev_stop)) =
                     self.prepare_pipeline_context(&session_id)
                 else {
@@ -1376,13 +1513,14 @@ impl DeviceHub {
                 });
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.pipeline_task = Some(handle);
+                    session.media_load_in_flight = false;
                 } else {
                     handle.abort();
                 }
             }
             AppPlaybackCommand::Play => self.play(&session_id, 0).await,
             AppPlaybackCommand::Pause => self.pause(&session_id, 0).await,
-            AppPlaybackCommand::Seek(position) => self.seek(&session_id, 0, position).await,
+            AppPlaybackCommand::Seek(position) => self.seek(&session_id, 0, position, None).await,
             AppPlaybackCommand::Stop => {
                 tracing::debug!(session_id = %session_id, "app requested STOP");
                 self.stop_playback(&session_id, 0).await;
@@ -1402,9 +1540,15 @@ impl DeviceHub {
         }
         if let Some(session) = self.sessions.get_mut(&session_id) {
             session.pipeline_task = None;
+            session.media_load_in_flight = false;
         }
         match result {
-            Ok(media) => self.start_resolved_media(&session_id, 0, media).await,
+            Ok(media) => {
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.coordinator.media_session_id += 1;
+                }
+                self.start_resolved_media(&session_id, 0, media).await;
+            }
             Err(error) => {
                 tracing::warn!(%session_id, reason = %error.reason(), "app playback rejected by pipeline");
                 self.fail_to_idle(&session_id, 0).await;
