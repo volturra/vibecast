@@ -54,6 +54,8 @@ pub struct ReceiverParams {
     pub reports: mpsc::Receiver<PlayerReport>,
     /// Shared HTTP client.
     pub http: reqwest::Client,
+    /// Outbound HTTP request timeout propagated to app contexts.
+    pub http_timeout: std::time::Duration,
     /// Base data directory.
     pub data_dir: PathBuf,
     /// Allow proxy fetches against loopback targets (disabled by default).
@@ -235,6 +237,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         proxy,
         reports,
         http,
+        http_timeout,
         data_dir,
         allow_loopback_proxy,
         volume,
@@ -353,7 +356,8 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         pipeline,
         player_settings,
     })
-    .with_loopback_proxy(allow_loopback_proxy);
+    .with_loopback_proxy(allow_loopback_proxy)
+    .with_http_timeout(http_timeout);
     let hub_handle = hub.handle();
 
     let shutdown = CancellationToken::new();

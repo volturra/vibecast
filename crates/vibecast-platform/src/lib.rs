@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use vibecast_apps_audible::AudibleApp;
 use vibecast_apps_dazn::Dazn;
 use vibecast_apps_default_media::DefaultMedia;
 use vibecast_apps_primevideo::PrimeVideo;
@@ -493,7 +494,8 @@ pub async fn run(
     .await??;
 
     // --- shared HTTP client (apps and proxies) ---
-    let http = build_http_client(&config)?;
+    let http_timeout = resolve_http_timeout(&config);
+    let http = build_http_client(&config, http_timeout)?;
 
     // --- certificates / identity provider (shared across every per-player receiver) ---
     let identity_provider =
@@ -555,6 +557,7 @@ pub async fn run(
         registry,
         installation_id,
         http,
+        http_timeout,
         data_dir,
         model,
         volume: initial_volume(&config),
@@ -774,6 +777,7 @@ fn build_app_providers() -> Vec<Arc<dyn AppProvider>> {
         Arc::new(SpotifyApp::default()),
         Arc::new(YouTube::new()),
         Arc::new(Dazn::new()),
+        Arc::new(AudibleApp::default()),
         Arc::new(DefaultMedia::new()),
     ]
 }
@@ -1016,7 +1020,7 @@ fn initial_volume(config: &Config) -> Volume {
 
 const MAX_HTTP_TIMEOUT_SECS: f64 = 86_400.0;
 
-fn build_http_client(config: &Config) -> Result<reqwest::Client, PlatformError> {
+fn resolve_http_timeout(config: &Config) -> Duration {
     let raw = config.network.http_timeout;
     let timeout_secs = if raw.is_finite() && raw > 0.0 {
         if raw > MAX_HTTP_TIMEOUT_SECS {
@@ -1030,17 +1034,22 @@ fn build_http_client(config: &Config) -> Result<reqwest::Client, PlatformError> 
             raw
         }
     } else {
+        let default = vibecast_sdk::AppContext::DEFAULT_HTTP_TIMEOUT;
         tracing::warn!(
             configured_secs = raw,
-            default_secs = 15.0,
+            default_secs = default.as_secs_f64(),
             "invalid network.http_timeout; using default"
         );
-        15.0
+        return default;
     };
+    Duration::from_secs_f64(timeout_secs)
+}
+
+fn build_http_client(config: &Config, timeout: Duration) -> Result<reqwest::Client, PlatformError> {
     reqwest::Client::builder()
         .user_agent(&config.cast.user_agent)
         .cookie_store(true)
-        .timeout(Duration::from_secs_f64(timeout_secs))
+        .timeout(timeout)
         .build()
         .map_err(PlatformError::HttpClient)
 }
@@ -1100,6 +1109,7 @@ mod tests {
         assert!(keys.contains(&"primevideo"));
         assert!(keys.contains(&"youtube"));
         assert!(keys.contains(&"dazn"));
+        assert!(keys.contains(&"audible"));
         assert!(keys.contains(&"default_media"));
     }
 
@@ -1402,5 +1412,16 @@ mod tests {
         // Unconfigured built-in backend must not advertise _CC32E753._sub over mDNS.
         assert!(app.manifest.mdns_subtypes.is_empty());
         assert!(registry.mdns_subtypes().is_empty());
+    }
+
+    #[test]
+    fn audible_app_is_registered_in_builtin_providers() {
+        let registry = AppRegistry::new(build_app_providers()).expect("valid builtin registry");
+        let app = registry
+            .get("25456794")
+            .expect("Audible app 25456794 must be registered");
+        assert_eq!(app.manifest.app_key, "audible");
+        assert_eq!(app.manifest.display_name, "Audible");
+        assert!(app.manifest.namespaces.is_empty());
     }
 }
