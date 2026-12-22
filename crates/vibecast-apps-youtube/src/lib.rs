@@ -335,9 +335,10 @@ struct QueueState {
     selected: bool,
     list_id: Option<String>,
     next_pending: bool,
-    /// The sender's credential transfer token (`ctt`) and the video its
-    /// `setPlaylist` or `setVideo` picked. It vouches for that video only.
-    credential: Option<(String, String)>,
+    /// The sender's credential transfer token (`ctt`) from the most recent
+    /// `setPlaylist` or `setVideo`. Retained across tracks in the same queue
+    /// and cleared when replaced without one, emptied, or cleared.
+    credential: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -366,7 +367,11 @@ impl QueueState {
                 self.list_id.clone_from(list_id);
                 self.next_pending = false;
                 let video = self.video_ids.get(self.current_index).cloned();
-                self.credential = video.clone().zip(ctt.clone().filter(|ctt| !ctt.is_empty()));
+                self.credential = if self.selected {
+                    ctt.clone().filter(|ctt| !ctt.is_empty())
+                } else {
+                    None
+                };
                 video.map_or(QueueAction::None, |video_id| {
                     QueueAction::Load(video_id, *current_time)
                 })
@@ -383,10 +388,7 @@ impl QueueState {
                 self.selected = true;
                 self.list_id.clone_from(list_id);
                 self.next_pending = false;
-                self.credential = ctt
-                    .clone()
-                    .filter(|ctt| !ctt.is_empty())
-                    .map(|ctt| (video_id.clone(), ctt));
+                self.credential = ctt.clone().filter(|ctt| !ctt.is_empty());
                 QueueAction::Load(video_id.clone(), *current_time)
             }
             LoungeCommand::UpdatePlaylist { video_ids, list_id } => {
@@ -424,7 +426,6 @@ impl QueueState {
                     RemoveOutcome::Unchanged | RemoveOutcome::Updated => QueueAction::None,
                     RemoveOutcome::LoadCurrent => {
                         self.next_pending = false;
-                        self.credential = None;
                         self.video_ids
                             .get(self.current_index)
                             .cloned()
@@ -471,7 +472,6 @@ impl QueueState {
                 {
                     self.current_index = next_idx;
                     self.selected = true;
-                    self.credential = None;
                     self.video_ids
                         .get(self.current_index)
                         .cloned()
@@ -487,7 +487,6 @@ impl QueueState {
                 if self.selected && self.current_index > 0 {
                     self.current_index -= 1;
                     self.next_pending = false;
-                    self.credential = None;
                     self.video_ids
                         .get(self.current_index)
                         .cloned()
@@ -510,7 +509,6 @@ impl QueueState {
                 self.current_index = next_idx;
                 self.selected = true;
                 self.next_pending = false;
-                self.credential = None;
                 return self
                     .video_ids
                     .get(self.current_index)
@@ -523,13 +521,10 @@ impl QueueState {
         QueueAction::None
     }
 
-    /// The sender's credential for `video_id`, if its `setPlaylist` or
-    /// `setVideo` gave one.
-    fn credential(&self, video_id: &str) -> Option<&str> {
-        self.credential
-            .as_ref()
-            .filter(|(video, _)| video == video_id)
-            .map(|(_, ctt)| ctt.as_str())
+    /// The sender's credential transfer token (`ctt`) for the active queue,
+    /// if its `setPlaylist` or `setVideo` gave one.
+    fn credential(&self) -> Option<&str> {
+        self.credential.as_deref()
     }
 }
 
@@ -665,7 +660,7 @@ async fn run_commands(
                 start_time,
                 &capabilities,
                 preferred_video_codec,
-                queue.credential(&video_id),
+                queue.credential(),
             );
             let prepare = sponsorblock.prepare(&video_id, &snapshot);
             let resolved = async { tokio::join!(resolve, prepare) };
@@ -960,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn a_senders_credential_vouches_only_for_the_video_it_came_with() {
+    fn a_senders_credential_is_retained_in_queue_and_cleared_on_replace() {
         let mut queue = QueueState::default();
         queue.advance(&LoungeCommand::SetPlaylist {
             video_ids: vec!["first".to_owned(), "second".to_owned()],
@@ -970,15 +965,84 @@ mod tests {
             ctt: Some("sender-ctt".to_owned()),
             player_params: None,
         });
-        assert_eq!(queue.credential("first"), Some("sender-ctt"));
+        assert_eq!(queue.credential(), Some("sender-ctt"));
         assert_eq!(
             queue.advance(&LoungeCommand::Next),
             QueueAction::Load("second".to_owned(), 0.0)
         );
-        assert_eq!(queue.credential("second"), None);
+        assert_eq!(queue.credential(), Some("sender-ctt"));
+        assert_eq!(
+            queue.advance(&LoungeCommand::Previous),
+            QueueAction::Load("first".to_owned(), 0.0)
+        );
+        assert_eq!(queue.credential(), Some("sender-ctt"));
 
+        // Replacing with an empty ctt clears the previous token.
+        queue.advance(&LoungeCommand::SetPlaylist {
+            video_ids: vec!["first".to_owned()],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some(String::new()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential(), None);
+
+        // SetVideo replaces the token, and None/empty clear it.
+        queue.advance(&LoungeCommand::SetVideo {
+            video_id: "solo".to_owned(),
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("video-ctt".to_owned()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential(), Some("video-ctt"));
+        queue.advance(&LoungeCommand::SetVideo {
+            video_id: "solo-2".to_owned(),
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some(String::new()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential(), None);
+
+        // An empty SetPlaylist never keeps a token.
+        queue.advance(&LoungeCommand::SetPlaylist {
+            video_ids: vec![],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("orphan-ctt".to_owned()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential(), None);
+
+        // Replacing without a ctt clears any prior token.
+        queue.advance(&LoungeCommand::SetVideo {
+            video_id: "with-ctt".to_owned(),
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("old-ctt".to_owned()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential(), Some("old-ctt"));
         queue.advance(&play_video("first"));
-        assert_eq!(queue.credential("first"), None);
+        assert_eq!(queue.credential(), None);
+        queue.advance(&LoungeCommand::SetVideo {
+            video_id: "with-ctt".to_owned(),
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("old-ctt".to_owned()),
+            player_params: None,
+        });
+        queue.advance(&LoungeCommand::SetVideo {
+            video_id: "without-ctt".to_owned(),
+            current_time: 0.0,
+            list_id: None,
+            ctt: None,
+            player_params: None,
+        });
+        assert_eq!(queue.credential(), None);
     }
 
     #[test]
@@ -994,7 +1058,7 @@ mod tests {
             }),
             QueueAction::Load("a".into(), 12.0)
         );
-        assert_eq!(queue.credential("a"), Some("ctt-a"));
+        assert_eq!(queue.credential(), Some("ctt-a"));
         assert_eq!(queue.video_ids, ["a"]);
 
         assert_eq!(
@@ -1039,7 +1103,7 @@ mod tests {
         assert_eq!(queue.video_ids, ["b", "a"]);
         assert_eq!(queue.current_index, 1);
 
-        // Removing the current video loads the remaining video and drops ctt.
+        // Removing the current video loads the remaining video and retains ctt.
         assert_eq!(
             queue.advance(&LoungeCommand::RemoveVideo {
                 video_id: Some("a".into()),
@@ -1049,9 +1113,9 @@ mod tests {
         );
         assert_eq!(queue.video_ids, ["b"]);
         assert_eq!(queue.current_index, 0);
-        assert_eq!(queue.credential("a"), None);
+        assert_eq!(queue.credential(), Some("ctt-a"));
 
-        // Removing the last remaining video stops playback.
+        // Removing the last remaining video stops playback and clears ctt.
         assert_eq!(
             queue.advance(&LoungeCommand::RemoveVideo {
                 video_id: Some("b".into()),
@@ -1060,9 +1124,17 @@ mod tests {
             QueueAction::Stop
         );
         assert!(queue.video_ids.is_empty());
+        assert_eq!(queue.credential(), None);
 
-        // ClearPlaylist clears everything and stops playback.
-        queue.advance(&play_video("x"));
+        // ClearPlaylist clears everything (including ctt) and stops playback.
+        queue.advance(&LoungeCommand::SetVideo {
+            video_id: "x".into(),
+            current_time: 0.0,
+            list_id: Some("list".into()),
+            ctt: Some("ctt-x".into()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential(), Some("ctt-x"));
         assert_eq!(
             queue.advance(&LoungeCommand::ClearPlaylist),
             QueueAction::Stop
@@ -1070,24 +1142,25 @@ mod tests {
         assert!(queue.video_ids.is_empty());
         assert_eq!(queue.current_index, 0);
         assert_eq!(queue.list_id, None);
+        assert_eq!(queue.credential(), None);
 
-        // next_pending fulfillment clears stale credential even for the same videoId.
+        // next_pending fulfillment retains the queue's credential.
         queue.advance(&LoungeCommand::SetVideo {
             video_id: "tok".into(),
             current_time: 0.0,
             list_id: None,
-            ctt: Some("stale-ctt".into()),
+            ctt: Some("playlist-ctt".into()),
             player_params: None,
         });
-        assert_eq!(queue.credential("tok"), Some("stale-ctt"));
+        assert_eq!(queue.credential(), Some("playlist-ctt"));
         assert_eq!(queue.advance(&LoungeCommand::Next), QueueAction::None);
         assert_eq!(
             queue.advance(&LoungeCommand::AddVideo {
-                video_id: "tok".into(),
+                video_id: "tok-next".into(),
             }),
-            QueueAction::Load("tok".into(), 0.0)
+            QueueAction::Load("tok-next".into(), 0.0)
         );
-        assert_eq!(queue.credential("tok"), None);
+        assert_eq!(queue.credential(), Some("playlist-ctt"));
     }
 
     #[tokio::test]
@@ -1619,7 +1692,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_state_next_clears_credential() {
+    fn queue_state_next_and_previous_retain_credential() {
         let mut queue = QueueState::default();
         assert_eq!(
             queue.advance(&LoungeCommand::SetPlaylist {
@@ -1632,27 +1705,25 @@ mod tests {
             }),
             QueueAction::Load("a".into(), 0.0)
         );
-        assert_eq!(queue.credential("a"), Some("ctt-a"));
+        assert_eq!(queue.credential(), Some("ctt-a"));
 
         assert_eq!(
             queue.advance(&LoungeCommand::Next),
             QueueAction::Load("b".into(), 0.0)
         );
         assert_eq!(queue.current_index, 1);
-        assert_eq!(queue.credential("a"), None);
-        assert_eq!(queue.credential("b"), None);
+        assert_eq!(queue.credential(), Some("ctt-a"));
 
-        queue.credential = Some(("b".into(), "ctt-b".into()));
         assert_eq!(queue.advance(&LoungeCommand::Next), QueueAction::None);
         assert!(queue.next_pending);
+        assert_eq!(queue.credential(), Some("ctt-a"));
         assert_eq!(
             queue.advance(&LoungeCommand::Previous),
             QueueAction::Load("a".into(), 0.0)
         );
         assert_eq!(queue.current_index, 0);
         assert!(!queue.next_pending);
-        assert_eq!(queue.credential("a"), None);
-        assert_eq!(queue.credential("b"), None);
+        assert_eq!(queue.credential(), Some("ctt-a"));
 
         // Appending after Previous must not consume a stale next_pending flag.
         assert_eq!(
@@ -1739,6 +1810,123 @@ mod tests {
         assert_eq!(
             *playback.operations.lock().unwrap(),
             ["load:vid-a", "load:vid-b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_commands_reuses_credential_on_next_and_falls_back_when_rejected() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/tv"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(crate::player::tests::tv_page(None)),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(crate::player::tests::PLAYER_PATH))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(crate::challenge::tests::SYNTHETIC_PLAYER),
+            )
+            .mount(&server)
+            .await;
+        let playable = serde_json::json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": [{
+                "itag": 251,
+                "mimeType": "audio/webm; codecs=\"opus\"",
+                "url": "https://media.example/opus?itag=251&n=xyz",
+                "bitrate": 130000,
+                "initRange": {"start": "0", "end": "258"},
+                "indexRange": {"start": "259", "end": "629"},
+                "approxDurationMs": "180000"
+            }]},
+            "videoDetails": {"lengthSeconds": "180"}
+        });
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/youtubei/v1/player"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "videoId": "vid-b",
+                "context": {"user": {"credentialTransferTokens": [{"scope": "VIDEO", "token": "playlist-ctt"}]}}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in"}}),
+            ))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/youtubei/v1/player"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(playable))
+            .with_priority(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        let playback = Arc::new(RecordingPlayback::default());
+        let (_volume_tx, volume_rx) = watch::channel(None);
+        let mut capabilities = vibecast_sdk::PlayerCapabilities::default();
+        capabilities.audio_codecs.push("opus".into());
+        capabilities.sink_kind = vibecast_sdk::SinkKind::Audio;
+        let (tx, _cancel, worker) =
+            spawn_commands_with_capabilities(resolver, playback.clone(), volume_rx, capabilities);
+
+        let first_loaded = playback.load_notify.notified();
+        tokio::pin!(first_loaded);
+        first_loaded.as_mut().enable();
+        tx.send(LoungeCommand::SetPlaylist {
+            video_ids: vec!["vid-a".into(), "vid-b".into()],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("playlist-ctt".into()),
+            player_params: None,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_loaded)
+            .await
+            .expect("first track loaded");
+        tx.send(LoungeCommand::Next).await.unwrap();
+        drop(tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .expect("worker finished")
+            .unwrap();
+
+        assert_eq!(
+            *playback.operations.lock().unwrap(),
+            ["load:vid-a", "load:vid-b"]
+        );
+        let player_requests: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|req| req.url.path() == "/youtubei/v1/player")
+            .map(|req| serde_json::from_slice(&req.body).unwrap())
+            .collect();
+        assert_eq!(player_requests.len(), 3);
+        let expected_token = serde_json::json!([{"scope": "VIDEO", "token": "playlist-ctt"}]);
+        assert_eq!(player_requests[0]["videoId"], "vid-a");
+        assert_eq!(
+            player_requests[0].pointer("/context/user/credentialTransferTokens"),
+            Some(&expected_token)
+        );
+        assert_eq!(player_requests[1]["videoId"], "vid-b");
+        assert_eq!(
+            player_requests[1].pointer("/context/user/credentialTransferTokens"),
+            Some(&expected_token)
+        );
+        assert_eq!(player_requests[2]["videoId"], "vid-b");
+        assert_eq!(
+            player_requests[2].pointer("/context/user/credentialTransferTokens"),
+            None
         );
     }
 }
