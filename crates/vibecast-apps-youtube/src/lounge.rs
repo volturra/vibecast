@@ -357,6 +357,11 @@ struct CurrentMedia {
     video_ids: Vec<String>,
     video_id: Option<String>,
     list_id: Option<String>,
+    /// Track-scoped `ctt` echoed in `nowPlaying` only for the track explicitly
+    /// selected by `setPlaylist` or `setVideo`. `select_fresh` clears it so
+    /// unconfirmed tokens are never echoed, while `QueueState::credential` in
+    /// `lib.rs` retains the token for `/player` resolution across tracks from
+    /// that command.
     ctt: Option<String>,
     player_params: Option<String>,
     /// Client playback nonce, fresh per video like the TV client's.
