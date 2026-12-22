@@ -494,7 +494,8 @@ pub async fn run(
     .await??;
 
     // --- shared HTTP client (apps and proxies) ---
-    let http = build_http_client(&config)?;
+    let http_timeout = resolve_http_timeout(&config);
+    let http = build_http_client(&config, http_timeout)?;
 
     // --- certificates / identity provider (shared across every per-player receiver) ---
     let identity_provider =
@@ -556,6 +557,7 @@ pub async fn run(
         registry,
         installation_id,
         http,
+        http_timeout,
         data_dir,
         model,
         volume: initial_volume(&config),
@@ -1018,7 +1020,7 @@ fn initial_volume(config: &Config) -> Volume {
 
 const MAX_HTTP_TIMEOUT_SECS: f64 = 86_400.0;
 
-fn build_http_client(config: &Config) -> Result<reqwest::Client, PlatformError> {
+fn resolve_http_timeout(config: &Config) -> Duration {
     let raw = config.network.http_timeout;
     let timeout_secs = if raw.is_finite() && raw > 0.0 {
         if raw > MAX_HTTP_TIMEOUT_SECS {
@@ -1039,10 +1041,14 @@ fn build_http_client(config: &Config) -> Result<reqwest::Client, PlatformError> 
         );
         15.0
     };
+    Duration::from_secs_f64(timeout_secs)
+}
+
+fn build_http_client(config: &Config, timeout: Duration) -> Result<reqwest::Client, PlatformError> {
     reqwest::Client::builder()
         .user_agent(&config.cast.user_agent)
         .cookie_store(true)
-        .timeout(Duration::from_secs_f64(timeout_secs))
+        .timeout(timeout)
         .build()
         .map_err(PlatformError::HttpClient)
 }

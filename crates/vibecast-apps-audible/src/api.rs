@@ -2,7 +2,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::{HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde::de::DeserializeOwned;
 use url::Url;
 use vibecast_sdk::read_body_bounded;
@@ -53,10 +53,19 @@ impl AudibleError {
     pub fn status(&self) -> Option<u16> {
         match self {
             AudibleError::Status(status) => Some(*status),
-            AudibleError::Http(error) => error.status().map(|s| s.as_u16()),
-            AudibleError::BodyRead | AudibleError::Decode | AudibleError::InvalidUrl => None,
+            AudibleError::Http(_)
+            | AudibleError::BodyRead
+            | AudibleError::Decode
+            | AudibleError::InvalidUrl => None,
         }
     }
+}
+
+/// Whether `token` can be safely encoded into an HTTP `Authorization: Bearer`
+/// header value (rejecting control characters, CRLF, and non-ASCII bytes).
+#[must_use]
+pub fn is_valid_access_token(token: &str) -> bool {
+    token.is_ascii() && HeaderValue::from_str(&format!("Bearer {token}")).is_ok()
 }
 
 /// Async client for Audible's Content License and Widevine DRM endpoints.

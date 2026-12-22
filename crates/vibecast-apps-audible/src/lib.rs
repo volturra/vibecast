@@ -3,9 +3,9 @@
 //! Audible's Android sender uses standard `urn:x-cast:com.google.cast.media`
 //! `LOAD` requests with `MediaInfo.customData` carrying `asin`,
 //! `access_token` (optional for anonymous samples), `marketplace`,
-//! `loading_type`, and `artists`. The session resolves playback streams via
-//! `POST /1.0/content/{asin}/licenserequest` and exchanges Widevine license
-//! challenges via `POST /1.0/content/{asin}/drmlicense`.
+//! `loading_type`, `artists`, and `title`. The session resolves playback
+//! streams via `POST /1.0/content/{asin}/licenserequest` and exchanges Widevine
+//! license challenges via `POST /1.0/content/{asin}/drmlicense`.
 
 #![forbid(unsafe_code)]
 
@@ -13,19 +13,18 @@ mod api;
 mod models;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 use url::Url;
 use vibecast_sdk::{
-    build_hardened_http_client, normalize_stream_type, AppContext, AppManifest, AppProvider,
+    normalize_stream_type, validate_outbound_parsed_url, AppContext, AppManifest, AppProvider,
     AppSession, DrmInfo, DrmSystem, LaunchCredentials, LaunchError, LicenseForwarder,
     LicenseRequest, LicenseResponse, LicenseRoute, LoadRequest, MediaResolveCode,
     MediaResolveError, PlaybackMedia, PlaybackStream,
 };
 
-use crate::api::{content_endpoint_url, AudibleApi, AudibleError};
+use crate::api::{content_endpoint_url, is_valid_access_token, AudibleApi, AudibleError};
 use crate::models::{
     is_sample_loading_type, resolve_marketplace_base, validate_asin, ContentLicense,
     ContentLicenseRequest, LoadCustomData, SupportedMediaFeatures,
@@ -44,7 +43,6 @@ const AUDIO_CODECS: &[&str] = &["mp4a.40.2", "mp4a.40.42"];
 const DASH_CONTENT_TYPE: &str = "application/dash+xml";
 const HLS_CONTENT_TYPE: &str = "application/x-mpegURL";
 const MPEG_CONTENT_TYPE: &str = "audio/mpeg";
-const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Audible Cast app provider.
 #[derive(Debug, Default)]
@@ -79,11 +77,12 @@ impl AppProvider for AudibleApp {
 
     async fn launch(
         &self,
-        _ctx: &AppContext,
+        ctx: &AppContext,
         _credentials: LaunchCredentials,
     ) -> Result<Arc<dyn AppSession>, LaunchError> {
         let allow_loopback = self.api_base_override.is_some();
-        let http = build_hardened_http_client(None, allow_loopback, 0, HTTP_TIMEOUT)
+        let http = ctx
+            .build_hardened_http_client(allow_loopback, 0)
             .map_err(|err| LaunchError::with_source("failed to build Audible HTTP client", err))?;
         Ok(Arc::new(AudibleSession {
             api: AudibleApi::new(http),
@@ -146,6 +145,9 @@ impl AppSession for AudibleSession {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty());
+        if access_token.is_some_and(|token| !is_valid_access_token(token)) {
+            return Err(MediaResolveError::invalid_request("INVALID_ACCESS_TOKEN"));
+        }
         let is_sample = is_sample_loading_type(custom.loading_type.as_deref());
         let supports_widevine = ctx.receiver.capabilities.supports_drm(DrmSystem::Widevine);
 
@@ -205,7 +207,7 @@ impl AppSession for AudibleSession {
             .as_ref()
             .and_then(|meta| meta.chapter_info.as_ref())
             .and_then(|info| info.duration_secs())
-            .or(request.media.duration);
+            .or_else(|| request.media.duration.filter(|d| d.is_finite() && *d > 0.0));
         let start_time = if request.current_time.is_finite() && request.current_time >= 0.0 {
             request.current_time
         } else {
@@ -271,7 +273,11 @@ impl AppSession for AudibleSession {
                     status = ?error.status(),
                     "Audible Widevine license request failed"
                 );
-                error_license(error.status().unwrap_or(502), "license request failed")
+                let status = error
+                    .status()
+                    .filter(|s| (400..=599).contains(s))
+                    .unwrap_or(502);
+                error_license(status, "license request failed")
             }
         }
     }
@@ -307,6 +313,7 @@ fn extract_asin(custom: &LoadCustomData, content_id: &str) -> Option<String> {
 fn check_status_code(status_code: Option<&str>) -> Result<(), MediaResolveError> {
     match status_code
         .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
@@ -337,6 +344,7 @@ fn build_stream(
         .drm_type
         .as_deref()
         .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
 
     match drm_type.as_deref() {
@@ -407,7 +415,7 @@ fn extract_stream_url(
     for candidate in ordered.into_iter().flatten() {
         saw_candidate = true;
         if let Ok(parsed) = Url::parse(&candidate) {
-            if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+            if validate_outbound_parsed_url(&parsed, false).is_ok() {
                 return Ok(parsed.to_string());
             }
         }
@@ -586,8 +594,20 @@ mod tests {
             Some("https://api.audible.de/1.0")
         );
         assert_eq!(
+            resolve_marketplace_base(Some("A2728XDNODOQ8T")),
+            Some("https://api.audible.fr/1.0")
+        );
+        assert_eq!(
+            resolve_marketplace_base(Some("AN7EY7DTAW63G")),
+            Some("https://api.audible.com.au/1.0")
+        );
+        assert_eq!(
             resolve_marketplace_base(Some("a1qap3mou4173j")),
             Some("https://api.audible.co.jp/1.0")
+        );
+        assert_eq!(
+            resolve_marketplace_base(Some("A2N7FU2W2BU2ZC")),
+            Some("https://api.audible.it/1.0")
         );
         assert_eq!(
             resolve_marketplace_base(Some("AJO3FBRUE6J4S")),
@@ -596,6 +616,10 @@ mod tests {
         assert_eq!(
             resolve_marketplace_base(Some("A2CQZ5RBY40XE")),
             Some("https://api.audible.ca/1.0")
+        );
+        assert_eq!(
+            resolve_marketplace_base(Some("ALMIKO4SZCSAR")),
+            Some("https://api.audible.es/1.0")
         );
         assert_eq!(
             resolve_marketplace_base(Some("A10J1VAYUDTYRN")),
@@ -679,11 +703,36 @@ mod tests {
         let content_resp = crate::models::ContentLicense {
             license_response: Some("https://secret.example/voucher".into()),
             license_id: Some("secret-license-id".into()),
+            content_metadata: Some(crate::models::ContentMetadata {
+                chapter_info: None,
+                content_url: Some(crate::models::ContentUrl {
+                    offline_url: Some("https://secret-cdn.example/signed-offline.mp3".into()),
+                }),
+            }),
             ..Default::default()
         };
         let content_dbg = format!("{content_resp:?}");
         assert!(!content_dbg.contains("secret.example"), "{content_dbg}");
         assert!(!content_dbg.contains("secret-license-id"), "{content_dbg}");
+        assert!(!content_dbg.contains("secret-cdn.example"), "{content_dbg}");
+        assert!(
+            content_dbg.contains("has_offline_url: true"),
+            "{content_dbg}"
+        );
+
+        let active = ActiveLicense {
+            license_url: "https://api.audible.com/1.0/content/B08G9PRS1K/drmlicense".into(),
+            access_token: Some("secret-active-token".into()),
+            license_id: Some("secret-active-license-id".into()),
+        };
+        let active_dbg = format!("{active:?}");
+        assert!(!active_dbg.contains("secret-active-token"), "{active_dbg}");
+        assert!(
+            !active_dbg.contains("secret-active-license-id"),
+            "{active_dbg}"
+        );
+        assert!(active_dbg.contains("[REDACTED]"), "{active_dbg}");
+        assert!(active_dbg.contains("has_license_id: true"), "{active_dbg}");
     }
 
     #[tokio::test]
@@ -782,6 +831,18 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/content/B09ABC1234/licenserequest"))
             .and(header("authorization", "Bearer tok-xyz"))
+            .and(body_json(json!({
+                "consumption_type": "Streaming",
+                "response_groups": RESPONSE_GROUPS,
+                "supported_media_features": {
+                    "drm_types": ["Widevine", "Hls", "Dash", "Mpeg"],
+                    "codecs": ["mp4a.40.2", "mp4a.40.42"],
+                    "chapter_titles_type": "Flat",
+                    "previews": false,
+                    "catalog_samples": false
+                },
+                "use_adaptive_bit_rate": true
+            })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "content_license": {
                     "drm_type": "Widevine",
@@ -1287,5 +1348,305 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, MediaResolveCode::AccessDenied);
         assert_eq!(err.detail_code.as_deref(), Some("LICENSE_DENIED"));
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_license_response_body() {
+        let server = MockServer::start().await;
+        let oversized = vec![b'a'; (1024 * 1024) + 64];
+        Mock::given(method("POST"))
+            .and(path("/content/B09BIG0000/licenserequest"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
+            .mount(&server)
+            .await;
+
+        let ctx = context(false);
+        let session = launch_session(&server, &ctx).await;
+        let err = session
+            .resolve_media(&ctx, &load_request("B09BIG0000", None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, MediaResolveCode::UpstreamFailure);
+        assert_eq!(err.detail_code.as_deref(), Some("RESPONSE_READ_ERROR"));
+    }
+
+    #[tokio::test]
+    async fn propagates_context_user_agent_and_http_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/content/B09UA00000/licenserequest"))
+            .and(header("user-agent", "CustomCastUA/1.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content_license": {
+                    "drm_type": "Mpeg",
+                    "status_code": "Granted",
+                    "license_response": "https://cdn.example/ua.mp3"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/content/B09SLOW000/licenserequest"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_json(json!({
+                        "content_license": {
+                            "drm_type": "Mpeg",
+                            "status_code": "Granted",
+                            "license_response": "https://cdn.example/slow.mp3"
+                        }
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let mut ctx = context(false).with_http_timeout(std::time::Duration::from_millis(120));
+        ctx.receiver.user_agent = "CustomCastUA/1.0".into();
+        let session = launch_session(&server, &ctx).await;
+
+        session
+            .resolve_media(&ctx, &load_request("B09UA00000", None, None))
+            .await
+            .expect("custom user-agent should be sent");
+
+        let err = session
+            .resolve_media(&ctx, &load_request("B09SLOW000", None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, MediaResolveCode::UpstreamFailure);
+        assert_eq!(err.detail_code.as_deref(), Some("HTTP_ERROR"));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_access_token_header_bytes_without_network_call() {
+        let server = MockServer::start().await;
+        let ctx = context(true);
+        let session = launch_session(&server, &ctx).await;
+        for bad_token in ["bad\r\ntoken", "tok\nen", "non-ascii-\u{00e9}"] {
+            let err = session
+                .resolve_media(
+                    &ctx,
+                    &load_request(
+                        "B09TOK0000",
+                        Some(json!({ "access_token": bad_token })),
+                        None,
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, MediaResolveCode::InvalidRequest);
+            assert_eq!(err.detail_code.as_deref(), Some("INVALID_ACCESS_TOKEN"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ignores_non_positive_sender_duration_and_rejects_ssrf_stream_urls() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/content/B09DUR0000/licenserequest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content_license": {
+                    "drm_type": "Mpeg",
+                    "status_code": "Granted",
+                    "license_response": "https://cdn.example/book.mp3"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let ctx = context(false);
+        let session = launch_session(&server, &ctx).await;
+        for bad_dur in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            let mut req = load_request("B09DUR0000", None, None);
+            req.media.duration = Some(bad_dur);
+            let media = session.resolve_media(&ctx, &req).await.unwrap();
+            assert_eq!(media.duration, None);
+        }
+
+        for bad_url in [
+            "http://127.0.0.1/internal.mp3",
+            "https://user:pass@cdn.example/book.mp3",
+        ] {
+            let license = ContentLicense {
+                drm_type: Some("Mpeg".into()),
+                license_response: Some(bad_url.into()),
+                ..Default::default()
+            };
+            let err = extract_stream_url(&license, false).unwrap_err();
+            assert_eq!(err.code, MediaResolveCode::ContentUnavailable);
+            assert_eq!(err.detail_code.as_deref(), Some("INVALID_STREAM_URL"));
+        }
+    }
+
+    #[tokio::test]
+    async fn covers_status_code_drm_type_custom_data_and_license_error_branches() {
+        // parse_custom_data malformed payload
+        let err = parse_custom_data(Some(&json!({ "asin": 12345 }))).unwrap_err();
+        assert_eq!(err.code, MediaResolveCode::InvalidRequest);
+        assert_eq!(err.detail_code.as_deref(), Some("INVALID_CUSTOM_DATA"));
+
+        // check_status_code: Degraded, empty/whitespace -> Ok; Error -> UpstreamFailure; unknown -> ContentUnavailable
+        assert!(check_status_code(Some("Degraded")).is_ok());
+        assert!(check_status_code(Some("")).is_ok());
+        assert!(check_status_code(Some("   ")).is_ok());
+        let err = check_status_code(Some("Error")).unwrap_err();
+        assert_eq!(err.code, MediaResolveCode::UpstreamFailure);
+        assert_eq!(err.detail_code.as_deref(), Some("LICENSE_ERROR"));
+        let err = check_status_code(Some("Revoked")).unwrap_err();
+        assert_eq!(err.code, MediaResolveCode::ContentUnavailable);
+        assert_eq!(err.detail_code.as_deref(), Some("LICENSE_UNAVAILABLE"));
+
+        // build_stream: Hls, Dash, None/empty inference, PlayReady rejection
+        let make_license = |drm: Option<&str>, url: &str| ContentLicense {
+            drm_type: drm.map(str::to_string),
+            license_response: Some(url.into()),
+            ..Default::default()
+        };
+        let (hls, active) = build_stream(
+            "https://api.audible.com/1.0",
+            "B09TEST000",
+            None,
+            &make_license(Some("Hls"), "https://cdn.example/book.m3u8"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(hls.content_type, HLS_CONTENT_TYPE);
+        assert!(active.is_none());
+
+        let (dash, active) = build_stream(
+            "https://api.audible.com/1.0",
+            "B09TEST000",
+            None,
+            &make_license(Some("Dash"), "https://cdn.example/book.mpd"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dash.content_type, DASH_CONTENT_TYPE);
+        assert!(active.is_none());
+
+        let (inferred_hls, _) = build_stream(
+            "https://api.audible.com/1.0",
+            "B09TEST000",
+            None,
+            &make_license(Some("   "), "https://cdn.example/stream.m3u8"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(inferred_hls.content_type, HLS_CONTENT_TYPE);
+
+        let (inferred_dash, _) = build_stream(
+            "https://api.audible.com/1.0",
+            "B09TEST000",
+            None,
+            &make_license(None, "https://cdn.example/stream.mpd"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(inferred_dash.content_type, DASH_CONTENT_TYPE);
+
+        let err = build_stream(
+            "https://api.audible.com/1.0",
+            "B09TEST000",
+            None,
+            &make_license(Some("PlayReady"), "https://cdn.example/stream.mpd"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, MediaResolveCode::ContentUnavailable);
+        assert_eq!(err.detail_code.as_deref(), Some("UNSUPPORTED_DRM_TYPE"));
+
+        // resolve_license: non-Widevine route (400), invalid/empty base64 (502), 3xx without Location (502)
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/content/B09LIC0000/licenserequest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content_license": {
+                    "drm_type": "Widevine",
+                    "status_code": "Granted",
+                    "license_response": "https://cdn.example/book.mpd"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let ctx = context(true);
+        let session = launch_session(&server, &ctx).await;
+        let media = session
+            .resolve_media(&ctx, &load_request("B09LIC0000", None, None))
+            .await
+            .unwrap();
+        let license_url = media.streams[0].drm.as_ref().unwrap().license_url.clone();
+        let forwarder = RecordingForwarder {
+            called: AtomicBool::new(false),
+        };
+        let make_req = || LicenseRequest {
+            session_id: "sess-1".into(),
+            body: b"challenge".to_vec(),
+            content_type: "application/octet-stream".into(),
+            route_id: Some("r0".into()),
+            headers: HeaderMap::new(),
+        };
+
+        let non_wv = session
+            .resolve_license(
+                &ctx,
+                make_req(),
+                LicenseRoute {
+                    route_id: "r0".into(),
+                    system: DrmSystem::PlayReady,
+                    upstream_url: license_url.clone(),
+                    headers: HeaderMap::new(),
+                },
+                &forwarder,
+            )
+            .await;
+        assert_eq!(non_wv.status, 400);
+
+        for bad_resp in [
+            ResponseTemplate::new(200).set_body_json(json!({ "license": "not!!valid!!b64" })),
+            ResponseTemplate::new(200).set_body_json(json!({ "license": "   " })),
+            ResponseTemplate::new(302),
+        ] {
+            let err_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/content/B09LICERR0/licenserequest"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "content_license": {
+                        "drm_type": "Widevine",
+                        "status_code": "Granted",
+                        "license_response": "https://cdn.example/book.mpd"
+                    }
+                })))
+                .mount(&err_server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/content/B09LICERR0/drmlicense"))
+                .respond_with(bad_resp)
+                .mount(&err_server)
+                .await;
+            let err_session = launch_session(&err_server, &ctx).await;
+            let m = err_session
+                .resolve_media(&ctx, &load_request("B09LICERR0", None, None))
+                .await
+                .unwrap();
+            let url = m.streams[0].drm.as_ref().unwrap().license_url.clone();
+            let resp = err_session
+                .resolve_license(
+                    &ctx,
+                    make_req(),
+                    LicenseRoute {
+                        route_id: "r0".into(),
+                        system: DrmSystem::Widevine,
+                        upstream_url: url,
+                        headers: HeaderMap::new(),
+                    },
+                    &forwarder,
+                )
+                .await;
+            assert_eq!(resp.status, 502);
+        }
     }
 }

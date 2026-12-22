@@ -77,15 +77,17 @@ pub fn validate_asin(raw: &str) -> Option<String> {
 ///
 /// Accepts the obfuscated marketplace IDs emitted by Audible's Android sender
 /// (`Marketplace.getProductionObfuscatedMarketplaceId`), enum names
-/// (`AUDIBLE_US`), country codes (`US`), and known TLDs (`co.uk`). Never
-/// interpolates raw sender input into a URL host.
+/// (`AUDIBLE_US`), country codes (`US`), and known TLDs (`co.uk`). Returns
+/// `Some(DEFAULT_API_BASE)` (`https://api.audible.com/1.0`) when `marketplace`
+/// is `None` or whitespace-only, and `None` for any unrecognized non-empty
+/// value. Never interpolates raw sender input into a URL host.
 #[must_use]
 pub fn resolve_marketplace_base(marketplace: Option<&str>) -> Option<&'static str> {
     let Some(raw) = marketplace.map(str::trim).filter(|s| !s.is_empty()) else {
         return Some(DEFAULT_API_BASE);
     };
     match raw.to_ascii_lowercase().as_str() {
-        "af2m0kc94rcea" | "audible_us" | "us" | "com" => Some("https://api.audible.com/1.0"),
+        "af2m0kc94rcea" | "audible_us" | "us" | "com" => Some(DEFAULT_API_BASE),
         "a2i9a3q2gnfngq" | "audible_uk" | "uk" | "gb" | "co.uk" => {
             Some("https://api.audible.co.uk/1.0")
         }
@@ -210,10 +212,18 @@ impl ChapterInfo {
 }
 
 /// `content_url` section inside [`ContentMetadata`].
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct ContentUrl {
     #[serde(default)]
     pub offline_url: Option<String>,
+}
+
+impl fmt::Debug for ContentUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContentUrl")
+            .field("has_offline_url", &self.offline_url.is_some())
+            .finish()
+    }
 }
 
 /// `POST /1.0/content/{asin}/drmlicense` request body.

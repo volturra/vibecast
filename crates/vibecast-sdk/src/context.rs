@@ -117,11 +117,16 @@ pub struct AppContext {
     pub receiver: ReceiverContext,
     /// Live effective settings for this app and player.
     pub settings: AppSettingsReader,
+    http_timeout: std::time::Duration,
     sender: Arc<dyn SenderChannel>,
     playback: Arc<dyn PlaybackController>,
 }
 
 impl AppContext {
+    /// Default outbound HTTP timeout used when [`Self::with_http_timeout`] is
+    /// not called.
+    pub const DEFAULT_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
     /// Build a context bound to the given custom-message sender channel.
     #[must_use]
     pub fn new(
@@ -140,9 +145,40 @@ impl AppContext {
             app_id,
             http,
             receiver,
+            http_timeout: Self::DEFAULT_HTTP_TIMEOUT,
             sender,
             playback: Arc::new(NoopPlaybackController),
         }
+    }
+
+    /// Configure the outbound HTTP timeout propagated to hardened per-session
+    /// HTTP clients created via [`Self::build_hardened_http_client`].
+    #[must_use]
+    pub fn with_http_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.http_timeout = timeout;
+        self
+    }
+
+    /// Outbound HTTP timeout configured for this receiver.
+    #[must_use]
+    pub fn http_timeout(&self) -> std::time::Duration {
+        self.http_timeout
+    }
+
+    /// Construct a dedicated hardened HTTP client (no shared cookie jar, SSRF
+    /// DNS/redirect protection) inheriting this receiver's configured
+    /// `user_agent` and `http_timeout`.
+    pub fn build_hardened_http_client(
+        &self,
+        allow_loopback: bool,
+        max_redirects: usize,
+    ) -> Result<reqwest::Client, reqwest::Error> {
+        crate::build_hardened_http_client(
+            Some(self.receiver.user_agent.as_str()),
+            allow_loopback,
+            max_redirects,
+            self.http_timeout,
+        )
     }
 
     /// Bind this context to the app's live effective settings.

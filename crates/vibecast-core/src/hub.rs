@@ -390,6 +390,7 @@ pub struct DeviceHub {
     player: Arc<dyn Player>,
     proxy: Arc<dyn ProxyRegistrar>,
     http: reqwest::Client,
+    http_timeout: std::time::Duration,
     proxy_http: Option<reqwest::Client>,
     pipeline_http: reqwest::Client,
     allow_loopback_proxy: bool,
@@ -431,6 +432,7 @@ impl DeviceHub {
             player: config.player,
             proxy: config.proxy,
             http: config.http,
+            http_timeout: AppContext::DEFAULT_HTTP_TIMEOUT,
             proxy_http,
             pipeline_http,
             allow_loopback_proxy: false,
@@ -459,6 +461,13 @@ impl DeviceHub {
         self.allow_loopback_proxy = allow;
         self.proxy_http = build_proxy_http_client(Some(&self.user_agent), allow);
         self.pipeline_http = build_pipeline_http_client(&self.user_agent, allow, &self.http);
+        self
+    }
+
+    /// Configure the outbound HTTP timeout propagated to app contexts.
+    #[must_use]
+    pub fn with_http_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.http_timeout = timeout;
         self
     }
 
@@ -782,6 +791,7 @@ impl DeviceHub {
             Arc::new(NoopSenderChannel),
         )
         .with_settings(settings)
+        .with_http_timeout(self.http_timeout)
         .with_playback_controller(Arc::new(HubPlaybackController {
             tx: self.self_tx.clone(),
             session_id: session_id.clone(),
@@ -2182,6 +2192,7 @@ impl DeviceHub {
             sender,
         )
         .with_settings(session.ctx.settings.clone())
+        .with_http_timeout(session.ctx.http_timeout())
         .with_playback_controller(session.ctx.playback_controller())
     }
 
