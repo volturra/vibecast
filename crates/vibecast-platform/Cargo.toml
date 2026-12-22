@@ -32,6 +32,7 @@ vibecast-apps-primevideo = { path = "../vibecast-apps-primevideo" }
 vibecast-apps-spotify = { path = "../vibecast-apps-spotify" }
 vibecast-apps-youtube = { path = "../vibecast-apps-youtube" }
 vibecast-apps-dazn = { path = "../vibecast-apps-dazn" }
+vibecast-apps-audible = { path = "../vibecast-apps-audible" }
 vibecast-apps-default-media = { path = "../vibecast-apps-default-media" }
 
 tokio = { workspace = true }

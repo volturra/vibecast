@@ -20,6 +20,7 @@ members = [
     "crates/vibecast-apps-spotify",
     "crates/vibecast-apps-youtube",
     "crates/vibecast-apps-dazn",
+    "crates/vibecast-apps-audible",
     "crates/vibecast-apps-default-media",
     "crates/vibecast-core",
     "crates/vibecast-receiver",

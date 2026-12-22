@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use vibecast_apps_audible::AudibleApp;
 use vibecast_apps_dazn::Dazn;
 use vibecast_apps_default_media::DefaultMedia;
 use vibecast_apps_primevideo::PrimeVideo;
@@ -774,6 +775,7 @@ fn build_app_providers() -> Vec<Arc<dyn AppProvider>> {
         Arc::new(SpotifyApp::default()),
         Arc::new(YouTube::new()),
         Arc::new(Dazn::new()),
+        Arc::new(AudibleApp::default()),
         Arc::new(DefaultMedia::new()),
     ]
 }
@@ -1100,6 +1102,7 @@ mod tests {
         assert!(keys.contains(&"primevideo"));
         assert!(keys.contains(&"youtube"));
         assert!(keys.contains(&"dazn"));
+        assert!(keys.contains(&"audible"));
         assert!(keys.contains(&"default_media"));
     }
 
@@ -1402,5 +1405,16 @@ mod tests {
         // Unconfigured built-in backend must not advertise _CC32E753._sub over mDNS.
         assert!(app.manifest.mdns_subtypes.is_empty());
         assert!(registry.mdns_subtypes().is_empty());
+    }
+
+    #[test]
+    fn audible_app_is_registered_in_builtin_providers() {
+        let registry = AppRegistry::new(build_app_providers()).expect("valid builtin registry");
+        let app = registry
+            .get("25456794")
+            .expect("Audible app 25456794 must be registered");
+        assert_eq!(app.manifest.app_key, "audible");
+        assert_eq!(app.manifest.display_name, "Audible");
+        assert!(app.manifest.namespaces.is_empty());
     }
 }
