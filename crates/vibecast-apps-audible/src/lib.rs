@@ -1353,7 +1353,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_oversized_license_response_body() {
         let server = MockServer::start().await;
-        let oversized = vec![b'a'; (1024 * 1024) + 64];
+        let oversized = vec![b'a'; crate::api::MAX_RESPONSE_BYTES + 64];
         Mock::given(method("POST"))
             .and(path("/content/B09BIG0000/licenserequest"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(oversized))
@@ -1390,7 +1390,7 @@ mod tests {
             .and(path("/content/B09SLOW000/licenserequest"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_delay(std::time::Duration::from_millis(1_000))
                     .set_body_json(json!({
                         "content_license": {
                             "drm_type": "Mpeg",
@@ -1402,17 +1402,20 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut ctx = context(false).with_http_timeout(std::time::Duration::from_millis(120));
-        ctx.receiver.user_agent = "CustomCastUA/1.0".into();
-        let session = launch_session(&server, &ctx).await;
+        let mut ua_ctx = context(false);
+        ua_ctx.receiver.user_agent = "CustomCastUA/1.0".into();
+        let ua_session = launch_session(&server, &ua_ctx).await;
 
-        session
-            .resolve_media(&ctx, &load_request("B09UA00000", None, None))
+        ua_session
+            .resolve_media(&ua_ctx, &load_request("B09UA00000", None, None))
             .await
             .expect("custom user-agent should be sent");
 
-        let err = session
-            .resolve_media(&ctx, &load_request("B09SLOW000", None, None))
+        let timeout_ctx = context(false).with_http_timeout(std::time::Duration::from_millis(150));
+        let timeout_session = launch_session(&server, &timeout_ctx).await;
+
+        let err = timeout_session
+            .resolve_media(&timeout_ctx, &load_request("B09SLOW000", None, None))
             .await
             .unwrap_err();
         assert_eq!(err.code, MediaResolveCode::UpstreamFailure);
@@ -1421,10 +1424,17 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_invalid_access_token_header_bytes_without_network_call() {
+        assert!(!is_valid_access_token(""));
         let server = MockServer::start().await;
         let ctx = context(true);
         let session = launch_session(&server, &ctx).await;
-        for bad_token in ["bad\r\ntoken", "tok\nen", "non-ascii-\u{00e9}"] {
+        for bad_token in [
+            "bad\r\ntoken",
+            "tok\nen",
+            "bad\ttoken",
+            "bad token",
+            "non-ascii-\u{00e9}",
+        ] {
             let err = session
                 .resolve_media(
                     &ctx,

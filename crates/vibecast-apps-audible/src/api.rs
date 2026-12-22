@@ -12,7 +12,7 @@ use crate::models::{
 };
 
 /// Upper bound on JSON responses read from Audible's license endpoints.
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Errors raised by the Audible API client.
 ///
@@ -62,10 +62,14 @@ impl AudibleError {
 }
 
 /// Whether `token` can be safely encoded into an HTTP `Authorization: Bearer`
-/// header value (rejecting control characters, CRLF, and non-ASCII bytes).
+/// header value (non-empty graphic ASCII `0x21..=0x7E` only: rejects empty
+/// strings, control characters including HTAB/CRLF, whitespace, and non-ASCII
+/// bytes).
 #[must_use]
 pub fn is_valid_access_token(token: &str) -> bool {
-    token.is_ascii() && HeaderValue::from_str(&format!("Bearer {token}")).is_ok()
+    !token.is_empty()
+        && token.bytes().all(|b| b.is_ascii_graphic())
+        && HeaderValue::from_str(&format!("Bearer {token}")).is_ok()
 }
 
 /// Async client for Audible's Content License and Widevine DRM endpoints.

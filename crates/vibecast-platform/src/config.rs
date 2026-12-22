@@ -144,7 +144,7 @@ impl Default for NetworkConfig {
         Self {
             bind_host: "0.0.0.0".into(),
             player_port: 8010,
-            http_timeout: 15.0,
+            http_timeout: vibecast_sdk::AppContext::DEFAULT_HTTP_TIMEOUT.as_secs_f64(),
             cert_rotation_poll: 60.0,
         }
     }

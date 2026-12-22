@@ -4403,3 +4403,149 @@ async fn hub_registers_rewrites_and_unregisters_byte_source_media_proxy() {
     let _ = hub_task.await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn hub_propagates_configured_http_timeout_to_launch_and_callbacks() {
+    struct TimeoutCapturingApp {
+        launch_timeout: Arc<Mutex<Option<std::time::Duration>>>,
+        resolve_timeout: Arc<Mutex<Option<std::time::Duration>>>,
+    }
+
+    struct TimeoutCapturingSession {
+        resolve_timeout: Arc<Mutex<Option<std::time::Duration>>>,
+    }
+
+    #[async_trait]
+    impl AppProvider for TimeoutCapturingApp {
+        fn manifest(&self) -> AppManifest {
+            AppManifest::without_settings("timeout-test", &["TIMEOUT_APP"], "Timeout Test")
+        }
+
+        async fn launch(
+            &self,
+            ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            *self.launch_timeout.lock().unwrap() = Some(ctx.http_timeout());
+            Ok(Arc::new(TimeoutCapturingSession {
+                resolve_timeout: self.resolve_timeout.clone(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl AppSession for TimeoutCapturingSession {
+        async fn resolve_media(
+            &self,
+            ctx: &AppContext,
+            _request: &LoadRequest,
+        ) -> Result<PlaybackMedia, MediaResolveError> {
+            *self.resolve_timeout.lock().unwrap() = Some(ctx.http_timeout());
+            Err(MediaResolveError::invalid_request("DONE"))
+        }
+    }
+
+    let launch_timeout = Arc::new(Mutex::new(None));
+    let resolve_timeout = Arc::new(Mutex::new(None));
+    let expected = std::time::Duration::from_secs(42);
+
+    let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+    let (events_tx, mut events_rx) = mpsc::channel(64);
+    tokio::spawn(vibecast_cast::run_connection(
+        server_end,
+        1,
+        Arc::from("peer"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+
+    let provider: Arc<dyn AppProvider> = Arc::new(TimeoutCapturingApp {
+        launch_timeout: launch_timeout.clone(),
+        resolve_timeout: resolve_timeout.clone(),
+    });
+    let settings = SettingsService::new(
+        SettingsCatalog::new(vec![provider.manifest().settings]).expect("catalog"),
+        Arc::new(MemorySettingsPersistence::default()),
+    )
+    .await
+    .expect("settings");
+    let player_settings = settings.player("player-timeout").expect("player settings");
+
+    let hub = DeviceHub::new(HubConfig {
+        identity: DeviceIdentity::new("Living Room".into(), "Chromecast".into(), "dev-t".into()),
+        registry: AppRegistry::new(vec![provider]).expect("registry"),
+        player: Arc::new(FakePlayer::default()),
+        proxy: Arc::new(FakeProxy::default()),
+        http: reqwest::Client::new(),
+        data_dir: std::env::temp_dir().join("vibecast-core-timeout-test"),
+        volume: attenuation_volume(),
+        user_agent: String::new(),
+        cast_device_capabilities: String::new(),
+        capabilities: PlayerCapabilities::default(),
+        pipeline: MediaPipeline::default(),
+        player_settings,
+    })
+    .with_http_timeout(expected);
+    let handle = hub.handle();
+    let forward_handle = handle.clone();
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            if forward_handle.send_server_event(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    let hub_task = tokio::spawn(hub.run());
+
+    let mut client = Framed::new(client_end, CastCodec);
+    send(
+        &mut client,
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    send(
+        &mut client,
+        ns::RECEIVER,
+        "receiver-0",
+        r#"{"type":"LAUNCH","requestId":1,"appId":"TIMEOUT_APP"}"#,
+    )
+    .await;
+    let status = next_json(&mut client).await;
+    let transport = status["status"]["applications"][0]["transportId"]
+        .as_str()
+        .expect("transportId")
+        .to_string();
+
+    send(
+        &mut client,
+        ns::CONNECTION,
+        &transport,
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    let _ = next_json(&mut client).await; // initial MEDIA_STATUS
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"x","streamType":"BUFFERED","contentType":"audio/mpeg"}}"#,
+    )
+    .await;
+    let mut saw_load_failed = false;
+    for _ in 0..4 {
+        let msg = next_json(&mut client).await;
+        if msg["type"] == "LOAD_FAILED" {
+            saw_load_failed = true;
+            break;
+        }
+    }
+    assert!(saw_load_failed, "expected LOAD_FAILED after resolve_media");
+
+    assert_eq!(*launch_timeout.lock().unwrap(), Some(expected));
+    assert_eq!(*resolve_timeout.lock().unwrap(), Some(expected));
+
+    handle.shutdown().await;
+    let _ = hub_task.await;
+}

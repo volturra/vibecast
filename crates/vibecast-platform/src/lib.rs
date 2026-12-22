@@ -1034,12 +1034,13 @@ fn resolve_http_timeout(config: &Config) -> Duration {
             raw
         }
     } else {
+        let default = vibecast_sdk::AppContext::DEFAULT_HTTP_TIMEOUT;
         tracing::warn!(
             configured_secs = raw,
-            default_secs = 15.0,
+            default_secs = default.as_secs_f64(),
             "invalid network.http_timeout; using default"
         );
-        15.0
+        return default;
     };
     Duration::from_secs_f64(timeout_secs)
 }
