@@ -210,7 +210,7 @@ for name in zygote zygote64 webview_zygote com.google.android.apps.mediashell; d
 done
 for pid_dir in /proc/[0-9]*; do
   pid="${pid_dir#/proc/}"
-  [ -s "$pid_dir/cmdline" ] || continue
+  [ -f "$pid_dir/cmdline" ] || continue
   bind_ns "$pid"
 done
 

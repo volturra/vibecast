@@ -27,6 +27,7 @@ import argparse
 import asyncio
 import contextlib
 import getpass
+import ipaddress
 import json
 import os
 import pwd
@@ -42,6 +43,7 @@ from itertools import count
 from pathlib import Path
 from typing import Any
 
+from auth import ExternalAuthBundle, load_cert_chain_pem
 from common import (
     DEFAULT_WG_ADDRESS,
     DEFAULT_WG_CLIENT_IP,
@@ -203,23 +205,10 @@ class CastLog:
 
 
 def build_server_ctx(bundle: Any) -> ssl.SSLContext:
-    """Server context presenting the harvested peer certificate to senders."""
+    """Server context presenting the active peer certificate to senders."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    cert_path = key_path = None
-    try:
-        with tempfile.NamedTemporaryFile("wb", suffix=".pem", delete=False) as f:
-            f.write(bundle.peer_cert_pem())
-            cert_path = f.name
-        with tempfile.NamedTemporaryFile("wb", suffix=".pem", delete=False) as f:
-            f.write(bundle.peer_key_pem())
-            key_path = f.name
-        ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
-    finally:
-        for p in (cert_path, key_path):
-            if p:
-                with contextlib.suppress(OSError):
-                    os.unlink(p)
+    load_cert_chain_pem(ctx, bundle.peer_cert_pem(), bundle.peer_key_pem())
     return ctx
 
 
@@ -431,10 +420,13 @@ class CastProxy:
         vc = load_primitives()
         async for msg in _frames(reader):
             if msg.namespace == DEVICE_AUTH:
-                # Answer device auth locally with the harvested signature; the
+                # Answer device auth here (harvested signature or vibecast-signer); the
                 # real receiver's response binds *its* cert and can't be relayed.
                 self._record_cast(conn_id, "sender_to_proxy", msg)
-                reply = self._bundle.device_auth_reply(msg)
+                if hasattr(self._bundle, "device_auth_reply_async"):
+                    reply = await self._bundle.device_auth_reply_async(msg, vc)
+                else:
+                    reply = self._bundle.device_auth_reply(msg)
                 self._record_cast(conn_id, "proxy_to_sender", reply)
                 writer.write(vc.serialize_frame(reply))
                 await writer.drain()
@@ -681,12 +673,74 @@ def _resolve_paths(args: argparse.Namespace) -> tuple[Path, Path, Path]:
     return state_dir, socket_path, out_dir
 
 
+def _add_auth_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--auth-url",
+        default=None,
+        help="Loopback vibecast-signer HTTP URL (e.g. http://127.0.0.1:8011); alternative to --certs",
+    )
+    parser.add_argument(
+        "--auth-tls-key",
+        type=Path,
+        default=None,
+        help=(
+            "PEM private key for the /identity cert; if omitted, the key comes from "
+            "/identity and --auth-token-file is required"
+        ),
+    )
+    parser.add_argument(
+        "--auth-token-file",
+        type=Path,
+        default=None,
+        help="Bearer token file path for vibecast-signer (e.g. /var/lib/cast-bridge/signer.token)",
+    )
+
+
+def _load_auth_bundle(
+    args: argparse.Namespace,
+    vc: Any,
+    *,
+    allow_default_certs: bool,
+) -> tuple[Any, ssl.SSLContext, Path | None, str | None]:
+    auth_url = getattr(args, "auth_url", None)
+    auth_tls_key = getattr(args, "auth_tls_key", None)
+    auth_token_file = getattr(args, "auth_token_file", None)
+    certs_arg = getattr(args, "certs", None)
+
+    if auth_url is not None and certs_arg is not None:
+        raise ValueError("cannot specify both --certs and --auth-url")
+    if auth_url is None and (auth_tls_key is not None or auth_token_file is not None):
+        raise ValueError("--auth-tls-key and --auth-token-file require --auth-url")
+
+    if auth_url is not None:
+        tls_key = auth_tls_key.expanduser() if auth_tls_key is not None else None
+        token_file = auth_token_file.expanduser() if auth_token_file is not None else None
+        bundle = ExternalAuthBundle.connect(
+            auth_url,
+            tls_key=tls_key,
+            token_file=token_file,
+        )
+        ssl_ctx = build_server_ctx(bundle)
+        bundle.attach_ssl_ctx(ssl_ctx)
+        return bundle, ssl_ctx, None, bundle.canonical_url
+
+    if certs_arg is not None:
+        certs_path = certs_arg.expanduser()
+    elif allow_default_certs:
+        certs_path = default_certs_path()
+    else:
+        raise ValueError("must specify either --certs or --auth-url")
+    bundle = vc.CertBundle.load(str(certs_path))
+    ssl_ctx = build_server_ctx(bundle)
+    return bundle, ssl_ctx, certs_path, None
+
+
 async def _run_daemon(args: argparse.Namespace) -> None:
     vc = load_primitives()
     state_dir, socket_path, out_dir = _resolve_paths(args)
-    certs_path = (args.certs or default_certs_path()).expanduser()
-    bundle = vc.CertBundle.load(str(certs_path))
-    ssl_ctx = build_server_ctx(bundle)
+    bundle, ssl_ctx, certs_path, auth_url = _load_auth_bundle(
+        args, vc, allow_default_certs=True
+    )
     tunnel = Tunnel(args.tunnel, args.tunnel_ip, args.adb_serial)
 
     ignore_hosts = (
@@ -714,6 +768,7 @@ async def _run_daemon(args: argparse.Namespace) -> None:
         out_dir=out_dir,
         socket_path=socket_path,
         certs_path=certs_path,
+        auth_url=auth_url,
         proxy_factory=make_proxy,
         ssl_ctx=ssl_ctx,
         advertiser_factory=vc.CastAdvertiser.start,
@@ -822,6 +877,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         default=None,
         help="Certificate manifest JSON path (default: ~/.vibecast/certs.json)",
     )
+    _add_auth_args(pd)
     _add_control_socket_args(pd)
     pd.add_argument(
         "--out",
@@ -968,7 +1024,15 @@ def _build_cli_parser() -> argparse.ArgumentParser:
             "10.0.0.0/8 — repeat --exclude-cidr 10.0.0.0/8 to keep it excluded)"
         ),
     )
-    pe.add_argument("--address", default=DEFAULT_WG_ADDRESS, help="Client tunnel address")
+    pe.add_argument(
+        "--address",
+        default=DEFAULT_WG_ADDRESS,
+        help=(
+            "Client tunnel address (CIDR); if changed, pass its bare IP to "
+            "`add --http --wg-client-ip` "
+            f"(default: {DEFAULT_WG_ADDRESS})"
+        ),
+    )
     pe.add_argument("--dns", default=DEFAULT_WG_DNS, help="Client tunnel DNS server")
 
     # systemd-unit
@@ -979,6 +1043,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         default=None,
         help="Certificate manifest JSON path (default: <home>/.vibecast/certs.json; uses --user's home when set)",
     )
+    _add_auth_args(psu)
     psu.add_argument(
         "--state-dir",
         type=Path,
@@ -986,7 +1051,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help="Daemon state directory (default: $VIBECAST_CAPTURE_STATE_DIR or ~/.vibecast/capture; uses --user's home when set)",
     )
     psu.add_argument("--out", type=Path, default=None, help="Session output dir root")
-    psu.add_argument("--socket", type=Path, default=None, help="Control Unix socket path")
+    psu.add_argument(
+        "--socket",
+        type=Path,
+        default=None,
+        help="Daemon Unix control socket path (default: <state-dir>/capture.sock)",
+    )
     psu.add_argument("--wg-port", type=int, default=51820, help="mitmproxy WireGuard listen port")
     psu.add_argument("--no-http", action="store_true", help="Cast-only daemon unit")
     psu.add_argument(
@@ -1001,8 +1071,21 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable default pinned Google host passthrough regexes",
     )
-    psu.add_argument("--idle-timeout", type=float, default=None, help="Idle session close timeout")
-    psu.add_argument("--ring-seconds", type=float, default=None, help="Pre-session HTTP ring window")
+    psu.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=None,
+        help=(
+            "Seconds to keep a session open after STOP or after the last session sender "
+            "disconnects (default: daemon's 15)"
+        ),
+    )
+    psu.add_argument(
+        "--ring-seconds",
+        type=float,
+        default=None,
+        help="Pre-session HTTP ring buffer window in seconds (default: daemon's 15)",
+    )
     psu.add_argument("--local-ip", default=None, help="Host LAN IP for the WireGuard banner")
     psu.add_argument("--tunnel", default=None, help="WireGuard tunnel name on the device")
     psu.add_argument("--tunnel-ip", default=None, help="Tunnel interface IP (for up-detection)")
@@ -1096,9 +1179,14 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
                 http_str = f"ERROR ({resp.get('http_error') or 'stopped'})"
         else:
             http_str = "disabled"
+        auth_line = (
+            f"  auth:     {resp['auth_url']}\n"
+            if resp.get("auth_url")
+            else f"  certs:    {resp['certs']}\n"
+        )
         print(
             f"Capture daemon pid={resp['pid']} uptime={resp['uptime_seconds']}s\n"
-            f"  certs:    {resp['certs']}\n"
+            f"{auth_line}"
             f"  output:   {resp['out_dir']}\n"
             f"  socket:   {resp['socket']}\n"
             f"  http:     {http_str}\n"
@@ -1170,9 +1258,19 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
             f"  Magisk CA module: {result['magisk_zip']} ({result['cert_name']})\n"
             f"  WireGuard config: {result['wg_conf']} (mode 0600)"
         )
+        client_ip = str(ipaddress.ip_interface(args.address.strip()).ip)
+        if client_ip != DEFAULT_WG_CLIENT_IP:
+            print(
+                f"  Note: pass --wg-client-ip {client_ip} to `add --http`; "
+                f"it defaults to {DEFAULT_WG_CLIENT_IP}."
+            )
         return
 
     if cmd == "systemd-unit":
+        if args.auth_url is not None and args.certs is not None:
+            sys.exit("error: cannot specify both --certs and --auth-url")
+        if args.auth_url is None and (args.auth_tls_key is not None or args.auth_token_file is not None):
+            sys.exit("error: --auth-tls-key and --auth-token-file require --auth-url")
         user = args.user or getpass.getuser()
         target_home: Path | None = None
         if args.user:
@@ -1186,15 +1284,26 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
                 if args.state_dir is not None
                 else default_state_dir(home=target_home)
             )
-            certs_path = (
-                _expand_for_home(args.certs, target_home)
-                if args.certs is not None
-                else default_certs_path(home=target_home)
-            )
+            if args.auth_url is not None:
+                certs_path = None
+            else:
+                certs_path = (
+                    _expand_for_home(args.certs, target_home)
+                    if args.certs is not None
+                    else default_certs_path(home=target_home)
+                )
         else:
             home_dir = Path.home()
             state_dir = (args.state_dir or default_state_dir()).expanduser()
-            certs_path = (args.certs or default_certs_path()).expanduser()
+            certs_path = (
+                None if args.auth_url is not None else (args.certs or default_certs_path()).expanduser()
+            )
+        auth_tls_key = (
+            _expand_for_home(args.auth_tls_key, target_home) if args.auth_tls_key else None
+        )
+        auth_token_file = (
+            _expand_for_home(args.auth_token_file, target_home) if args.auth_token_file else None
+        )
         out_dir = _expand_for_home(args.out, target_home) if args.out else None
         socket_path = _expand_for_home(args.socket, target_home) if args.socket else None
         uv_bin = shutil.which(args.uv_bin) or args.uv_bin
@@ -1202,6 +1311,9 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
             unit = render_systemd_unit(
                 capture_dir=Path(__file__).resolve().parent,
                 certs_path=certs_path,
+                auth_url=args.auth_url,
+                auth_tls_key=auth_tls_key,
+                auth_token_file=auth_token_file,
                 state_dir=state_dir,
                 out_dir=out_dir,
                 socket_path=socket_path,
@@ -1236,7 +1348,13 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
 
 def parse_legacy_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--certs", type=Path, required=True, help="Certificate manifest JSON path")
+    p.add_argument(
+        "--certs",
+        type=Path,
+        default=None,
+        help="Certificate manifest JSON path (alternative to --auth-url)",
+    )
+    _add_auth_args(p)
     p.add_argument("--upstream", required=True, help="Genuine receiver IP/host to relay to")
     p.add_argument("--upstream-port", type=int, default=8009)
     p.add_argument("--listen-port", type=int, default=8009, help="Local port senders connect to")
@@ -1287,7 +1405,10 @@ def parse_legacy_args() -> argparse.Namespace:
 
 async def amain(args: argparse.Namespace) -> None:
     vc = load_primitives()
-    bundle = vc.CertBundle.load(str(args.certs))
+    # The attached context is the one refresh() hot-swaps on signer rotation, so serve it.
+    bundle, ssl_ctx, _certs_path, _auth_url = _load_auth_bundle(
+        args, vc, allow_default_certs=False
+    )
 
     name = args.name or datetime.now(tz=UTC).strftime("%Y%m%d_%H%M%S")
     ensure_private_dir(args.out, chmod_existing=False)
@@ -1334,7 +1455,7 @@ async def amain(args: argparse.Namespace) -> None:
         args.all_available,
     )
     server = await asyncio.start_server(
-        proxy.handle_sender, host="0.0.0.0", port=args.listen_port, ssl=build_server_ctx(bundle)
+        proxy.handle_sender, host="0.0.0.0", port=args.listen_port, ssl=ssl_ctx
     )
 
     master: Any = None

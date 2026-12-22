@@ -44,9 +44,12 @@ WireGuard `:51820`):
 uv run capture.py daemon
 ```
 
-Add/remove shadow targets live without restarting the daemon (mitmproxy's
+Add/remove shadow targets live without restarting the daemon. mitmproxy's
 WireGuard listener serves one peer at a time, so at most one shadow may enable
-`--http` concurrently; omitting `--wg-client-ip` defaults to `10.0.0.1`):
+`--http` concurrently. An `--http` shadow without `--wg-client-ip` records only
+flows from `10.0.0.1`, the IP of the default `export-device-bundle --address
+10.0.0.1/32`; if you exported with another `--address`, pass its bare IP as
+`--wg-client-ip`:
 
 ```sh
 # Shadow the rooted Onn with HTTPS capture enabled
@@ -75,6 +78,28 @@ the resolved `uv` binary path so the service shares your `~/.mitmproxy` and
 uv run capture.py systemd-unit | sudo tee /etc/systemd/system/vibecast-capture.service >/dev/null
 sudo systemctl daemon-reload && sudo systemctl enable --now vibecast-capture
 ```
+
+If your host runs `vibecast-signer` instead of a static `certs.json` manifest,
+replace `--certs` with `--auth-url`, plus `--auth-tls-key` (local key) or
+`--auth-token-file` (required when the key comes from `/identity`). The signer's
+files are `0600` and owned by `vibecast`, so this example runs the daemon as
+that user:
+
+```sh
+uv run capture.py systemd-unit \
+  --user vibecast \
+  --auth-url http://127.0.0.1:8011 \
+  --auth-tls-key /var/lib/cast-bridge/device.key.pem \
+  --auth-token-file /var/lib/cast-bridge/signer.token \
+  | sudo tee /etc/systemd/system/vibecast-capture.service >/dev/null
+```
+
+With `--user vibecast`, the daemon's state directory, control socket and
+`~/.mitmproxy` (its CA and WireGuard keys) are in `vibecast`'s home, not yours,
+and the control socket accepts only that user. Run the one-time
+`export-device-bundle` and every CLI command as that user, for example
+`sudo -u vibecast -H uv run capture.py list`. A bundle exported as your own user
+carries a different CA and WireGuard key, so the device cannot use it.
 
 By default, `daemon` passes pinned Google hosts
 (`^clients[0-9]*\.google\.com:443$`,
@@ -122,6 +147,7 @@ uv run capture.py --certs ~/.vibecast/certs.json --upstream 192.168.2.6 --no-htt
 ## Layout
 
 ```
+auth.py                  # loopback vibecast-signer HTTP client (/identity + /sign)
 capture.py               # CLI + daemon entrypoint + Cast MITM proxy
 common.py                # stdlib-only private-file, atomic-write, and host:port helpers
 daemon.py                # multi-target runtime, SessionTracker, Unix RPC, systemd

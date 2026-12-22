@@ -220,7 +220,15 @@ class TestDeviceBundle(unittest.TestCase):
                 self.assertIn('cmp -s "$cert" "$STAGE/${cert##*/}"', service_sh)
                 self.assertIn("prune_stale_stage_certs", service_sh)
                 self.assertNotIn('rm -f "$STAGE"/*.0', service_sh)
-                self.assertIn('[ -s "$pid_dir/cmdline" ]', service_sh)
+                # W4-SPEC-1: run the /proc sweep against this host's procfs; it must visit
+                # live processes (procfs reports st_size 0 for every cmdline).
+                loop_start = service_sh.index("for pid_dir in /proc/[0-9]*")
+                loop_end = service_sh.index("\ndone\n", loop_start) + len("\ndone\n")
+                sweep = 'bind_ns() { echo "$1"; }\n' + service_sh[loop_start:loop_end]
+                visited = subprocess.run(
+                    ["sh", "-c", sweep], capture_output=True, text=True, check=True
+                ).stdout.split()
+                self.assertIn("1", visited)
                 self.assertIn('${NS_ID#*[}', service_sh)
                 self.assertNotIn("tr -d '[]'", service_sh)
                 self.assertIn("stage_has_module_certs", service_sh)

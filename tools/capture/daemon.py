@@ -213,6 +213,17 @@ class TargetStore:
             raise ValueError(f"{self.path}: expected JSON list of shadow configs")
         targets: dict[str, ShadowConfig] = {}
         for item in raw:
+            spoof = item.get("spoof") if isinstance(item, dict) else None
+            if isinstance(spoof, dict) and _RESERVED_SPOOF_KEYS.intersection(spoof):
+                dropped = sorted(_RESERVED_SPOOF_KEYS.intersection(spoof))
+                # State saved before reserved keys were rejected must not stop the daemon.
+                print(
+                    f"warning: {self.path}: shadow {item.get('name')!r}: ignoring reserved "
+                    f"spoof field(s) {', '.join(dropped)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                item = {**item, "spoof": {k: v for k, v in spoof.items() if k not in dropped}}
             cfg = ShadowConfig.from_dict(item)
             targets[cfg.name] = cfg
         return targets
@@ -625,7 +636,6 @@ class SessionTracker:
 
     def on_connect(self, conn_id: int, peer: str) -> None:
         self._connections.add(conn_id)
-        self._cancel_idle()
         self.meta("sender_connected", connection_id=conn_id, peer=peer)
 
     def on_disconnect(self, conn_id: int) -> None:
@@ -703,10 +713,12 @@ class SessionTracker:
 
         self._write_to_session(self._session, record)
         if is_stop:
-            self._session_conn_ids.discard(conn_id)
-            if not self._session_conn_ids:
-                self._schedule_idle_close()
-        else:
+            # STOP ends the app for every sender.
+            self._session_conn_ids.clear()
+            self._schedule_idle_close()
+        elif direction == "sender_to_device" and (is_launch or app_id == ""):
+            # Only a sender's LAUNCH or app-namespace traffic joins it to the session;
+            # heartbeats, receiver status and device replies do not.
             self._session_conn_ids.add(conn_id)
             self._cancel_idle()
 
@@ -903,7 +915,8 @@ class CaptureDaemon:
         state_dir: Path,
         out_dir: Path,
         socket_path: Path,
-        certs_path: Path,
+        certs_path: Path | None = None,
+        auth_url: str | None = None,
         proxy_factory: Callable[[ShadowConfig, SessionTracker], Any],
         ssl_ctx: ssl.SSLContext | None,
         advertiser_factory: Callable[[str, str, str, int], Any],
@@ -918,7 +931,8 @@ class CaptureDaemon:
         self.state_dir = Path(state_dir)
         self.out_dir = Path(out_dir)
         self.socket_path = Path(socket_path)
-        self.certs_path = Path(certs_path)
+        self.certs_path = Path(certs_path) if certs_path is not None else None
+        self.auth_url = auth_url
         self._proxy_factory = proxy_factory
         self._ssl_ctx = ssl_ctx
         self._advertiser_factory = advertiser_factory
@@ -1286,11 +1300,11 @@ class CaptureDaemon:
                 if self._tunnel_status_fn is not None
                 else None
             )
-            return {
+            status: dict[str, Any] = {
                 "ok": True,
                 "pid": os.getpid(),
                 "uptime_seconds": round(max(0.0, time.monotonic() - self._started_at), 1),
-                "certs": str(self.certs_path),
+                "certs": str(self.certs_path) if self.certs_path is not None else None,
                 "state_dir": str(self.state_dir),
                 "out_dir": str(self.out_dir),
                 "socket": str(self.socket_path),
@@ -1303,6 +1317,9 @@ class CaptureDaemon:
                 "active_sessions": active_sessions,
                 "tunnel": tunnel,
             }
+            if self.auth_url is not None:
+                status["auth_url"] = self.auth_url
+            return status
 
         if cmd == "sessions":
             limit = int(req.get("limit", 50))
@@ -1362,12 +1379,12 @@ def rpc_call(socket_path: Path, payload: dict[str, Any], timeout: float = 10.0) 
         sock.close()
 
 
-def _check_systemd_value(value: str, label: str, *, escape_dollars: bool = False) -> str:
+def _check_systemd_value(value: str, label: str, *, exec_arg: bool = False) -> str:
     if _CONTROL_RE.search(value):
         raise ValueError(f"invalid control character in systemd {label}: {value!r}")
     escaped = value.replace("%", "%%")
-    if escape_dollars:
-        escaped = escaped.replace("$", "$$")
+    if exec_arg:
+        escaped = escaped.replace("\\", "\\\\").replace("$", "$$")
     return escaped
 
 
@@ -1381,7 +1398,10 @@ def _format_systemd_env(key: str, value: str) -> str:
 def render_systemd_unit(
     *,
     capture_dir: Path,
-    certs_path: Path,
+    certs_path: Path | None = None,
+    auth_url: str | None = None,
+    auth_tls_key: Path | None = None,
+    auth_token_file: Path | None = None,
     state_dir: Path,
     out_dir: Path | None = None,
     socket_path: Path | None = None,
@@ -1402,28 +1422,61 @@ def render_systemd_unit(
     description: str = "vibecast Cast/HTTPS capture daemon",
 ) -> str:
     """Render a systemd unit file for ``uv run capture.py daemon``."""
+    if certs_path is not None and auth_url is not None:
+        raise ValueError("cannot specify both certs_path and auth_url")
+    if certs_path is None and auth_url is None:
+        raise ValueError("must specify either certs_path or auth_url")
+    if auth_url is None and (auth_tls_key is not None or auth_token_file is not None):
+        raise ValueError("auth_tls_key and auth_token_file require auth_url")
+
     args = [
-        _check_systemd_value(uv_bin, "uv_bin", escape_dollars=True),
+        _check_systemd_value(uv_bin, "uv_bin", exec_arg=True),
         "run",
         "capture.py",
         "daemon",
-        "--certs",
-        _check_systemd_value(str(certs_path), "certs_path", escape_dollars=True),
-        "--state-dir",
-        _check_systemd_value(str(state_dir), "state_dir", escape_dollars=True),
-        "--wg-port",
-        str(wg_port),
     ]
+    if auth_url is not None:
+        from auth import normalize_loopback_base_url
+
+        _host, _port, canonical_url = normalize_loopback_base_url(auth_url)
+        args.extend(["--auth-url", _check_systemd_value(canonical_url, "auth_url", exec_arg=True)])
+        if auth_tls_key is not None:
+            args.extend(
+                [
+                    "--auth-tls-key",
+                    _check_systemd_value(str(auth_tls_key), "auth_tls_key", exec_arg=True),
+                ]
+            )
+        if auth_token_file is not None:
+            args.extend(
+                [
+                    "--auth-token-file",
+                    _check_systemd_value(str(auth_token_file), "auth_token_file", exec_arg=True),
+                ]
+            )
+    else:
+        assert certs_path is not None
+        args.extend(
+            ["--certs", _check_systemd_value(str(certs_path), "certs_path", exec_arg=True)]
+        )
+    args.extend(
+        [
+            "--state-dir",
+            _check_systemd_value(str(state_dir), "state_dir", exec_arg=True),
+            "--wg-port",
+            str(wg_port),
+        ]
+    )
     if socket_path is not None:
         args.extend(
-            ["--socket", _check_systemd_value(str(socket_path), "socket_path", escape_dollars=True)]
+            ["--socket", _check_systemd_value(str(socket_path), "socket_path", exec_arg=True)]
         )
     if out_dir is not None:
-        args.extend(["--out", _check_systemd_value(str(out_dir), "out_dir", escape_dollars=True)])
+        args.extend(["--out", _check_systemd_value(str(out_dir), "out_dir", exec_arg=True)])
     if no_http:
         args.append("--no-http")
     for pat in ignore_hosts:
-        args.extend(["--ignore-host", _check_systemd_value(pat, "ignore_host", escape_dollars=True)])
+        args.extend(["--ignore-host", _check_systemd_value(pat, "ignore_host", exec_arg=True)])
     if no_default_ignore_hosts:
         args.append("--no-default-ignore-hosts")
     if idle_timeout is not None:
@@ -1431,16 +1484,16 @@ def render_systemd_unit(
     if ring_seconds is not None:
         args.extend(["--ring-seconds", str(ring_seconds)])
     if local_ip is not None:
-        args.extend(["--local-ip", _check_systemd_value(local_ip, "local_ip", escape_dollars=True)])
+        args.extend(["--local-ip", _check_systemd_value(local_ip, "local_ip", exec_arg=True)])
     if tunnel is not None:
-        args.extend(["--tunnel", _check_systemd_value(tunnel, "tunnel", escape_dollars=True)])
+        args.extend(["--tunnel", _check_systemd_value(tunnel, "tunnel", exec_arg=True)])
     if tunnel_ip is not None:
         args.extend(
-            ["--tunnel-ip", _check_systemd_value(tunnel_ip, "tunnel_ip", escape_dollars=True)]
+            ["--tunnel-ip", _check_systemd_value(tunnel_ip, "tunnel_ip", exec_arg=True)]
         )
     if adb_serial is not None:
         args.extend(
-            ["--adb-serial", _check_systemd_value(adb_serial, "adb_serial", escape_dollars=True)]
+            ["--adb-serial", _check_systemd_value(adb_serial, "adb_serial", exec_arg=True)]
         )
     exec_start = shlex.join(args)
     safe_desc = _check_systemd_value(description, "description")

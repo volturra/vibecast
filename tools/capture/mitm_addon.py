@@ -89,7 +89,7 @@ def _zlib_decompress_bounded(
                 total += len(flushed)
         if total >= cap or dec.unconsumed_tail:
             return b"".join(chunks)[:limit], True
-        if multi_member and dec.unused_data:
+        if multi_member and dec.unused_data[:2] == b"\x1f\x8b":
             remaining = dec.unused_data
             continue
         return b"".join(chunks)[:limit], False

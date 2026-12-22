@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import json
 import shutil
 import stat
@@ -122,6 +124,28 @@ class TestTargetStoreAndHelpers(unittest.TestCase):
             self.assertEqual(loaded["onn"].available, ["25456794"])
             self.assertTrue(loaded["onn"].capture_http)
             self.assertEqual(loaded["onn"].wg_client_ip, "10.0.0.1")
+
+    def test_store_load_drops_reserved_spoof_keys_from_old_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = dm.TargetStore(Path(tmp) / "targets.json")
+            store.path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "name": "onn",
+                            "upstream": "10.0.30.40",
+                            "spoof": {"friendlyName": "Kitchen", "buildVersion": "1"},
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                loaded = store.load()
+            self.assertEqual(loaded["onn"].spoof, {"buildVersion": "1"})
+            self.assertIn("friendlyName", err.getvalue())
+            with self.assertRaises(ValueError):
+                dm.ShadowConfig(name="x", upstream="10.0.30.40", spoof={"deviceId": "a"})
 
     def test_validation_and_parse_upstream(self) -> None:
         self.assertEqual(dm.parse_upstream_spec("10.0.30.40"), ("10.0.30.40", 8009))
@@ -1733,7 +1757,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
                 dm.merge_session(empty_dir)
             self.assertFalse((empty_dir / "timeline.jsonl").exists())
 
-            # W2-PERF-L2: list_sessions skips oversized meta.json (> 64 KiB).
+            # W2-PERF-L2: list_sessions lists the session but ignores a meta.json over 64 KiB.
             sess_dir = Path(tmp) / "sessions"
             s_ok = sess_dir / "20260101_000001_onn_a"
             s_big = sess_dir / "20260101_000002_onn_b"
@@ -1999,6 +2023,126 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(daemon._merge_executor)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    async def test_stop_idle_close_survives_infra_frames_and_idle_peers(self) -> None:
+        # W4-SPEC-2: after STOP, the device's idle RECEIVER_STATUS reply, heartbeats from an
+        # idle peer, and a new probe connection must not keep the session open.
+        rx = "urn:x-cast:com.google.cast.receiver"
+        hb = "urn:x-cast:com.google.cast.tp.heartbeat"
+        tmp = tempfile.mkdtemp(prefix="vc_w4r_")
+        try:
+            out = Path(tmp) / "c"
+            tracker = dm.SessionTracker(
+                dm.ShadowConfig(name="onn", upstream="10.0.30.40"), out, idle_timeout=0.05
+            )
+            tracker.on_connect(1, "10.0.10.1:1111")
+            tracker.cast_record(
+                1, "sender_to_device", "s1", "receiver-0", rx, "string",
+                {"type": "LAUNCH", "appId": "APP1"},
+            )
+            tracker.on_connect(2, "10.0.10.2:2222")
+            tracker.cast_record(2, "sender_to_device", "s2", "receiver-0", hb, "string",
+                                {"type": "PING"})
+            tracker.cast_record(
+                2, "device_to_sender", "receiver-0", "s2", rx, "string",
+                {"type": "RECEIVER_STATUS", "status": {"applications": [{"appId": "APP1"}]}},
+            )
+            tracker.cast_record(1, "sender_to_device", "s1", "receiver-0", rx, "string",
+                                {"type": "STOP"})
+            tracker.cast_record(
+                1, "device_to_sender", "receiver-0", "s1", rx, "string",
+                {
+                    "type": "RECEIVER_STATUS",
+                    "status": {"applications": [{"appId": "E8C28D3C", "isIdleScreen": True}]},
+                },
+            )
+            tracker.cast_record(2, "sender_to_device", "s2", "receiver-0", hb, "string",
+                                {"type": "PING"})
+            tracker.on_connect(3, "10.0.10.3:3333")
+            await asyncio.sleep(0.3)
+            await tracker.wait_pending_merges()
+            sessions = [d for d in out.iterdir() if d.is_dir()]
+            self.assertEqual(len(sessions), 1)
+            self.assertTrue((sessions[0] / "timeline.jsonl").exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_gzip_trailing_padding_decodes(self) -> None:
+        # W4-BUG-1: bytes after the last gzip member that are not a gzip header are ignored.
+        import gzip
+
+        from mitm_addon import _decompress_bounded
+
+        padded = gzip.compress(b'{"a":1}') + b"\x00" * 8
+        self.assertEqual(_decompress_bounded(padded, "gzip", 1024), (b'{"a":1}', False))
+        two = gzip.compress(b"a") + gzip.compress(b"b") + b"\x00\x00"
+        self.assertEqual(_decompress_bounded(two, "gzip", 1024), (b"ab", False))
+
+    def test_systemd_unit_escapes_backslashes_in_exec_args(self) -> None:
+        # W4-EDGE-1: systemd C-unescapes ExecStart= words, so regex backslashes are doubled.
+        unit = dm.render_systemd_unit(
+            capture_dir=Path("/opt/cap"),
+            certs_path=Path("/home/alice/.vibecast/certs.json"),
+            state_dir=Path("/home/alice/.vibecast/capture"),
+            uv_bin="/usr/bin/uv",
+            ignore_hosts=[r"^foo\.bar:443$"],
+        )
+        self.assertIn(r"--ignore-host '^foo\\.bar:443$$'", unit)
+
+    def test_export_device_bundle_warns_on_non_default_address(self) -> None:
+        # W4-SPEC-3: a non-default --address tells the user which --wg-client-ip to pass.
+        import io
+        from contextlib import redirect_stdout
+
+        import capture as cap
+
+        fake = {"magisk_zip": "m.zip", "cert_name": "c.0", "wg_conf": "wg_mitm.conf"}
+        for address, expect in (("10.0.0.5/32", True), ("10.0.0.1/32", False)):
+            args = cap._build_cli_parser().parse_args(
+                ["export-device-bundle", "--endpoint", "10.0.30.21:51820", "--address", address]
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch("device_bundle.export_device_bundle", return_value=fake),
+                redirect_stdout(buf),
+            ):
+                cap._handle_subcommand(args)
+            self.assertEqual("--wg-client-ip 10.0.0.5" in buf.getvalue(), expect)
+
+
+class TestLegacyAuthContext(unittest.TestCase):
+    def test_legacy_server_uses_the_context_refresh_hot_swaps(self) -> None:
+        import capture as cap
+
+        class _Stop(Exception):
+            pass
+
+        attached_ctx = object()
+        bundle = mock.Mock()
+        bundle.cert_digest_md5.return_value = "00"
+        vc = mock.Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(
+                sys,
+                "argv",
+                ["capture.py", "--auth-url", "http://127.0.0.1:8011", "--upstream", "10.0.30.40",
+                 "--out", tmp, "--local-ip", "10.0.30.2", "--no-http"],
+            ):
+                args = cap.parse_legacy_args()
+            with (
+                mock.patch.object(cap, "load_primitives", return_value=vc),
+                mock.patch.object(
+                    cap, "_load_auth_bundle", return_value=(bundle, attached_ctx, None, "u")
+                ),
+                mock.patch.object(cap, "build_server_ctx", return_value=object()),
+                mock.patch.object(
+                    cap.asyncio, "start_server", new=mock.AsyncMock(side_effect=_Stop)
+                ) as m_start,
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaises(_Stop),
+            ):
+                asyncio.run(cap.amain(args))
+        self.assertIs(m_start.await_args.kwargs["ssl"], attached_ctx)
 
 
 if __name__ == "__main__":
