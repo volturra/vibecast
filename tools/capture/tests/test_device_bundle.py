@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import device_bundle as db  # noqa: E402
 
 
-def _make_self_signed_cert() -> bytes:
+def _make_self_signed_cert(include_key: bool = False) -> bytes:
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = issuer = x509.Name(
         [
@@ -44,7 +44,15 @@ def _make_self_signed_cert() -> bytes:
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(key, hashes.SHA256())
     )
-    return cert.public_bytes(serialization.Encoding.PEM)
+    cert_bytes = cert.public_bytes(serialization.Encoding.PEM)
+    if include_key:
+        key_bytes = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+        return cert_bytes + key_bytes
+    return cert_bytes
 
 
 def _wg_keypair() -> tuple[str, str]:
@@ -66,6 +74,22 @@ def _wg_keypair() -> tuple[str, str]:
 
 
 class TestDeviceBundle(unittest.TestCase):
+    def test_device_bundle_does_not_import_daemon_or_mitm_addon(self) -> None:
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, '.'); import device_bundle; "
+                "assert 'daemon' not in sys.modules; "
+                "assert 'mitm_addon' not in sys.modules",
+            ],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
     def test_compute_allowed_ips_default_excludes_rfc1918_10_slash_8(self) -> None:
         allowed = db.compute_allowed_ips()
         nets = [ipaddress.IPv4Network(part.strip()) for part in allowed.split(",")]
@@ -92,7 +116,7 @@ class TestDeviceBundle(unittest.TestCase):
         with self.assertRaises(ValueError):
             db.derive_wireguard_public_key(base64.b64encode(b"short").decode("ascii"))
 
-    def test_render_wireguard_client_conf(self) -> None:
+    def test_render_wireguard_client_conf_keeps_dns_and_rejects_injection(self) -> None:
         server_priv, server_pub = _wg_keypair()
         client_priv, _client_pub = _wg_keypair()
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,11 +131,48 @@ class TestDeviceBundle(unittest.TestCase):
             self.assertIn("DNS = 10.0.0.53", conf)
             self.assertIn(f"PublicKey = {server_pub}", conf)
             self.assertIn("Endpoint = 10.0.30.21:51820", conf)
-            self.assertIn("AllowedIPs = ", conf)
 
-            for bad_ep in ("", "10.0.30.21", "10.0.30.21:0", "10.0.30.21:99999", "10.0.30.21:51820\nbad"):
+            # DNS (10.0.0.53) MUST stay reachable inside AllowedIPs even with 10.0.0.0/8 excluded.
+            allowed_line = next(l for l in conf.splitlines() if l.startswith("AllowedIPs = "))
+            nets = [ipaddress.IPv4Network(p.strip()) for p in allowed_line.split("=", 1)[1].split(",")]
+            self.assertTrue(any(ipaddress.IPv4Address("10.0.0.53") in n for n in nets))
+            self.assertFalse(any(ipaddress.IPv4Address("10.0.30.40") in n for n in nets))
+
+            # Custom DNS covered by custom exclude CIDR must also stay included.
+            conf2 = db.render_wireguard_client_conf(
+                wg_json,
+                endpoint="[::1]:51820",
+                exclude_cidrs=("10.0.0.0/8", "192.168.0.0/16"),
+                dns="192.168.1.53",
+            )
+            self.assertIn("Endpoint = [::1]:51820", conf2)
+            allowed2 = next(l for l in conf2.splitlines() if l.startswith("AllowedIPs = "))
+            nets2 = [ipaddress.IPv4Network(p.strip()) for p in allowed2.split("=", 1)[1].split(",")]
+            self.assertTrue(any(ipaddress.IPv4Address("192.168.1.53") in n for n in nets2))
+            self.assertFalse(any(ipaddress.IPv4Address("192.168.1.10") in n for n in nets2))
+
+            for bad_ep in (
+                "",
+                "10.0.30.21",
+                "::1:51820",
+                "10.0.30.21:0",
+                "10.0.30.21:99999",
+                "10.0.30.21:51820\nbad",
+                "10.0.30.21\x7f:51820",
+            ):
                 with self.assertRaises(ValueError):
                     db.render_wireguard_client_conf(wg_json, endpoint=bad_ep)
+
+            for bad_addr in ("10.0.0.1/32\nPostUp = id", "not-an-ip", ""):
+                with self.assertRaises(ValueError):
+                    db.render_wireguard_client_conf(
+                        wg_json, endpoint="10.0.30.21:51820", address=bad_addr
+                    )
+            for bad_dns in ("10.0.0.53\nPostUp = id", "10.0.0.53/32", ""):
+                with self.assertRaises(ValueError):
+                    db.render_wireguard_client_conf(
+                        wg_json, endpoint="10.0.30.21:51820", dns=bad_dns
+                    )
 
     def test_cert_subject_hash_old_matches_openssl(self) -> None:
         cert_pem = _make_self_signed_cert()
@@ -125,7 +186,7 @@ class TestDeviceBundle(unittest.TestCase):
         expected = proc.stdout.decode("ascii").strip()
         self.assertEqual(computed, expected)
 
-    def test_build_magisk_ca_zip_layout_and_shell_syntax(self) -> None:
+    def test_build_magisk_ca_zip_layout_hardening_and_shell_syntax(self) -> None:
         cert_pem = _make_self_signed_cert()
         with tempfile.TemporaryDirectory() as tmp:
             out_zip = Path(tmp) / "module.zip"
@@ -149,6 +210,25 @@ class TestDeviceBundle(unittest.TestCase):
                 self.assertEqual(zf.read(f"system/etc/security/cacerts/{cert_name}"), cert_pem)
                 self.assertIn(b"id=vibecast_mitm_ca", zf.read("module.prop"))
 
+                service_sh = zf.read("service.sh").decode("utf-8")
+                self.assertIn('STAGE="/data/adb/vibecast-cacerts"', service_sh)
+                self.assertNotIn("/data/local/tmp", service_sh)
+                self.assertIn("mode=0755,uid=0,gid=0", service_sh)
+                self.assertIn('[ ! -L "$STAGE" ]', service_sh)
+                self.assertIn('STAGE_META="/data/adb/vibecast-cacerts.source-apex"', service_sh)
+                self.assertNotIn('$STAGE/.source-apex', service_sh)
+                self.assertIn('cmp -s "$cert" "$STAGE/${cert##*/}"', service_sh)
+                self.assertIn("prune_stale_stage_certs", service_sh)
+                self.assertNotIn('rm -f "$STAGE"/*.0', service_sh)
+                self.assertIn('[ -s "$pid_dir/cmdline" ]', service_sh)
+                self.assertIn('${NS_ID#*[}', service_sh)
+                self.assertNotIn("tr -d '[]'", service_sh)
+                self.assertIn("stage_has_module_certs", service_sh)
+                self.assertLess(
+                    service_sh.index("/apex/com.android.conscrypt@*/cacerts"),
+                    service_sh.index('if [ -d "$APEX_DIR" ]'),
+                )
+
                 for script in (
                     "META-INF/com/google/android/update-binary",
                     "customize.sh",
@@ -170,7 +250,7 @@ class TestDeviceBundle(unittest.TestCase):
                         f"sh -n failed for {script}: {proc.stderr.decode()}",
                     )
 
-    def test_export_device_bundle_permissions_and_missing_error(self) -> None:
+    def test_export_device_bundle_atomic_permissions_and_order(self) -> None:
         cert_pem = _make_self_signed_cert()
         server_priv, _ = _wg_keypair()
         client_priv, _ = _wg_keypair()
@@ -182,6 +262,7 @@ class TestDeviceBundle(unittest.TestCase):
             with self.assertRaises(FileNotFoundError) as ctx:
                 db.export_device_bundle(mitm_dir, "10.0.30.21:51820", out_dir)
             self.assertIn("capture.py daemon", str(ctx.exception))
+            self.assertIn("without `--no-http`", str(ctx.exception))
 
             mitm_dir.mkdir()
             (mitm_dir / "mitmproxy-ca-cert.pem").write_bytes(cert_pem)
@@ -190,12 +271,48 @@ class TestDeviceBundle(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            # Invalid endpoint must NOT leave a Magisk ZIP behind.
+            with self.assertRaises(ValueError):
+                db.export_device_bundle(mitm_dir, "invalid-endpoint", out_dir)
+            self.assertFalse((out_dir / "vibecast-mitm-ca-magisk.zip").exists())
+
+            # Pre-existing symlink out_dir must be refused.
+            sym_out = root / "sym_bundle"
+            real_dir = root / "real_dir"
+            real_dir.mkdir(mode=0o755)
+            sym_out.symlink_to(real_dir)
+            with self.assertRaises(OSError):
+                db.export_device_bundle(mitm_dir, "10.0.30.21:51820", sym_out)
+
+            # Combined key+cert PEM must NOT leak PRIVATE KEY into the 0644 Magisk ZIP.
+            combined_pem = _make_self_signed_cert(include_key=True)
+            combo_zip = root / "combo.zip"
+            combo_name = db.build_magisk_ca_zip(combined_pem, combo_zip)
+            with zipfile.ZipFile(combo_zip) as zf:
+                for entry in (f"certs/{combo_name}", f"system/etc/security/cacerts/{combo_name}"):
+                    content = zf.read(entry)
+                    self.assertIn(b"BEGIN CERTIFICATE", content)
+                    self.assertNotIn(b"PRIVATE KEY", content)
+
+            # Pre-existing symlink target must NOT be overwritten or chmodded.
+            out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            victim = root / "victim.txt"
+            victim.write_text("keep-me", encoding="utf-8")
+            victim.chmod(0o644)
+            wg_path = out_dir / "wg_mitm.conf"
+            wg_path.symlink_to(victim)
+
             result = db.export_device_bundle(mitm_dir, "10.0.30.21:51820", out_dir)
             self.assertTrue(Path(result["magisk_zip"]).is_file())
-            wg_path = Path(result["wg_conf"])
-            self.assertTrue(wg_path.is_file())
-            mode = stat.S_IMODE(wg_path.stat().st_mode)
-            self.assertEqual(mode, 0o600)
+            self.assertFalse(wg_path.is_symlink())
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep-me")
+            self.assertEqual(stat.S_IMODE(victim.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(wg_path.stat().st_mode), 0o600)
+
+            # Fresh out_dir must be created with mode 0700.
+            fresh_out = root / "fresh_bundle"
+            db.export_device_bundle(mitm_dir, "10.0.30.21:51820", fresh_out)
+            self.assertEqual(stat.S_IMODE(fresh_out.stat().st_mode), 0o700)
 
 
 if __name__ == "__main__":

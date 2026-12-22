@@ -12,13 +12,15 @@ scripts/
 capture_*.jsonl
 *.log
 
-# Dev tools under tools/: uv venvs; capture's generated UniFFI bindings + cdylib
-# and per-session output (cast/http JSONL, meta.json).
+# Dev tools under tools/: uv venvs; capture's generated UniFFI bindings + cdylib,
+# daemon state, exported device bundles (including wg_mitm.conf), and session output.
 tools/*/.venv/
 tools/capture/generated/
 tools/capture/captures/
 tools/capture/state/
 tools/capture/device-bundle/
+device-bundle/
+wg_mitm.conf
 
 # Certificates / secrets — never commit
 *.pem

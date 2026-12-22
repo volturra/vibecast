@@ -677,11 +677,15 @@ name = "vibecast-capture"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "mitmproxy" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mitmproxy", specifier = ">=11" }]
+requires-dist = [
+    { name = "cryptography", specifier = ">=42" },
+    { name = "mitmproxy", specifier = ">=11" },
+]
 
 [[package]]
 name = "wcwidth"

@@ -10,22 +10,23 @@ What it does, in one process:
 - **Multi-target Cast MITM daemon** — shadows only the real receivers you add
   via CLI (e.g. an Onn 4K Pro or Shield), each with its own stable `device_id`,
   OS-assigned CastV2 port, and mDNS advertisement (`<name> [capture]`).
-- **Session-gated HTTP/HTTPS capture** — runs [mitmproxy](https://mitmproxy.org)
-  as a library in **WireGuard mode**; stays idle in pass-through between Cast
-  sessions and writes `http.jsonl` (with a short pre-launch ring buffer) only
-  while an HTTP-enabled shadow has an active session.
+- **Session-gated HTTP/HTTPS recording** — runs [mitmproxy](https://mitmproxy.org)
+  as a library in **WireGuard mode** (one peer at a time). Between Cast
+  sessions, mitmproxy still decrypts non-`ignore_hosts` HTTPS traffic into a
+  bounded in-memory ring buffer (capped by age, count, and bytes) and writes
+  `http.jsonl` only while an HTTP-enabled shadow has an active session.
 - **Auto-segmented timelines** — ignores routine LAN probes and creates a
-  session directory (`captures/<ts>_<shadow>_<appId>/`) per launched app,
-  writing `cast.jsonl`, optional `http.jsonl`, `meta.json`, and a merged
-  `timeline.jsonl` on close.
+  private (`0700`/`0600`) session directory (`captures/<ts>_<shadow>_<appId>/`)
+  per launched app, writing `cast.jsonl`, optional `http.jsonl`, `meta.json`,
+  and a merged `timeline.jsonl` on close.
 
 ## One-time host setup
 
 On the host running the capture daemon (e.g. colocated with `vibecast` on
 `10.0.30.21`):
 
-1. Install [uv](https://docs.astral.sh/uv/). `mitmproxy` is installed
-   automatically by `uv sync` from `pyproject.toml`.
+1. Install [uv](https://docs.astral.sh/uv/). `uv sync` installs `mitmproxy`
+   from `pyproject.toml`.
 2. Build the Rust bindings into `./generated`:
    ```sh
    ./regenerate-bindings.sh
@@ -35,14 +36,17 @@ On the host running the capture daemon (e.g. colocated with `vibecast` on
 ## Daemon + CLI workflow
 
 Start the daemon (defaults: `--certs ~/.vibecast/certs.json`,
-`--state-dir ~/.vibecast/capture`, `--out <state-dir>/captures`,
-`--socket <state-dir>/capture.sock`, WireGuard `:51820`):
+`--state-dir` (`$VIBECAST_CAPTURE_STATE_DIR` or `~/.vibecast/capture`),
+`--out <state-dir>/captures`, `--socket <state-dir>/capture.sock`,
+WireGuard `:51820`):
 
 ```sh
 uv run capture.py daemon
 ```
 
-Add/remove shadow targets live without restarting the daemon:
+Add/remove shadow targets live without restarting the daemon (mitmproxy's
+WireGuard listener serves one peer at a time, so at most one shadow may enable
+`--http` concurrently; omitting `--wg-client-ip` defaults to `10.0.0.1`):
 
 ```sh
 # Shadow the rooted Onn with HTTPS capture enabled
@@ -63,22 +67,26 @@ uv run capture.py remove living-room
 uv run capture.py merge ~/.vibecast/capture/captures/<session>
 ```
 
-To run under systemd:
+To run under systemd (emits `User=`, `Environment=HOME=`, `UMask=0077`, and
+the resolved `uv` binary path so the service shares your `~/.mitmproxy` and
+`~/.vibecast` directories without running as root):
 
 ```sh
-uv run capture.py systemd-unit --write /etc/systemd/system/vibecast-capture.service
+uv run capture.py systemd-unit | sudo tee /etc/systemd/system/vibecast-capture.service >/dev/null
 sudo systemctl daemon-reload && sudo systemctl enable --now vibecast-capture
 ```
 
-Pinned Google hosts (`clients*.google.com:443`,
-`connectivitycheck.gstatic.com:443`) are passed through untouched by default;
-use `--ignore-host REGEX` (repeatable) to add more or
-`--no-default-ignore-hosts` to disable the defaults.
+By default, `daemon` passes pinned Google hosts
+(`^clients[0-9]*\.google\.com:443$`,
+`^connectivitycheck\.gstatic\.com:443$`) through without TLS interception;
+use `daemon --ignore-host REGEX` (repeatable) to add more or
+`daemon --no-default-ignore-hosts` to disable the defaults.
 
 ## One-time rooted Android 14+ setup (for HTTPS capture)
 
-On the capture host, after running `uv run capture.py daemon` once (so
-`~/.mitmproxy/mitmproxy-ca-cert.pem` and `~/.mitmproxy/wireguard.conf` exist):
+On the capture host, after running `uv run capture.py daemon` (without
+`--no-http`) once (so `~/.mitmproxy/mitmproxy-ca-cert.pem` and
+`~/.mitmproxy/wireguard.conf` exist):
 
 ```sh
 uv run capture.py export-device-bundle --endpoint 10.0.30.21:51820
@@ -87,18 +95,24 @@ uv run capture.py export-device-bundle --endpoint 10.0.30.21:51820
 This writes two files into `./device-bundle/`:
 
 1. **`vibecast-mitm-ca-magisk.zip`** — Magisk module that injects the
-   mitmproxy CA into Android 14+'s `/apex/com.android.conscrypt/cacerts` (via
-   `tmpfs` + `nsenter` into `zygote`/`mediashell` mount namespaces) and legacy
+   mitmproxy CA into Android 14+'s `/apex/com.android.conscrypt/cacerts` (via a
+   `0755` `tmpfs` staged inside root-only `/data/adb`, plus `nsenter` into
+   `zygote`/`mediashell` mount namespaces) and legacy
    `/system/etc/security/cacerts`. Install in Magisk Manager and reboot once.
 2. **`wg_mitm.conf`** (mode `0600`) — WireGuard client profile with
-   `AllowedIPs` excluding `10.0.0.0/8` (override with `--exclude-cidr`) so LAN
-   CastV2/mDNS stay local. Install the WireGuard app, import `wg_mitm.conf`, and
-   **toggle it on/off manually** when capturing. This tool never toggles the
-   tunnel — `status` only prints a read-only adb hint.
+   `AllowedIPs` excluding `10.0.0.0/8` by default while always re-including
+   the tunnel `DNS` IP (`10.0.0.53/32`). Passing `--exclude-cidr` replaces the
+   default `10.0.0.0/8` rather than adding to it; on `192.168.0.0/16` or
+   `172.16.0.0/12` LANs, pass `--exclude-cidr` for your LAN subnet (repeat
+   `--exclude-cidr 10.0.0.0/8` if you also want `10/8` excluded, and optionally
+   pass `--exclude-cidr 224.0.0.0/4` if mDNS multicast is affected).
+   Install the WireGuard app, import `wg_mitm.conf`, and **toggle it on/off
+   manually** when capturing. This tool never toggles the tunnel — `status`
+   only prints a read-only adb hint.
 
 ## Legacy single-shot mode
 
-Invoking without a subcommand still runs a single foreground session:
+Invoke without a subcommand to run a single foreground session:
 
 ```sh
 uv run capture.py --certs ~/.vibecast/certs.json --upstream 192.168.2.6
@@ -109,6 +123,7 @@ uv run capture.py --certs ~/.vibecast/certs.json --upstream 192.168.2.6 --no-htt
 
 ```
 capture.py               # CLI + daemon entrypoint + Cast MITM proxy
+common.py                # stdlib-only private-file, atomic-write, and host:port helpers
 daemon.py                # multi-target runtime, SessionTracker, Unix RPC, systemd
 device_bundle.py         # Android 14+ Magisk CA module + wg_mitm.conf exporter
 mitm_addon.py            # HttpJsonl (legacy) + SessionHttpRouter (ring-buffered)

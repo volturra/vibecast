@@ -11,16 +11,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
+import ipaddress
 import json
 import os
 import re
 import shlex
 import socket
 import ssl
-import tempfile
+import struct
+import sys
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from itertools import count
@@ -28,18 +32,34 @@ from pathlib import Path
 from typing import Any, TextIO
 from uuid import uuid4
 
+from common import (
+    DEFAULT_WG_CLIENT_IP,
+    DEVICE_AUTH_NAMESPACE,
+    DISCOVERY_NAMESPACE,
+    RECEIVER_NAMESPACE,
+    atomic_temp_file,
+    atomic_write_private,
+    close_file_safely,
+    ensure_private_dir,
+    open_private_append,
+    parse_host_port,
+    parse_upstream_spec,
+    validate_upstream,
+)
 from mitm_addon import SessionHttpRouter
 
 INFRA_NAMESPACES = frozenset(
     {
         "urn:x-cast:com.google.cast.tp.connection",
         "urn:x-cast:com.google.cast.tp.heartbeat",
-        "urn:x-cast:com.google.cast.tp.deviceauth",
-        "urn:x-cast:com.google.cast.receiver.discovery",
-        "urn:x-cast:com.google.cast.receiver",
+        DEVICE_AUTH_NAMESPACE,
+        DISCOVERY_NAMESPACE,
+        RECEIVER_NAMESPACE,
     }
 )
-RECEIVER_NAMESPACE = "urn:x-cast:com.google.cast.receiver"
+
+_RESERVED_SPOOF_KEYS = frozenset({"deviceId", "deviceModel", "friendlyName"})
+_MAX_META_JSON_BYTES = 64 * 1024
 
 DEFAULT_IGNORE_HOSTS: tuple[str, ...] = (
     r"^clients[0-9]*\.google\.com:443$",
@@ -48,7 +68,12 @@ DEFAULT_IGNORE_HOSTS: tuple[str, ...] = (
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _APP_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_RPC_BYTES = 1024 * 1024
+
+
+class DaemonNotRunningError(RuntimeError):
+    """Raised by ``rpc_call`` when the daemon socket does not exist or refuses connections."""
 
 
 def validate_shadow_name(name: str) -> str:
@@ -61,43 +86,16 @@ def validate_shadow_name(name: str) -> str:
     return cleaned
 
 
-def validate_upstream(upstream: str, upstream_port: int) -> tuple[str, int]:
-    """Validate upstream host and TCP port."""
-    host = upstream.strip()
-    if not host or any(ch.isspace() or ord(ch) < 32 for ch in host):
-        raise ValueError(f"invalid upstream host: {upstream!r}")
-    if not isinstance(upstream_port, int) or not (1 <= upstream_port <= 65535):
-        raise ValueError(f"upstream_port must be 1..65535, got {upstream_port!r}")
-    return host, upstream_port
-
-
-def parse_upstream_spec(spec: str, default_port: int = 8009) -> tuple[str, int]:
-    """Parse ``host`` or ``host:port`` (including ``[ipv6]:port``) into ``(host, port)``."""
-    raw = spec.strip()
-    if not raw:
-        raise ValueError("upstream must not be empty")
-    if raw.startswith("["):
-        end = raw.find("]")
-        if end == -1:
-            raise ValueError(f"unclosed bracket in upstream: {spec!r}")
-        host = raw[1:end]
-        rest = raw[end + 1 :]
-        if not rest:
-            return validate_upstream(host, default_port)
-        if not rest.startswith(":"):
-            raise ValueError(f"invalid upstream spec: {spec!r}")
-        return validate_upstream(host, _parse_port(rest[1:]))
-    if raw.count(":") == 1:
-        host, port_str = raw.split(":", 1)
-        return validate_upstream(host, _parse_port(port_str))
-    return validate_upstream(raw, default_port)
-
-
-def _parse_port(raw: str) -> int:
+def _validate_wg_client_ip(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
     try:
-        return int(raw)
+        return str(ipaddress.ip_address(cleaned))
     except ValueError as exc:
-        raise ValueError(f"invalid port: {raw!r}") from exc
+        raise ValueError(f"wg_client_ip must be a bare IP address (not CIDR): {raw!r}") from exc
 
 
 def _sanitize_app_id(app_id: str | None) -> str:
@@ -105,12 +103,6 @@ def _sanitize_app_id(app_id: str | None) -> str:
         return "app"
     cleaned = _APP_ID_SAFE_RE.sub("_", app_id.strip())[:32]
     return cleaned or "app"
-
-
-def _ensure_private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o700)
 
 
 @dataclass
@@ -138,8 +130,19 @@ class ShadowConfig:
             self.device_id = uuid4().hex
         if not isinstance(self.spoof, dict):
             raise ValueError("spoof must be a dict")
-        if not isinstance(self.available, list):
-            raise ValueError("available must be a list")
+        reserved = sorted(_RESERVED_SPOOF_KEYS.intersection(self.spoof))
+        if reserved:
+            raise ValueError(
+                f"spoof cannot override reserved identity field(s): {', '.join(reserved)}; "
+                "use --device-id, --model, or --friendly-name instead"
+            )
+        if not isinstance(self.available, list) or not all(
+            isinstance(item, str) for item in self.available
+        ):
+            raise ValueError("available must be a list of strings")
+        self.wg_client_ip = _validate_wg_client_ip(self.wg_client_ip)
+        if self.capture_http and self.wg_client_ip is None:
+            self.wg_client_ip = DEFAULT_WG_CLIENT_IP
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -148,20 +151,51 @@ class ShadowConfig:
     def from_dict(cls, data: dict[str, Any]) -> ShadowConfig:
         if not isinstance(data, dict):
             raise ValueError("shadow config must be a JSON object")
+        raw_port = data.get("upstream_port", 8009)
+        if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+            raise ValueError("upstream_port must be an integer")
+        raw_available = data.get("available")
+        if raw_available is None:
+            available: list[str] = []
+        elif isinstance(raw_available, list):
+            available = raw_available
+        else:
+            raise ValueError("available must be a list of strings")
+        raw_spoof = data.get("spoof")
+        if raw_spoof is None:
+            spoof: dict[str, Any] = {}
+        elif isinstance(raw_spoof, dict):
+            spoof = raw_spoof
+        else:
+            raise ValueError("spoof must be a dict")
+        raw_name = data.get("name")
+        if not isinstance(raw_name, str):
+            raise ValueError("name must be a string")
+        raw_upstream = data.get("upstream")
+        if not isinstance(raw_upstream, str):
+            raise ValueError("upstream must be a string")
+        raw_all_available = data.get("all_available", False)
+        if not isinstance(raw_all_available, bool):
+            raise ValueError("all_available must be a boolean")
+        raw_capture_http = data.get("capture_http", False)
+        if not isinstance(raw_capture_http, bool):
+            raise ValueError("capture_http must be a boolean")
+        for opt_key in ("friendly_name", "model", "device_id", "wg_client_ip"):
+            opt_val = data.get(opt_key)
+            if opt_val is not None and not isinstance(opt_val, str):
+                raise ValueError(f"{opt_key} must be a string or null")
         return cls(
-            name=str(data["name"]),
-            upstream=str(data["upstream"]),
-            upstream_port=int(data.get("upstream_port", 8009)),
-            friendly_name=str(data.get("friendly_name") or ""),
-            model=str(data.get("model") or "SHIELD Android TV"),
-            device_id=str(data.get("device_id") or uuid4().hex),
-            spoof=dict(data.get("spoof") or {}),
-            available=list(data.get("available") or []),
-            all_available=bool(data.get("all_available", False)),
-            capture_http=bool(data.get("capture_http", False)),
-            wg_client_ip=(
-                str(data["wg_client_ip"]) if data.get("wg_client_ip") is not None else None
-            ),
+            name=raw_name,
+            upstream=raw_upstream,
+            upstream_port=raw_port,
+            friendly_name=data.get("friendly_name") or "",
+            model=data.get("model") or "SHIELD Android TV",
+            device_id=data.get("device_id") or uuid4().hex,
+            spoof=dict(spoof),
+            available=list(available),
+            all_available=raw_all_available,
+            capture_http=raw_capture_http,
+            wg_client_ip=data.get("wg_client_ip"),
         )
 
 
@@ -184,63 +218,86 @@ class TargetStore:
         return targets
 
     def save(self, targets: dict[str, ShadowConfig]) -> None:
-        _ensure_private_dir(self.path.parent)
+        ensure_private_dir(self.path.parent, chmod_existing=True)
         payload = json.dumps(
             [targets[k].to_dict() for k in sorted(targets)],
             indent=2,
             ensure_ascii=False,
         )
-        fd, tmp_name = tempfile.mkstemp(prefix=".targets.", suffix=".tmp", dir=self.path.parent)
-        tmp_path = Path(tmp_name)
-        try:
-            os.write(fd, payload.encode("utf-8"))
-            os.fsync(fd)
-            os.close(fd)
-            fd = -1
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.path)
-        finally:
-            if fd != -1:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-            if tmp_path.exists():
-                with contextlib.suppress(OSError):
-                    tmp_path.unlink()
+        atomic_write_private(self.path, payload.encode("utf-8"), 0o600)
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _index_jsonl(path: Path, source_idx: int) -> list[tuple[int, int, int, int, int]]:
+    """Index JSONL byte offsets as ``(ts_unix_ms, layer_rank, seq, source_idx, offset)``.
+
+    Avoids keeping decoded JSON bodies in memory while sorting large session logs.
+    """
     if not path.is_file():
         return []
-    records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            text = line.strip()
+    entries: list[tuple[int, int, int, int, int]] = []
+    with path.open("rb") as fh:
+        while True:
+            offset = fh.tell()
+            raw = fh.readline()
+            if not raw:
+                break
+            text = raw.strip()
             if not text:
                 continue
             try:
                 obj = json.loads(text)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
-            if isinstance(obj, dict):
-                records.append(obj)
-    return records
+            if not isinstance(obj, dict):
+                continue
+            ts_ms = _safe_int(obj.get("ts_unix_ms", 0))
+            layer_rank = 0 if obj.get("layer") in ("cast", "meta") else 1
+            seq = _safe_int(obj.get("seq", 0))
+            # Keep exact byte offset so readline() replays the original JSONL bytes.
+            entries.append((ts_ms, layer_rank, seq, source_idx, offset))
+    return entries
 
 
 def merge_session(session_dir: Path) -> Path:
-    """Merge ``cast.jsonl`` and optional ``http.jsonl`` into ``timeline.jsonl``."""
+    """Merge ``cast.jsonl`` and optional ``http.jsonl`` into ``timeline.jsonl`` (mode ``0600``)."""
     session_dir = Path(session_dir)
-    records = _read_jsonl(session_dir / "cast.jsonl") + _read_jsonl(session_dir / "http.jsonl")
-    records.sort(
-        key=lambda r: (
-            int(r.get("ts_unix_ms", 0)),
-            0 if r.get("layer") == "cast" else 1,
-            int(r.get("seq", 0)),
-        )
-    )
+    if not session_dir.is_dir():
+        raise FileNotFoundError(f"session directory not found: {session_dir}")
+    sources = (session_dir / "cast.jsonl", session_dir / "http.jsonl")
+    if not any(src.is_file() for src in sources):
+        raise FileNotFoundError(f"no cast.jsonl or http.jsonl found in {session_dir}")
+    index = _index_jsonl(sources[0], 0) + _index_jsonl(sources[1], 1)
+    index.sort()
+
     out_path = session_dir / "timeline.jsonl"
-    with out_path.open("w", encoding="utf-8") as fh:
-        for entry in records:
-            fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+    readers: list[Any] = []
+    try:
+        for src in sources:
+            readers.append(src.open("rb") if src.is_file() else None)
+        with atomic_temp_file(out_path, 0o600) as tmp_path:
+            with tmp_path.open("wb") as out_fh:
+                for _ts_ms, _rank, _seq, source_idx, offset in index:
+                    reader = readers[source_idx]
+                    if reader is None:
+                        continue
+                    reader.seek(offset)
+                    raw = reader.readline()
+                    out_fh.write(raw if raw.endswith(b"\n") else raw + b"\n")
+                out_fh.flush()
+    finally:
+        for reader in readers:
+            if reader is not None:
+                with contextlib.suppress(OSError):
+                    reader.close()
     return out_path
 
 
@@ -249,8 +306,8 @@ def _extract_app_trigger(
 ) -> tuple[str | None, bool, bool]:
     """Classify a Cast message for session lifecycle tracking.
 
-    Returns ``(app_id, is_launch, is_stop)``. Non-infrastructure namespaces return
-    ``("active", False, False)`` when no explicit app id is known.
+    Returns ``(app_id, is_launch, is_stop)``. Non-infrastructure namespaces always
+    return ``("", False, False)``.
     """
     if namespace not in INFRA_NAMESPACES:
         return ("", False, False)
@@ -268,10 +325,13 @@ def _extract_app_trigger(
             apps = status.get("applications")
             if isinstance(apps, list):
                 for app in apps:
-                    if isinstance(app, dict):
-                        app_id = app.get("appId")
-                        if isinstance(app_id, str) and app_id:
-                            return (app_id, False, False)
+                    if not isinstance(app, dict):
+                        continue
+                    if app.get("isIdleScreen"):
+                        continue
+                    app_id = app.get("appId")
+                    if isinstance(app_id, str) and app_id:
+                        return (app_id, False, False)
     return (None, False, False)
 
 
@@ -303,6 +363,9 @@ class SessionTracker:
         idle_timeout: float = 15.0,
         prelaunch_seconds: float = 30.0,
         prelaunch_max: int = 100,
+        max_rotations_per_minute: int = 20,
+        max_pending_merges: int = 16,
+        merge_executor: ThreadPoolExecutor | None = None,
     ) -> None:
         self.shadow = shadow
         self.out_dir = Path(out_dir)
@@ -310,14 +373,21 @@ class SessionTracker:
         self.idle_timeout = idle_timeout
         self._prelaunch_ms = max(0, int(prelaunch_seconds * 1000))
         self._prelaunch_max = max(0, prelaunch_max)
+        self._max_rotations_per_minute = max(0, max_rotations_per_minute)
+        self._max_pending_merges = max(0, max_pending_merges)
+        self._merge_executor = merge_executor
+        self._rotation_times: deque[float] = deque()
+        self._last_rotation_warn = 0.0
         self._prelaunch: deque[dict[str, Any]] = deque()
-        self._active_connections = 0
+        self._connections: set[int] = set()
+        self._session_conn_ids: set[int] = set()
         self._session: _ActiveSession | None = None
         self._idle_handle: asyncio.TimerHandle | None = None
+        self._merge_tasks: set[asyncio.Future[Any]] = set()
 
     @property
     def active_connections(self) -> int:
-        return self._active_connections
+        return len(self._connections)
 
     @property
     def active_session_info(self) -> dict[str, Any] | None:
@@ -372,61 +442,138 @@ class SessionTracker:
         sess.cast_file.write(json.dumps(out, ensure_ascii=False, default=str) + "\n")
         sess.cast_count += 1
 
-    def _open_session(self, app_id: str) -> _ActiveSession:
+    def _can_rotate(self) -> bool:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        while self._rotation_times and self._rotation_times[0] < cutoff:
+            self._rotation_times.popleft()
+        if (
+            self._max_rotations_per_minute > 0
+            and len(self._rotation_times) >= self._max_rotations_per_minute
+        ):
+            if now - self._last_rotation_warn >= 10.0:
+                self._last_rotation_warn = now
+                print(
+                    f"warning: session rotation cap reached for {self.shadow.name} "
+                    f"({self._max_rotations_per_minute}/min); staying on active session",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return False
+        if self._max_pending_merges > 0 and len(self._merge_tasks) >= self._max_pending_merges:
+            if now - self._last_rotation_warn >= 10.0:
+                self._last_rotation_warn = now
+                print(
+                    f"warning: pending merge cap reached for {self.shadow.name} "
+                    f"({self._max_pending_merges}); staying on active session",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return False
+        self._rotation_times.append(now)
+        return True
+
+    def _open_session(self, app_id: str, *, conn_id: int | None = None) -> _ActiveSession:
         self._cancel_idle()
         now = datetime.now(tz=UTC)
         ts_slug = now.strftime("%Y%m%d_%H%M%S")
         app_slug = _sanitize_app_id(app_id)
         base_name = f"{ts_slug}_{self.shadow.name}_{app_slug}"
-        session_dir = self.out_dir / base_name
-        suffix = 1
-        while session_dir.exists():
-            session_dir = self.out_dir / f"{base_name}_{suffix}"
-            suffix += 1
-        session_dir.mkdir(parents=True, exist_ok=True)
-        cast_fh = (session_dir / "cast.jsonl").open("a", buffering=1, encoding="utf-8")  # noqa: SIM115
-        sess = _ActiveSession(
-            session_id=session_dir.name,
-            app_id=app_id or "app",
-            directory=session_dir,
-            started_at=now.isoformat(),
-            cast_file=cast_fh,
-        )
-        self._session = sess
-
-        now_ms = int(now.timestamp() * 1000)
-        self._prune_prelaunch(now_ms)
-        while self._prelaunch:
-            self._write_to_session(sess, self._prelaunch.popleft())
-
-        if self.shadow.capture_http and self.http_router is not None:
-            self.http_router.attach(
-                sess.session_id,
-                session_dir / "http.jsonl",
-                client_ip=self.shadow.wg_client_ip,
+        ensure_private_dir(self.out_dir)
+        suffix = 0
+        while True:
+            name = base_name if suffix == 0 else f"{base_name}_{suffix}"
+            session_dir = self.out_dir / name
+            try:
+                os.mkdir(session_dir, 0o700)
+                break
+            except FileExistsError:
+                suffix += 1
+        os.chmod(session_dir, 0o700)
+        cast_path = session_dir / "cast.jsonl"
+        http_path = session_dir / "http.jsonl"
+        cast_fh: TextIO | None = None
+        http_attached = False
+        try:
+            cast_fh = open_private_append(cast_path)
+            sess = _ActiveSession(
+                session_id=session_dir.name,
+                app_id=app_id or "app",
+                directory=session_dir,
+                started_at=now.isoformat(),
+                cast_file=cast_fh,
             )
-            sess.http_attached = True
+            now_ms = int(now.timestamp() * 1000)
+            self._prune_prelaunch(now_ms)
+            for item in self._prelaunch:
+                self._write_to_session(sess, item)
+            cast_fh.flush()
 
+            if self.shadow.capture_http and self.http_router is not None:
+                self.http_router.attach(
+                    sess.session_id,
+                    http_path,
+                    client_ip=self.shadow.wg_client_ip,
+                )
+                http_attached = True
+                sess.http_attached = True
+        except BaseException:
+            if http_attached and self.http_router is not None:
+                with contextlib.suppress(Exception):
+                    self.http_router.detach(session_dir.name)
+            if cast_fh is not None:
+                close_file_safely(cast_fh, str(cast_path))
+            for leftover in (cast_path, http_path):
+                with contextlib.suppress(OSError):
+                    leftover.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                session_dir.rmdir()
+            raise
+
+        self._prelaunch.clear()
+        self._session = sess
+        self._session_conn_ids.clear()
+        if conn_id is not None:
+            self._session_conn_ids.add(conn_id)
         print(f"  session open   {self.shadow.name} -> {session_dir.name}", flush=True)
         return sess
 
+    def _open_or_buffer(
+        self, app_id: str, record: dict[str, Any], *, conn_id: int | None = None
+    ) -> _ActiveSession:
+        try:
+            return self._open_session(app_id, conn_id=conn_id)
+        except BaseException:
+            self._buffer_record(record)
+            raise
+
+    def _finalize_session_files(self, directory: Path, meta: dict[str, Any]) -> None:
+        merge_session(directory)
+        atomic_write_private(
+            directory / "meta.json",
+            json.dumps(meta, indent=2, ensure_ascii=False).encode("utf-8"),
+            0o600,
+        )
+
     def close_active(self) -> dict[str, Any] | None:
-        """Close the active session (if any), detach HTTP, merge timeline, write meta."""
+        """Close the active session (if any), detach HTTP, and merge timeline/meta.
+
+        When invoked inside a running event loop, offloads ``merge_session`` and ``meta.json``
+        persistence to a background thread tracked for ``wait_pending_merges``.
+        """
         self._cancel_idle()
         sess = self._session
         if sess is None:
             return None
         self._session = None
+        self._session_conn_ids.clear()
 
         http_count = 0
         if sess.http_attached and self.http_router is not None:
             http_count = self.http_router.detach(sess.session_id)
 
-        with contextlib.suppress(Exception):
-            sess.cast_file.flush()
-            sess.cast_file.close()
+        close_file_safely(sess.cast_file, str(sess.directory / "cast.jsonl"))
 
-        merge_session(sess.directory)
         ended_at = datetime.now(tz=UTC).isoformat()
         meta = {
             "session_id": sess.session_id,
@@ -438,9 +585,23 @@ class SessionTracker:
             "cast_count": sess.cast_count,
             "http_count": http_count,
         }
-        (sess.directory / "meta.json").write_text(
-            json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._finalize_session_files(sess.directory, meta)
+        else:
+            if self._merge_executor is not None:
+                fut = loop.run_in_executor(
+                    self._merge_executor, self._finalize_session_files, sess.directory, meta
+                )
+                task: asyncio.Future[Any] = asyncio.ensure_future(fut)
+            else:
+                task = loop.create_task(
+                    asyncio.to_thread(self._finalize_session_files, sess.directory, meta)
+                )
+            self._merge_tasks.add(task)
+            task.add_done_callback(self._on_merge_done)
+
         print(
             f"  session close  {sess.session_id} "
             f"(cast={sess.cast_count}, http={http_count})",
@@ -448,15 +609,30 @@ class SessionTracker:
         )
         return meta
 
+    def _on_merge_done(self, task: asyncio.Future[Any]) -> None:
+        self._merge_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            print(f"warning: session merge failed: {exc}", file=sys.stderr, flush=True)
+
+    async def wait_pending_merges(self) -> None:
+        """Await any background timeline merge tasks without cancelling them on caller cancel."""
+        while self._merge_tasks:
+            pending = list(self._merge_tasks)
+            await asyncio.wait(pending)
+
     def on_connect(self, conn_id: int, peer: str) -> None:
-        self._active_connections += 1
+        self._connections.add(conn_id)
         self._cancel_idle()
         self.meta("sender_connected", connection_id=conn_id, peer=peer)
 
     def on_disconnect(self, conn_id: int) -> None:
-        self._active_connections = max(0, self._active_connections - 1)
+        self._connections.discard(conn_id)
+        self._session_conn_ids.discard(conn_id)
         self.meta("sender_disconnected", connection_id=conn_id)
-        if self._active_connections == 0 and self._session is not None:
+        if self._session is not None and not self._session_conn_ids:
             self._schedule_idle_close()
 
     def meta(self, event: str, **fields: Any) -> None:
@@ -500,30 +676,79 @@ class SessionTracker:
         }
 
         app_id, is_launch, is_stop = _extract_app_trigger(
-            namespace, payload, self._active_connections
+            namespace, payload, len(self._connections)
         )
 
         if self._session is None:
             if app_id is not None:
-                sess = self._open_session(app_id or "app")
+                sess = self._open_or_buffer(app_id or "app", record, conn_id=conn_id)
                 self._write_to_session(sess, record)
             else:
                 self._buffer_record(record)
             return
 
         if is_launch and app_id and app_id != self._session.app_id:
-            self.close_active()
-            sess = self._open_session(app_id)
-            self._write_to_session(sess, record)
+            if self._can_rotate():
+                self.close_active()
+                sess = self._open_or_buffer(app_id, record, conn_id=conn_id)
+                self._write_to_session(sess, record)
+                return
+            self._session_conn_ids.add(conn_id)
+            self._cancel_idle()
+            self._write_to_session(self._session, record)
             return
 
         if self._session.app_id == "app" and app_id and app_id != "app":
             self._session.app_id = app_id
 
-        self._cancel_idle()
         self._write_to_session(self._session, record)
-        if is_stop and self._active_connections == 0:
-            self._schedule_idle_close()
+        if is_stop:
+            self._session_conn_ids.discard(conn_id)
+            if not self._session_conn_ids:
+                self._schedule_idle_close()
+        else:
+            self._session_conn_ids.add(conn_id)
+            self._cancel_idle()
+
+
+async def _teardown_tasks(
+    tasks: list[asyncio.Task[Any]],
+    label: str,
+    timeout: float = 3.0,
+) -> None:
+    """Cancel ``tasks``, wait with a bounded timeout, and log unexpected errors."""
+    for task in tasks:
+        task.cancel()
+    if not tasks:
+        return
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=timeout,
+        )
+    except TimeoutError:
+        print(f"warning: timed out waiting for {label} tasks to stop", file=sys.stderr, flush=True)
+        return
+    except Exception as exc:  # noqa: BLE001 — keep tearing down remaining resources
+        print(f"warning: {label} task teardown failed: {exc}", file=sys.stderr, flush=True)
+        return
+    for result in results:
+        if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+            print(
+                f"warning: {label} task exited with error during teardown: "
+                f"{type(result).__name__}: {result}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
+async def _wait_server_closed(server: asyncio.AbstractServer, label: str, timeout: float = 3.0) -> None:
+    try:
+        await asyncio.wait_for(server.wait_closed(), timeout=timeout)
+    except TimeoutError:
+        print(f"warning: timed out waiting for {label} server to close", file=sys.stderr, flush=True)
+    except Exception as exc:  # noqa: BLE001 — keep tearing down remaining resources
+        print(f"warning: {label} server close failed: {exc}", file=sys.stderr, flush=True)
 
 
 class ShadowRuntime:
@@ -536,20 +761,38 @@ class ShadowRuntime:
         proxy_factory: Callable[[ShadowConfig, SessionTracker], Any],
         ssl_ctx: ssl.SSLContext | None,
         advertiser_factory: Callable[[str, str, str, int], Any],
+        *,
+        effective_capture_http: bool = False,
     ) -> None:
         self.config = config
         self.tracker = tracker
         self._proxy_factory = proxy_factory
         self._ssl_ctx = ssl_ctx
         self._advertiser_factory = advertiser_factory
+        self.effective_capture_http = effective_capture_http
+        self._proxy: Any = None
         self._server: asyncio.AbstractServer | None = None
         self._advertiser: Any = None
+        self._client_tasks: set[asyncio.Task[Any]] = set()
+        self._stop_lock = asyncio.Lock()
         self.listen_port: int | None = None
 
+    async def _dispatch_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._client_tasks.add(task)
+        try:
+            await self._proxy.handle_sender(reader, writer)
+        finally:
+            if task is not None:
+                self._client_tasks.discard(task)
+
     async def start(self) -> None:
-        proxy = self._proxy_factory(self.config, self.tracker)
+        self._proxy = self._proxy_factory(self.config, self.tracker)
         server = await asyncio.start_server(
-            proxy.handle_sender,
+            self._dispatch_client,
             host="0.0.0.0",
             port=0,
             ssl=self._ssl_ctx,
@@ -563,30 +806,55 @@ class ShadowRuntime:
                 self.config.device_id,
                 port,
             )
-        except Exception:
+        except BaseException:
             server.close()
-            with contextlib.suppress(Exception):
-                await server.wait_closed()
+            await _wait_server_closed(server, f"shadow {self.config.name} rollback")
             raise
         self._server = server
         self._advertiser = advertiser
         self.listen_port = port
 
-    async def stop(self) -> None:
-        if self._advertiser is not None:
-            with contextlib.suppress(Exception):
-                self._advertiser.stop()
-            self._advertiser = None
-        if self._server is not None:
-            self._server.close()
-            with contextlib.suppress(Exception):
-                await self._server.wait_closed()
-            self._server = None
-        self.tracker.close_active()
+    async def stop(self, *, wait_merges: bool = True) -> None:
+        async with self._stop_lock:
+            if self._advertiser is not None:
+                try:
+                    self._advertiser.stop()
+                except Exception as exc:  # noqa: BLE001 — keep tearing down remaining resources
+                    print(
+                        f"warning: advertiser stop failed for {self.config.name}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                self._advertiser = None
+            if self._server is not None:
+                self._server.close()
+            if self._proxy is not None and hasattr(self._proxy, "close_clients"):
+                try:
+                    await asyncio.wait_for(self._proxy.close_clients(), timeout=3.0)
+                except TimeoutError:
+                    print(
+                        f"warning: timed out closing clients for {self.config.name}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 — keep tearing down remaining resources
+                    print(
+                        f"warning: close_clients failed for {self.config.name}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            await _teardown_tasks(list(self._client_tasks), f"shadow {self.config.name} client")
+            if self._server is not None:
+                await _wait_server_closed(self._server, f"shadow {self.config.name}")
+                self._server = None
+            self.tracker.close_active()
+        if wait_merges:
+            await self.tracker.wait_pending_merges()
 
     def status_dict(self) -> dict[str, Any]:
         return {
             **self.config.to_dict(),
+            "effective_capture_http": self.effective_capture_http,
             "listen_port": self.listen_port,
             "active_connections": self.tracker.active_connections,
             "active_session": self.tracker.active_session_info,
@@ -605,27 +873,25 @@ def list_sessions(out_dir: Path, limit: int = 50) -> list[dict[str, Any]]:
         meta_path = path / "meta.json"
         entry: dict[str, Any] = {"session_id": path.name, "directory": str(path)}
         if meta_path.is_file():
-            with contextlib.suppress(OSError, json.JSONDecodeError):
-                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    entry.update(loaded)
+            with contextlib.suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
+                with meta_path.open("rb") as fh:
+                    raw = fh.read(_MAX_META_JSON_BYTES + 1)
+                if len(raw) <= _MAX_META_JSON_BYTES:
+                    loaded = json.loads(raw.decode("utf-8"))
+                    if isinstance(loaded, dict):
+                        entry.update(loaded)
         sessions.append(entry)
     return sessions
 
 
-def _probe_existing_socket(socket_path: Path) -> bool:
-    """Return True if another daemon is actively listening on ``socket_path``."""
-    if not socket_path.exists():
-        return False
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        sock.settimeout(0.5)
-        sock.connect(str(socket_path))
-        return True
-    except OSError:
-        return False
-    finally:
-        sock.close()
+class _MitmReadyAddon:
+    """Signals an ``asyncio.Event`` once mitmproxy finishes setting up its servers."""
+
+    def __init__(self, ready: asyncio.Event) -> None:
+        self._ready = ready
+
+    def running(self) -> None:
+        self._ready.set()
 
 
 class CaptureDaemon:
@@ -666,75 +932,231 @@ class CaptureDaemon:
         self.store = TargetStore(self.state_dir / "targets.json")
         self._configs: dict[str, ShadowConfig] = {}
         self._runtimes: dict[str, ShadowRuntime] = {}
+        self._stopping_runtimes: set[ShadowRuntime] = set()
         self._lock = asyncio.Lock()
+        self._lock_fd: int | None = None
+        self._socket_bound = False
         self._rpc_server: asyncio.AbstractServer | None = None
+        self._rpc_tasks: set[asyncio.Task[Any]] = set()
         self._master: Any = None
         self._master_task: asyncio.Task[None] | None = None
+        self._master_error: str | None = None
+        self._merge_executor: ThreadPoolExecutor | None = None
         self._started_at: float = 0.0
 
+    @property
+    def shadow_count(self) -> int:
+        return len(self._runtimes)
+
+    def _http_unavailable_reason(self) -> str | None:
+        if self.no_http:
+            return "daemon is running with --no-http"
+        if self._master_error is not None:
+            return f"mitmproxy failed: {self._master_error}"
+        if self._master_task is not None and self._master_task.done():
+            return "mitmproxy is not running"
+        return None
+
+    @property
+    def http_running(self) -> bool:
+        if self._master_task is None:
+            return False
+        return self._http_unavailable_reason() is None
+
+    def _acquire_instance_lock(self) -> None:
+        lock_path = self.state_dir / "daemon.lock"
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise RuntimeError(f"capture daemon already running (locked: {lock_path})") from exc
+        except Exception:
+            os.close(fd)
+            raise
+        self._lock_fd = fd
+
+    def _release_instance_lock(self) -> None:
+        if self._lock_fd is not None:
+            fd = self._lock_fd
+            self._lock_fd = None
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    async def _run_master(self, master: Any, ready: asyncio.Event | None = None) -> None:
+        try:
+            await master.run()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # noqa: BLE001 — includes SystemExit from mitmproxy ErrorCheck
+            self._master_error = f"{type(exc).__name__}: {exc}"
+            print(f"error: mitmproxy exited: {self._master_error}", file=sys.stderr, flush=True)
+        finally:
+            if ready is not None:
+                ready.set()
+
+    def _validate_loaded_configs(self) -> None:
+        if self.no_http:
+            return
+        http_shadows = [name for name, cfg in sorted(self._configs.items()) if cfg.capture_http]
+        if len(http_shadows) > 1:
+            raise ValueError(
+                f"multiple shadows have capture_http=True ({', '.join(http_shadows)}); "
+                "mitmproxy WireGuard mode serves one peer at a time"
+            )
+
+    def _check_rpc_peer(self, writer: asyncio.StreamWriter) -> bool:
+        so_peercred = getattr(socket, "SO_PEERCRED", None)
+        if so_peercred is None:
+            return True
+        sock = writer.get_extra_info("socket")
+        if sock is None:
+            return False
+        try:
+            raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, 12)
+        except OSError:
+            return False
+        if len(raw) < 12:
+            return False
+        _pid, uid, _gid = struct.unpack("iII", raw[:12])
+        return uid == os.geteuid()
+
     async def start(self, start_mitm: bool = True) -> None:
-        _ensure_private_dir(self.state_dir)
-        _ensure_private_dir(self.socket_path.parent)
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.state_dir, chmod_existing=True)
+        ensure_private_dir(self.socket_path.parent, chmod_existing=False)
+        ensure_private_dir(self.out_dir, chmod_existing=False)
+        self._acquire_instance_lock()
 
-        if _probe_existing_socket(self.socket_path):
-            raise RuntimeError(f"capture daemon already running at {self.socket_path}")
-        if self.socket_path.exists():
-            self.socket_path.unlink()
+        try:
+            self.socket_path.unlink(missing_ok=True)
 
-        self._started_at = time.monotonic()
-        self._configs = self.store.load()
-        for cfg in self._configs.values():
-            await self._start_runtime(cfg)
+            self._started_at = time.monotonic()
+            self._master_error = None
+            if self._merge_executor is None:
+                self._merge_executor = ThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="vibecast-merge"
+                )
+            self._configs = self.store.load()
+            self._validate_loaded_configs()
+            for cfg in self._configs.values():
+                await self._start_runtime(cfg)
 
-        self._rpc_server = await asyncio.start_unix_server(
-            self._handle_rpc_client, path=str(self.socket_path)
-        )
-        with contextlib.suppress(OSError):
+            prev_umask = os.umask(0o077)
+            try:
+                self._rpc_server = await asyncio.start_unix_server(
+                    self._handle_rpc_client,
+                    path=str(self.socket_path),
+                    limit=_MAX_RPC_BYTES + 1,
+                )
+                self._socket_bound = True
+            finally:
+                os.umask(prev_umask)
             os.chmod(self.socket_path, 0o600)
 
-        if start_mitm and not self.no_http:
-            from mitmproxy import options
-            from mitmproxy.tools.dump import DumpMaster
+            if start_mitm and not self.no_http:
+                from mitmproxy import options
+                from mitmproxy.tools.dump import DumpMaster
 
-            opts = options.Options(
-                mode=[f"wireguard@{self.wg_port}"],
-                ignore_hosts=list(self.ignore_hosts),
-            )
-            master = DumpMaster(opts, with_termlog=False, with_dumper=False)
-            master.addons.add(self.http_router)
-            self._master = master
-            self._master_task = asyncio.create_task(master.run())
+                opts = options.Options(
+                    mode=[f"wireguard@{self.wg_port}"],
+                    ignore_hosts=list(self.ignore_hosts),
+                )
+                ready = asyncio.Event()
+                master = DumpMaster(opts, with_termlog=False, with_dumper=False)
+                if hasattr(master, "options") and hasattr(master.options, "update"):
+                    master.options.update(stream_large_bodies="1m")
+                master.addons.add(self.http_router)
+                master.addons.add(_MitmReadyAddon(ready))
+                self._master = master
+                self._master_task = asyncio.create_task(self._run_master(master, ready))
+                await asyncio.wait_for(ready.wait(), timeout=10.0)
+                await asyncio.sleep(0)
+                if self._master_error is not None:
+                    raise RuntimeError(f"mitmproxy failed to start: {self._master_error}")
+                if self._master_task.done():
+                    raise RuntimeError("mitmproxy exited immediately during startup")
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
         if self._rpc_server is not None:
             self._rpc_server.close()
-            with contextlib.suppress(Exception):
-                await self._rpc_server.wait_closed()
+        await _teardown_tasks(list(self._rpc_tasks), "rpc")
+        if self._rpc_server is not None:
+            await _wait_server_closed(self._rpc_server, "rpc")
             self._rpc_server = None
-        if self.socket_path.exists():
-            with contextlib.suppress(OSError):
-                self.socket_path.unlink()
+        if self._socket_bound and self._lock_fd is not None:
+            if self.socket_path.exists() or self.socket_path.is_symlink():
+                with contextlib.suppress(OSError):
+                    self.socket_path.unlink()
+            self._socket_bound = False
 
-        for runtime in list(self._runtimes.values()):
+        for runtime in list(self._runtimes.values()) + list(self._stopping_runtimes):
             await runtime.stop()
         self._runtimes.clear()
+        self._stopping_runtimes.clear()
 
         if self._master is not None:
-            self._master.shutdown()
+            try:
+                self._master.shutdown()
+            except BaseException as exc:  # noqa: BLE001 — keep tearing down remaining resources
+                print(
+                    f"warning: mitmproxy shutdown() failed: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             self._master = None
         if self._master_task is not None:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._master_task
+            try:
+                await asyncio.wait_for(self._master_task, timeout=5.0)
+            except TimeoutError:
+                print(
+                    "warning: timed out waiting for mitmproxy task; cancelling",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._master_task.cancel()
+                try:
+                    await asyncio.wait_for(self._master_task, timeout=2.0)
+                except asyncio.CancelledError:
+                    pass
+                except BaseException as cancel_exc:  # noqa: BLE001 — keep tearing down
+                    print(
+                        f"warning: mitmproxy task failed after cancel: "
+                        f"{type(cancel_exc).__name__}: {cancel_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except BaseException as exc:  # noqa: BLE001 — includes SystemExit from mitmproxy ErrorCheck
+                if not isinstance(exc, asyncio.CancelledError):
+                    self._master_error = self._master_error or f"{type(exc).__name__}: {exc}"
+                    print(
+                        f"error: mitmproxy shutdown failed: {self._master_error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             self._master_task = None
         self.http_router.done()
+        if self._merge_executor is not None:
+            self._merge_executor.shutdown(wait=False, cancel_futures=False)
+            self._merge_executor = None
+        self._release_instance_lock()
 
     async def _start_runtime(self, cfg: ShadowConfig) -> ShadowRuntime:
+        effective_http = cfg.capture_http and not self.no_http
         tracker = SessionTracker(
             cfg,
             self.out_dir,
-            http_router=None if self.no_http else self.http_router,
+            http_router=self.http_router if effective_http else None,
             idle_timeout=self.idle_timeout,
+            merge_executor=self._merge_executor,
         )
         runtime = ShadowRuntime(
             config=cfg,
@@ -742,6 +1164,7 @@ class CaptureDaemon:
             proxy_factory=self._proxy_factory,
             ssl_ctx=self._ssl_ctx,
             advertiser_factory=self._advertiser_factory,
+            effective_capture_http=effective_http,
         )
         await runtime.start()
         self._runtimes[cfg.name] = runtime
@@ -750,25 +1173,37 @@ class CaptureDaemon:
     async def _handle_rpc_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._rpc_tasks.add(task)
         try:
-            line = await asyncio.wait_for(reader.readline(), timeout=10.0)
-            if not line:
-                return
-            if len(line) > _MAX_RPC_BYTES:
-                response: dict[str, Any] = {"ok": False, "error": "request too large"}
+            if not self._check_rpc_peer(writer):
+                response: dict[str, Any] = {"ok": False, "error": "unauthorized peer uid"}
             else:
                 try:
-                    req = json.loads(line.decode("utf-8"))
-                    if not isinstance(req, dict):
-                        raise ValueError("RPC request must be a JSON object")
-                    response = await self.dispatch(req)
-                except Exception as exc:  # noqa: BLE001 — return typed message over RPC
-                    response = {"ok": False, "error": str(exc)}
+                    line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+                except ValueError:
+                    response = {"ok": False, "error": "request too large"}
+                else:
+                    if not line:
+                        return
+                    if len(line) > _MAX_RPC_BYTES:
+                        response = {"ok": False, "error": "request too large"}
+                    else:
+                        try:
+                            req = json.loads(line.decode("utf-8"))
+                            if not isinstance(req, dict):
+                                raise ValueError("RPC request must be a JSON object")
+                            response = await self.dispatch(req)
+                        except Exception as exc:  # noqa: BLE001 — return stringified error over RPC
+                            response = {"ok": False, "error": str(exc)}
             writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             await writer.drain()
-        except (TimeoutError, OSError):
+        except (TimeoutError, OSError, asyncio.CancelledError):
             pass
         finally:
+            if task is not None:
+                self._rpc_tasks.discard(task)
             writer.close()
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
@@ -780,6 +1215,22 @@ class CaptureDaemon:
             async with self._lock:
                 if cfg.name in self._configs:
                     return {"ok": False, "error": f"shadow {cfg.name!r} already exists"}
+                if cfg.capture_http:
+                    unavail = self._http_unavailable_reason()
+                    if unavail is not None:
+                        return {"ok": False, "error": f"cannot enable --http: {unavail}"}
+                if cfg.capture_http:
+                    existing_http = [
+                        name for name, other in self._configs.items() if other.capture_http
+                    ]
+                    if existing_http:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"HTTP capture is already attached to {existing_http[0]!r}; "
+                                "mitmproxy WireGuard mode serves one peer at a time"
+                            ),
+                        }
                 runtime = await self._start_runtime(cfg)
                 self._configs[cfg.name] = cfg
                 try:
@@ -787,24 +1238,41 @@ class CaptureDaemon:
                 except Exception:
                     self._configs.pop(cfg.name, None)
                     self._runtimes.pop(cfg.name, None)
+                    self._stopping_runtimes.add(runtime)
                     await runtime.stop()
+                    self._stopping_runtimes.discard(runtime)
                     raise
                 return {"ok": True, "shadow": runtime.status_dict()}
 
         if cmd == "remove":
             name = validate_shadow_name(str(req.get("name") or ""))
+            runtime: ShadowRuntime | None = None
             async with self._lock:
-                runtime = self._runtimes.pop(name, None)
-                cfg = self._configs.pop(name, None)
-                if runtime is None and cfg is None:
+                if name not in self._runtimes and name not in self._configs:
                     return {"ok": False, "error": f"shadow {name!r} not found"}
+                # Persist removal before stopping the runtime so save failures never diverge state.
+                new_configs = dict(self._configs)
+                new_configs.pop(name, None)
+                self.store.save(new_configs)
+                self._configs = new_configs
+                runtime = self._runtimes.pop(name, None)
                 if runtime is not None:
-                    await runtime.stop()
-                self.store.save(self._configs)
-                return {"ok": True, "removed": name}
+                    # Leave in _stopping_runtimes if cancelled so CaptureDaemon.stop() finalizes it.
+                    self._stopping_runtimes.add(runtime)
+                    await runtime.stop(wait_merges=False)
+            if runtime is not None:
+                await runtime.tracker.wait_pending_merges()
+                self._stopping_runtimes.discard(runtime)
+            return {"ok": True, "removed": name}
 
         if cmd == "list":
-            shadows = [self._runtimes[k].status_dict() for k in sorted(self._runtimes)]
+            http_unavailable = self._http_unavailable_reason() is not None
+            shadows = []
+            for k in sorted(self._runtimes):
+                item = self._runtimes[k].status_dict()
+                if http_unavailable:
+                    item["effective_capture_http"] = False
+                shadows.append(item)
             return {"ok": True, "shadows": shadows}
 
         if cmd == "status":
@@ -813,7 +1281,11 @@ class CaptureDaemon:
                 for rt in self._runtimes.values()
                 if rt.tracker.active_session_info is not None
             ]
-            tunnel = self._tunnel_status_fn() if self._tunnel_status_fn is not None else None
+            tunnel = (
+                await asyncio.to_thread(self._tunnel_status_fn)
+                if self._tunnel_status_fn is not None
+                else None
+            )
             return {
                 "ok": True,
                 "pid": os.getpid(),
@@ -824,6 +1296,8 @@ class CaptureDaemon:
                 "socket": str(self.socket_path),
                 "wg_port": self.wg_port,
                 "http_enabled": not self.no_http,
+                "http_running": self.http_running,
+                "http_error": self._master_error,
                 "ignore_hosts": list(self.ignore_hosts),
                 "shadow_count": len(self._runtimes),
                 "active_sessions": active_sessions,
@@ -832,7 +1306,8 @@ class CaptureDaemon:
 
         if cmd == "sessions":
             limit = int(req.get("limit", 50))
-            return {"ok": True, "sessions": list_sessions(self.out_dir, limit=limit)}
+            sessions = await asyncio.to_thread(list_sessions, self.out_dir, limit=limit)
+            return {"ok": True, "sessions": sessions}
 
         return {"ok": False, "error": f"unknown command: {cmd!r}"}
 
@@ -841,7 +1316,7 @@ def rpc_call(socket_path: Path, payload: dict[str, Any], timeout: float = 10.0) 
     """Send one JSON-line request to the running capture daemon over Unix socket."""
     path = Path(socket_path)
     if not path.exists():
-        raise RuntimeError(
+        raise DaemonNotRunningError(
             f"capture daemon is not running (socket not found: {path}). "
             "Start it with `uv run capture.py daemon`."
         )
@@ -850,29 +1325,57 @@ def rpc_call(socket_path: Path, payload: dict[str, Any], timeout: float = 10.0) 
     try:
         try:
             sock.connect(str(path))
-        except OSError as exc:
-            raise RuntimeError(
-                f"could not connect to capture daemon at {path}: {exc}. "
-                "Start it with `uv run capture.py daemon`."
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            raise DaemonNotRunningError(
+                f"capture daemon is not running ({path}): {exc}"
             ) from exc
-        sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        chunks: list[bytes] = []
-        while True:
-            data = sock.recv(65536)
-            if not data:
-                break
-            chunks.append(data)
-            if b"\n" in data:
-                break
-        raw = b"".join(chunks).split(b"\n", 1)[0]
-        if not raw:
-            raise RuntimeError("capture daemon closed connection without replying")
-        resp = json.loads(raw.decode("utf-8"))
+        send_err: OSError | None = None
+        try:
+            sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            send_err = exc
+        except (OSError, TimeoutError) as exc:
+            raise RuntimeError(f"capture daemon RPC failed ({path}): {exc}") from exc
+        try:
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+            raw = b"".join(chunks).split(b"\n", 1)[0]
+            if not raw:
+                if send_err is not None:
+                    raise RuntimeError(f"capture daemon RPC failed ({path}): {send_err}") from send_err
+                raise RuntimeError("capture daemon closed connection without replying")
+            resp = json.loads(raw.decode("utf-8"))
+        except (OSError, TimeoutError, json.JSONDecodeError) as exc:
+            if send_err is not None:
+                raise RuntimeError(f"capture daemon RPC failed ({path}): {send_err}") from exc
+            raise RuntimeError(f"capture daemon RPC failed ({path}): {exc}") from exc
         if not isinstance(resp, dict):
             raise RuntimeError("invalid response from capture daemon")
         return resp
     finally:
         sock.close()
+
+
+def _check_systemd_value(value: str, label: str, *, escape_dollars: bool = False) -> str:
+    if _CONTROL_RE.search(value):
+        raise ValueError(f"invalid control character in systemd {label}: {value!r}")
+    escaped = value.replace("%", "%%")
+    if escape_dollars:
+        escaped = escaped.replace("$", "$$")
+    return escaped
+
+
+def _format_systemd_env(key: str, value: str) -> str:
+    if any(ch in value for ch in (" ", "\t", '"', "\\")):
+        quoted = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'Environment="{key}={quoted}"'
+    return f"Environment={key}={value}"
 
 
 def render_systemd_unit(
@@ -881,42 +1384,90 @@ def render_systemd_unit(
     certs_path: Path,
     state_dir: Path,
     out_dir: Path | None = None,
+    socket_path: Path | None = None,
     wg_port: int = 51820,
     no_http: bool = False,
+    ignore_hosts: Sequence[str] = (),
+    no_default_ignore_hosts: bool = False,
+    idle_timeout: float | None = None,
+    ring_seconds: float | None = None,
+    local_ip: str | None = None,
+    tunnel: str | None = None,
+    tunnel_ip: str | None = None,
+    adb_serial: str | None = None,
     uv_bin: str = "uv",
+    user: str | None = None,
+    home: Path | None = None,
+    umask: str = "0077",
     description: str = "vibecast Cast/HTTPS capture daemon",
 ) -> str:
-    """Render a systemd unit file running ``uv run capture.py daemon``."""
+    """Render a systemd unit file for ``uv run capture.py daemon``."""
     args = [
-        uv_bin,
+        _check_systemd_value(uv_bin, "uv_bin", escape_dollars=True),
         "run",
         "capture.py",
         "daemon",
         "--certs",
-        str(certs_path),
+        _check_systemd_value(str(certs_path), "certs_path", escape_dollars=True),
         "--state-dir",
-        str(state_dir),
+        _check_systemd_value(str(state_dir), "state_dir", escape_dollars=True),
         "--wg-port",
         str(wg_port),
     ]
+    if socket_path is not None:
+        args.extend(
+            ["--socket", _check_systemd_value(str(socket_path), "socket_path", escape_dollars=True)]
+        )
     if out_dir is not None:
-        args.extend(["--out", str(out_dir)])
+        args.extend(["--out", _check_systemd_value(str(out_dir), "out_dir", escape_dollars=True)])
     if no_http:
         args.append("--no-http")
+    for pat in ignore_hosts:
+        args.extend(["--ignore-host", _check_systemd_value(pat, "ignore_host", escape_dollars=True)])
+    if no_default_ignore_hosts:
+        args.append("--no-default-ignore-hosts")
+    if idle_timeout is not None:
+        args.extend(["--idle-timeout", str(idle_timeout)])
+    if ring_seconds is not None:
+        args.extend(["--ring-seconds", str(ring_seconds)])
+    if local_ip is not None:
+        args.extend(["--local-ip", _check_systemd_value(local_ip, "local_ip", escape_dollars=True)])
+    if tunnel is not None:
+        args.extend(["--tunnel", _check_systemd_value(tunnel, "tunnel", escape_dollars=True)])
+    if tunnel_ip is not None:
+        args.extend(
+            ["--tunnel-ip", _check_systemd_value(tunnel_ip, "tunnel_ip", escape_dollars=True)]
+        )
+    if adb_serial is not None:
+        args.extend(
+            ["--adb-serial", _check_systemd_value(adb_serial, "adb_serial", escape_dollars=True)]
+        )
     exec_start = shlex.join(args)
+    safe_desc = _check_systemd_value(description, "description")
+    safe_dir = _check_systemd_value(str(capture_dir), "capture_dir")
+    safe_umask = _check_systemd_value(umask, "umask")
+
+    service_lines = ["[Service]", "Type=simple"]
+    if user:
+        service_lines.append(f"User={_check_systemd_value(user, 'user')}")
+    if home is not None:
+        service_lines.append(_format_systemd_env("HOME", _check_systemd_value(str(home), "home")))
+    service_lines.extend(
+        [
+            f"UMask={safe_umask}",
+            f"WorkingDirectory={safe_dir}",
+            f"ExecStart={exec_start}",
+            "Restart=on-failure",
+            "RestartSec=5",
+        ]
+    )
     return (
         "[Unit]\n"
-        f"Description={description}\n"
+        f"Description={safe_desc}\n"
         "After=network-online.target\n"
         "Wants=network-online.target\n"
         "\n"
-        "[Service]\n"
-        "Type=simple\n"
-        f"WorkingDirectory={capture_dir}\n"
-        f"ExecStart={exec_start}\n"
-        "Restart=on-failure\n"
-        "RestartSec=5\n"
-        "\n"
-        "[Install]\n"
+        + "\n".join(service_lines)
+        + "\n\n[Install]\n"
         "WantedBy=multi-user.target\n"
     )

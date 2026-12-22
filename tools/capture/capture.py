@@ -14,7 +14,7 @@ Recommended usage (multi-target daemon + CLI)::
     uv run capture.py sessions
     uv run capture.py export-device-bundle --endpoint 10.0.30.21:51820
 
-Legacy single-shot usage is still supported when invoked without a subcommand::
+Invoke without a subcommand to run legacy single-shot mode::
 
     uv run capture.py --certs ~/.vibecast/certs.json --upstream 192.168.2.6
 
@@ -26,8 +26,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import getpass
 import json
 import os
+import pwd
+import re
+import shutil
 import signal
 import ssl
 import subprocess
@@ -38,9 +42,21 @@ from itertools import count
 from pathlib import Path
 from typing import Any
 
+from common import (
+    DEFAULT_WG_ADDRESS,
+    DEFAULT_WG_CLIENT_IP,
+    DEFAULT_WG_DNS,
+    DEVICE_AUTH_NAMESPACE as DEVICE_AUTH,
+    DISCOVERY_NAMESPACE as DISCOVERY,
+    RECEIVER_NAMESPACE as RECEIVER,
+    close_file_safely,
+    ensure_private_dir,
+    open_private_append,
+)
 from daemon import (
     DEFAULT_IGNORE_HOSTS,
     CaptureDaemon,
+    DaemonNotRunningError,
     SessionTracker,
     ShadowConfig,
     list_sessions,
@@ -49,30 +65,9 @@ from daemon import (
     render_systemd_unit,
     rpc_call,
 )
-from device_bundle import (
-    DEFAULT_EXCLUDE_CIDRS,
-    DEFAULT_WG_ADDRESS,
-    DEFAULT_WG_DNS,
-    export_device_bundle,
-)
 
-DEVICE_AUTH = "urn:x-cast:com.google.cast.tp.deviceauth"
-DISCOVERY = "urn:x-cast:com.google.cast.receiver.discovery"
-RECEIVER = "urn:x-cast:com.google.cast.receiver"
-
-_SUBCOMMANDS = frozenset(
-    {
-        "daemon",
-        "add",
-        "remove",
-        "list",
-        "status",
-        "sessions",
-        "merge",
-        "export-device-bundle",
-        "systemd-unit",
-    }
-)
+_CONSOLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_RESERVED_SPOOF_KEYS = frozenset({"deviceId", "deviceModel", "friendlyName"})
 
 _PRIMITIVES: Any = None
 
@@ -96,15 +91,60 @@ def load_primitives() -> Any:
     return vc
 
 
-def default_state_dir() -> Path:
+def default_state_dir(*, home: Path | None = None) -> Path:
+    if home is not None:
+        return home / ".vibecast" / "capture"
     env = os.environ.get("VIBECAST_CAPTURE_STATE_DIR")
     if env:
         return Path(env).expanduser()
     return Path.home() / ".vibecast" / "capture"
 
 
-def default_certs_path() -> Path:
-    return Path.home() / ".vibecast" / "certs.json"
+def default_certs_path(*, home: Path | None = None) -> Path:
+    base = home if home is not None else Path.home()
+    return base / ".vibecast" / "certs.json"
+
+
+def _expand_for_home(path: Path, home: Path | None) -> Path:
+    raw = str(path)
+    if home is not None and (raw == "~" or raw.startswith("~/")):
+        return home / raw[2:] if raw.startswith("~/") else home
+    return path.expanduser()
+
+
+def _sanitize_console(text: str) -> str:
+    return _CONSOLE_CONTROL_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
+
+
+def _decode_cast_frame(msg: Any) -> tuple[str, Any]:
+    vc = load_primitives()
+    payload_type = "binary" if msg.payload_type == vc.PayloadType.BINARY else "string"
+    payload = json.loads(vc.decode_payload_json(msg))
+    return payload_type, payload
+
+
+def _build_cast_entry(
+    conn_id: int, direction: str, msg: Any, payload_type: str, payload: Any
+) -> dict[str, Any]:
+    return {
+        "layer": "cast",
+        "direction": direction,
+        "connection_id": conn_id,
+        "source_id": msg.source_id,
+        "destination_id": msg.destination_id,
+        "namespace": msg.namespace,
+        "payload_type": payload_type,
+        "payload": payload,
+    }
+
+
+def _print_cast_frame(
+    direction: str, namespace: str, payload: Any, *, shadow_name: str | None = None
+) -> None:
+    ns = _sanitize_console(namespace.removeprefix("urn:x-cast:"))
+    label = _sanitize_console(_cast_label(payload))
+    prefix = f"{_sanitize_console(shadow_name):<12} " if shadow_name is not None else ""
+    print(f"  cast  {prefix}{direction:<16} {ns:<28} {label}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -131,12 +171,12 @@ class CastLog:
     """Append-only ``cast.jsonl`` writer with a monotonic sequence."""
 
     def __init__(self, path: Path) -> None:
-        self._file = path.open("a", buffering=1, encoding="utf-8")
+        self._path = Path(path)
+        self._file = open_private_append(self._path)
         self._seq = count(1)
 
     def close(self) -> None:
-        with contextlib.suppress(Exception):
-            self._file.close()
+        close_file_safely(self._file, str(self._path))
 
     def _write(self, entry: dict[str, Any]) -> None:
         now = datetime.now(tz=UTC)
@@ -152,23 +192,9 @@ class CastLog:
         self._write({"layer": "meta", "event": event, **fields})
 
     def cast(self, conn_id: int, direction: str, msg: Any) -> None:
-        vc = load_primitives()
-        payload_type = "binary" if msg.payload_type == vc.PayloadType.BINARY else "string"
-        payload = json.loads(vc.decode_payload_json(msg))
-        self._write(
-            {
-                "layer": "cast",
-                "direction": direction,
-                "connection_id": conn_id,
-                "source_id": msg.source_id,
-                "destination_id": msg.destination_id,
-                "namespace": msg.namespace,
-                "payload_type": payload_type,
-                "payload": payload,
-            }
-        )
-        ns = msg.namespace.removeprefix("urn:x-cast:")
-        print(f"  cast  {direction:<16} {ns:<28} {_cast_label(payload)}", flush=True)
+        payload_type, payload = _decode_cast_frame(msg)
+        self._write(_build_cast_entry(conn_id, direction, msg, payload_type, payload))
+        _print_cast_frame(direction, msg.namespace, payload)
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +305,18 @@ class CastProxy:
         self._all_apps_available = all_apps_available
         self._client_ctx = build_client_ctx()
         self._conn_ids = count(1)
+        self._active_writers: set[asyncio.StreamWriter] = set()
+        self._active_tasks: set[asyncio.Task[Any]] = set()
+
+    async def close_clients(self) -> None:
+        """Close all active CastV2 sockets and cancel their relay tasks."""
+        for writer in list(self._active_writers):
+            with contextlib.suppress(OSError, ssl.SSLError):
+                writer.close()
+        for task in list(self._active_tasks):
+            task.cancel()
+        if self._active_tasks:
+            await asyncio.gather(*list(self._active_tasks), return_exceptions=True)
 
     def _meta(self, event: str, **fields: Any) -> None:
         if self._tracker is not None:
@@ -288,23 +326,25 @@ class CastProxy:
 
     def _record_cast(self, conn_id: int, direction: str, msg: Any) -> None:
         if self._tracker is not None:
-            vc = load_primitives()
-            payload_type = "binary" if msg.payload_type == vc.PayloadType.BINARY else "string"
-            payload = json.loads(vc.decode_payload_json(msg))
-            self._tracker.cast_record(
-                conn_id,
-                direction,
-                msg.source_id,
-                msg.destination_id,
-                msg.namespace,
-                payload_type,
-                payload,
-            )
-            ns = msg.namespace.removeprefix("urn:x-cast:")
-            print(
-                f"  cast  {self._tracker.shadow.name:<12} {direction:<16} "
-                f"{ns:<28} {_cast_label(payload)}",
-                flush=True,
+            payload_type, payload = _decode_cast_frame(msg)
+            try:
+                self._tracker.cast_record(
+                    conn_id,
+                    direction,
+                    msg.source_id,
+                    msg.destination_id,
+                    msg.namespace,
+                    payload_type,
+                    payload,
+                )
+            except OSError as exc:
+                print(
+                    f"warning: Cast capture recording failed for {self._tracker.shadow.name}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            _print_cast_frame(
+                direction, msg.namespace, payload, shadow_name=self._tracker.shadow.name
             )
         elif self._log is not None:
             self._log.cast(conn_id, direction, msg)
@@ -318,34 +358,74 @@ class CastProxy:
             self._tracker.on_connect(conn_id, peer)
         else:
             self._meta("sender_connected", connection_id=conn_id, peer=peer)
+        self._active_writers.add(writer)
         try:
             up_reader, up_writer = await asyncio.open_connection(
                 self._upstream, self._upstream_port, ssl=self._client_ctx
             )
         except OSError as exc:
+            self._active_writers.discard(writer)
             self._meta("upstream_connect_failed", connection_id=conn_id, error=str(exc))
             if self._tracker is not None:
                 self._tracker.on_disconnect(conn_id)
             writer.close()
             return
-
-        s2u = asyncio.create_task(self._sender_to_upstream(conn_id, reader, writer, up_writer))
-        u2s = asyncio.create_task(self._upstream_to_sender(conn_id, up_reader, writer))
-        try:
-            await asyncio.wait({s2u, u2s}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in (s2u, u2s):
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-            for w in (writer, up_writer):
-                w.close()
-                with contextlib.suppress(OSError, ssl.SSLError):
-                    await w.wait_closed()
+        except BaseException:
+            self._active_writers.discard(writer)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (asyncio.CancelledError, OSError, ssl.SSLError):
+                pass
             if self._tracker is not None:
                 self._tracker.on_disconnect(conn_id)
             else:
                 self._meta("sender_disconnected", connection_id=conn_id)
+            raise
+
+        s2u = asyncio.create_task(self._sender_to_upstream(conn_id, reader, writer, up_writer))
+        u2s = asyncio.create_task(self._upstream_to_sender(conn_id, up_reader, writer))
+        self._active_writers.add(up_writer)
+        self._active_tasks.update((s2u, u2s))
+        outer_cancelled = False
+        current = asyncio.current_task()
+        try:
+            await asyncio.wait({s2u, u2s}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            outer_cancelled = True
+        finally:
+            for task in (s2u, u2s):
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    if current is not None and current.cancelling() > 0:
+                        outer_cancelled = True
+                except (ConnectionResetError, BrokenPipeError, ssl.SSLError):
+                    pass
+                except Exception as exc:  # noqa: BLE001 — log relay/capture errors instead of hiding
+                    print(
+                        f"warning: Cast relay task failed (conn={conn_id}): "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                self._active_tasks.discard(task)
+            for w in (writer, up_writer):
+                self._active_writers.discard(w)
+                w.close()
+                try:
+                    await w.wait_closed()
+                except asyncio.CancelledError:
+                    outer_cancelled = True
+                except (OSError, ssl.SSLError):
+                    pass
+            if self._tracker is not None:
+                self._tracker.on_disconnect(conn_id)
+            else:
+                self._meta("sender_disconnected", connection_id=conn_id)
+        if outer_cancelled:
+            raise asyncio.CancelledError
 
     async def _sender_to_upstream(self, conn_id, reader, writer, up_writer) -> None:
         vc = load_primitives()
@@ -392,7 +472,7 @@ class CastProxy:
         return _with_payload(msg, data)
 
     def _rewrite_app_availability(self, conn_id: int, msg: Any) -> Any:
-        """Force GET_APP_AVAILABILITY replies to report apps as APP_AVAILABLE."""
+        """Flip configured app ids (or all apps when ``all_apps_available``) to ``APP_AVAILABLE``."""
         if not self._all_apps_available and not self._available_apps:
             return msg
         if msg.namespace != RECEIVER or not msg.payload_utf8:
@@ -441,7 +521,7 @@ class Tunnel:
 
     def _adb(self, *args: str) -> subprocess.CompletedProcess[str]:
         cmd = ["adb"] + (["-s", self.serial] if self.serial else []) + list(args)
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=4, check=False)
 
     def adb_available(self) -> bool:
         try:
@@ -514,18 +594,30 @@ def parse_spoof_items(items: list[str]) -> dict[str, Any]:
     return parsed
 
 
-def build_device_info(args: argparse.Namespace, device_id: str, friendly_name: str) -> dict[str, Any]:
-    """The coherent identity the proxy presents in DEVICE_INFO."""
-    info: dict[str, Any] = {
+def _make_device_info(
+    device_id: str, model: str, friendly_name: str, spoof: dict[str, Any]
+) -> dict[str, Any]:
+    reserved = sorted(_RESERVED_SPOOF_KEYS.intersection(spoof))
+    if reserved:
+        raise ValueError(
+            f"--spoof cannot override reserved identity field(s): {', '.join(reserved)}; "
+            "use --device-id, --model, or --friendly-name instead"
+        )
+    return {
+        **spoof,
         "deviceId": device_id,
-        "deviceModel": args.model,
+        "deviceModel": model,
         "friendlyName": friendly_name,
     }
+
+
+def build_device_info(args: argparse.Namespace, device_id: str, friendly_name: str) -> dict[str, Any]:
+    """The coherent identity the proxy presents in DEVICE_INFO."""
     try:
-        info.update(parse_spoof_items(args.spoof))
+        spoof = parse_spoof_items(args.spoof)
+        return _make_device_info(device_id, args.model, friendly_name, spoof)
     except ValueError as exc:
         sys.exit(str(exc))
-    return info
 
 
 def local_ip_towards(target: str) -> str:
@@ -554,14 +646,24 @@ def load_or_create_device_id(path: Path) -> str:
     return device_id
 
 
-def build_master(http_path: Path, wg_port: int) -> tuple[Any, Any]:
+def build_master(
+    http_path: Path,
+    wg_port: int,
+    *,
+    ignore_hosts: tuple[str, ...] = DEFAULT_IGNORE_HOSTS,
+) -> tuple[Any, Any]:
     from mitmproxy import options
     from mitmproxy.tools.dump import DumpMaster
 
     from mitm_addon import HttpJsonl
 
-    opts = options.Options(mode=[f"wireguard@{wg_port}"])
+    opts = options.Options(
+        mode=[f"wireguard@{wg_port}"],
+        ignore_hosts=list(ignore_hosts),
+    )
     master = DumpMaster(opts, with_termlog=False, with_dumper=False)
+    if hasattr(master, "options") and hasattr(master.options, "update"):
+        master.options.update(stream_large_bodies="1m")
     addon = HttpJsonl(http_path)
     master.addons.add(addon)
     return master, addon
@@ -594,12 +696,9 @@ async def _run_daemon(args: argparse.Namespace) -> None:
     )
 
     def make_proxy(cfg: ShadowConfig, tracker: SessionTracker) -> CastProxy:
-        device_info: dict[str, Any] = {
-            "deviceId": cfg.device_id,
-            "deviceModel": cfg.model,
-            "friendlyName": cfg.friendly_name,
-            **cfg.spoof,
-        }
+        device_info = _make_device_info(
+            cfg.device_id, cfg.model, cfg.friendly_name, cfg.spoof
+        )
         return CastProxy(
             bundle,
             cfg.upstream,
@@ -625,31 +724,59 @@ async def _run_daemon(args: argparse.Namespace) -> None:
         ring_seconds=args.ring_seconds,
         tunnel_status_fn=tunnel.status_dict,
     )
-    await daemon.start(start_mitm=True)
-    print(
-        f"Capture daemon started (pid={os.getpid()})\n"
-        f"  state:   {state_dir}\n"
-        f"  socket:  {socket_path}\n"
-        f"  output:  {out_dir}\n"
-        f"  http:    {'disabled' if args.no_http else f'wireguard@{args.wg_port}'}\n"
-        f"  shadows: {len(daemon._runtimes)}",
-        flush=True,
-    )
-    if not args.no_http:
-        host_ip = local_ip_towards("10.0.30.40")
-        report_tunnel(tunnel, host_ip, args.wg_port)
-
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
+
+    start_task = asyncio.create_task(daemon.start(start_mitm=True))
+    stop_wait_task = asyncio.create_task(stop.wait())
     try:
-        await stop.wait()
+        done, pending = await asyncio.wait(
+            {start_task, stop_wait_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if stop.is_set() and start_task not in done:
+            return
+        start_task.result()
+
+        print(
+            f"Capture daemon started (pid={os.getpid()})\n"
+            f"  state:   {state_dir}\n"
+            f"  socket:  {socket_path}\n"
+            f"  output:  {out_dir}\n"
+            f"  http:    {'disabled' if args.no_http else f'wireguard@{args.wg_port}'}\n"
+            f"  shadows: {daemon.shadow_count}",
+            flush=True,
+        )
+        if not args.no_http and not stop.is_set():
+            host_ip = args.local_ip or local_ip_towards("1.1.1.1")
+            report_task = asyncio.create_task(
+                asyncio.to_thread(report_tunnel, tunnel, host_ip, args.wg_port)
+            )
+            stop_task = asyncio.create_task(stop.wait())
+            done, pending = await asyncio.wait(
+                {report_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if report_task in done:
+                report_task.result()
+        if not stop.is_set():
+            await stop.wait()
     except KeyboardInterrupt:
         pass
-    print("\nShutting down capture daemon…", flush=True)
-    await daemon.stop()
+    finally:
+        print("\nShutting down capture daemon…", flush=True)
+        await daemon.stop()
 
 
 def _rpc_or_exit(socket_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
@@ -730,6 +857,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     )
     pd.add_argument("--tunnel", default="wg_mitm", help="WireGuard tunnel name on the device")
     pd.add_argument("--tunnel-ip", default="10.0.0.1", help="Tunnel interface IP (for up-detection)")
+    pd.add_argument("--local-ip", default=None, help="This host's LAN IP for the WireGuard banner")
     pd.add_argument("--adb-serial", default=None, help="Target adb serial (multi-device hosts)")
 
     # add
@@ -770,12 +898,15 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     pa.add_argument(
         "--http",
         action="store_true",
-        help="Attach mitmproxy HTTPS recording to this shadow's active sessions",
+        help="Attach mitmproxy HTTPS recording (single WireGuard peer at a time)",
     )
     pa.add_argument(
         "--wg-client-ip",
         default=None,
-        help="Filter attached HTTP flows to this WireGuard client IP",
+        help=(
+            "Filter attached HTTP flows to this bare WireGuard client IP "
+            f"(not CIDR; defaults to {DEFAULT_WG_CLIENT_IP} when --http is set)"
+        ),
     )
     _add_control_socket_args(pa)
 
@@ -832,7 +963,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="CIDR",
-        help="IPv4 CIDR to exclude from WireGuard AllowedIPs (repeatable; default: 10.0.0.0/8)",
+        help=(
+            "IPv4 CIDR to exclude from WireGuard AllowedIPs (repeatable; replaces default "
+            "10.0.0.0/8 — repeat --exclude-cidr 10.0.0.0/8 to keep it excluded)"
+        ),
     )
     pe.add_argument("--address", default=DEFAULT_WG_ADDRESS, help="Client tunnel address")
     pe.add_argument("--dns", default=DEFAULT_WG_DNS, help="Client tunnel DNS server")
@@ -843,13 +977,42 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         "--certs",
         type=Path,
         default=None,
-        help="Certificate manifest JSON path (default: ~/.vibecast/certs.json)",
+        help="Certificate manifest JSON path (default: <home>/.vibecast/certs.json; uses --user's home when set)",
     )
-    psu.add_argument("--state-dir", type=Path, default=None, help="Daemon state directory")
+    psu.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="Daemon state directory (default: $VIBECAST_CAPTURE_STATE_DIR or ~/.vibecast/capture; uses --user's home when set)",
+    )
     psu.add_argument("--out", type=Path, default=None, help="Session output dir root")
+    psu.add_argument("--socket", type=Path, default=None, help="Control Unix socket path")
     psu.add_argument("--wg-port", type=int, default=51820, help="mitmproxy WireGuard listen port")
     psu.add_argument("--no-http", action="store_true", help="Cast-only daemon unit")
-    psu.add_argument("--uv-bin", default="uv", help="Path to uv executable (default: uv)")
+    psu.add_argument(
+        "--ignore-host",
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="Additional mitmproxy ignore_hosts regex for TLS passthrough (repeatable)",
+    )
+    psu.add_argument(
+        "--no-default-ignore-hosts",
+        action="store_true",
+        help="Disable default pinned Google host passthrough regexes",
+    )
+    psu.add_argument("--idle-timeout", type=float, default=None, help="Idle session close timeout")
+    psu.add_argument("--ring-seconds", type=float, default=None, help="Pre-session HTTP ring window")
+    psu.add_argument("--local-ip", default=None, help="Host LAN IP for the WireGuard banner")
+    psu.add_argument("--tunnel", default=None, help="WireGuard tunnel name on the device")
+    psu.add_argument("--tunnel-ip", default=None, help="Tunnel interface IP (for up-detection)")
+    psu.add_argument("--adb-serial", default=None, help="Target adb serial (multi-device hosts)")
+    psu.add_argument("--uv-bin", default="uv", help="Path to uv executable (default: resolved uv)")
+    psu.add_argument(
+        "--user",
+        default=None,
+        help="Service User= (default: current user, keeping HOME and ~/.mitmproxy aligned)",
+    )
     psu.add_argument("--write", type=Path, default=None, help="Write unit file to this path")
 
     return p
@@ -864,10 +1027,10 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
 
     if cmd == "add":
         _state_dir, socket_path, _out_dir = _resolve_paths(args)
-        host, port = parse_upstream_spec(args.upstream)
-        if args.upstream_port is not None:
-            port = args.upstream_port
         try:
+            host, port = parse_upstream_spec(args.upstream)
+            if args.upstream_port is not None:
+                port = args.upstream_port
             spoof = parse_spoof_items(args.spoof)
             cfg = ShadowConfig(
                 name=args.name,
@@ -912,9 +1075,10 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
         for s in shadows:
             sess = s.get("active_session")
             sess_str = f" session={sess['session_id']}" if sess else ""
+            http_on = s.get("effective_capture_http", s["capture_http"])
             print(
                 f"{s['name']:<16} :{s['listen_port']} -> {s['upstream']}:{s['upstream_port']}  "
-                f"http={'on' if s['capture_http'] else 'off'}  "
+                f"http={'on' if http_on else 'off'}  "
                 f"conns={s['active_connections']}  name={s['friendly_name']!r}{sess_str}"
             )
         return
@@ -925,7 +1089,13 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
         if args.json:
             print(json.dumps(resp, indent=2))
             return
-        http_str = f"wireguard@{resp['wg_port']}" if resp["http_enabled"] else "disabled"
+        if resp["http_enabled"]:
+            if resp.get("http_running", True):
+                http_str = f"wireguard@{resp['wg_port']}"
+            else:
+                http_str = f"ERROR ({resp.get('http_error') or 'stopped'})"
+        else:
+            http_str = "disabled"
         print(
             f"Capture daemon pid={resp['pid']} uptime={resp['uptime_seconds']}s\n"
             f"  certs:    {resp['certs']}\n"
@@ -956,8 +1126,10 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
                 if not resp.get("ok"):
                     sys.exit(f"error: {resp.get('error', 'unknown error')}")
                 sessions = resp["sessions"]
-            except RuntimeError:
+            except DaemonNotRunningError:
                 sessions = list_sessions(out_dir, limit=args.limit)
+            except RuntimeError as exc:
+                sys.exit(f"error: {exc}")
         if args.json:
             print(json.dumps(sessions, indent=2))
             return
@@ -971,11 +1143,16 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
         return
 
     if cmd == "merge":
-        out = merge_session(args.session_dir.expanduser())
+        try:
+            out = merge_session(args.session_dir.expanduser())
+        except (OSError, ValueError) as exc:
+            sys.exit(f"error: {exc}")
         print(f"Wrote {out}")
         return
 
     if cmd == "export-device-bundle":
+        from device_bundle import DEFAULT_EXCLUDE_CIDRS, export_device_bundle
+
         excludes = tuple(args.exclude_cidr) if args.exclude_cidr else DEFAULT_EXCLUDE_CIDRS
         try:
             result = export_device_bundle(
@@ -986,7 +1163,7 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
                 address=args.address,
                 dns=args.dns,
             )
-        except (FileNotFoundError, ValueError) as exc:
+        except (FileNotFoundError, ValueError, OSError) as exc:
             sys.exit(f"error: {exc}")
         print(
             f"Exported device bundle:\n"
@@ -996,17 +1173,54 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
         return
 
     if cmd == "systemd-unit":
-        state_dir = (args.state_dir or default_state_dir()).expanduser()
-        certs_path = (args.certs or default_certs_path()).expanduser()
-        unit = render_systemd_unit(
-            capture_dir=Path(__file__).resolve().parent,
-            certs_path=certs_path,
-            state_dir=state_dir,
-            out_dir=args.out.expanduser() if args.out else None,
-            wg_port=args.wg_port,
-            no_http=args.no_http,
-            uv_bin=args.uv_bin,
-        )
+        user = args.user or getpass.getuser()
+        target_home: Path | None = None
+        if args.user:
+            try:
+                home_dir = Path(pwd.getpwnam(user).pw_dir)
+            except KeyError as exc:
+                sys.exit(f"error: unknown user {user!r}: {exc}")
+            target_home = home_dir
+            state_dir = (
+                _expand_for_home(args.state_dir, target_home)
+                if args.state_dir is not None
+                else default_state_dir(home=target_home)
+            )
+            certs_path = (
+                _expand_for_home(args.certs, target_home)
+                if args.certs is not None
+                else default_certs_path(home=target_home)
+            )
+        else:
+            home_dir = Path.home()
+            state_dir = (args.state_dir or default_state_dir()).expanduser()
+            certs_path = (args.certs or default_certs_path()).expanduser()
+        out_dir = _expand_for_home(args.out, target_home) if args.out else None
+        socket_path = _expand_for_home(args.socket, target_home) if args.socket else None
+        uv_bin = shutil.which(args.uv_bin) or args.uv_bin
+        try:
+            unit = render_systemd_unit(
+                capture_dir=Path(__file__).resolve().parent,
+                certs_path=certs_path,
+                state_dir=state_dir,
+                out_dir=out_dir,
+                socket_path=socket_path,
+                wg_port=args.wg_port,
+                no_http=args.no_http,
+                ignore_hosts=tuple(args.ignore_host),
+                no_default_ignore_hosts=args.no_default_ignore_hosts,
+                idle_timeout=args.idle_timeout,
+                ring_seconds=args.ring_seconds,
+                local_ip=args.local_ip,
+                tunnel=args.tunnel,
+                tunnel_ip=args.tunnel_ip,
+                adb_serial=args.adb_serial,
+                uv_bin=uv_bin,
+                user=user,
+                home=home_dir,
+            )
+        except ValueError as exc:
+            sys.exit(f"error: {exc}")
         if args.write is not None:
             args.write.expanduser().write_text(unit, encoding="utf-8")
             print(f"Wrote {args.write}")
@@ -1076,8 +1290,9 @@ async def amain(args: argparse.Namespace) -> None:
     bundle = vc.CertBundle.load(str(args.certs))
 
     name = args.name or datetime.now(tz=UTC).strftime("%Y%m%d_%H%M%S")
+    ensure_private_dir(args.out, chmod_existing=False)
     session_dir = args.out / name
-    session_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(session_dir, chmod_existing=False)
     cast_log = CastLog(session_dir / "cast.jsonl")
     http_path = session_dir / "http.jsonl"
     print(f"Capture session: {session_dir}")
@@ -1159,9 +1374,17 @@ async def amain(args: argparse.Namespace) -> None:
     print(f"Saved to {session_dir}")
 
 
+def _subcommand_names() -> frozenset[str]:
+    parser = _build_cli_parser()
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return frozenset(action.choices.keys())
+    return frozenset()
+
+
 def main() -> None:
     argv = sys.argv[1:]
-    if not argv or argv[0] in _SUBCOMMANDS or argv[0] in ("-h", "--help"):
+    if not argv or argv[0] in _subcommand_names() or argv[0] in ("-h", "--help"):
         parser = _build_cli_parser()
         args = parser.parse_args(argv)
         _handle_subcommand(args)
