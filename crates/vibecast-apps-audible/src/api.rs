@@ -59,13 +59,13 @@ impl AudibleError {
     }
 }
 
-/// Minimal Audible Content License API client.
+/// Async client for Audible's Content License and Widevine DRM endpoints.
 pub struct AudibleApi {
     client: reqwest::Client,
 }
 
 impl AudibleApi {
-    /// Construct a new API client sharing the receiver's HTTP pool.
+    /// Construct a new API client using `client`.
     #[must_use]
     pub fn new(client: reqwest::Client) -> Self {
         Self { client }

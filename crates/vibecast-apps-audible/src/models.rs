@@ -53,9 +53,9 @@ impl fmt::Debug for LoadCustomData {
 
 /// Validate and trim an Audible ASIN / content identifier.
 ///
-/// Only ASCII alphanumerics, `-`, and `_` are accepted (up to 32 bytes),
-/// preventing path traversal, query injection, or control characters when the
-/// value is placed into `/content/{asin}/...`.
+/// Accept only ASCII alphanumerics, `-`, and `_` (up to 32 bytes) to prevent
+/// path traversal, query injection, and control characters in
+/// `/content/{asin}/...` paths.
 #[must_use]
 pub fn validate_asin(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -77,8 +77,8 @@ pub fn validate_asin(raw: &str) -> Option<String> {
 ///
 /// Accepts the obfuscated marketplace IDs emitted by Audible's Android sender
 /// (`Marketplace.getProductionObfuscatedMarketplaceId`), enum names
-/// (`AUDIBLE_US`), country codes (`US`), and known TLDs (`co.uk`). Raw sender
-/// input is never interpolated into a URL host.
+/// (`AUDIBLE_US`), country codes (`US`), and known TLDs (`co.uk`). Never
+/// interpolates raw sender input into a URL host.
 #[must_use]
 pub fn resolve_marketplace_base(marketplace: Option<&str>) -> Option<&'static str> {
     let Some(raw) = marketplace.map(str::trim).filter(|s| !s.is_empty()) else {
