@@ -8,7 +8,7 @@ mod player;
 mod resolver;
 mod sponsorblock;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -328,6 +328,12 @@ async fn run_lounge(
         .await;
 }
 
+#[derive(Clone)]
+struct QueueCredential {
+    token: String,
+    videos: HashSet<String>,
+}
+
 #[derive(Clone, Default)]
 struct QueueState {
     video_ids: Vec<String>,
@@ -335,10 +341,11 @@ struct QueueState {
     selected: bool,
     list_id: Option<String>,
     next_pending: bool,
-    /// The sender's credential transfer token (`ctt`) from the most recent
-    /// `setPlaylist` or `setVideo`. Retained across tracks in the same queue
-    /// and cleared when replaced without one, emptied, or cleared.
-    credential: Option<String>,
+    /// The sender's credential transfer token (`ctt`) and the video IDs from
+    /// the `setPlaylist` or `setVideo` that supplied it. Retained across those
+    /// tracks on queue navigation and cleared when replaced without one,
+    /// switched to another `list_id`, emptied, or cleared.
+    credential: Option<QueueCredential>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -368,7 +375,12 @@ impl QueueState {
                 self.next_pending = false;
                 let video = self.video_ids.get(self.current_index).cloned();
                 self.credential = if self.selected {
-                    ctt.clone().filter(|ctt| !ctt.is_empty())
+                    ctt.clone()
+                        .filter(|ctt| !ctt.is_empty())
+                        .map(|token| QueueCredential {
+                            token,
+                            videos: self.video_ids.iter().cloned().collect(),
+                        })
                 } else {
                     None
                 };
@@ -388,10 +400,19 @@ impl QueueState {
                 self.selected = true;
                 self.list_id.clone_from(list_id);
                 self.next_pending = false;
-                self.credential = ctt.clone().filter(|ctt| !ctt.is_empty());
+                self.credential =
+                    ctt.clone()
+                        .filter(|ctt| !ctt.is_empty())
+                        .map(|token| QueueCredential {
+                            token,
+                            videos: HashSet::from([video_id.clone()]),
+                        });
                 QueueAction::Load(video_id.clone(), *current_time)
             }
             LoungeCommand::UpdatePlaylist { video_ids, list_id } => {
+                if self.list_id != *list_id || video_ids.is_empty() {
+                    self.credential = None;
+                }
                 self.video_ids.clone_from(video_ids);
                 self.list_id.clone_from(list_id);
                 self.advance_if_next_pending()
@@ -521,10 +542,13 @@ impl QueueState {
         QueueAction::None
     }
 
-    /// The sender's credential transfer token (`ctt`) for the active queue,
-    /// if its `setPlaylist` or `setVideo` gave one.
-    fn credential(&self) -> Option<&str> {
-        self.credential.as_deref()
+    /// The sender's credential transfer token (`ctt`) for `video_id`, if it
+    /// was supplied by the active `setPlaylist` or `setVideo`.
+    fn credential(&self, video_id: &str) -> Option<&str> {
+        self.credential
+            .as_ref()
+            .filter(|cred| cred.videos.contains(video_id))
+            .map(|cred| cred.token.as_str())
     }
 }
 
@@ -660,7 +684,7 @@ async fn run_commands(
                 start_time,
                 &capabilities,
                 preferred_video_codec,
-                queue.credential(),
+                queue.credential(&video_id),
             );
             let prepare = sponsorblock.prepare(&video_id, &snapshot);
             let resolved = async { tokio::join!(resolve, prepare) };
@@ -961,23 +985,73 @@ mod tests {
             video_ids: vec!["first".to_owned(), "second".to_owned()],
             current_index: 0,
             current_time: 0.0,
-            list_id: None,
+            list_id: Some("list-1".to_owned()),
             ctt: Some("sender-ctt".to_owned()),
             player_params: None,
         });
-        assert_eq!(queue.credential(), Some("sender-ctt"));
+        assert_eq!(queue.credential("first"), Some("sender-ctt"));
+        assert_eq!(queue.credential("second"), Some("sender-ctt"));
         assert_eq!(
             queue.advance(&LoungeCommand::Next),
             QueueAction::Load("second".to_owned(), 0.0)
         );
-        assert_eq!(queue.credential(), Some("sender-ctt"));
+        assert_eq!(queue.credential("second"), Some("sender-ctt"));
         assert_eq!(
             queue.advance(&LoungeCommand::Previous),
             QueueAction::Load("first".to_owned(), 0.0)
         );
-        assert_eq!(queue.credential(), Some("sender-ctt"));
+        assert_eq!(queue.credential("first"), Some("sender-ctt"));
+
+        // Replacing SetPlaylist with a different non-empty ctt replaces the token and allowlist.
+        queue.advance(&LoungeCommand::SetPlaylist {
+            video_ids: vec!["third".to_owned()],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: Some("list-1".to_owned()),
+            ctt: Some("new-ctt".to_owned()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential("first"), None);
+        assert_eq!(queue.credential("third"), Some("new-ctt"));
+
+        // Injected videos are not covered by the sender's ctt.
+        queue.advance(&LoungeCommand::AddVideo {
+            video_id: "injected".to_owned(),
+        });
+        queue.advance(&LoungeCommand::InsertVideo {
+            video_id: "inserted".to_owned(),
+            index: Some(0),
+            insert_before: None,
+        });
+        assert_eq!(queue.credential("injected"), None);
+        assert_eq!(queue.credential("inserted"), None);
+        assert_eq!(queue.credential("third"), Some("new-ctt"));
+
+        // UpdatePlaylist keeping list_id preserves ctt only for original videos.
+        queue.advance(&LoungeCommand::UpdatePlaylist {
+            video_ids: vec!["third".to_owned(), "updated-new".to_owned()],
+            list_id: Some("list-1".to_owned()),
+        });
+        assert_eq!(queue.credential("third"), Some("new-ctt"));
+        assert_eq!(queue.credential("updated-new"), None);
+
+        // UpdatePlaylist changing list_id clears ctt even for overlapping video IDs.
+        queue.advance(&LoungeCommand::UpdatePlaylist {
+            video_ids: vec!["third".to_owned()],
+            list_id: Some("list-2".to_owned()),
+        });
+        assert_eq!(queue.credential("third"), None);
 
         // Replacing with an empty ctt clears the previous token.
+        queue.advance(&LoungeCommand::SetPlaylist {
+            video_ids: vec!["first".to_owned()],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("live-ctt".to_owned()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential("first"), Some("live-ctt"));
         queue.advance(&LoungeCommand::SetPlaylist {
             video_ids: vec!["first".to_owned()],
             current_index: 0,
@@ -986,17 +1060,26 @@ mod tests {
             ctt: Some(String::new()),
             player_params: None,
         });
-        assert_eq!(queue.credential(), None);
+        assert_eq!(queue.credential("first"), None);
 
-        // SetVideo replaces the token, and None/empty clear it.
+        // SetVideo replaces a live token (Some -> Some, Some -> Some(""), Some -> None).
         queue.advance(&LoungeCommand::SetVideo {
             video_id: "solo".to_owned(),
             current_time: 0.0,
             list_id: None,
-            ctt: Some("video-ctt".to_owned()),
+            ctt: Some("video-ctt-1".to_owned()),
             player_params: None,
         });
-        assert_eq!(queue.credential(), Some("video-ctt"));
+        assert_eq!(queue.credential("solo"), Some("video-ctt-1"));
+        queue.advance(&LoungeCommand::SetVideo {
+            video_id: "solo-next".to_owned(),
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("video-ctt-2".to_owned()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential("solo"), None);
+        assert_eq!(queue.credential("solo-next"), Some("video-ctt-2"));
         queue.advance(&LoungeCommand::SetVideo {
             video_id: "solo-2".to_owned(),
             current_time: 0.0,
@@ -1004,9 +1087,18 @@ mod tests {
             ctt: Some(String::new()),
             player_params: None,
         });
-        assert_eq!(queue.credential(), None);
+        assert_eq!(queue.credential("solo-next"), None);
+        assert_eq!(queue.credential("solo-2"), None);
 
-        // An empty SetPlaylist never keeps a token.
+        // An empty SetPlaylist clears any prior live token and never keeps its own.
+        queue.advance(&LoungeCommand::SetVideo {
+            video_id: "before-empty".to_owned(),
+            current_time: 0.0,
+            list_id: None,
+            ctt: Some("live-before-empty".to_owned()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential("before-empty"), Some("live-before-empty"));
         queue.advance(&LoungeCommand::SetPlaylist {
             video_ids: vec![],
             current_index: 0,
@@ -1015,7 +1107,8 @@ mod tests {
             ctt: Some("orphan-ctt".to_owned()),
             player_params: None,
         });
-        assert_eq!(queue.credential(), None);
+        assert_eq!(queue.credential("before-empty"), None);
+        assert!(queue.credential.is_none());
 
         // Replacing without a ctt clears any prior token.
         queue.advance(&LoungeCommand::SetVideo {
@@ -1025,9 +1118,10 @@ mod tests {
             ctt: Some("old-ctt".to_owned()),
             player_params: None,
         });
-        assert_eq!(queue.credential(), Some("old-ctt"));
+        assert_eq!(queue.credential("with-ctt"), Some("old-ctt"));
         queue.advance(&play_video("first"));
-        assert_eq!(queue.credential(), None);
+        assert_eq!(queue.credential("with-ctt"), None);
+        assert_eq!(queue.credential("first"), None);
         queue.advance(&LoungeCommand::SetVideo {
             video_id: "with-ctt".to_owned(),
             current_time: 0.0,
@@ -1042,7 +1136,24 @@ mod tests {
             ctt: None,
             player_params: None,
         });
-        assert_eq!(queue.credential(), None);
+        assert_eq!(queue.credential("with-ctt"), None);
+        assert_eq!(queue.credential("without-ctt"), None);
+
+        // UpdatePlaylist with empty video_ids clears ctt.
+        queue.advance(&LoungeCommand::SetPlaylist {
+            video_ids: vec!["x".to_owned()],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: Some("list-x".to_owned()),
+            ctt: Some("ctt-x".to_owned()),
+            player_params: None,
+        });
+        assert_eq!(queue.credential("x"), Some("ctt-x"));
+        queue.advance(&LoungeCommand::UpdatePlaylist {
+            video_ids: vec![],
+            list_id: Some("list-x".to_owned()),
+        });
+        assert_eq!(queue.credential("x"), None);
     }
 
     #[test]
@@ -1058,7 +1169,7 @@ mod tests {
             }),
             QueueAction::Load("a".into(), 12.0)
         );
-        assert_eq!(queue.credential(), Some("ctt-a"));
+        assert_eq!(queue.credential("a"), Some("ctt-a"));
         assert_eq!(queue.video_ids, ["a"]);
 
         assert_eq!(
@@ -1103,7 +1214,8 @@ mod tests {
         assert_eq!(queue.video_ids, ["b", "a"]);
         assert_eq!(queue.current_index, 1);
 
-        // Removing the current video loads the remaining video and retains ctt.
+        // Removing the current video loads the remaining video.
+        // `b` was added via AddVideo (not in SetVideo), so it does not inherit `ctt-a`.
         assert_eq!(
             queue.advance(&LoungeCommand::RemoveVideo {
                 video_id: Some("a".into()),
@@ -1113,7 +1225,8 @@ mod tests {
         );
         assert_eq!(queue.video_ids, ["b"]);
         assert_eq!(queue.current_index, 0);
-        assert_eq!(queue.credential(), Some("ctt-a"));
+        assert_eq!(queue.credential("a"), Some("ctt-a"));
+        assert_eq!(queue.credential("b"), None);
 
         // Removing the last remaining video stops playback and clears ctt.
         assert_eq!(
@@ -1124,7 +1237,7 @@ mod tests {
             QueueAction::Stop
         );
         assert!(queue.video_ids.is_empty());
-        assert_eq!(queue.credential(), None);
+        assert!(queue.credential.is_none());
 
         // ClearPlaylist clears everything (including ctt) and stops playback.
         queue.advance(&LoungeCommand::SetVideo {
@@ -1134,7 +1247,7 @@ mod tests {
             ctt: Some("ctt-x".into()),
             player_params: None,
         });
-        assert_eq!(queue.credential(), Some("ctt-x"));
+        assert_eq!(queue.credential("x"), Some("ctt-x"));
         assert_eq!(
             queue.advance(&LoungeCommand::ClearPlaylist),
             QueueAction::Stop
@@ -1142,9 +1255,10 @@ mod tests {
         assert!(queue.video_ids.is_empty());
         assert_eq!(queue.current_index, 0);
         assert_eq!(queue.list_id, None);
-        assert_eq!(queue.credential(), None);
+        assert!(queue.credential.is_none());
 
-        // next_pending fulfillment retains the queue's credential.
+        // next_pending fulfillment retains ctt only for tracks from the sender's
+        // SetPlaylist/SetVideo, not for newly injected video IDs.
         queue.advance(&LoungeCommand::SetVideo {
             video_id: "tok".into(),
             current_time: 0.0,
@@ -1152,15 +1266,41 @@ mod tests {
             ctt: Some("playlist-ctt".into()),
             player_params: None,
         });
-        assert_eq!(queue.credential(), Some("playlist-ctt"));
+        assert_eq!(queue.credential("tok"), Some("playlist-ctt"));
         assert_eq!(queue.advance(&LoungeCommand::Next), QueueAction::None);
         assert_eq!(
             queue.advance(&LoungeCommand::AddVideo {
-                video_id: "tok-next".into(),
+                video_id: "tok".into(),
             }),
-            QueueAction::Load("tok-next".into(), 0.0)
+            QueueAction::Load("tok".into(), 0.0)
         );
-        assert_eq!(queue.credential(), Some("playlist-ctt"));
+        assert_eq!(queue.credential("tok"), Some("playlist-ctt"));
+        assert_eq!(queue.advance(&LoungeCommand::Next), QueueAction::None);
+        assert_eq!(
+            queue.advance(&LoungeCommand::AddVideo {
+                video_id: "tok-injected".into(),
+            }),
+            QueueAction::Load("tok-injected".into(), 0.0)
+        );
+        assert_eq!(queue.credential("tok-injected"), None);
+
+        // Removing the current video in a SetPlaylist retains ctt for the next track from it.
+        queue.advance(&LoungeCommand::SetPlaylist {
+            video_ids: vec!["p1".into(), "p2".into()],
+            current_index: 0,
+            current_time: 0.0,
+            list_id: Some("plist".into()),
+            ctt: Some("ctt-p".into()),
+            player_params: None,
+        });
+        assert_eq!(
+            queue.advance(&LoungeCommand::RemoveVideo {
+                video_id: Some("p1".into()),
+                index: None,
+            }),
+            QueueAction::Load("p2".into(), 0.0)
+        );
+        assert_eq!(queue.credential("p2"), Some("ctt-p"));
     }
 
     #[tokio::test]
@@ -1705,25 +1845,27 @@ mod tests {
             }),
             QueueAction::Load("a".into(), 0.0)
         );
-        assert_eq!(queue.credential(), Some("ctt-a"));
+        assert_eq!(queue.credential("a"), Some("ctt-a"));
+        assert_eq!(queue.credential("b"), Some("ctt-a"));
 
         assert_eq!(
             queue.advance(&LoungeCommand::Next),
             QueueAction::Load("b".into(), 0.0)
         );
         assert_eq!(queue.current_index, 1);
-        assert_eq!(queue.credential(), Some("ctt-a"));
+        assert_eq!(queue.credential("b"), Some("ctt-a"));
 
         assert_eq!(queue.advance(&LoungeCommand::Next), QueueAction::None);
         assert!(queue.next_pending);
-        assert_eq!(queue.credential(), Some("ctt-a"));
+        assert_eq!(queue.credential("a"), Some("ctt-a"));
+        assert_eq!(queue.credential("b"), Some("ctt-a"));
         assert_eq!(
             queue.advance(&LoungeCommand::Previous),
             QueueAction::Load("a".into(), 0.0)
         );
         assert_eq!(queue.current_index, 0);
         assert!(!queue.next_pending);
-        assert_eq!(queue.credential(), Some("ctt-a"));
+        assert_eq!(queue.credential("a"), Some("ctt-a"));
 
         // Appending after Previous must not consume a stale next_pending flag.
         assert_eq!(
@@ -1733,6 +1875,7 @@ mod tests {
             QueueAction::None
         );
         assert_eq!(queue.current_index, 0);
+        assert_eq!(queue.credential("c"), None);
     }
 
     #[tokio::test]
