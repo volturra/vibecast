@@ -17,6 +17,8 @@ capture_*.jsonl
 tools/*/.venv/
 tools/capture/generated/
 tools/capture/captures/
+tools/capture/state/
+tools/capture/device-bundle/
 
 # Certificates / secrets — never commit
 *.pem

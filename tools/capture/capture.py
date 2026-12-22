@@ -1,21 +1,24 @@
 """Developer capture tool for reverse-engineering Google Cast apps.
 
-Sits between a Cast sender (phone) and a genuine receiver (e.g. an NVIDIA
-Shield), relaying every CastV2 message and logging it to ``cast.jsonl``. In
-parallel it runs mitmproxy (as a library, in WireGuard mode) so the receiver's
-decrypted HTTP/HTTPS egress is logged to ``http.jsonl``. Merge the two streams
-by ``ts`` to see the whole picture of how an app talks to its backend.
+Sits between Cast senders (phones) and genuine receivers (e.g. an Onn 4K Pro or
+NVIDIA Shield), relaying every CastV2 message and logging it to ``cast.jsonl``.
+In parallel it runs mitmproxy (as a library, in WireGuard mode) so a rooted
+receiver's decrypted HTTP/HTTPS egress is logged to ``http.jsonl``.
 
-The Cast protocol pieces (certificate bundle, device-auth reply, framing,
-payload decode, mDNS advertisement) come from the ``vibecast-primitives-ffi``
-Rust crate via UniFFI — this tool contains no re-implementation of them.
+Recommended usage (multi-target daemon + CLI)::
 
-Usage::
+    uv run capture.py daemon
+    uv run capture.py add onn --upstream 10.0.30.40 --model "Chromecast" --http
+    uv run capture.py list
+    uv run capture.py status
+    uv run capture.py sessions
+    uv run capture.py export-device-bundle --endpoint 10.0.30.21:51820
+
+Legacy single-shot usage is still supported when invoked without a subcommand::
 
     uv run capture.py --certs ~/.vibecast/certs.json --upstream 192.168.2.6
 
-See README.md for one-time setup (WireGuard tunnel + mitmproxy CA on the
-device). Ctrl-C stops the session.
+See README.md for setup details.
 """
 
 from __future__ import annotations
@@ -35,29 +38,77 @@ from itertools import count
 from pathlib import Path
 from typing import Any
 
-# The UniFFI Python bindings + cdylib are generated into ./generated (see
-# README.md / regenerate-bindings.sh); make them importable.
-sys.path.insert(0, str(Path(__file__).parent / "generated"))
-try:
-    import vibecast_primitives_ffi as vc
-except ImportError as exc:  # pragma: no cover - setup guard
-    sys.exit(
-        f"Could not import the vibecast primitives bindings ({exc}).\n"
-        "Generate them first:  ./regenerate-bindings.sh   (see README.md)."
-    )
-
-from mitmproxy import options  # noqa: E402
-from mitmproxy.tools.dump import DumpMaster  # noqa: E402
-
-from mitm_addon import HttpJsonl  # noqa: E402
+from daemon import (
+    DEFAULT_IGNORE_HOSTS,
+    CaptureDaemon,
+    SessionTracker,
+    ShadowConfig,
+    list_sessions,
+    merge_session,
+    parse_upstream_spec,
+    render_systemd_unit,
+    rpc_call,
+)
+from device_bundle import (
+    DEFAULT_EXCLUDE_CIDRS,
+    DEFAULT_WG_ADDRESS,
+    DEFAULT_WG_DNS,
+    export_device_bundle,
+)
 
 DEVICE_AUTH = "urn:x-cast:com.google.cast.tp.deviceauth"
 DISCOVERY = "urn:x-cast:com.google.cast.receiver.discovery"
 RECEIVER = "urn:x-cast:com.google.cast.receiver"
 
+_SUBCOMMANDS = frozenset(
+    {
+        "daemon",
+        "add",
+        "remove",
+        "list",
+        "status",
+        "sessions",
+        "merge",
+        "export-device-bundle",
+        "systemd-unit",
+    }
+)
+
+_PRIMITIVES: Any = None
+
+
+def load_primitives() -> Any:
+    """Lazily import the generated ``vibecast_primitives_ffi`` bindings."""
+    global _PRIMITIVES
+    if _PRIMITIVES is not None:
+        return _PRIMITIVES
+    generated = str(Path(__file__).parent / "generated")
+    if generated not in sys.path:
+        sys.path.insert(0, generated)
+    try:
+        import vibecast_primitives_ffi as vc
+    except ImportError as exc:  # pragma: no cover - setup guard
+        sys.exit(
+            f"Could not import the vibecast primitives bindings ({exc}).\n"
+            "Generate them first:  ./regenerate-bindings.sh   (see README.md)."
+        )
+    _PRIMITIVES = vc
+    return vc
+
+
+def default_state_dir() -> Path:
+    env = os.environ.get("VIBECAST_CAPTURE_STATE_DIR")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".vibecast" / "capture"
+
+
+def default_certs_path() -> Path:
+    return Path.home() / ".vibecast" / "certs.json"
+
 
 # ---------------------------------------------------------------------------
-# JSONL recorder (cast stream)
+# JSONL recorder (legacy single-shot cast stream)
 # ---------------------------------------------------------------------------
 
 
@@ -101,6 +152,7 @@ class CastLog:
         self._write({"layer": "meta", "event": event, **fields})
 
     def cast(self, conn_id: int, direction: str, msg: Any) -> None:
+        vc = load_primitives()
         payload_type = "binary" if msg.payload_type == vc.PayloadType.BINARY else "string"
         payload = json.loads(vc.decode_payload_json(msg))
         self._write(
@@ -161,6 +213,7 @@ def build_client_ctx() -> ssl.SSLContext:
 
 async def _frames(reader: asyncio.StreamReader):
     """Yield decoded CastMessages from a stream using the FFI framing."""
+    vc = load_primitives()
     buf = bytearray()
     while True:
         chunk = await reader.read(65536)
@@ -186,6 +239,7 @@ def _parse_obj(payload_utf8: str) -> dict[str, Any] | None:
 
 def _with_payload(msg: Any, data: dict[str, Any]) -> Any:
     """Return a copy of `msg` carrying `data` as its (string) JSON payload."""
+    vc = load_primitives()
     return vc.CastMessage(
         protocol_version=msg.protocol_version,
         source_id=msg.source_id,
@@ -203,15 +257,17 @@ class CastProxy:
         bundle: Any,
         upstream: str,
         upstream_port: int,
-        log: CastLog,
+        log: CastLog | None = None,
         device_info: dict[str, Any] | None = None,
         available_apps: set[str] | None = None,
         all_apps_available: bool = False,
+        tracker: SessionTracker | None = None,
     ) -> None:
         self._bundle = bundle
         self._upstream = upstream
         self._upstream_port = upstream_port
         self._log = log
+        self._tracker = tracker
         # DEVICE_INFO field overrides applied to device->sender messages so
         # senders see a spoofed model/name/capabilities while the real receiver
         # still handles everything (lets apps that block "unsupported" platforms
@@ -224,18 +280,52 @@ class CastProxy:
         self._client_ctx = build_client_ctx()
         self._conn_ids = count(1)
 
+    def _meta(self, event: str, **fields: Any) -> None:
+        if self._tracker is not None:
+            self._tracker.meta(event, **fields)
+        elif self._log is not None:
+            self._log.meta(event, **fields)
+
+    def _record_cast(self, conn_id: int, direction: str, msg: Any) -> None:
+        if self._tracker is not None:
+            vc = load_primitives()
+            payload_type = "binary" if msg.payload_type == vc.PayloadType.BINARY else "string"
+            payload = json.loads(vc.decode_payload_json(msg))
+            self._tracker.cast_record(
+                conn_id,
+                direction,
+                msg.source_id,
+                msg.destination_id,
+                msg.namespace,
+                payload_type,
+                payload,
+            )
+            ns = msg.namespace.removeprefix("urn:x-cast:")
+            print(
+                f"  cast  {self._tracker.shadow.name:<12} {direction:<16} "
+                f"{ns:<28} {_cast_label(payload)}",
+                flush=True,
+            )
+        elif self._log is not None:
+            self._log.cast(conn_id, direction, msg)
+
     async def handle_sender(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         conn_id = next(self._conn_ids)
-        peer = writer.get_extra_info("peername")
-        self._log.meta("sender_connected", connection_id=conn_id, peer=str(peer))
+        peer = str(writer.get_extra_info("peername"))
+        if self._tracker is not None:
+            self._tracker.on_connect(conn_id, peer)
+        else:
+            self._meta("sender_connected", connection_id=conn_id, peer=peer)
         try:
             up_reader, up_writer = await asyncio.open_connection(
                 self._upstream, self._upstream_port, ssl=self._client_ctx
             )
         except OSError as exc:
-            self._log.meta("upstream_connect_failed", connection_id=conn_id, error=str(exc))
+            self._meta("upstream_connect_failed", connection_id=conn_id, error=str(exc))
+            if self._tracker is not None:
+                self._tracker.on_disconnect(conn_id)
             writer.close()
             return
 
@@ -252,38 +342,38 @@ class CastProxy:
                 w.close()
                 with contextlib.suppress(OSError, ssl.SSLError):
                     await w.wait_closed()
-            self._log.meta("sender_disconnected", connection_id=conn_id)
+            if self._tracker is not None:
+                self._tracker.on_disconnect(conn_id)
+            else:
+                self._meta("sender_disconnected", connection_id=conn_id)
 
     async def _sender_to_upstream(self, conn_id, reader, writer, up_writer) -> None:
+        vc = load_primitives()
         async for msg in _frames(reader):
             if msg.namespace == DEVICE_AUTH:
                 # Answer device auth locally with the harvested signature; the
                 # real receiver's response binds *its* cert and can't be relayed.
-                self._log.cast(conn_id, "sender_to_proxy", msg)
+                self._record_cast(conn_id, "sender_to_proxy", msg)
                 reply = self._bundle.device_auth_reply(msg)
-                self._log.cast(conn_id, "proxy_to_sender", reply)
+                self._record_cast(conn_id, "proxy_to_sender", reply)
                 writer.write(vc.serialize_frame(reply))
                 await writer.drain()
             else:
-                self._log.cast(conn_id, "sender_to_device", msg)
+                self._record_cast(conn_id, "sender_to_device", msg)
                 up_writer.write(vc.serialize_frame(msg))
                 await up_writer.drain()
 
     async def _upstream_to_sender(self, conn_id, up_reader, writer) -> None:
+        vc = load_primitives()
         async for msg in _frames(up_reader):
-            self._log.cast(conn_id, "device_to_sender", msg)
+            self._record_cast(conn_id, "device_to_sender", msg)
             out = self._rewrite_device_info(conn_id, msg)
             out = self._rewrite_app_availability(conn_id, out)
             writer.write(vc.serialize_frame(out))
             await writer.drain()
 
     def _rewrite_device_info(self, conn_id: int, msg: Any) -> Any:
-        """Apply DEVICE_INFO field overrides to a device->sender message.
-
-        Senders read `deviceModel`/`friendlyName`/`deviceCapabilities` from the
-        `DEVICE_INFO` reply to decide whether the platform is "supported"; this
-        rewrites them in flight (the real receiver still runs the app).
-        """
+        """Apply DEVICE_INFO field overrides to a device->sender message."""
         if not self._device_info or msg.namespace != DISCOVERY or not msg.payload_utf8:
             return msg
         data = _parse_obj(msg.payload_utf8)
@@ -294,7 +384,7 @@ class CastProxy:
         if not changes:
             return msg
         data.update(changes)
-        self._log.meta("device_info_rewritten", connection_id=conn_id, changes=changes)
+        self._meta("device_info_rewritten", connection_id=conn_id, changes=changes)
         print(
             "  edit  DEVICE_INFO  " + ", ".join(f"{k}={v!r}" for k, v in changes.items()),
             flush=True,
@@ -302,13 +392,7 @@ class CastProxy:
         return _with_payload(msg, data)
 
     def _rewrite_app_availability(self, conn_id: int, msg: Any) -> Any:
-        """Force GET_APP_AVAILABILITY replies to report apps as APP_AVAILABLE.
-
-        Senders query app availability before offering the device for an app
-        (e.g. Netflix's `CA5E8412`); if the receiver reports `APP_UNAVAILABLE`
-        the sender hides the device. This flips the queried apps to available so
-        the sender offers the cast (the LAUNCH is still relayed upstream).
-        """
+        """Force GET_APP_AVAILABILITY replies to report apps as APP_AVAILABLE."""
         if not self._all_apps_available and not self._available_apps:
             return msg
         if msg.namespace != RECEIVER or not msg.payload_utf8:
@@ -322,12 +406,14 @@ class CastProxy:
 
         changed = {}
         for app_id, status in availability.items():
-            if (self._all_apps_available or app_id in self._available_apps) and status != "APP_AVAILABLE":
+            if (
+                self._all_apps_available or app_id in self._available_apps
+            ) and status != "APP_AVAILABLE":
                 changed[app_id] = status
                 availability[app_id] = "APP_AVAILABLE"
         if not changed:
             return msg
-        self._log.meta("app_availability_rewritten", connection_id=conn_id, changed=changed)
+        self._meta("app_availability_rewritten", connection_id=conn_id, changed=changed)
         print(
             "  edit  APP_AVAILABILITY  "
             + ", ".join(f"{a}:{s}->APP_AVAILABLE" for a, s in changed.items()),
@@ -371,13 +457,22 @@ class Tunnel:
             return False
         return self.tunnel_ip in out
 
+    def status_dict(self) -> dict[str, Any]:
+        reachable = self.adb_available()
+        return {
+            "tunnel": self.tunnel,
+            "tunnel_ip": self.tunnel_ip,
+            "adb_reachable": reachable,
+            "up": self.is_up() if reachable else False,
+        }
 
-def print_tunnel_banner(tunnel: str, mac_ip: str, wg_port: int) -> None:
+
+def print_tunnel_banner(tunnel: str, host_ip: str, wg_port: int) -> None:
     print(
         "\n"
         "  ┌─ HTTP/HTTPS capture requires the WireGuard tunnel to be ON ───────────\n"
         f"  │ Enable tunnel '{tunnel}' yourself in the WireGuard app on the device.\n"
-        f"  │ It routes the receiver's egress to mitmproxy at {mac_ip}:{wg_port}.\n"
+        f"  │ It routes the receiver's egress to mitmproxy at {host_ip}:{wg_port}.\n"
         "  │ This tool never toggles the tunnel — you control it.\n"
         "  │ Requirements: mitmproxy CA trusted in the device SYSTEM store, and\n"
         "  │ the tunnel's AllowedIPs must exclude this LAN so Cast/mDNS stay local.\n"
@@ -385,9 +480,9 @@ def print_tunnel_banner(tunnel: str, mac_ip: str, wg_port: int) -> None:
     )
 
 
-def report_tunnel(tunnel: Tunnel, mac_ip: str, wg_port: int) -> None:
+def report_tunnel(tunnel: Tunnel, host_ip: str, wg_port: int) -> None:
     """Print the tunnel requirement and a read-only status hint. Never mutates."""
-    print_tunnel_banner(tunnel.tunnel, mac_ip, wg_port)
+    print_tunnel_banner(tunnel.tunnel, host_ip, wg_port)
     if not tunnel.adb_available():
         print("  · adb not reachable; make sure you have enabled the tunnel.")
         return
@@ -401,11 +496,70 @@ def report_tunnel(tunnel: Tunnel, mac_ip: str, wg_port: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# mitmproxy (library mode)
+# Helpers
 # ---------------------------------------------------------------------------
 
 
-def build_master(http_path: Path, wg_port: int) -> tuple[DumpMaster, HttpJsonl]:
+def parse_spoof_items(items: list[str]) -> dict[str, Any]:
+    parsed: dict[str, Any] = {}
+    for item in items:
+        key, sep, raw = item.partition("=")
+        if not sep:
+            raise ValueError(f"--spoof expects KEY=VALUE, got: {item!r}")
+        try:
+            value: Any = json.loads(raw)
+        except json.JSONDecodeError:
+            value = raw
+        parsed[key] = value
+    return parsed
+
+
+def build_device_info(args: argparse.Namespace, device_id: str, friendly_name: str) -> dict[str, Any]:
+    """The coherent identity the proxy presents in DEVICE_INFO."""
+    info: dict[str, Any] = {
+        "deviceId": device_id,
+        "deviceModel": args.model,
+        "friendlyName": friendly_name,
+    }
+    try:
+        info.update(parse_spoof_items(args.spoof))
+    except ValueError as exc:
+        sys.exit(str(exc))
+    return info
+
+
+def local_ip_towards(target: str) -> str:
+    import socket
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((target, 9))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def load_or_create_device_id(path: Path) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    from uuid import uuid4
+
+    device_id = uuid4().hex
+    path.write_text(device_id, encoding="utf-8")
+    return device_id
+
+
+def build_master(http_path: Path, wg_port: int) -> tuple[Any, Any]:
+    from mitmproxy import options
+    from mitmproxy.tools.dump import DumpMaster
+
+    from mitm_addon import HttpJsonl
+
     opts = options.Options(mode=[f"wireguard@{wg_port}"])
     master = DumpMaster(opts, with_termlog=False, with_dumper=False)
     addon = HttpJsonl(http_path)
@@ -414,11 +568,459 @@ def build_master(http_path: Path, wg_port: int) -> tuple[DumpMaster, HttpJsonl]:
 
 
 # ---------------------------------------------------------------------------
-# CLI + main
+# Daemon + CLI subcommands
 # ---------------------------------------------------------------------------
 
 
-def parse_args() -> argparse.Namespace:
+def _resolve_paths(args: argparse.Namespace) -> tuple[Path, Path, Path]:
+    state_dir = (args.state_dir or default_state_dir()).expanduser()
+    socket_path = (args.socket or (state_dir / "capture.sock")).expanduser()
+    out_dir = (getattr(args, "out", None) or (state_dir / "captures")).expanduser()
+    return state_dir, socket_path, out_dir
+
+
+async def _run_daemon(args: argparse.Namespace) -> None:
+    vc = load_primitives()
+    state_dir, socket_path, out_dir = _resolve_paths(args)
+    certs_path = (args.certs or default_certs_path()).expanduser()
+    bundle = vc.CertBundle.load(str(certs_path))
+    ssl_ctx = build_server_ctx(bundle)
+    tunnel = Tunnel(args.tunnel, args.tunnel_ip, args.adb_serial)
+
+    ignore_hosts = (
+        tuple(args.ignore_host)
+        if args.no_default_ignore_hosts
+        else DEFAULT_IGNORE_HOSTS + tuple(args.ignore_host)
+    )
+
+    def make_proxy(cfg: ShadowConfig, tracker: SessionTracker) -> CastProxy:
+        device_info: dict[str, Any] = {
+            "deviceId": cfg.device_id,
+            "deviceModel": cfg.model,
+            "friendlyName": cfg.friendly_name,
+            **cfg.spoof,
+        }
+        return CastProxy(
+            bundle,
+            cfg.upstream,
+            cfg.upstream_port,
+            device_info=device_info,
+            available_apps=set(cfg.available),
+            all_apps_available=cfg.all_available,
+            tracker=tracker,
+        )
+
+    daemon = CaptureDaemon(
+        state_dir=state_dir,
+        out_dir=out_dir,
+        socket_path=socket_path,
+        certs_path=certs_path,
+        proxy_factory=make_proxy,
+        ssl_ctx=ssl_ctx,
+        advertiser_factory=vc.CastAdvertiser.start,
+        wg_port=args.wg_port,
+        no_http=args.no_http,
+        ignore_hosts=ignore_hosts,
+        idle_timeout=args.idle_timeout,
+        ring_seconds=args.ring_seconds,
+        tunnel_status_fn=tunnel.status_dict,
+    )
+    await daemon.start(start_mitm=True)
+    print(
+        f"Capture daemon started (pid={os.getpid()})\n"
+        f"  state:   {state_dir}\n"
+        f"  socket:  {socket_path}\n"
+        f"  output:  {out_dir}\n"
+        f"  http:    {'disabled' if args.no_http else f'wireguard@{args.wg_port}'}\n"
+        f"  shadows: {len(daemon._runtimes)}",
+        flush=True,
+    )
+    if not args.no_http:
+        host_ip = local_ip_towards("10.0.30.40")
+        report_tunnel(tunnel, host_ip, args.wg_port)
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop.set)
+    try:
+        await stop.wait()
+    except KeyboardInterrupt:
+        pass
+    print("\nShutting down capture daemon…", flush=True)
+    await daemon.stop()
+
+
+def _rpc_or_exit(socket_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        resp = rpc_call(socket_path, payload)
+    except RuntimeError as exc:
+        sys.exit(f"error: {exc}")
+    if not resp.get("ok"):
+        sys.exit(f"error: {resp.get('error', 'unknown error')}")
+    return resp
+
+
+def _add_control_socket_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="Daemon state directory (default: $VIBECAST_CAPTURE_STATE_DIR or ~/.vibecast/capture)",
+    )
+    parser.add_argument(
+        "--socket",
+        type=Path,
+        default=None,
+        help="Daemon Unix control socket path (default: <state-dir>/capture.sock)",
+    )
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="capture.py",
+        description=(
+            "Multi-target Google Cast + HTTPS capture daemon and CLI. "
+            "Invoke without a subcommand for legacy single-shot mode."
+        ),
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    # daemon
+    pd = sub.add_parser("daemon", help="Run the persistent multi-target capture daemon")
+    pd.add_argument(
+        "--certs",
+        type=Path,
+        default=None,
+        help="Certificate manifest JSON path (default: ~/.vibecast/certs.json)",
+    )
+    _add_control_socket_args(pd)
+    pd.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Session output dir root (default: <state-dir>/captures)",
+    )
+    pd.add_argument("--wg-port", type=int, default=51820, help="mitmproxy WireGuard listen port")
+    pd.add_argument("--no-http", action="store_true", help="Cast-only; skip mitmproxy + WireGuard")
+    pd.add_argument(
+        "--ignore-host",
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="Additional mitmproxy ignore_hosts regex for TLS passthrough (repeatable)",
+    )
+    pd.add_argument(
+        "--no-default-ignore-hosts",
+        action="store_true",
+        help="Disable default pinned Google host passthrough regexes",
+    )
+    pd.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=15.0,
+        help="Seconds to keep a session open after sender disconnect (default: 15)",
+    )
+    pd.add_argument(
+        "--ring-seconds",
+        type=float,
+        default=15.0,
+        help="Pre-session HTTP ring buffer window in seconds (default: 15)",
+    )
+    pd.add_argument("--tunnel", default="wg_mitm", help="WireGuard tunnel name on the device")
+    pd.add_argument("--tunnel-ip", default="10.0.0.1", help="Tunnel interface IP (for up-detection)")
+    pd.add_argument("--adb-serial", default=None, help="Target adb serial (multi-device hosts)")
+
+    # add
+    pa = sub.add_parser("add", help="Add and immediately start shadowing a Cast target")
+    pa.add_argument("name", help="Short unique shadow name (e.g. onn, shield)")
+    pa.add_argument(
+        "--upstream",
+        required=True,
+        help="Target Cast receiver IP/host or host:port",
+    )
+    pa.add_argument("--upstream-port", type=int, default=None, help="Override upstream Cast port")
+    pa.add_argument(
+        "--friendly-name",
+        default=None,
+        help="Advertised Cast name (default: '<name> [capture]')",
+    )
+    pa.add_argument("--model", default="SHIELD Android TV", help="Advertised Cast model")
+    pa.add_argument("--device-id", default=None, help="Stable device id (default: generated UUID)")
+    pa.add_argument(
+        "--spoof",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Override additional DEVICE_INFO field (repeatable)",
+    )
+    pa.add_argument(
+        "--available",
+        action="append",
+        default=[],
+        metavar="APPID",
+        help="Force GET_APP_AVAILABILITY to APP_AVAILABLE for this app id (repeatable)",
+    )
+    pa.add_argument(
+        "--all-available",
+        action="store_true",
+        help="Force every queried app id to APP_AVAILABLE",
+    )
+    pa.add_argument(
+        "--http",
+        action="store_true",
+        help="Attach mitmproxy HTTPS recording to this shadow's active sessions",
+    )
+    pa.add_argument(
+        "--wg-client-ip",
+        default=None,
+        help="Filter attached HTTP flows to this WireGuard client IP",
+    )
+    _add_control_socket_args(pa)
+
+    # remove
+    pr = sub.add_parser("remove", help="Stop and remove a shadowed Cast target")
+    pr.add_argument("name", help="Shadow name to remove")
+    _add_control_socket_args(pr)
+
+    # list
+    pl = sub.add_parser("list", help="List configured shadows and their live state")
+    pl.add_argument("--json", action="store_true", help="Print JSON output")
+    _add_control_socket_args(pl)
+
+    # status
+    ps = sub.add_parser("status", help="Show daemon, WireGuard, and active session status")
+    ps.add_argument("--json", action="store_true", help="Print JSON output")
+    _add_control_socket_args(ps)
+
+    # sessions
+    pse = sub.add_parser("sessions", help="List captured sessions (newest first)")
+    pse.add_argument("--limit", type=int, default=20, help="Maximum sessions to show")
+    pse.add_argument("--out", type=Path, default=None, help="Session output dir root")
+    pse.add_argument("--json", action="store_true", help="Print JSON output")
+    _add_control_socket_args(pse)
+
+    # merge
+    pm = sub.add_parser("merge", help="Merge cast.jsonl + http.jsonl into timeline.jsonl")
+    pm.add_argument("session_dir", type=Path, help="Path to a capture session directory")
+
+    # export-device-bundle
+    pe = sub.add_parser(
+        "export-device-bundle",
+        help="Export Android 14+ Magisk CA module ZIP and wg_mitm.conf",
+    )
+    pe.add_argument(
+        "--endpoint",
+        required=True,
+        help="Capture host WireGuard endpoint host:port (e.g. 10.0.30.21:51820)",
+    )
+    pe.add_argument(
+        "--mitmproxy-dir",
+        type=Path,
+        default=Path.home() / ".mitmproxy",
+        help="Directory holding mitmproxy-ca-cert.pem and wireguard.conf",
+    )
+    pe.add_argument(
+        "--out",
+        type=Path,
+        default=Path("device-bundle"),
+        help="Destination directory for exported files (default: ./device-bundle)",
+    )
+    pe.add_argument(
+        "--exclude-cidr",
+        action="append",
+        default=[],
+        metavar="CIDR",
+        help="IPv4 CIDR to exclude from WireGuard AllowedIPs (repeatable; default: 10.0.0.0/8)",
+    )
+    pe.add_argument("--address", default=DEFAULT_WG_ADDRESS, help="Client tunnel address")
+    pe.add_argument("--dns", default=DEFAULT_WG_DNS, help="Client tunnel DNS server")
+
+    # systemd-unit
+    psu = sub.add_parser("systemd-unit", help="Print or write a systemd unit for the daemon")
+    psu.add_argument(
+        "--certs",
+        type=Path,
+        default=None,
+        help="Certificate manifest JSON path (default: ~/.vibecast/certs.json)",
+    )
+    psu.add_argument("--state-dir", type=Path, default=None, help="Daemon state directory")
+    psu.add_argument("--out", type=Path, default=None, help="Session output dir root")
+    psu.add_argument("--wg-port", type=int, default=51820, help="mitmproxy WireGuard listen port")
+    psu.add_argument("--no-http", action="store_true", help="Cast-only daemon unit")
+    psu.add_argument("--uv-bin", default="uv", help="Path to uv executable (default: uv)")
+    psu.add_argument("--write", type=Path, default=None, help="Write unit file to this path")
+
+    return p
+
+
+def _handle_subcommand(args: argparse.Namespace) -> None:
+    cmd = args.command
+    if cmd == "daemon":
+        with contextlib.suppress(KeyboardInterrupt):
+            asyncio.run(_run_daemon(args))
+        return
+
+    if cmd == "add":
+        _state_dir, socket_path, _out_dir = _resolve_paths(args)
+        host, port = parse_upstream_spec(args.upstream)
+        if args.upstream_port is not None:
+            port = args.upstream_port
+        try:
+            spoof = parse_spoof_items(args.spoof)
+            cfg = ShadowConfig(
+                name=args.name,
+                upstream=host,
+                upstream_port=port,
+                friendly_name=args.friendly_name or "",
+                model=args.model,
+                device_id=args.device_id or "",
+                spoof=spoof,
+                available=list(args.available),
+                all_available=args.all_available,
+                capture_http=args.http,
+                wg_client_ip=args.wg_client_ip,
+            )
+        except ValueError as exc:
+            sys.exit(f"error: {exc}")
+        resp = _rpc_or_exit(socket_path, {"cmd": "add", "shadow": cfg.to_dict()})
+        shadow = resp["shadow"]
+        print(
+            f"Added shadow {shadow['name']} -> {shadow['upstream']}:{shadow['upstream_port']} "
+            f"(listening :{shadow['listen_port']}, name={shadow['friendly_name']!r}, "
+            f"http={'on' if shadow['capture_http'] else 'off'})"
+        )
+        return
+
+    if cmd == "remove":
+        _state_dir, socket_path, _out_dir = _resolve_paths(args)
+        resp = _rpc_or_exit(socket_path, {"cmd": "remove", "name": args.name})
+        print(f"Removed shadow {resp['removed']}")
+        return
+
+    if cmd == "list":
+        _state_dir, socket_path, _out_dir = _resolve_paths(args)
+        resp = _rpc_or_exit(socket_path, {"cmd": "list"})
+        if args.json:
+            print(json.dumps(resp["shadows"], indent=2))
+            return
+        shadows = resp["shadows"]
+        if not shadows:
+            print("No shadows configured.")
+            return
+        for s in shadows:
+            sess = s.get("active_session")
+            sess_str = f" session={sess['session_id']}" if sess else ""
+            print(
+                f"{s['name']:<16} :{s['listen_port']} -> {s['upstream']}:{s['upstream_port']}  "
+                f"http={'on' if s['capture_http'] else 'off'}  "
+                f"conns={s['active_connections']}  name={s['friendly_name']!r}{sess_str}"
+            )
+        return
+
+    if cmd == "status":
+        _state_dir, socket_path, _out_dir = _resolve_paths(args)
+        resp = _rpc_or_exit(socket_path, {"cmd": "status"})
+        if args.json:
+            print(json.dumps(resp, indent=2))
+            return
+        http_str = f"wireguard@{resp['wg_port']}" if resp["http_enabled"] else "disabled"
+        print(
+            f"Capture daemon pid={resp['pid']} uptime={resp['uptime_seconds']}s\n"
+            f"  certs:    {resp['certs']}\n"
+            f"  output:   {resp['out_dir']}\n"
+            f"  socket:   {resp['socket']}\n"
+            f"  http:     {http_str}\n"
+            f"  shadows:  {resp['shadow_count']}\n"
+            f"  sessions: {len(resp['active_sessions'])} active"
+        )
+        tunnel = resp.get("tunnel")
+        if isinstance(tunnel, dict):
+            if not tunnel.get("adb_reachable"):
+                print(f"  tunnel:   adb not reachable ({tunnel.get('tunnel')})")
+            elif tunnel.get("up"):
+                print(f"  tunnel:   {tunnel.get('tunnel')} UP ({tunnel.get('tunnel_ip')})")
+            else:
+                print(f"  tunnel:   {tunnel.get('tunnel')} down (enable manually on device)")
+        return
+
+    if cmd == "sessions":
+        _state_dir, socket_path, out_dir = _resolve_paths(args)
+        sessions: list[dict[str, Any]]
+        if args.out is not None:
+            sessions = list_sessions(args.out.expanduser(), limit=args.limit)
+        else:
+            try:
+                resp = rpc_call(socket_path, {"cmd": "sessions", "limit": args.limit})
+                if not resp.get("ok"):
+                    sys.exit(f"error: {resp.get('error', 'unknown error')}")
+                sessions = resp["sessions"]
+            except RuntimeError:
+                sessions = list_sessions(out_dir, limit=args.limit)
+        if args.json:
+            print(json.dumps(sessions, indent=2))
+            return
+        if not sessions:
+            print("No captured sessions.")
+            return
+        for s in sessions:
+            cast_n = s.get("cast_count", "?")
+            http_n = s.get("http_count", "?")
+            print(f"{s['session_id']}  cast={cast_n}  http={http_n}  {s['directory']}")
+        return
+
+    if cmd == "merge":
+        out = merge_session(args.session_dir.expanduser())
+        print(f"Wrote {out}")
+        return
+
+    if cmd == "export-device-bundle":
+        excludes = tuple(args.exclude_cidr) if args.exclude_cidr else DEFAULT_EXCLUDE_CIDRS
+        try:
+            result = export_device_bundle(
+                args.mitmproxy_dir,
+                endpoint=args.endpoint,
+                out_dir=args.out.expanduser(),
+                exclude_cidrs=excludes,
+                address=args.address,
+                dns=args.dns,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            sys.exit(f"error: {exc}")
+        print(
+            f"Exported device bundle:\n"
+            f"  Magisk CA module: {result['magisk_zip']} ({result['cert_name']})\n"
+            f"  WireGuard config: {result['wg_conf']} (mode 0600)"
+        )
+        return
+
+    if cmd == "systemd-unit":
+        state_dir = (args.state_dir or default_state_dir()).expanduser()
+        certs_path = (args.certs or default_certs_path()).expanduser()
+        unit = render_systemd_unit(
+            capture_dir=Path(__file__).resolve().parent,
+            certs_path=certs_path,
+            state_dir=state_dir,
+            out_dir=args.out.expanduser() if args.out else None,
+            wg_port=args.wg_port,
+            no_http=args.no_http,
+            uv_bin=args.uv_bin,
+        )
+        if args.write is not None:
+            args.write.expanduser().write_text(unit, encoding="utf-8")
+            print(f"Wrote {args.write}")
+        else:
+            print(unit, end="")
+        return
+
+
+# ---------------------------------------------------------------------------
+# Legacy single-shot CLI
+# ---------------------------------------------------------------------------
+
+
+def parse_legacy_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--certs", type=Path, required=True, help="Certificate manifest JSON path")
     p.add_argument("--upstream", required=True, help="Genuine receiver IP/host to relay to")
@@ -469,59 +1071,8 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def build_device_info(args: argparse.Namespace, device_id: str, friendly_name: str) -> dict[str, Any]:
-    """The coherent identity the proxy presents in DEVICE_INFO.
-
-    It uses the proxy's *own* deviceId/model/name (matching its mDNS
-    advertisement) rather than passing the real receiver's through — otherwise
-    senders see the upstream's deviceId and merge the proxy with the real device
-    (flip-flopping between the two names). Any `--spoof KEY=VALUE` extras are
-    layered on top.
-    """
-    info: dict[str, Any] = {
-        "deviceId": device_id,
-        "deviceModel": args.model,
-        "friendlyName": friendly_name,
-    }
-    for item in args.spoof:
-        key, sep, raw = item.partition("=")
-        if not sep:
-            sys.exit(f"--spoof expects KEY=VALUE, got: {item!r}")
-        try:
-            value: Any = json.loads(raw)
-        except json.JSONDecodeError:
-            value = raw
-        info[key] = value
-    return info
-
-
-def local_ip_towards(target: str) -> str:
-    import socket
-
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect((target, 9))
-        return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-    finally:
-        s.close()
-
-
-def load_or_create_device_id(path: Path) -> str:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        existing = path.read_text(encoding="utf-8").strip()
-        if existing:
-            return existing
-    from uuid import uuid4
-
-    device_id = uuid4().hex
-    path.write_text(device_id, encoding="utf-8")
-    return device_id
-
-
 async def amain(args: argparse.Namespace) -> None:
+    vc = load_primitives()
     bundle = vc.CertBundle.load(str(args.certs))
 
     name = args.name or datetime.now(tz=UTC).strftime("%Y%m%d_%H%M%S")
@@ -531,7 +1082,7 @@ async def amain(args: argparse.Namespace) -> None:
     http_path = session_dir / "http.jsonl"
     print(f"Capture session: {session_dir}")
 
-    mac_ip = args.local_ip or local_ip_towards(args.upstream)
+    host_ip = args.local_ip or local_ip_towards(args.upstream)
     friendly_name = args.friendly_name or args.upstream
     device_id = args.device_id or load_or_create_device_id(args.out / "device_id")
 
@@ -571,13 +1122,13 @@ async def amain(args: argparse.Namespace) -> None:
         proxy.handle_sender, host="0.0.0.0", port=args.listen_port, ssl=build_server_ctx(bundle)
     )
 
-    master: DumpMaster | None = None
-    addon: HttpJsonl | None = None
+    master: Any = None
+    addon: Any = None
     master_task: asyncio.Task[None] | None = None
     if not args.no_http:
         master, addon = build_master(http_path, args.wg_port)
         master_task = asyncio.create_task(master.run())
-        report_tunnel(Tunnel(args.tunnel, args.tunnel_ip, args.adb_serial), mac_ip, args.wg_port)
+        report_tunnel(Tunnel(args.tunnel, args.tunnel_ip, args.adb_serial), host_ip, args.wg_port)
 
     print(f'\nReady. Cast to "{friendly_name}" from your sender. Ctrl-C to stop.\n')
 
@@ -609,7 +1160,13 @@ async def amain(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    args = parse_args()
+    argv = sys.argv[1:]
+    if not argv or argv[0] in _SUBCOMMANDS or argv[0] in ("-h", "--help"):
+        parser = _build_cli_parser()
+        args = parser.parse_args(argv)
+        _handle_subcommand(args)
+        return
+    args = parse_legacy_args()
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(amain(args))
 

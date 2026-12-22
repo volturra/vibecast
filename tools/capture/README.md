@@ -7,116 +7,117 @@ a separate [uv](https://docs.astral.sh/uv/)-managed project that consumes the
 
 What it does, in one process:
 
-- **Cast MITM proxy** — relays CastV2 between a sender (phone) and a genuine
-  receiver (e.g. a Shield), answering device-auth locally with the harvested
-  certificate, advertising itself over mDNS, and logging every message to
-  `cast.jsonl`. All the Cast protocol logic comes from the Rust primitives
-  (`CertBundle`, `try_parse_frame`/`serialize_frame`, `decode_payload_json`,
-  `CastAdvertiser`) — there is no protocol re-implementation here.
-- **HTTP/HTTPS capture** — runs [mitmproxy](https://mitmproxy.org) as a library
-  in **WireGuard mode**; the receiver's decrypted egress is logged to
-  `http.jsonl`.
+- **Multi-target Cast MITM daemon** — shadows only the real receivers you add
+  via CLI (e.g. an Onn 4K Pro or Shield), each with its own stable `device_id`,
+  OS-assigned CastV2 port, and mDNS advertisement (`<name> [capture]`).
+- **Session-gated HTTP/HTTPS capture** — runs [mitmproxy](https://mitmproxy.org)
+  as a library in **WireGuard mode**; stays idle in pass-through between Cast
+  sessions and writes `http.jsonl` (with a short pre-launch ring buffer) only
+  while an HTTP-enabled shadow has an active session.
+- **Auto-segmented timelines** — ignores routine LAN probes and creates a
+  session directory (`captures/<ts>_<shadow>_<appId>/`) per launched app,
+  writing `cast.jsonl`, optional `http.jsonl`, `meta.json`, and a merged
+  `timeline.jsonl` on close.
 
-Merge `cast.jsonl` + `http.jsonl` by their `ts` field to see how an app drives
-the device and talks to its backend.
+## One-time host setup
 
-## One-time setup
+On the host running the capture daemon (e.g. colocated with `vibecast` on
+`10.0.30.21`):
 
-On the host (macOS/Linux):
-
-1. Install [uv](https://docs.astral.sh/uv/) and
-   [mitmproxy](https://mitmproxy.org) (`brew install mitmproxy`). Running
-   `mitmdump` once creates `~/.mitmproxy/` (CA + WireGuard keys).
-2. Generate the Rust bindings: `./regenerate-bindings.sh`.
+1. Install [uv](https://docs.astral.sh/uv/). `mitmproxy` is installed
+   automatically by `uv sync` from `pyproject.toml`.
+2. Build the Rust bindings into `./generated`:
+   ```sh
+   ./regenerate-bindings.sh
+   ```
 3. `uv sync`.
 
-On the Android device (rooted; this tool assumes a Shield reachable over adb):
+## Daemon + CLI workflow
 
-1. Trust the mitmproxy CA in the **system** store (e.g. a Magisk cert module) —
-   user-store CAs are not trusted by streaming apps.
-2. Install the WireGuard app and import a tunnel (default name `wg_mitm`) whose
-   `Endpoint` is this host's LAN IP `:51820` and whose `[Peer]` keys match
-   `~/.mitmproxy/wireguard.conf`. Set `AllowedIPs` to route WAN traffic but
-   **exclude this LAN subnet**, so CastV2 + mDNS stay local (subnet-subtract your
-   `/24` from `0.0.0.0/0`).
-3. Enable the tunnel yourself in the WireGuard app before casting (and disable it
-   when done). **This tool never toggles the tunnel** — it only prints the
-   requirement and, if adb is reachable, a read-only "detected up" hint.
+Start the daemon (defaults: `--certs ~/.vibecast/certs.json`,
+`--state-dir ~/.vibecast/capture`, `--out <state-dir>/captures`,
+`--socket <state-dir>/capture.sock`, WireGuard `:51820`):
 
-## Usage
+```sh
+uv run capture.py daemon
+```
+
+Add/remove shadow targets live without restarting the daemon:
+
+```sh
+# Shadow the rooted Onn with HTTPS capture enabled
+uv run capture.py add onn --upstream 10.0.30.40 --model "Chromecast" --http
+
+# Cast-only shadow of any stock Chromecast/TV on the LAN
+uv run capture.py add living-room --upstream 10.0.30.50
+
+# Force app availability or spoof DEVICE_INFO fields
+uv run capture.py add netflix-test --upstream 10.0.30.40 \
+  --model "Chromecast" --available CA5E8412 --spoof deviceCapabilities=2115
+
+# Inspect and manage
+uv run capture.py list
+uv run capture.py status
+uv run capture.py sessions
+uv run capture.py remove living-room
+uv run capture.py merge ~/.vibecast/capture/captures/<session>
+```
+
+To run under systemd:
+
+```sh
+uv run capture.py systemd-unit --write /etc/systemd/system/vibecast-capture.service
+sudo systemctl daemon-reload && sudo systemctl enable --now vibecast-capture
+```
+
+Pinned Google hosts (`clients*.google.com:443`,
+`connectivitycheck.gstatic.com:443`) are passed through untouched by default;
+use `--ignore-host REGEX` (repeatable) to add more or
+`--no-default-ignore-hosts` to disable the defaults.
+
+## One-time rooted Android 14+ setup (for HTTPS capture)
+
+On the capture host, after running `uv run capture.py daemon` once (so
+`~/.mitmproxy/mitmproxy-ca-cert.pem` and `~/.mitmproxy/wireguard.conf` exist):
+
+```sh
+uv run capture.py export-device-bundle --endpoint 10.0.30.21:51820
+```
+
+This writes two files into `./device-bundle/`:
+
+1. **`vibecast-mitm-ca-magisk.zip`** — Magisk module that injects the
+   mitmproxy CA into Android 14+'s `/apex/com.android.conscrypt/cacerts` (via
+   `tmpfs` + `nsenter` into `zygote`/`mediashell` mount namespaces) and legacy
+   `/system/etc/security/cacerts`. Install in Magisk Manager and reboot once.
+2. **`wg_mitm.conf`** (mode `0600`) — WireGuard client profile with
+   `AllowedIPs` excluding `10.0.0.0/8` (override with `--exclude-cidr`) so LAN
+   CastV2/mDNS stay local. Install the WireGuard app, import `wg_mitm.conf`, and
+   **toggle it on/off manually** when capturing. This tool never toggles the
+   tunnel — `status` only prints a read-only adb hint.
+
+## Legacy single-shot mode
+
+Invoking without a subcommand still runs a single foreground session:
 
 ```sh
 uv run capture.py --certs ~/.vibecast/certs.json --upstream 192.168.2.6
-```
-
-Then cast to the advertised device from a sender and drive the app. `Ctrl-C`
-stops and writes the session to `captures/<name>/`.
-
-Cast-only (no HTTP capture, no WireGuard/adb):
-
-```sh
 uv run capture.py --certs ~/.vibecast/certs.json --upstream 192.168.2.6 --no-http
 ```
-
-Key flags: `--listen-port` (default 8009), `--upstream-port` (8009), `--out`,
-`--name`, `--model`, `--tunnel` (`wg_mitm`), `--wg-port` (51820), `--adb-serial`,
-`--local-ip`. See `uv run capture.py --help`.
-
-### Presenting as a different device
-
-The proxy advertises itself as a **distinct** Cast device (its own model, name,
-and stable device id) at two layers, both driven by the same flags:
-
-- **mDNS** — the `md`/`fn`/`id` TXT record senders read *before* connecting.
-  Many apps filter the device list here (e.g. Netflix hides `md=SHIELD Android
-  TV` but shows `md=Chromecast`), so this is the gate that decides whether the
-  proxy even appears.
-- **CastV2 `DEVICE_INFO`** — the `deviceModel`/`friendlyName`/`deviceId` the
-  sender reads *after* connecting.
-
-```sh
-uv run capture.py --certs ~/.vibecast/certs.json --upstream 192.168.2.6 \
-    --model "Chromecast" --friendly-name "vibecast Living Room"
-```
-
-- `--model` → mDNS `md` **and** `DEVICE_INFO.deviceModel`.
-- `--friendly-name` → mDNS `fn` **and** `DEVICE_INFO.friendlyName`.
-- `--spoof KEY=VALUE` → any other `DEVICE_INFO` field (repeatable; value parsed
-  as JSON, else string), e.g. `--spoof deviceCapabilities=2115`.
-
-The proxy always rewrites `DEVICE_INFO.deviceId` to its **own** id (not the
-upstream's). If it passed the real receiver's id through, senders would see the
-proxy and the real device sharing one id and merge them — flip-flopping between
-the two names. Rewrites are logged as `device_info_rewritten` in `cast.jsonl`
-and printed live as `edit  DEVICE_INFO …`.
-
-### Forcing app availability
-
-Even when the device is visible, a sender checks `GET_APP_AVAILABILITY` for its
-app id before offering the cast, and hides the device if the receiver replies
-`APP_UNAVAILABLE`. The proxy can flip those replies to `APP_AVAILABLE`:
-
-```sh
-uv run capture.py --certs ~/.vibecast/certs.json --upstream 192.168.2.6 \
-    --model "Chromecast" --available CA5E8412        # CA5E8412 = Netflix
-```
-
-- `--available APPID` → force that app id available (repeatable).
-- `--all-available` → force every queried app id available.
-
-The `LAUNCH` the sender then sends is still relayed to the real receiver, so
-whether playback actually starts depends on the upstream — but this is enough to
-make the sender offer the device and start the flow you want to capture. Logged
-as `app_availability_rewritten` / `edit  APP_AVAILABILITY …`.
 
 ## Layout
 
 ```
-capture.py               # entry point: cast proxy + mitmproxy + tunnel control
-mitm_addon.py            # mitmproxy addon: writes http.jsonl
+capture.py               # CLI + daemon entrypoint + Cast MITM proxy
+daemon.py                # multi-target runtime, SessionTracker, Unix RPC, systemd
+device_bundle.py         # Android 14+ Magisk CA module + wg_mitm.conf exporter
+mitm_addon.py            # HttpJsonl (legacy) + SessionHttpRouter (ring-buffered)
 regenerate-bindings.sh   # build cdylib + generate ./generated bindings
+tests/                   # unit tests (stdlib unittest)
 generated/               # git-ignored: vibecast_primitives_ffi.py + native lib
-captures/                # git-ignored: per-session cast.jsonl + http.jsonl
+state/                   # git-ignored: optional local daemon state
+captures/                # git-ignored: per-session capture output
+device-bundle/           # git-ignored: exported Magisk ZIP + wg_mitm.conf
 ```
 
 Re-run `./regenerate-bindings.sh` after changing `crates/vibecast-primitives-ffi`.
