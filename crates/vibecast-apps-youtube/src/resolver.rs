@@ -1,23 +1,26 @@
-//! YouTube video metadata and progressive-stream resolution.
+//! Resolves YouTube videos to metadata and a DASH manifest of their adaptive
+//! streams.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use prost::Message as _;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 use vibecast_sdk::{
-    MediaImage, PlaybackMedia, PlaybackStream, PlayerCapabilities, SettingKey, SettingsSnapshot,
-    StreamType,
+    validate_outbound_url, ChoiceOption, MediaImage, PlaybackMedia, PlaybackStream,
+    PlayerCapabilities, SettingKey, SettingsSnapshot, StreamType,
 };
 
 use crate::challenge::ChallengeError;
+use crate::error::ResolveError;
 use crate::player::{
-    EncodedUrl, LoadedPlayer, PlayerCache, PlayerEndpoints, TvSession, CLIENT_NAME,
-    CLIENT_NAME_HEADER, CLIENT_VERSION, DEVICE_MAKE, DEVICE_MODEL, OS_NAME, OS_VERSION, USER_AGENT,
+    read_body, EncodedUrl, LoadedPlayer, PlayerCache, TvSession, CLIENT_NAME, CLIENT_NAME_HEADER,
+    CLIENT_VERSION, DEVICE_MAKE, DEVICE_MODEL, OS_NAME, OS_VERSION, USER_AGENT,
 };
 
 /// The `Origin` header the TV app sends with player requests.
@@ -36,6 +39,21 @@ pub(crate) enum PreferredVideoCodec {
 }
 
 impl PreferredVideoCodec {
+    /// Each choice with its setting value and label.
+    const CHOICES: [(Self, &'static str, &'static str); 4] = [
+        (Self::Auto, "auto", "Automatic"),
+        (Self::Av1, "av1", "AV1"),
+        (Self::Vp9, "vp9", "VP9"),
+        (Self::H264, "h264", "H.264"),
+    ];
+
+    pub(crate) fn choices() -> Vec<ChoiceOption> {
+        Self::CHOICES
+            .iter()
+            .map(|(_, value, label)| ChoiceOption::new(*value, *label))
+            .collect()
+    }
+
     pub(crate) fn from_snapshot(snapshot: &SettingsSnapshot) -> Self {
         snapshot
             .get(PREFERRED_VIDEO_CODEC_KEY)
@@ -47,12 +65,11 @@ impl PreferredVideoCodec {
     }
 
     fn parse(value: &str) -> Self {
-        match value {
-            "av1" => Self::Av1,
-            "vp9" => Self::Vp9,
-            "h264" => Self::H264,
-            _ => Self::Auto,
-        }
+        Self::CHOICES
+            .iter()
+            .find(|(_, choice, _)| *choice == value)
+            .map(|(codec, ..)| *codec)
+            .unwrap_or_default()
     }
 }
 
@@ -64,31 +81,19 @@ impl PreferredVideoCodec {
 /// experiment (`fexp` 52227522).
 #[derive(Clone)]
 pub(crate) struct Resolver {
+    /// Its cookie store, if it has one, is shared by all requests: cookies
+    /// from a response to a sender's credential also go with anonymous ones.
     http: reqwest::Client,
-    endpoints: Endpoints,
+    /// The player API.
+    endpoint: String,
     players: Arc<PlayerCache>,
-}
-
-#[derive(Clone)]
-struct Endpoints {
-    player: String,
-    player_js: PlayerEndpoints,
-}
-
-impl Default for Endpoints {
-    fn default() -> Self {
-        Self {
-            player: "https://www.youtube.com/youtubei/v1/player".to_string(),
-            player_js: PlayerEndpoints::default(),
-        }
-    }
 }
 
 impl Resolver {
     pub(crate) fn new(http: reqwest::Client, players: Arc<PlayerCache>) -> Self {
         Self {
             http,
-            endpoints: Endpoints::default(),
+            endpoint: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
             players,
         }
     }
@@ -97,14 +102,10 @@ impl Resolver {
     pub(crate) fn with_endpoints(http: reqwest::Client, base: &str) -> Self {
         Self {
             http,
-            endpoints: Endpoints {
-                player: format!("{base}/youtubei/v1/player"),
-                player_js: PlayerEndpoints {
-                    tv_page: format!("{base}/tv"),
-                    origin: base.to_owned(),
-                },
-            },
-            players: Arc::default(),
+            endpoint: format!("{base}/youtubei/v1/player?prettyPrint=false"),
+            players: Arc::new(PlayerCache::with_endpoints(
+                crate::player::tests::endpoints(base),
+            )),
         }
     }
 
@@ -113,11 +114,7 @@ impl Resolver {
     pub(crate) fn prewarm(&self) {
         let resolver = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = resolver
-                .players
-                .session(&resolver.http, &resolver.endpoints.player_js)
-                .await
-            {
+            if let Err(error) = resolver.players.session(&resolver.http).await {
                 tracing::debug!(%error, "could not prewarm the YouTube player");
             }
         });
@@ -131,59 +128,52 @@ impl Resolver {
         preferred_video_codec: PreferredVideoCodec,
         credential: Option<&str>,
     ) -> Result<PlaybackMedia, ResolveError> {
-        let session = self
-            .players
-            .session(&self.http, &self.endpoints.player_js)
-            .await?;
-        let vouched = match credential {
-            Some(credential) => self.vouched(video_id, &session, credential).await,
-            None => None,
+        let session = self.players.session(&self.http).await?;
+        let play = |response| {
+            play(
+                response,
+                &session.player,
+                video_id,
+                start_time,
+                capabilities,
+                preferred_video_codec,
+            )
         };
-        let used_credential = vouched.is_some();
-        let mut response = match vouched {
-            Some(response) => response,
-            None => self.anonymous(video_id, &session).await?,
-        };
-
+        let mut vouched_error = None;
+        if let Some(credential) = credential {
+            if let Some(response) = self.vouched(video_id, &session, credential).await {
+                match play(response).await {
+                    Err(
+                        error @ (ResolveError::NoCompatibleStream
+                        | ResolveError::Challenge(ChallengeError::Unsolved)),
+                    ) => {
+                        tracing::debug!(%error, "the response to the sender's credential has no usable streams; resolving anonymously");
+                        vouched_error = Some(error);
+                    }
+                    result => return result,
+                }
+            }
+        }
+        let response = self.anonymous(video_id, &session).await?;
         if response.playability_status.status != "OK" {
-            return Err(ResolveError::Unplayable(
-                response
-                    .playability_status
-                    .reason
-                    .unwrap_or(response.playability_status.status),
-            ));
+            // YouTube called the video playable for the account that cast it,
+            // so what was wrong with that response says more than this refusal.
+            return Err(vouched_error.unwrap_or_else(|| {
+                let status = response.playability_status;
+                ResolveError::Unplayable(status.reason.unwrap_or(status.status))
+            }));
         }
 
-        tracing::debug!(
-            used_credential,
-            ad_placements = !response.ad_placements.is_empty() || !response.ad_slots.is_empty(),
-            "YouTube player response"
-        );
-        let available_at = tokio::time::Instant::now() + preroll_wait(&response);
-        decode_stream_urls(&mut response, &session.player).await?;
-        let media = playback_media(
-            response,
-            video_id,
-            start_time,
-            capabilities,
-            preferred_video_codec,
-        )?;
-        let wait = available_at.saturating_duration_since(tokio::time::Instant::now());
-        if !wait.is_zero() {
-            tracing::debug!(
-                wait_ms = wait.as_millis() as u64,
-                "waiting out YouTube's pre-roll ad before playback"
-            );
-            tokio::time::sleep_until(available_at).await;
-        }
-        Ok(media)
+        play(response).await
     }
 
     /// The player response for the account that cast the video, vouched for
     /// by the sender's credential transfer token, as a real receiver plays a
     /// Lounge cast: account entitlements such as Premium's ad-free playback
-    /// apply. `None` when YouTube does not make the video playable that way;
-    /// the caller then resolves anonymously.
+    /// apply. `None` when the request fails, YouTube does not make the video
+    /// playable that way, or the response is for another video. The caller
+    /// resolves anonymously then, and also when the response has no usable
+    /// streams.
     async fn vouched(
         &self,
         video_id: &str,
@@ -236,6 +226,11 @@ impl Resolver {
                 response = self
                     .player(video_id, session, Some(&visitor_data), None)
                     .await?;
+                if response.playability_status.status != "LOGIN_REQUIRED" {
+                    self.players
+                        .keep_visitor(session.visitor_data.as_deref(), &visitor_data)
+                        .await;
+                }
             }
         }
         Ok(response)
@@ -248,14 +243,9 @@ impl Resolver {
         visitor_data: Option<&str>,
         credential: Option<&str>,
     ) -> Result<PlayerResponse, ResolveError> {
-        let mut player_url = Url::parse(&self.endpoints.player)
-            .map_err(|_| ResolveError::Protocol("invalid player endpoint"))?;
-        player_url
-            .query_pairs_mut()
-            .append_pair("prettyPrint", "false");
         let mut request = self
             .http
-            .post(player_url)
+            .post(&self.endpoint)
             .header("User-Agent", USER_AGENT)
             .header("Origin", ORIGIN)
             .header("X-YouTube-Client-Name", CLIENT_NAME_HEADER)
@@ -263,19 +253,68 @@ impl Resolver {
         if let Some(visitor_data) = visitor_data {
             request = request.header("X-Goog-Visitor-Id", visitor_data);
         }
-        Ok(request
+        let mut request = request
             .json(&PlayerRequest::new(
                 video_id,
                 visitor_data,
                 credential,
                 session.player.signature_timestamp,
             ))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .build()?;
+        // The body can hold the sender's credential. reqwest does not follow a
+        // redirect that would send a wrapped body on to another address.
+        if let Some(body) = request.body_mut().take() {
+            *request.body_mut() = Some(reqwest::Body::wrap(body));
+        }
+        let response = self.http.execute(request).await?.error_for_status()?;
+        let body = read_body(response, MAX_RESPONSE_BYTES).await?;
+        let response: PlayerResponse = serde_json::from_slice(&body)
+            .map_err(|_| ResolveError::Protocol("unrecognized player response"))?;
+        if response.playability_status.status == "OK" && response.is_for_another_video(video_id) {
+            return Err(ResolveError::Protocol(
+                "the player response is for another video",
+            ));
+        }
+        Ok(response)
     }
+}
+
+/// Turns a playable response into media, once its streams are available.
+async fn play(
+    mut response: PlayerResponse,
+    player: &LoadedPlayer,
+    video_id: &str,
+    start_time: f64,
+    capabilities: &PlayerCapabilities,
+    preferred_video_codec: PreferredVideoCodec,
+) -> Result<PlaybackMedia, ResolveError> {
+    tracing::debug!(
+        ad_placements = !response.ad_placements.is_empty() || !response.ad_slots.is_empty(),
+        "YouTube player response"
+    );
+    let available_at = tokio::time::Instant::now() + preroll_wait(&response);
+    let failure = decode_stream_urls(&mut response, player, capabilities).await?;
+    let media = playback_media(
+        response,
+        video_id,
+        start_time,
+        capabilities,
+        preferred_video_codec,
+    )
+    .map_err(|error| match (error, failure) {
+        // Streams are missing because their challenges failed.
+        (ResolveError::NoCompatibleStream, Some(failure)) => failure.into(),
+        (error, _) => error,
+    })?;
+    let wait = available_at.saturating_duration_since(tokio::time::Instant::now());
+    if !wait.is_zero() {
+        tracing::debug!(
+            wait_ms = wait.as_millis() as u64,
+            "waiting out YouTube's pre-roll ad before playback"
+        );
+        tokio::time::sleep_until(available_at).await;
+    }
+    Ok(media)
 }
 
 /// How long googlevideo withholds the content after the player response.
@@ -354,52 +393,35 @@ fn total_wait<'a>(ads: impl Iterator<Item = &'a serde_json::Value>) -> Duration 
 /// Caps the pre-roll wait so a malformed response cannot stall a resolve.
 const MAX_PREROLL_WAIT_SECS: f64 = 120.0;
 
-/// Replaces each adaptive format's URL with its decoded form: the signature
-/// cipher applied and the `n` challenge solved. Formats that cannot be
-/// decoded lose their URL and drop out of the manifest; when formats carry
-/// URLs but none decodes, the resolve fails with [`ResolveError::Challenge`].
+/// Replaces the URL of each adaptive format the player could be given with its
+/// decoded form: the signature cipher applied and the `n` challenge solved.
+/// Formats that cannot be decoded lose their URL and drop out of the manifest;
+/// returns why challenges failed, if any did. When formats carry URLs but none
+/// decodes, the resolve fails with [`ResolveError::Challenge`].
 async fn decode_stream_urls(
     response: &mut PlayerResponse,
     player: &LoadedPlayer,
-) -> Result<(), ResolveError> {
+    capabilities: &PlayerCapabilities,
+) -> Result<Option<ChallengeError>, ResolveError> {
     let Some(streaming_data) = response.streaming_data.as_mut() else {
-        return Ok(());
+        return Ok(None);
     };
     let formats = &mut streaming_data.adaptive_formats;
     let encoded = formats
         .iter()
-        .map(|format| EncodedUrl::parse(format.url.as_deref(), format.signature_cipher.as_deref()))
+        .map(|format| {
+            if !format.is_playable_on(capabilities) {
+                return None;
+            }
+            EncodedUrl::parse(format.url.as_deref(), format.signature_cipher.as_deref())
+        })
         .collect();
     let decoded = player.decode(encoded).await?;
-    for (format, url) in formats.iter_mut().zip(decoded) {
+    for (format, url) in formats.iter_mut().zip(decoded.urls) {
         format.url = url;
         format.signature_cipher = None;
     }
-    Ok(())
-}
-
-#[derive(Debug, Error)]
-pub(crate) enum ResolveError {
-    #[error("YouTube HTTP request failed")]
-    Http(#[from] reqwest::Error),
-    #[error("YouTube protocol error: {0}")]
-    Protocol(&'static str),
-    #[error("video is unavailable: {0}")]
-    Unplayable(String),
-    #[error("no compatible video stream is available")]
-    NoCompatibleStream,
-    // Per-challenge errors, which can quote a challenge, never get here:
-    // `LoadedPlayer::solve_all` only counts them.
-    #[error("could not solve the YouTube player challenges: {0}")]
-    Challenge(#[from] ChallengeError),
-    /// `transient`: a network or server failure, timeout or rate limit,
-    /// retried soon.
-    #[error("the YouTube player failed to load recently; try again later")]
-    PlayerUnavailable { transient: bool },
-    /// `transient`: a network or server failure, timeout or rate limit,
-    /// retried soon.
-    #[error("the YouTube TV config could not be fetched recently; try again later")]
-    ConfigUnavailable { transient: bool },
+    Ok(decoded.failure)
 }
 
 #[derive(Serialize)]
@@ -475,8 +497,8 @@ struct ContentPlaybackContext {
 /// With `user`, the request is vouched for by the sender's credential transfer
 /// token (`ctt`), as a real receiver sends it for a Lounge cast. Without it
 /// the request is anonymous. (An earlier VISIONOS client got account-bound
-/// URLs that 403 after a minute; that was not re-measured for this client,
-/// which is why an anonymous resolve remains the fallback.)
+/// URLs that 403 after a minute. That was not re-measured for this client, and
+/// the fallback to an anonymous resolve does not cover it.)
 #[derive(Serialize)]
 struct RequestContext<'a> {
     client: ClientContext<'a>,
@@ -518,6 +540,45 @@ struct ClientContext<'a> {
     visitor_data: Option<&'a str>,
 }
 
+/// A larger player response is refused. Even one that lists formats for many
+/// dubbed audio tracks is a fraction of this.
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Far more formats, captions or ads than a video has.
+const MAX_LIST_LEN: usize = 2000;
+
+/// Reads a JSON array but keeps only its first [`MAX_LIST_LEN`] elements. A
+/// parsed format takes over a hundred times the memory of an empty JSON
+/// object, so the size of the body alone does not bound that of its contents.
+fn capped_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Capped<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Capped<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut list = Vec::new();
+            while list.len() < MAX_LIST_LEN {
+                match seq.next_element()? {
+                    Some(element) => list.push(element),
+                    None => return Ok(list),
+                }
+            }
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(list)
+        }
+    }
+
+    deserializer.deserialize_seq(Capped(PhantomData))
+}
+
 #[derive(Debug, Deserialize)]
 struct PlayerResponse {
     #[serde(rename = "responseContext")]
@@ -529,10 +590,21 @@ struct PlayerResponse {
     #[serde(rename = "videoDetails")]
     video_details: Option<VideoDetails>,
     captions: Option<Captions>,
-    #[serde(rename = "adPlacements", default)]
+    #[serde(rename = "adPlacements", default, deserialize_with = "capped_list")]
     ad_placements: Vec<serde_json::Value>,
-    #[serde(rename = "adSlots", default)]
+    #[serde(rename = "adSlots", default, deserialize_with = "capped_list")]
     ad_slots: Vec<serde_json::Value>,
+}
+
+impl PlayerResponse {
+    /// Whether the response names a video, and not `video_id`.
+    fn is_for_another_video(&self, video_id: &str) -> bool {
+        self.video_details
+            .as_ref()
+            .and_then(|details| details.video_id.as_deref())
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty() && id != video_id)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -550,7 +622,7 @@ struct PlayabilityStatus {
 
 #[derive(Debug, Deserialize)]
 struct StreamingData {
-    #[serde(rename = "adaptiveFormats", default)]
+    #[serde(rename = "adaptiveFormats", default, deserialize_with = "capped_list")]
     adaptive_formats: Vec<AdaptiveFormat>,
 }
 
@@ -607,13 +679,13 @@ struct Captions {
 
 #[derive(Debug, Deserialize)]
 struct CaptionTracklist {
-    #[serde(rename = "captionTracks", default)]
+    #[serde(rename = "captionTracks", default, deserialize_with = "capped_list")]
     caption_tracks: Vec<CaptionTrack>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CaptionTrack {
-    #[serde(rename = "baseUrl")]
+    #[serde(rename = "baseUrl", default)]
     base_url: String,
     #[serde(rename = "languageCode", default)]
     language_code: String,
@@ -666,8 +738,16 @@ struct XTag {
 
 #[derive(Debug, Deserialize)]
 struct ByteRange {
+    #[serde(default)]
     start: String,
+    #[serde(default)]
     end: String,
+}
+
+impl ByteRange {
+    fn parse(&self) -> Option<(u64, u64)> {
+        Some((self.start.parse().ok()?, self.end.parse().ok()?))
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -693,12 +773,13 @@ struct VideoDetails {
 
 #[derive(Debug, Deserialize)]
 struct ThumbnailList {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_list")]
     thumbnails: Vec<Thumbnail>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Thumbnail {
+    #[serde(default)]
     url: String,
     width: Option<u32>,
     height: Option<u32>,
@@ -725,27 +806,25 @@ fn playback_media(
         .map(|tracklist| tracklist.caption_tracks)
         .unwrap_or_default();
 
-    let (manifest, stream_duration) = build_dash_manifest(
+    let video_length = details
+        .as_ref()
+        .and_then(|details| details.length_seconds.as_deref()?.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs > 0.0);
+    let (manifest, duration) = build_dash_manifest(
         &formats,
         &caption_tracks,
         capabilities,
         preferred_video_codec,
+        video_length,
     )?;
 
-    let duration = stream_duration.or_else(|| {
-        details
-            .as_ref()?
-            .length_seconds
-            .as_deref()?
-            .parse::<f64>()
-            .ok()
-    });
     let images = details
         .as_ref()
         .and_then(|details| details.thumbnail.as_ref())
         .and_then(|list| {
             list.thumbnails
                 .iter()
+                .filter(|thumbnail| !thumbnail.url.is_empty())
                 .max_by_key(|thumbnail| thumbnail.width.unwrap_or_default())
         })
         .map(|thumbnail| {
@@ -765,13 +844,7 @@ fn playback_media(
             "application/dash+xml",
         )],
         stream_type: StreamType::Buffered,
-        content_id: details
-            .as_ref()
-            .and_then(|details| details.video_id.as_deref())
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string)
-            .or_else(|| Some(video_id.to_string())),
+        content_id: Some(video_id.to_string()),
         title: details.as_ref().and_then(|details| details.title.clone()),
         subtitle: author.clone(),
         artist: author,
@@ -787,7 +860,7 @@ fn playback_media(
     })
 }
 
-/// A video codec family we can package into DASH, ordered by preference.
+/// A video codec family we can package into DASH.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VideoCodec {
     Av1,
@@ -818,7 +891,7 @@ impl VideoCodec {
     }
 }
 
-/// An audio codec family we can package into DASH, ordered by preference.
+/// An audio codec family we can package into DASH.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AudioCodec {
     Opus,
@@ -844,22 +917,42 @@ impl AudioCodec {
     }
 }
 
-/// A validated video rendition ready to package as a DASH `Representation`.
-struct VideoRep<'a> {
+/// What a DASH `Representation` of either kind needs.
+struct Stream<'a> {
     itag: u32,
     url: &'a str,
     codecs: &'a str,
     container: &'a str,
-    family: VideoCodec,
-    hdr: Option<&'static str>,
     bitrate: u64,
+    init: (u64, u64),
+    index: (u64, u64),
+    duration: Option<f64>,
+}
+
+impl<'a> Stream<'a> {
+    fn from_format(format: &'a AdaptiveFormat) -> Option<Self> {
+        Some(Self {
+            itag: format.itag?,
+            url: format.url.as_deref()?,
+            codecs: codecs_of(&format.mime_type)?,
+            container: vibecast_sdk::base_mime(&format.mime_type),
+            bitrate: format.bitrate.unwrap_or_default(),
+            init: format.init_range.as_ref()?.parse()?,
+            index: format.index_range.as_ref()?.parse()?,
+            duration: parse_duration_ms(format.approx_duration_ms.as_deref()),
+        })
+    }
+}
+
+/// A validated video rendition ready to package as a DASH `Representation`.
+struct VideoRep<'a> {
+    stream: Stream<'a>,
+    family: VideoCodec,
+    hdr: bool,
     width: Option<u32>,
     height: Option<u32>,
     fps: Option<u32>,
-    init: &'a ByteRange,
-    index: &'a ByteRange,
     color: &'a ColorInfo,
-    approx_duration_ms: Option<&'a str>,
 }
 
 fn parse_duration_ms(ms: Option<&str>) -> Option<f64> {
@@ -867,77 +960,115 @@ fn parse_duration_ms(ms: Option<&str>) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .map(|millis| millis / 1000.0)
-        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
 }
 
-fn container_if_prefix<'a>(mime_type: &'a str, prefix: &str) -> Option<&'a str> {
-    let container = vibecast_sdk::base_mime(mime_type);
-    (container.len() >= prefix.len() && container[..prefix.len()].eq_ignore_ascii_case(prefix))
-        .then_some(container)
+impl AdaptiveFormat {
+    /// Its video codec, if it is a video format in one we can package.
+    fn video_codec(&self) -> Option<VideoCodec> {
+        vibecast_sdk::is_video_mime(&self.mime_type)
+            .then(|| codecs_of(&self.mime_type))
+            .flatten()
+            .and_then(VideoCodec::from_codecs)
+    }
+
+    /// Its audio codec, if it is an audio format in one we can package.
+    fn audio_codec(&self) -> Option<AudioCodec> {
+        vibecast_sdk::is_audio_mime(&self.mime_type)
+            .then(|| codecs_of(&self.mime_type))
+            .flatten()
+            .and_then(AudioCodec::from_codecs)
+    }
+
+    /// Whether the manifest for this player may include the format.
+    fn is_playable_on(&self, capabilities: &PlayerCapabilities) -> bool {
+        if let Some(codec) = self.audio_codec() {
+            return capabilities.supports_audio_codec(codec.token())
+                || needs_transcoding(capabilities);
+        }
+        !capabilities.is_audio_only()
+            && self
+                .video_codec()
+                .is_some_and(|codec| capabilities.supports_video_codec(codec.token()))
+            && self.within_resolution(capabilities)
+            && self.within_frame_rate(capabilities)
+            && hdr_token(&self.color_info)
+                .is_none_or(|token| lists_token(&capabilities.hdr_formats, token))
+    }
+
+    /// Compares long side with long side and short with short, so a portrait
+    /// video is capped like the same video in landscape.
+    fn within_resolution(&self, capabilities: &PlayerCapabilities) -> bool {
+        let sides = |a: u32, b: u32| (a.max(b), a.min(b));
+        let (long, short) = sides(
+            self.width.unwrap_or_default(),
+            self.height.unwrap_or_default(),
+        );
+        let max = capabilities.max_resolution;
+        let (max_long, max_short) = sides(max.width, max.height);
+        long <= max_long && short <= max_short
+    }
+
+    /// The highest advertised frame rate is the cap: a player that lists 24, 30
+    /// and 60 also plays 25 or 50.
+    fn within_frame_rate(&self, capabilities: &PlayerCapabilities) -> bool {
+        let max = capabilities.frame_rates.iter().max();
+        max.is_none_or(|max| self.fps.unwrap_or_default() <= *max)
+    }
+}
+
+/// Whether a player's capability list has `token`, compared as the SDK
+/// compares codecs.
+fn lists_token(list: &[String], token: &str) -> bool {
+    list.iter()
+        .any(|entry| entry.trim().eq_ignore_ascii_case(token))
+}
+
+/// An audio sink that decodes neither codec gets one all the same: a media
+/// processor may transcode it (docs/architecture-plugins.md).
+fn needs_transcoding(capabilities: &PlayerCapabilities) -> bool {
+    capabilities.is_audio_only()
+        && ![AudioCodec::Opus, AudioCodec::Aac]
+            .iter()
+            .any(|codec| capabilities.supports_audio_codec(codec.token()))
 }
 
 impl<'a> VideoRep<'a> {
     fn from_format(format: &'a AdaptiveFormat) -> Option<Self> {
-        let container = container_if_prefix(&format.mime_type, "video/")?;
-        let codecs = codecs_of(&format.mime_type)?;
         Some(Self {
-            itag: format.itag?,
-            url: format.url.as_deref()?,
-            codecs,
-            container,
-            family: VideoCodec::from_codecs(codecs)?,
-            hdr: hdr_token(&format.color_info),
-            bitrate: format.bitrate.unwrap_or_default(),
+            stream: Stream::from_format(format)?,
+            family: format.video_codec()?,
+            hdr: hdr_token(&format.color_info).is_some(),
             width: format.width,
             height: format.height,
             fps: format.fps,
-            init: format.init_range.as_ref()?,
-            index: format.index_range.as_ref()?,
             color: &format.color_info,
-            approx_duration_ms: format.approx_duration_ms.as_deref(),
         })
     }
 
-    fn within_resolution(&self, capabilities: &PlayerCapabilities) -> bool {
-        self.width.unwrap_or_default() <= capabilities.max_resolution.width
-            && self.height.unwrap_or_default() <= capabilities.max_resolution.height
-    }
-
-    fn hdr_advertised(&self, capabilities: &PlayerCapabilities) -> bool {
-        self.hdr
-            .is_some_and(|token| capabilities.hdr_formats.iter().any(|f| f == token))
-    }
-
-    fn duration_secs(&self) -> Option<f64> {
-        parse_duration_ms(self.approx_duration_ms)
+    fn pixels(&self) -> u64 {
+        u64::from(self.width.unwrap_or_default()) * u64::from(self.height.unwrap_or_default())
     }
 }
 
 /// A validated audio rendition ready to package as a DASH `Representation`.
 struct AudioRep<'a> {
-    itag: u32,
-    url: &'a str,
-    codecs: &'a str,
-    container: &'a str,
+    stream: Stream<'a>,
     codec: AudioCodec,
-    bitrate: u64,
-    sample_rate: Option<&'a str>,
+    sample_rate: Option<u32>,
     channels: u32,
-    init: &'a ByteRange,
-    index: &'a ByteRange,
     track_id: &'a str,
     language: String,
     label: String,
     kind: AudioKind,
     is_default: bool,
-    is_drc: bool,
-    approx_duration_ms: Option<&'a str>,
+    /// Names the processing that sets it apart from the track's normal sound;
+    /// empty for that one.
+    variant: &'static str,
 }
 
 impl<'a> AudioRep<'a> {
     fn from_format(format: &'a AdaptiveFormat) -> Option<Self> {
-        let container = container_if_prefix(&format.mime_type, "audio/")?;
-        let codecs = codecs_of(&format.mime_type)?;
         let tags = decode_xtags(format.xtags.as_deref());
         let track = format.audio_track.as_ref();
         let track_id = track
@@ -960,33 +1091,30 @@ impl<'a> AudioRep<'a> {
         if label.is_empty() {
             label = language.clone();
         }
-        if format.is_drc {
-            label.push_str(" (DRC)");
-        }
+        let voice_boost = tag_value(&tags, "vb") == Some("1");
+        let variant = match (format.is_drc, voice_boost) {
+            (false, false) => "",
+            (true, false) => " (DRC)",
+            (false, true) => " (Voice boost)",
+            (true, true) => " (DRC, voice boost)",
+        };
+        label.push_str(variant);
 
         Some(Self {
-            itag: format.itag?,
-            url: format.url.as_deref()?,
-            codecs,
-            container,
-            codec: AudioCodec::from_codecs(codecs)?,
-            bitrate: format.bitrate.unwrap_or_default(),
-            sample_rate: format.audio_sample_rate.as_deref(),
+            stream: Stream::from_format(format)?,
+            codec: format.audio_codec()?,
+            sample_rate: format
+                .audio_sample_rate
+                .as_deref()
+                .and_then(|rate| rate.parse().ok()),
             channels: format.audio_channels.unwrap_or(2),
-            init: format.init_range.as_ref()?,
-            index: format.index_range.as_ref()?,
             track_id,
             language,
             label,
             kind,
             is_default: track.is_some_and(|track| track.audio_is_default),
-            is_drc: format.is_drc,
-            approx_duration_ms: format.approx_duration_ms.as_deref(),
+            variant,
         })
-    }
-
-    fn duration_secs(&self) -> Option<f64> {
-        parse_duration_ms(self.approx_duration_ms)
     }
 }
 
@@ -1034,7 +1162,7 @@ struct AudioGroup<'a> {
     label: String,
     kind: AudioKind,
     is_default: bool,
-    is_drc: bool,
+    variant: &'static str,
     reps: Vec<&'a AudioRep<'a>>,
 }
 
@@ -1088,30 +1216,34 @@ fn codecs_of(mime: &str) -> Option<&str> {
 /// The neutral HDR capability token for a rendition's transfer function, or
 /// `None` for SDR.
 fn hdr_token(color: &ColorInfo) -> Option<&'static str> {
-    match color.transfer.as_str() {
-        "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084" => Some("hdr10"),
-        "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67" => Some("hlg"),
+    match cicp_transfer(color)? {
+        CICP_PQ => Some("hdr10"),
+        CICP_HLG => Some("hlg"),
         _ => None,
     }
 }
 
-/// Select renditions purely from what the player advertises and package them
-/// into a static on-demand DASH manifest. Returns the manifest plus the media
-/// duration derived from the selected video renditions.
+/// Select renditions from what the player advertises and the preferred video
+/// codec, and package them into a static on-demand DASH manifest. Returns the
+/// manifest plus the media duration: the longest selected video rendition, or
+/// for an audio-only sink the longest of all formats; `video_length` when those
+/// state none.
 fn build_dash_manifest(
     formats: &[AdaptiveFormat],
     caption_tracks: &[CaptionTrack],
     capabilities: &PlayerCapabilities,
     preferred_video_codec: PreferredVideoCodec,
+    video_length: Option<f64>,
 ) -> Result<(String, Option<f64>), ResolveError> {
+    let playable = || {
+        formats
+            .iter()
+            .filter(|format| format.is_playable_on(capabilities))
+    };
     let mut video_reps: Vec<&VideoRep> = Vec::new();
     let videos: Vec<VideoRep>;
     if !capabilities.is_audio_only() {
-        videos = formats
-            .iter()
-            .filter_map(VideoRep::from_format)
-            .filter(|rep| rep.within_resolution(capabilities))
-            .collect();
+        videos = playable().filter_map(VideoRep::from_format).collect();
 
         let preference = match preferred_video_codec {
             PreferredVideoCodec::Auto | PreferredVideoCodec::Av1 => {
@@ -1120,53 +1252,43 @@ fn build_dash_manifest(
             PreferredVideoCodec::Vp9 => [VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::H264],
             PreferredVideoCodec::H264 => [VideoCodec::H264, VideoCodec::Av1, VideoCodec::Vp9],
         };
-        let family = preference
-            .into_iter()
-            .find(|codec| {
-                capabilities.supports_video_codec(codec.token())
-                    && videos.iter().any(|rep| {
-                        rep.family == *codec
-                            && (rep.hdr.is_none() || rep.hdr_advertised(capabilities))
-                    })
-            })
-            .ok_or(ResolveError::NoCompatibleStream)?;
-
-        // Use HDR only when the player advertises a matching format; never mix HDR
-        // and SDR renditions in one AdaptationSet.
-        let use_hdr = capabilities.supports_hdr()
-            && videos
-                .iter()
-                .any(|rep| rep.family == family && rep.hdr_advertised(capabilities));
-        video_reps = videos
-            .iter()
-            .filter(|rep| {
-                rep.family == family
-                    && if use_hdr {
-                        rep.hdr_advertised(capabilities)
-                    } else {
-                        rep.hdr.is_none()
-                    }
-            })
-            .collect();
-        // A family is single-container in practice; stay defensive so one
-        // AdaptationSet holds a single container.
+        // The renditions of one family to package: HDR ones if there are any,
+        // never mixed with SDR in one AdaptationSet.
+        let select = |codec: VideoCodec| -> Vec<&VideoRep> {
+            let family = || videos.iter().filter(move |rep| rep.family == codec);
+            let use_hdr = family().any(|rep| rep.hdr);
+            family().filter(|rep| rep.hdr == use_hdr).collect()
+        };
+        let mut families = preference.into_iter().filter_map(|codec| {
+            let reps = select(codec);
+            let reach = reps.iter().map(|rep| rep.pixels()).max()?;
+            let hdr = reps[0].hdr;
+            Some((reps, (reach, hdr)))
+        });
+        // With no codec asked for, the family that reaches the highest
+        // resolution wins, then one in HDR.
+        (video_reps, _) = if preferred_video_codec == PreferredVideoCodec::Auto {
+            families.reduce(|best, next| if next.1 > best.1 { next } else { best })
+        } else {
+            families.next()
+        }
+        .ok_or(ResolveError::NoCompatibleStream)?;
+        // Keep only the first rendition's container: an AdaptationSet has one
+        // `mimeType`.
         if let Some(&first) = video_reps.first() {
-            video_reps.retain(|rep| rep.container == first.container);
+            video_reps.retain(|rep| rep.stream.container == first.stream.container);
         }
-        video_reps.sort_by_key(|rep| rep.bitrate);
-        if video_reps.is_empty() {
-            return Err(ResolveError::NoCompatibleStream);
-        }
+        video_reps.sort_by_key(|rep| rep.stream.bitrate);
     }
 
     // Keep each logical YouTube audio track separate. Codec selection happens
     // per track so a language available only as AAC is not hidden by another
     // language that also offers Opus.
-    let audio_all: Vec<AudioRep> = formats.iter().filter_map(AudioRep::from_format).collect();
+    let audio_all: Vec<AudioRep> = playable().filter_map(AudioRep::from_format).collect();
     let mut audio_groups: Vec<AudioGroup<'_>> = Vec::new();
     for rep in &audio_all {
         let existing = audio_groups.iter_mut().find(|group| {
-            group.track_id == rep.track_id && group.kind == rep.kind && group.is_drc == rep.is_drc
+            group.track_id == rep.track_id && group.kind == rep.kind && group.variant == rep.variant
         });
         if let Some(group) = existing {
             group.is_default |= rep.is_default;
@@ -1178,46 +1300,63 @@ fn build_dash_manifest(
                 label: rep.label.clone(),
                 kind: rep.kind,
                 is_default: rep.is_default,
-                is_drc: rep.is_drc,
+                variant: rep.variant,
                 reps: vec![rep],
             });
         }
     }
+    let preferred_codec = if needs_transcoding(capabilities) {
+        AudioCodec::Aac
+    } else {
+        AudioCodec::Opus
+    };
     for group in &mut audio_groups {
-        let selected_codec = [AudioCodec::Opus, AudioCodec::Aac]
-            .into_iter()
-            .find(|codec| {
-                capabilities.supports_audio_codec(codec.token())
-                    && group.reps.iter().any(|rep| rep.codec == *codec)
-            });
-        match selected_codec {
-            Some(codec) => group.reps.retain(|rep| rep.codec == codec),
-            None => group.reps.clear(),
+        if group.reps.iter().any(|rep| rep.codec == preferred_codec) {
+            group.reps.retain(|rep| rep.codec == preferred_codec);
         }
-        if let Some(container) = group.reps.first().map(|rep| rep.container) {
-            group.reps.retain(|rep| rep.container == container);
-        }
-        group.reps.sort_by_key(|rep| rep.bitrate);
+        let container = group.reps[0].stream.container;
+        group.reps.retain(|rep| rep.stream.container == container);
+        group.reps.sort_by_key(|rep| rep.stream.bitrate);
     }
-    audio_groups.retain(|group| !group.reps.is_empty());
-    if video_reps.is_empty() && audio_groups.is_empty() {
+    // Audio that was listed for this player but came without a usable URL is
+    // a broken response: neither a silent video nor, when it was the default
+    // track, one to play in another language.
+    let audio_lost = playable()
+        .filter(|format| format.url.is_none() && format.audio_codec().is_some())
+        .any(|format| {
+            let default = format
+                .audio_track
+                .as_ref()
+                .is_some_and(|track| track.audio_is_default);
+            audio_groups.is_empty()
+                || (default && !audio_groups.iter().any(|group| group.is_default))
+        });
+    if audio_lost || (audio_groups.is_empty() && video_reps.is_empty()) {
         return Err(ResolveError::NoCompatibleStream);
+    }
+    if audio_groups.is_empty()
+        && formats
+            .iter()
+            .any(|format| vibecast_sdk::is_audio_mime(&format.mime_type))
+    {
+        tracing::warn!("the player supports none of the video's audio codecs; playing it silently");
     }
     let main_audio = audio_groups
         .iter()
-        .position(|group| group.is_default && !group.is_drc)
+        .position(|group| group.is_default && group.variant.is_empty())
         .or_else(|| audio_groups.iter().position(|group| group.is_default))
         .or_else(|| {
             audio_groups
                 .iter()
-                .position(|group| group.kind == AudioKind::Original && !group.is_drc)
+                .position(|group| group.kind == AudioKind::Original && group.variant.is_empty())
+        })
+        .or_else(|| {
+            audio_groups
+                .iter()
+                .position(|group| group.variant.is_empty())
         })
         .or_else(|| (!audio_groups.is_empty()).then_some(0));
-    let caption_tracks = if capabilities
-        .subtitle_formats
-        .iter()
-        .any(|format| format == "vtt")
-    {
+    let caption_tracks = if lists_token(&capabilities.subtitle_formats, "vtt") {
         caption_tracks
     } else {
         &[]
@@ -1226,20 +1365,21 @@ fn build_dash_manifest(
     let duration = if !video_reps.is_empty() {
         video_reps
             .iter()
-            .filter_map(|rep| rep.duration_secs())
+            .filter_map(|rep| rep.stream.duration)
             .reduce(f64::max)
     } else {
         audio_groups
             .iter()
             .flat_map(|group| &group.reps)
-            .filter_map(|rep| rep.duration_secs())
+            .filter_map(|rep| rep.stream.duration)
             .chain(
                 formats
                     .iter()
                     .filter_map(|format| parse_duration_ms(format.approx_duration_ms.as_deref())),
             )
             .reduce(f64::max)
-    };
+    }
+    .or(video_length);
 
     Ok((
         render_mpd(
@@ -1253,6 +1393,20 @@ fn build_dash_manifest(
     ))
 }
 
+/// CICP code points of the two HDR transfer functions.
+const CICP_PQ: u8 = 16;
+const CICP_HLG: u8 = 18;
+
+/// The CICP transfer characteristics of a rendition's `colorInfo`.
+fn cicp_transfer(color: &ColorInfo) -> Option<u8> {
+    match color.transfer.as_str() {
+        "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084" => Some(CICP_PQ),
+        "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67" => Some(CICP_HLG),
+        "COLOR_TRANSFER_CHARACTERISTICS_BT709" => Some(1),
+        _ => None,
+    }
+}
+
 /// CICP colour-signaling integers (ISO/IEC 23001-8) for a rendition's
 /// `colorInfo`, or `None` when any component is unrecognized.
 fn cicp(color: &ColorInfo) -> Option<(u8, u8, u8)> {
@@ -1261,12 +1415,7 @@ fn cicp(color: &ColorInfo) -> Option<(u8, u8, u8)> {
         "COLOR_PRIMARIES_BT709" => 1,
         _ => return None,
     };
-    let transfer = match color.transfer.as_str() {
-        "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084" => 16,
-        "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67" => 18,
-        "COLOR_TRANSFER_CHARACTERISTICS_BT709" => 1,
-        _ => return None,
-    };
+    let transfer = cicp_transfer(color)?;
     let matrix = match color.matrix.as_str() {
         "COLOR_MATRIX_COEFFICIENTS_BT2020_NCL" => 9,
         "COLOR_MATRIX_COEFFICIENTS_BT709" => 1,
@@ -1275,8 +1424,14 @@ fn cicp(color: &ColorInfo) -> Option<(u8, u8, u8)> {
     Some((primaries, transfer, matrix))
 }
 
+/// Escapes text for XML and drops the characters XML 1.0 does not allow.
 fn xml_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
+    let allowed =
+        |c: &char| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{fffd}' | '\u{10000}'..='\u{10ffff}');
+    text.chars()
+        .filter(allowed)
+        .collect::<String>()
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
@@ -1285,6 +1440,34 @@ fn xml_escape_attr(text: &str) -> String {
     xml_escape(text)
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+/// Writes a `Representation`. `attributes` and `children` are the already
+/// escaped XML that only a video or only an audio one has; `id` must be unique
+/// in the manifest.
+fn write_representation(
+    out: &mut String,
+    id: &str,
+    stream: &Stream<'_>,
+    attributes: &str,
+    children: &str,
+) {
+    use std::fmt::Write as _;
+
+    let _ = writeln!(
+        out,
+        "<Representation id=\"{id}\" codecs=\"{}\" bandwidth=\"{}\"{attributes}>",
+        xml_escape_attr(stream.codecs),
+        stream.bitrate
+    );
+    out.push_str(children);
+    let _ = writeln!(out, "<BaseURL>{}</BaseURL>", xml_escape(stream.url));
+    let _ = writeln!(
+        out,
+        "<SegmentBase indexRange=\"{}-{}\"><Initialization range=\"{}-{}\"/></SegmentBase>",
+        stream.index.0, stream.index.1, stream.init.0, stream.init.1
+    );
+    out.push_str("</Representation>\n");
 }
 
 fn render_mpd(
@@ -1298,13 +1481,15 @@ fn render_mpd(
 
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    let _ = writeln!(
-        out,
+    out.push_str(
         "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" \
-profiles=\"urn:mpeg:dash:profile:full:2011\" type=\"static\" \
-minBufferTime=\"PT1.5S\" mediaPresentationDuration=\"PT{:.3}S\">",
-        duration.unwrap_or(0.0)
+profiles=\"urn:mpeg:dash:profile:full:2011\" type=\"static\" minBufferTime=\"PT1.5S\"",
     );
+    // Left out when unknown: a zero would declare an empty presentation.
+    if let Some(duration) = duration {
+        let _ = write!(out, " mediaPresentationDuration=\"PT{duration:.3}S\"");
+    }
+    out.push_str(">\n");
     out.push_str("<Period>\n");
 
     if !video_reps.is_empty() {
@@ -1312,10 +1497,10 @@ minBufferTime=\"PT1.5S\" mediaPresentationDuration=\"PT{:.3}S\">",
             out,
             "<AdaptationSet id=\"video\" contentType=\"video\" mimeType=\"{}\" \
 subsegmentAlignment=\"true\" startWithSAP=\"1\">",
-            video_reps[0].container
+            xml_escape_attr(video_reps[0].stream.container)
         );
         out.push_str("<Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"main\"/>\n");
-        if video_reps[0].hdr.is_some() {
+        if video_reps[0].hdr {
             if let Some((primaries, transfer, matrix)) = cicp(video_reps[0].color) {
                 let _ = writeln!(
                     out,
@@ -1331,28 +1516,19 @@ subsegmentAlignment=\"true\" startWithSAP=\"1\">",
                 );
             }
         }
-        for rep in video_reps {
-            let mut tag = format!(
-                "<Representation id=\"{}\" codecs=\"{}\" bandwidth=\"{}\"",
-                rep.itag, rep.codecs, rep.bitrate
-            );
+        for (position, rep) in video_reps.iter().enumerate() {
+            let mut attributes = String::new();
             if let Some(width) = rep.width {
-                let _ = write!(tag, " width=\"{width}\"");
+                let _ = write!(attributes, " width=\"{width}\"");
             }
             if let Some(height) = rep.height {
-                let _ = write!(tag, " height=\"{height}\"");
+                let _ = write!(attributes, " height=\"{height}\"");
             }
             if let Some(fps) = rep.fps {
-                let _ = write!(tag, " frameRate=\"{fps}\"");
+                let _ = write!(attributes, " frameRate=\"{fps}\"");
             }
-            let _ = writeln!(out, "{tag}>");
-            let _ = writeln!(out, "<BaseURL>{}</BaseURL>", xml_escape(rep.url));
-            let _ = writeln!(
-                out,
-                "<SegmentBase indexRange=\"{}-{}\"><Initialization range=\"{}-{}\"/></SegmentBase>",
-                rep.index.start, rep.index.end, rep.init.start, rep.init.end
-            );
-            out.push_str("</Representation>\n");
+            let id = format!("video-{position}-{}", rep.stream.itag);
+            write_representation(&mut out, &id, &rep.stream, &attributes, "");
         }
         out.push_str("</AdaptationSet>\n");
     }
@@ -1362,7 +1538,7 @@ subsegmentAlignment=\"true\" startWithSAP=\"1\">",
         let _ = writeln!(
             out,
             "<AdaptationSet id=\"audio-{index}\" contentType=\"audio\" mimeType=\"{}\" lang=\"{}\" startWithSAP=\"1\">",
-            first.container,
+            xml_escape_attr(first.stream.container),
             xml_escape_attr(&group.language),
         );
         let _ = writeln!(out, "<Label>{}</Label>", xml_escape(&group.label));
@@ -1383,34 +1559,24 @@ subsegmentAlignment=\"true\" startWithSAP=\"1\">",
                 "<Accessibility schemeIdUri=\"urn:tva:metadata:cs:AudioPurposeCS:2007\" value=\"1\"/>\n",
             );
         }
-        for rep in &group.reps {
-            let mut tag = format!(
-                "<Representation id=\"{}\" codecs=\"{}\" bandwidth=\"{}\"",
-                rep.itag, rep.codecs, rep.bitrate
-            );
-            if let Some(rate) = rep.sample_rate {
-                let _ = write!(tag, " audioSamplingRate=\"{rate}\"");
-            }
-            let _ = writeln!(out, "{tag}>");
-            let _ = writeln!(
-                out,
+        for (position, rep) in group.reps.iter().enumerate() {
+            let rate = rep
+                .sample_rate
+                .map(|rate| format!(" audioSamplingRate=\"{rate}\""))
+                .unwrap_or_default();
+            let channels = format!(
                 "<AudioChannelConfiguration \
-schemeIdUri=\"urn:mpeg:dash:23003:3:audio_channel_configuration:2011\" value=\"{}\"/>",
+schemeIdUri=\"urn:mpeg:dash:23003:3:audio_channel_configuration:2011\" value=\"{}\"/>\n",
                 rep.channels
             );
-            let _ = writeln!(out, "<BaseURL>{}</BaseURL>", xml_escape(rep.url));
-            let _ = writeln!(
-                out,
-                "<SegmentBase indexRange=\"{}-{}\"><Initialization range=\"{}-{}\"/></SegmentBase>",
-                rep.index.start, rep.index.end, rep.init.start, rep.init.end
-            );
-            out.push_str("</Representation>\n");
+            let id = format!("audio-{index}-{position}-{}", rep.stream.itag);
+            write_representation(&mut out, &id, &rep.stream, &rate, &channels);
         }
         out.push_str("</AdaptationSet>\n");
     }
 
     for (index, track) in caption_tracks.iter().enumerate() {
-        let Ok(mut url) = Url::parse(&track.base_url) else {
+        let Ok(mut url) = validate_outbound_url(&track.base_url, false) else {
             continue;
         };
         let query: Vec<(String, String)> = url
@@ -1500,71 +1666,10 @@ mod tests {
     use wiremock::matchers::{body_partial_json, header, header_regex, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use crate::player::tests::{tv_page, PLAYER_PATH};
-
-    fn tv_page_mock(visitor_data: Option<&str>) -> Mock {
-        Mock::given(method("GET"))
-            .and(path("/tv"))
-            .and(header_regex("User-Agent", "SMART-TV; Linux; Tizen"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(tv_page(visitor_data)))
-    }
+    use crate::player::tests::{tv_page, tv_page_mock, PLAYER_PATH};
 
     fn player_js_mock(response: ResponseTemplate) -> Mock {
-        Mock::given(method("GET"))
-            .and(path(PLAYER_PATH))
-            .respond_with(response)
-    }
-
-    #[test]
-    fn playback_media_falls_back_to_requested_video_id() {
-        let make_response = |video_details: serde_json::Value| -> PlayerResponse {
-            serde_json::from_value(serde_json::json!({
-                "playabilityStatus": {"status": "OK"},
-                "streamingData": {"adaptiveFormats": [{
-                    "itag": 251,
-                    "mimeType": "audio/webm; codecs=\"opus\"",
-                    "url": "https://media.example/opus?itag=251",
-                    "bitrate": 130000,
-                    "initRange": {"start": "0", "end": "258"},
-                    "indexRange": {"start": "259", "end": "629"},
-                    "approxDurationMs": "120000"
-                }]},
-                "videoDetails": video_details,
-            }))
-            .unwrap()
-        };
-
-        let absent = playback_media(
-            make_response(serde_json::json!({"title": "No ID"})),
-            "fallback-id",
-            0.0,
-            &audio_caps(),
-            PreferredVideoCodec::Auto,
-        )
-        .unwrap();
-        assert_eq!(absent.content_id.as_deref(), Some("fallback-id"));
-
-        for bad in ["", "   \t\n"] {
-            let empty = playback_media(
-                make_response(serde_json::json!({"videoId": bad})),
-                "fallback-id",
-                0.0,
-                &audio_caps(),
-                PreferredVideoCodec::Auto,
-            )
-            .unwrap();
-            assert_eq!(empty.content_id.as_deref(), Some("fallback-id"), "{bad:?}");
-        }
-
-        let present = playback_media(
-            make_response(serde_json::json!({"videoId": "  explicit-id  "})),
-            "fallback-id",
-            0.0,
-            &audio_caps(),
-            PreferredVideoCodec::Auto,
-        )
-        .unwrap();
-        assert_eq!(present.content_id.as_deref(), Some("explicit-id"));
+        crate::player::tests::player_js_mock(PLAYER_PATH, response)
     }
 
     /// Serves the TV page and the synthetic player JavaScript, each expected
@@ -1601,10 +1706,21 @@ mod tests {
             .await;
     }
 
-    fn audio_caps() -> PlayerCapabilities {
-        let mut capabilities = caps(&[], &["opus"], &[], (0, 0));
+    fn audio_sink(codecs: &[&str]) -> PlayerCapabilities {
+        let mut capabilities = caps(&[], codecs, &[], (0, 0));
         capabilities.sink_kind = vibecast_sdk::SinkKind::Audio;
         capabilities
+    }
+
+    fn audio_caps() -> PlayerCapabilities {
+        audio_sink(&["opus"])
+    }
+
+    /// The manifest's AdaptationSet that contains `text`.
+    fn adaptation_set<'a>(mpd: &'a str, text: &str) -> &'a str {
+        mpd.split("<AdaptationSet")
+            .find(|set| set.contains(text))
+            .unwrap_or_else(|| panic!("no {text} in {mpd}"))
     }
 
     async fn resolve_audio(resolver: &Resolver) -> Result<PlaybackMedia, ResolveError> {
@@ -1845,7 +1961,7 @@ mod tests {
         caps: &PlayerCapabilities,
         preferred_video_codec: PreferredVideoCodec,
     ) -> String {
-        build_dash_manifest(&formats(), &[], caps, preferred_video_codec)
+        build_dash_manifest(&formats(), &[], caps, preferred_video_codec, None)
             .unwrap()
             .0
     }
@@ -1913,6 +2029,7 @@ mod tests {
                 &[],
                 &caps(&["vp9", "av1", "h264"], &["aac"], hdr_formats, (3840, 2160)),
                 PreferredVideoCodec::Vp9,
+                None,
             )
             .unwrap()
             .0;
@@ -1988,8 +2105,429 @@ mod tests {
             &[],
             &caps(&["hevc"], &["aac"], &[], (3840, 2160)),
             PreferredVideoCodec::Auto,
+            None,
         );
         assert!(matches!(result, Err(ResolveError::NoCompatibleStream)));
+    }
+
+    /// A format with the given itag, codecs and size; its URL names the codecs
+    /// and size.
+    fn video_format(itag: u32, codecs: &str, width: u32, height: u32) -> serde_json::Value {
+        serde_json::json!({
+            "itag": itag, "mimeType": format!("video/mp4; codecs=\"{codecs}\""),
+            "url": format!("https://media.example/{codecs}-{width}x{height}"),
+            "bitrate": u64::from(width) * u64::from(height),
+            "width": width, "height": height, "fps": 30,
+            "initRange": {"start": "0", "end": "700"},
+            "indexRange": {"start": "701", "end": "1200"}
+        })
+    }
+
+    fn build_from(
+        formats: serde_json::Value,
+        capabilities: &PlayerCapabilities,
+        preference: PreferredVideoCodec,
+    ) -> String {
+        let formats: Vec<AdaptiveFormat> = serde_json::from_value(formats).unwrap();
+        build_dash_manifest(&formats, &[], capabilities, preference, None)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn portrait_and_landscape_are_capped_alike() {
+        let portrait = serde_json::json!([
+            video_format(137, "avc1.640028", 1080, 1920),
+            video_format(136, "avc1.4d401f", 720, 1280),
+            video_format(400, "avc1.640033", 1440, 2560),
+        ]);
+        let mpd = build_from(
+            portrait,
+            &caps(&["h264"], &["aac"], &[], (1920, 1080)),
+            PreferredVideoCodec::Auto,
+        );
+        assert!(mpd.contains("1080x1920"));
+        assert!(mpd.contains("720x1280"));
+        assert!(!mpd.contains("1440x2560"));
+
+        // A phone held upright reports a portrait screen.
+        let landscape = serde_json::json!([
+            video_format(134, "avc1.4d401e", 640, 360),
+            video_format(136, "avc1.4d401f", 1280, 720),
+        ]);
+        let mpd = build_from(
+            landscape,
+            &caps(&["h264"], &["aac"], &[], (390, 844)),
+            PreferredVideoCodec::Auto,
+        );
+        assert!(mpd.contains("640x360"));
+        assert!(!mpd.contains("1280x720"));
+    }
+
+    #[test]
+    fn automatic_codec_choice_prefers_the_higher_resolution() {
+        let formats = serde_json::json!([
+            video_format(399, "av01.0.08M.08", 1920, 1080),
+            video_format(313, "vp9", 3840, 2160),
+            video_format(248, "vp9", 1920, 1080),
+        ]);
+        let build = |max, preference| {
+            build_from(
+                formats.clone(),
+                &caps(&["av1", "vp9"], &["aac"], &[], max),
+                preference,
+            )
+        };
+        assert!(build((3840, 2160), PreferredVideoCodec::Auto).contains("vp9-3840x2160"));
+        // On a tie the family order decides.
+        assert!(build((1920, 1080), PreferredVideoCodec::Auto).contains("av01"));
+        // An explicit choice stands, whatever it reaches.
+        assert!(build((3840, 2160), PreferredVideoCodec::Av1).contains("av01"));
+    }
+
+    #[test]
+    fn automatic_codec_choice_prefers_hdr_at_the_same_resolution() {
+        // The fixture has 2160p in SDR AV1, SDR VP9 and HDR VP9.
+        let capabilities = |hdr| caps(&["av1", "vp9"], &["opus"], hdr, (3840, 2160));
+        assert!(build(&capabilities(&["hdr10"])).contains("https://media.example/vp9-hdr-2160"));
+        assert!(build(&capabilities(&[])).contains("https://media.example/av1-2160"));
+    }
+
+    #[test]
+    fn a_video_whose_audio_lost_its_urls_is_not_played_silently() {
+        let build = |audio: Option<serde_json::Value>| {
+            let mut formats = vec![video_format(136, "avc1.4d401f", 1280, 720)];
+            formats.extend(audio);
+            let formats: Vec<AdaptiveFormat> =
+                serde_json::from_value(serde_json::Value::from(formats)).unwrap();
+            build_dash_manifest(
+                &formats,
+                &[],
+                &caps(&["h264"], &["aac"], &[], (1920, 1080)),
+                PreferredVideoCodec::Auto,
+                None,
+            )
+        };
+        let audio = serde_json::json!({
+            "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+            "initRange": {"start": "0", "end": "722"},
+            "indexRange": {"start": "723", "end": "1018"}
+        });
+        assert!(matches!(
+            build(Some(audio)),
+            Err(ResolveError::NoCompatibleStream)
+        ));
+        // A video that never had audio plays.
+        assert!(build(None).is_ok());
+    }
+
+    #[test]
+    fn automatic_codec_choice_counts_only_the_renditions_it_would_package() {
+        let mut hdr = video_format(335, "vp09.02.41.10", 1920, 1080);
+        hdr["colorInfo"] = serde_json::json!({
+            "transferCharacteristics": "COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084"
+        });
+        let formats = serde_json::json!([
+            video_format(400, "av01.0.12M.08", 2560, 1440),
+            video_format(313, "vp9", 3840, 2160),
+            hdr
+        ]);
+        // VP9 would be HDR here, and that stops at 1080p.
+        let mpd = build_from(
+            formats,
+            &caps(&["av1", "vp9"], &["aac"], &["hdr10"], (3840, 2160)),
+            PreferredVideoCodec::Auto,
+        );
+        assert!(mpd.contains("2560x1440"));
+        assert!(!mpd.contains("vp09"));
+    }
+
+    #[test]
+    fn a_malformed_mime_type_only_drops_its_format() {
+        let mut bad = video_format(1, "avc1.640028", 640, 360);
+        bad["mimeType"] = "vide\u{f6}o/mp4; codecs=\"avc1\"".into();
+        let mut worse = bad.clone();
+        // Byte 6, the length of `video/`, falls inside the `\u{e9}`.
+        worse["mimeType"] = "video\u{e9}/mp4".into();
+        let mpd = build_from(
+            serde_json::json!([bad, worse, video_format(136, "avc1.4d401f", 1280, 720)]),
+            &caps(&["h264"], &["aac"], &[], (1920, 1080)),
+            PreferredVideoCodec::Auto,
+        );
+        assert!(mpd.contains("1280x720"));
+        assert!(!mpd.contains("640x360"));
+    }
+
+    #[test]
+    fn a_drc_track_listed_first_is_not_the_main_track() {
+        let audio = |url: &str, drc: bool| {
+            serde_json::json!({
+                "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                "url": url, "bitrate": 130000, "isDrc": drc,
+                "initRange": {"start": "0", "end": "258"},
+                "indexRange": {"start": "259", "end": "629"}
+            })
+        };
+        let mpd = build_from(
+            serde_json::json!([
+                audio("https://media.example/drc", true),
+                audio("https://media.example/normal", false)
+            ]),
+            &audio_caps(),
+            PreferredVideoCodec::Auto,
+        );
+        let main = adaptation_set(&mpd, "value=\"main\"");
+        assert!(main.contains("https://media.example/normal"), "{main}");
+    }
+
+    #[test]
+    fn the_manifest_duration_falls_back_to_the_video_length() {
+        let build = |details: serde_json::Value| {
+            let response = serde_json::from_value(serde_json::json!({
+                "streamingData": {"adaptiveFormats": [
+                    video_format(136, "avc1.4d401f", 1280, 720)
+                ]},
+                "videoDetails": details,
+            }))
+            .unwrap();
+            let media = playback_media(
+                response,
+                "dQw4w9WgXcQ",
+                0.0,
+                &PlayerCapabilities::default(),
+                PreferredVideoCodec::Auto,
+            )
+            .unwrap();
+            let StreamSource::InlineManifest(manifest) = &media.streams[0].source else {
+                panic!("expected an inline manifest");
+            };
+            (manifest.clone(), media.duration)
+        };
+        let (mpd, duration) = build(serde_json::json!({"lengthSeconds": "213"}));
+        assert_eq!(duration, Some(213.0));
+        assert!(mpd.contains("mediaPresentationDuration=\"PT213.000S\""));
+
+        for unknown in [
+            serde_json::json!({}),
+            serde_json::json!({"lengthSeconds": "0"}),
+        ] {
+            let (mpd, duration) = build(unknown);
+            assert_eq!(duration, None);
+            assert!(!mpd.contains("mediaPresentationDuration"));
+        }
+    }
+
+    #[test]
+    fn response_text_cannot_break_out_of_the_manifest() {
+        let mut video = video_format(136, "avc1\u{1}<&'", 1280, 720);
+        video["mimeType"] = "video/x\"y<; codecs=\"avc1'&<\u{1}\"".into();
+        video["url"] = "https://media.example/v".into();
+        let mut audio = opus_format(Some("https://media.example/a"));
+        audio["audioSampleRate"] = "48000\"/><evil".into();
+        audio["audioTrack"] = serde_json::json!({"id": "en.4", "displayName": "a\u{0}b\u{ffff}c<"});
+        // A byte range that is not two numbers drops its format.
+        let mut broken = opus_format(Some("https://media.example/broken"));
+        broken["indexRange"] = serde_json::json!({"start": "0\"", "end": "5"});
+        let mut partial = opus_format(Some("https://media.example/partial"));
+        partial["initRange"] = serde_json::json!({"start": "0"});
+        let mpd = build_from(
+            serde_json::json!([video, audio, broken, partial]),
+            &caps(&["h264"], &["opus"], &[], (1920, 1080)),
+            PreferredVideoCodec::Auto,
+        );
+        assert!(mpd.contains("mimeType=\"video/x&quot;y&lt;\""), "{mpd}");
+        assert!(mpd.contains("codecs=\"avc1&apos;&amp;&lt;\""), "{mpd}");
+        assert!(mpd.contains("<Label>abc&lt;</Label>"), "{mpd}");
+        assert!(!mpd.contains("evil"), "{mpd}");
+        assert!(!mpd.contains("broken") && !mpd.contains("partial"), "{mpd}");
+    }
+
+    #[test]
+    fn representation_ids_are_unique() {
+        let mpd = build_dash_manifest(
+            &multilingual_formats(),
+            &[],
+            &caps(&["h264"], &["aac"], &[], (1920, 1080)),
+            PreferredVideoCodec::Auto,
+            None,
+        )
+        .unwrap()
+        .0;
+        let ids: Vec<&str> = mpd
+            .split("<Representation id=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert!(ids.len() > 3);
+        assert_eq!(unique.len(), ids.len(), "{ids:?}");
+    }
+
+    #[test]
+    fn a_voice_boosted_rendition_is_a_track_of_its_own() {
+        let mut boosted = opus_format(Some("https://media.example/boosted"));
+        boosted["xtags"] = encoded_xtags(&[("vb", "1")]).into();
+        let normal = opus_format(Some("https://media.example/normal"));
+        let mpd = build_from(
+            serde_json::json!([boosted, normal]),
+            &audio_caps(),
+            PreferredVideoCodec::Auto,
+        );
+        let main = adaptation_set(&mpd, "value=\"main\"");
+        assert!(main.contains("https://media.example/normal"), "{mpd}");
+        assert!(!main.contains("https://media.example/boosted"), "{mpd}");
+        assert!(adaptation_set(&mpd, "(Voice boost)").contains("https://media.example/boosted"));
+    }
+
+    #[test]
+    fn the_frame_rate_is_capped_at_what_the_player_advertises() {
+        let mut fast = video_format(299, "avc1.64002a", 1920, 1080);
+        fast["fps"] = 60.into();
+        let formats = serde_json::json!([fast, video_format(136, "avc1.4d401f", 1280, 720)]);
+        let build = |rates: &[u32]| {
+            let mut capabilities = caps(&["h264"], &["aac"], &[], (1920, 1080));
+            capabilities.frame_rates = rates.to_vec();
+            build_from(formats.clone(), &capabilities, PreferredVideoCodec::Auto)
+        };
+        assert!(!build(&[24, 30]).contains("1920x1080"));
+        assert!(build(&[24, 60]).contains("1920x1080"));
+        // Nothing advertised, nothing to go by.
+        assert!(build(&[]).contains("1920x1080"));
+    }
+
+    #[test]
+    fn capability_tokens_match_in_any_case() {
+        let mpd = build(&caps(&["vp9"], &["opus"], &["HDR10"], (3840, 2160)));
+        assert!(mpd.contains("https://media.example/vp9-hdr-2160"));
+
+        let mut capabilities = caps(&["h264"], &["aac"], &[], (1920, 1080));
+        capabilities.subtitle_formats = vec!["VTT".into()];
+        let (mpd, _) = build_dash_manifest(
+            &formats(),
+            &caption_tracks(),
+            &capabilities,
+            PreferredVideoCodec::Auto,
+            None,
+        )
+        .unwrap();
+        assert!(mpd.contains("contentType=\"text\""));
+    }
+
+    #[test]
+    fn hlg_is_selected_and_signaled() {
+        let mut hlg = video_format(337, "vp09.02.51.10", 3840, 2160);
+        hlg["colorInfo"] = serde_json::json!({
+            "primaries": "COLOR_PRIMARIES_BT2020",
+            "transferCharacteristics": "COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67",
+            "matrixCoefficients": "COLOR_MATRIX_COEFFICIENTS_BT2020_NCL"
+        });
+        let formats = serde_json::json!([hlg, video_format(313, "vp9", 3840, 2160)]);
+        let build = |hdr: &[&str]| {
+            let capabilities = caps(&["vp9"], &["opus"], hdr, (3840, 2160));
+            build_from(formats.clone(), &capabilities, PreferredVideoCodec::Auto)
+        };
+        let mpd = build(&["hlg"]);
+        assert!(mpd.contains("codecs=\"vp09.02.51.10\"") && !mpd.contains("codecs=\"vp9\""));
+        assert!(mpd.contains("TransferCharacteristics\" value=\"18\""));
+        assert!(!build(&["hdr10"]).contains("vp09"));
+    }
+
+    #[test]
+    fn audio_tracks_without_xtags_are_told_apart_by_id_and_name() {
+        let track = |id: &str, name: &str| {
+            let mut format = opus_format(Some("https://media.example/a"));
+            format["audioTrack"] = serde_json::json!({"id": id, "displayName": name});
+            format
+        };
+        let mpd = build_from(
+            serde_json::json!([
+                track("en_US.4", "English (Original)"),
+                track("es.3", "Spanish (Dubbed)"),
+                track("fr.10", "French (auto-dubbed)"),
+                track("en.5", "English audio description"),
+            ]),
+            &audio_caps(),
+            PreferredVideoCodec::Auto,
+        );
+        for (name, lang, role) in [
+            ("English (Original)", "en-US", "main"),
+            ("Spanish (Dubbed)", "es", "dub"),
+            ("French (auto-dubbed)", "fr", "dub"),
+            ("English audio description", "en", "alternate"),
+        ] {
+            let set = adaptation_set(&mpd, &format!("<Label>{name}</Label>"));
+            assert!(set.contains(&format!("lang=\"{lang}\"")), "{set}");
+            assert!(set.contains(&format!("value=\"{role}\"")), "{set}");
+            assert_eq!(set.contains("AudioPurposeCS"), role == "alternate", "{set}");
+        }
+    }
+
+    #[test]
+    fn another_language_does_not_stand_in_for_a_lost_default_track() {
+        let track = |id: &str, default: bool, url: Option<&str>| {
+            let mut format = opus_format(url);
+            format["audioTrack"] = serde_json::json!({"id": id, "audioIsDefault": default});
+            format
+        };
+        let build = |default_url| {
+            let formats = serde_json::json!([
+                track("en.4", true, default_url),
+                track("es.3", false, Some("https://media.example/es")),
+            ]);
+            build_dash_manifest(
+                &serde_json::from_value::<Vec<AdaptiveFormat>>(formats).unwrap(),
+                &[],
+                &audio_caps(),
+                PreferredVideoCodec::Auto,
+                None,
+            )
+        };
+        assert!(build(Some("https://media.example/en")).is_ok());
+        assert!(matches!(build(None), Err(ResolveError::NoCompatibleStream)));
+    }
+
+    #[test]
+    fn an_incomplete_caption_or_thumbnail_does_not_fail_the_response() {
+        let response: PlayerResponse = serde_json::from_value(serde_json::json!({
+            "streamingData": {"adaptiveFormats": [video_format(136, "avc1.4d401f", 1280, 720)]},
+            "videoDetails": {"thumbnail": {"thumbnails": [
+                {"url": "https://img.example/a.jpg", "width": 100}, {"width": 200}
+            ]}},
+            "captions": {"playerCaptionsTracklistRenderer": {"captionTracks": [
+                {"languageCode": "en"},
+                {"baseUrl": "file:///etc/passwd", "languageCode": "de"},
+                {"baseUrl": "https://subs.example/sv", "languageCode": "sv"}
+            ]}}
+        }))
+        .unwrap();
+        let capabilities = PlayerCapabilities {
+            subtitle_formats: vec!["vtt".into()],
+            ..PlayerCapabilities::default()
+        };
+        let media = playback_media(
+            response,
+            "dQw4w9WgXcQ",
+            0.0,
+            &capabilities,
+            PreferredVideoCodec::Auto,
+        )
+        .unwrap();
+        assert_eq!(media.images[0].url, "https://img.example/a.jpg");
+        let StreamSource::InlineManifest(mpd) = &media.streams[0].source else {
+            panic!("expected an inline manifest");
+        };
+        assert_eq!(mpd.matches("contentType=\"text\"").count(), 1, "{mpd}");
+        assert!(mpd.contains("https://subs.example/sv?fmt=vtt"), "{mpd}");
+    }
+
+    #[test]
+    fn overlong_lists_are_cut_short() {
+        let json = format!(
+            r#"{{"adaptiveFormats": [{}{{}}]}}"#,
+            "{},".repeat(MAX_LIST_LEN)
+        );
+        let data: StreamingData = serde_json::from_str(&json).unwrap();
+        assert_eq!(data.adaptive_formats.len(), MAX_LIST_LEN);
     }
 
     #[test]
@@ -2008,6 +2546,7 @@ mod tests {
             &[],
             &caps(&["h264"], &["aac"], &[], (1920, 1080)),
             PreferredVideoCodec::Auto,
+            None,
         )
         .unwrap()
         .0;
@@ -2031,13 +2570,14 @@ mod tests {
             &[],
             &caps(&["h264"], &["opus", "aac"], &[], (1920, 1080)),
             PreferredVideoCodec::Auto,
+            None,
         )
         .unwrap()
         .0;
 
-        assert!(mpd.contains("<Label>English (Original)</Label>"));
-        assert!(mpd.contains("lang=\"en\""));
-        assert!(mpd.contains("value=\"main\""));
+        let original = adaptation_set(&mpd, "<Label>English (Original)</Label>");
+        assert!(original.contains("lang=\"en\""));
+        assert!(original.contains("value=\"main\""));
         assert!(mpd.contains("https://media.example/en-opus-high"));
         assert!(mpd.contains("https://media.example/en-opus-low"));
         assert!(!mpd.contains("https://media.example/en-aac"));
@@ -2066,6 +2606,7 @@ mod tests {
             &caption_tracks(),
             &capabilities,
             PreferredVideoCodec::Auto,
+            None,
         )
         .unwrap()
         .0;
@@ -2086,6 +2627,7 @@ mod tests {
             &caption_tracks(),
             &caps(&["h264"], &["aac"], &[], (1920, 1080)),
             PreferredVideoCodec::Auto,
+            None,
         )
         .unwrap()
         .0;
@@ -2095,10 +2637,15 @@ mod tests {
 
     #[test]
     fn audio_only_sink_builds_audio_dash_manifest_without_video_set() {
-        let mut audio_caps = caps(&[], &["opus", "aac"], &[], (0, 0));
-        audio_caps.sink_kind = vibecast_sdk::SinkKind::Audio;
-        let (mpd, duration) =
-            build_dash_manifest(&formats(), &[], &audio_caps, PreferredVideoCodec::Auto).unwrap();
+        let audio_caps = audio_sink(&["opus", "aac"]);
+        let (mpd, duration) = build_dash_manifest(
+            &formats(),
+            &[],
+            &audio_caps,
+            PreferredVideoCodec::Auto,
+            None,
+        )
+        .unwrap();
 
         assert!(!mpd.contains("contentType=\"video\""));
         assert!(mpd.contains("contentType=\"audio\""));
@@ -2110,21 +2657,49 @@ mod tests {
             &caption_tracks(),
             &audio_caps,
             PreferredVideoCodec::Auto,
+            None,
         )
         .unwrap();
         assert!(!multi_mpd.contains("contentType=\"video\""));
         assert!(multi_mpd.contains("https://media.example/en-opus-high"));
 
-        let incompatible_audio = caps(&[], &["flac"], &[], (0, 0));
+        // A sink that decodes one codec never gets the other.
+        let mut aac_only = formats();
+        aac_only.retain(|format| format.mime_type.contains("mp4a"));
+        assert!(!aac_only.is_empty());
         assert!(matches!(
             build_dash_manifest(
-                &multilingual_formats(),
+                &aac_only,
                 &[],
-                &incompatible_audio,
+                &caps(&[], &["opus"], &[], (0, 0)),
                 PreferredVideoCodec::Auto,
+                None
             ),
             Err(ResolveError::NoCompatibleStream)
         ));
+
+        // A sink that decodes neither codec gets AAC, for a processor to
+        // transcode.
+        let transcoding_sink = caps(&[], &["flac", "mp3"], &[], (0, 0));
+        let mpd = build(&transcoding_sink);
+        assert!(mpd.contains("codecs=\"mp4a.40.2\""), "{mpd}");
+        assert!(!mpd.contains("codecs=\"opus\""), "{mpd}");
+
+        // It gets Opus when there is no AAC.
+        let mut opus_only = formats();
+        opus_only.retain(|format| !format.mime_type.contains("mp4a"));
+        let mpd = build_dash_manifest(
+            &opus_only,
+            &[],
+            &transcoding_sink,
+            PreferredVideoCodec::Auto,
+            None,
+        );
+        assert!(mpd.unwrap().0.contains("codecs=\"opus\""));
+
+        // A video player is not behind such a processor.
+        let mpd = build(&caps(&["h264"], &["flac"], &[], (1920, 1080)));
+        assert!(!mpd.contains("contentType=\"audio\""), "{mpd}");
     }
 
     #[tokio::test]
@@ -2235,9 +2810,10 @@ mod tests {
                 "streamingData": {"adaptiveFormats": adaptive_formats()}
             })))
             .with_priority(1)
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
+        // Checked once: the identity that passed is used from then on.
         Mock::given(method("POST"))
             .and(path("/youtubei/v1/player"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -2252,17 +2828,9 @@ mod tests {
             .await;
 
         let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
-        let capabilities = caps(&["vp9"], &["opus"], &[], (1920, 1080));
-        resolver
-            .resolve(
-                "dQw4w9WgXcQ",
-                0.0,
-                &capabilities,
-                PreferredVideoCodec::Auto,
-                None,
-            )
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            resolve_audio(&resolver).await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2316,21 +2884,10 @@ mod tests {
             .await;
 
         let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
-        let mut audio_caps = caps(&[], &["opus"], &[], (0, 0));
-        audio_caps.sink_kind = vibecast_sdk::SinkKind::Audio;
         // The second resolve reuses the cached TV config and player: the
         // mocks expect a single fetch of each.
         for _ in 0..2 {
-            let media = resolver
-                .resolve(
-                    "dQw4w9WgXcQ",
-                    0.0,
-                    &audio_caps,
-                    PreferredVideoCodec::Auto,
-                    None,
-                )
-                .await
-                .unwrap();
+            let media = resolve_audio(&resolver).await.unwrap();
             let StreamSource::InlineManifest(manifest) = &media.streams[0].source else {
                 panic!("expected an inline manifest");
             };
@@ -2339,7 +2896,11 @@ mod tests {
             );
             assert!(manifest.contains("https://media.example/opus-low?itag=250&amp;n=zyx_3"));
             // A format with neither URL nor cipher (SABR-only) is left out.
-            assert!(!manifest.contains("id=\"249\""));
+            assert!(!manifest.contains("-249\""));
+            // Wrapping the body so that it cannot be resent must not cost the
+            // request its `Content-Length`.
+            let request = player_requests(&server).await.remove(0);
+            assert!(request.headers.contains_key("content-length"));
         }
     }
 
@@ -2478,7 +3039,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unplayable_vouched_response_falls_back_to_anonymous() {
+    async fn an_unusable_vouched_response_falls_back_to_anonymous() {
         for vouched in [
             ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in"}
@@ -2487,6 +3048,24 @@ mod tests {
                 "playabilityStatus": {"status": "UNPLAYABLE"}
             })),
             ResponseTemplate::new(500),
+            // Playable, but SABR-only: formats with no URLs.
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "playabilityStatus": {"status": "OK"},
+                "streamingData": {"adaptiveFormats": [{
+                    "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                    "initRange": {"start": "0", "end": "258"},
+                    "indexRange": {"start": "259", "end": "629"}
+                }]}
+            })),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "playabilityStatus": {"status": "OK"}
+            })),
+            // Playable, but not the video that was asked for.
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "playabilityStatus": {"status": "OK"},
+                "videoDetails": {"videoId": "jNQXAC9IVRw"},
+                "streamingData": {"adaptiveFormats": adaptive_formats()}
+            })),
         ] {
             let server = MockServer::start().await;
             mount_tv(&server, None).await;
@@ -2519,14 +3098,202 @@ mod tests {
         }
     }
 
+    /// Serves [`SYNTHETIC_PLAYER`] changed to throw on the challenge "bad" and
+    /// to run into the time limit on "slow".
+    async fn mount_picky_player(server: &MockServer) {
+        tv_page_mock(None).mount(server).await;
+        player_js_mock(ResponseTemplate::new(200).set_body_string(
+            crate::challenge::tests::player_with_n_prelude(
+                "if (value === \"bad\") throw 1; if (value === \"slow\") for (;;) {}",
+            ),
+        ))
+        .mount(server)
+        .await;
+    }
+
+    /// Answers player requests that carry the sender's credential.
+    async fn mount_vouched(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(path("/youtubei/v1/player"))
+            .and(body_partial_json(serde_json::json!({
+                "context": {"user": {"credentialTransferTokens": [{"token": "sender-ctt"}]}}
+            })))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn resolve_vouched(resolver: &Resolver) -> Result<PlaybackMedia, ResolveError> {
+        resolver
+            .resolve(
+                "dQw4w9WgXcQ",
+                0.0,
+                &audio_caps(),
+                PreferredVideoCodec::Auto,
+                Some("sender-ctt"),
+            )
+            .await
+    }
+
+    fn opus_format(url: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+            "url": url, "bitrate": 130000,
+            "initRange": {"start": "0", "end": "258"},
+            "indexRange": {"start": "259", "end": "629"}
+        })
+    }
+
+    fn playable_response(formats: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": formats}
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_vouched_response_with_unsolvable_urls_falls_back_to_anonymous() {
+        let server = MockServer::start().await;
+        mount_picky_player(&server).await;
+        let bad = opus_format(Some("https://media.example/a?n=bad"));
+        mount_vouched(&server, playable_response(serde_json::json!([bad]))).await;
+        mount_playable(&server, serde_json::json!({})).await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        resolve_vouched(&resolver).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_refusal_does_not_hide_what_was_wrong_with_the_vouched_response() {
+        let server = MockServer::start().await;
+        mount_tv(&server, None).await;
+        let sabr_only = playable_response(serde_json::json!([opus_format(None)]));
+        mount_vouched(&server, sabr_only).await;
+        Mock::given(method("POST"))
+            .and(path("/youtubei/v1/player"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Private video"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        assert!(matches!(
+            resolve_vouched(&resolver).await,
+            Err(ResolveError::NoCompatibleStream)
+        ));
+    }
+
+    #[tokio::test]
+    async fn lost_audio_is_blamed_on_the_challenge_that_lost_it() {
+        let server = MockServer::start().await;
+        mount_picky_player(&server).await;
+        // Only the video URL decodes.
+        let formats = serde_json::json!([
+            video_format(136, "avc1.4d401f", 1280, 720),
+            opus_format(Some("https://media.example/a?n=bad")),
+        ]);
+        Mock::given(method("POST"))
+            .respond_with(playable_response(formats))
+            .mount(&server)
+            .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        let result = resolver
+            .resolve(
+                "dQw4w9WgXcQ",
+                0.0,
+                &caps(&["h264"], &["opus"], &[], (1920, 1080)),
+                PreferredVideoCodec::Auto,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(ResolveError::Challenge(ChallengeError::Unsolved))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn formats_the_player_cannot_play_are_not_decoded() {
+        let server = MockServer::start().await;
+        mount_picky_player(&server).await;
+        // Solving the video's challenge would take the full time limit.
+        let mut video = video_format(136, "avc1.4d401f", 1280, 720);
+        video["url"] = "https://media.example/v?n=slow".into();
+        let formats = serde_json::json!([video, opus_format(Some("https://media.example/a?n=x"))]);
+        Mock::given(method("POST"))
+            .respond_with(playable_response(formats))
+            .mount(&server)
+            .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+        resolver.players.session(&resolver.http).await.unwrap();
+        let started = std::time::Instant::now();
+        resolve_audio(&resolver).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_does_not_carry_the_credential_elsewhere() {
+        let elsewhere = MockServer::start().await;
+        for status in [301, 302, 303, 307, 308] {
+            let server = MockServer::start().await;
+            mount_tv(&server, None).await;
+            let location = format!("{}/youtubei/v1/player", elsewhere.uri());
+            mount_vouched(
+                &server,
+                ResponseTemplate::new(status).insert_header("Location", location.as_str()),
+            )
+            .await;
+            mount_playable(&server, serde_json::json!({})).await;
+            let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+            resolve_vouched(&resolver).await.unwrap();
+        }
+        for request in elsewhere.received_requests().await.unwrap() {
+            assert!(request.body.is_empty(), "{} redirect", request.method);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_for_another_video_is_refused() {
+        for (id, plays) in [("dQw4w9WgXcQ", true), (" ", true), ("jNQXAC9IVRw", false)] {
+            let server = MockServer::start().await;
+            mount_tv(&server, None).await;
+            mount_playable(
+                &server,
+                serde_json::json!({"videoDetails": {"videoId": id}}),
+            )
+            .await;
+            let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+            match resolve_audio(&resolver).await {
+                Ok(media) => {
+                    assert!(plays, "{id:?}");
+                    assert_eq!(media.content_id.as_deref(), Some("dQw4w9WgXcQ"));
+                }
+                Err(ResolveError::Protocol(_)) => assert!(!plays, "{id:?}"),
+                Err(error) => panic!("{id:?}: {error}"),
+            }
+        }
+    }
+
     #[test]
     fn a_challenge_error_names_its_cause() {
         // A time limit, a memory cap and a changed player each need a
         // different fix; the logged text must tell them apart.
         let message = ResolveError::from(ChallengeError::Timeout).to_string();
         assert!(message.contains("time limit"), "{message}");
-        let message = ResolveError::from(ChallengeError::MissingFunction("n")).to_string();
+        let message = ResolveError::from(ChallengeError::MissingFunction {
+            kind: "n",
+            reason: "no solutions".into(),
+        })
+        .to_string();
         assert!(message.contains("no working n challenge"), "{message}");
+        let message =
+            ResolveError::from(ChallengeError::Engine("out of memory".into())).to_string();
+        assert!(message.contains("out of memory"), "{message}");
     }
 
     #[tokio::test]
@@ -2549,6 +3316,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_oversized_player_response_is_refused() {
+        let server = MockServer::start().await;
+        mount_tv(&server, None).await;
+        mount_playable(
+            &server,
+            serde_json::json!({"padding": " ".repeat(32 * 1024 * 1024)}),
+        )
+        .await;
+        let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
+
+        assert!(matches!(
+            resolve_audio(&resolver).await,
+            Err(ResolveError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn resolve_waits_out_a_pre_roll_ad() {
         let server = MockServer::start().await;
         mount_tv(&server, None).await;
@@ -2561,11 +3345,7 @@ mod tests {
         )
         .await;
         let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
-        resolver
-            .players
-            .session(&resolver.http, &resolver.endpoints.player_js)
-            .await
-            .unwrap();
+        resolver.players.session(&resolver.http).await.unwrap();
 
         let started = std::time::Instant::now();
         resolve_audio(&resolver).await.unwrap();
@@ -2601,18 +3381,9 @@ mod tests {
         resolve_audio(&resolver).await.unwrap();
         // The refresh runs in the background: let it fail before resolving
         // again inside its backoff.
-        while server
-            .received_requests()
+        tokio::time::timeout(Duration::from_secs(10), resolver.players.config_fetched())
             .await
-            .unwrap()
-            .iter()
-            .filter(|request| request.url.path() == "/tv")
-            .count()
-            < 2
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+            .expect("the refresh never ended");
         resolve_audio(&resolver).await.unwrap();
     }
 
@@ -2653,9 +3424,24 @@ mod tests {
         mount_playable(&server, serde_json::json!({})).await;
         let resolver = Resolver::with_endpoints(reqwest::Client::new(), &server.uri());
 
-        // A resolve is dropped when the sender picks another video or stops.
-        let abandoned = tokio::time::timeout(Duration::from_millis(50), resolve_audio(&resolver));
-        assert!(abandoned.await.is_err());
+        // A resolve is dropped when the sender picks another video or stops:
+        // here, once it has asked for the player.
+        let asked_for_player = async {
+            loop {
+                let requests = server.received_requests().await.unwrap();
+                if requests
+                    .iter()
+                    .any(|request| request.url.path() == PLAYER_PATH)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = resolve_audio(&resolver) => panic!("not abandoned: {result:?}"),
+            () = asked_for_player => {}
+        }
         resolve_audio(&resolver).await.unwrap();
     }
 
@@ -2710,6 +3496,24 @@ mod tests {
             preroll(serde_json::json!({"adSlots": [slot]})),
             Duration::from_millis(6500)
         );
+        // A slot's ad may also come without a sequence around it; a slot shown
+        // later does not hold back the content.
+        let direct = |trigger: &str| {
+            serde_json::json!({"adSlotRenderer": {
+                "adSlotMetadata": {"triggerEvent": trigger},
+                "fulfillmentContent": {"fulfilledLayout": {"playerBytesAdLayoutRenderer": {
+                    "renderingContent": {
+                        "instreamVideoAdRenderer": {"skipOffsetMilliseconds": 3000}}
+                }}}
+            }})
+        };
+        assert_eq!(
+            preroll(serde_json::json!({"adSlots": [
+                direct("SLOT_TRIGGER_EVENT_BEFORE_CONTENT"),
+                direct("SLOT_TRIGGER_EVENT_AFTER_CONTENT")
+            ]})),
+            Duration::from_secs(3)
+        );
         // The same schedule in both encodings is waited out once.
         let skippable_again = placement(
             "AD_PLACEMENT_KIND_START",
@@ -2732,9 +3536,9 @@ mod tests {
     }
 
     /// Live check against YouTube: every audio URL must download in full,
-    /// including URLs in the experiment (`fexp` 52227522) that cuts
-    /// undecoded clients off after about a minute. Prints no URLs: per-URL
-    /// itag, status and byte counts, then totals.
+    /// including URLs in the experiment (`fexp` 52227522) that, after about a
+    /// minute, cuts off clients that skip the player JavaScript. Prints no
+    /// URLs: per-URL itag, status and byte counts, then totals.
     /// `VIBECAST_LIVE_VIDEOS` (comma-separated) and `VIBECAST_LIVE_ROUNDS`
     /// override the defaults.
     #[tokio::test(flavor = "multi_thread")]
@@ -2748,8 +3552,7 @@ mod tests {
             .unwrap_or(10);
         let http = reqwest::Client::new();
         let resolver = Resolver::new(http.clone(), Arc::default());
-        let mut audio_caps = caps(&[], &["opus", "aac"], &[], (0, 0));
-        audio_caps.sink_kind = vibecast_sdk::SinkKind::Audio;
+        let audio_caps = audio_sink(&["opus", "aac"]);
 
         let (mut resolves, mut urls, mut full, mut flagged, mut flagged_full) = (0, 0, 0, 0, 0);
         for round in 0..rounds {
