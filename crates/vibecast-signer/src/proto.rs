@@ -1,4 +1,4 @@
-//! Cast V2 `DeviceAuthMessage` encoding, parsing, CRL rewriting, and X.509/RSA
+//! Cast V2 `DeviceAuthMessage` encoding, parsing, and X.509/RSA
 //! verification helpers backed by `vibecast-proto`, `x509-parser`, and
 //! `aws-lc-rs`.
 
@@ -32,7 +32,7 @@ pub(crate) fn random_nonce_16() -> Result<[u8; 16], SignerError> {
     Ok(nonce)
 }
 
-// Standard X.509 signature, hash, and MGF1 algorithm OIDs as DER content bytes
+// Standard X.509 signature algorithm OIDs as DER content bytes
 // (RFC 3279 / RFC 4055 / RFC 5758), compared directly without heap allocation.
 // 1.2.840.113549.1.1.5 (sha1WithRSAEncryption)
 const OID_RSA_SHA1_DER: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05];
@@ -44,18 +44,12 @@ const OID_RSA_SHA384_DER: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x
 const OID_RSA_SHA512_DER: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
 // 1.2.840.113549.1.1.10 (id-RSASSA-PSS)
 const OID_RSA_PSS_DER: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
-// 1.2.840.113549.1.1.8 (id-mgf1)
-const OID_MGF1_DER: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
 // 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
 const OID_ECDSA_SHA256_DER: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 // 1.2.840.10045.4.3.3 (ecdsa-with-SHA384)
 const OID_ECDSA_SHA384_DER: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
-// 1.3.14.3.2.26 (id-sha1)
-const OID_SHA1_DER: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
-// 2.16.840.1.101.3.4.2.1 (id-sha256)
-const OID_SHA256_DER: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
-
-/// Verified metadata extracted from a donor `DeviceAuthMessage` response.
+/// Metadata and check results of a donor `DeviceAuthMessage` response. Trust it only
+/// if [`Self::fully_verified`].
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct VerificationSummary {
     pub tls_cert_sha256: String,
@@ -69,6 +63,14 @@ pub struct VerificationSummary {
     pub chain_verified: bool,
     pub crl_present: bool,
     pub crl_bytes: usize,
+}
+
+impl VerificationSummary {
+    /// Whether the nonce, the signature and the certificate chain all passed.
+    #[must_use]
+    pub fn fully_verified(&self) -> bool {
+        self.sender_nonce_matched && self.signature_verified && self.chain_verified
+    }
 }
 
 fn validate_challenge_algorithms(
@@ -89,9 +91,7 @@ fn validate_challenge_algorithms(
             "hash_algorithm must be 0 (SHA1) or 1 (SHA256)".into(),
         ));
     }
-    if signature_algorithm == SignatureAlgorithm::RsassaPss as i32
-        && hash_algorithm == HashAlgorithm::Sha1 as i32
-    {
+    if response_verification_alg(signature_algorithm, hash_algorithm).is_none() {
         return Err(SignerError::BadRequest(
             "RSASSA_PSS with SHA1 is not supported".into(),
         ));
@@ -107,7 +107,7 @@ pub fn build_device_auth_challenge(
 ) -> Result<Vec<u8>, SignerError> {
     if nonce.is_empty() || nonce.len() > MAX_NONCE_BYTES {
         return Err(SignerError::BadRequest(format!(
-            "nonce must be 1..{MAX_NONCE_BYTES} bytes"
+            "nonce must be 1..={MAX_NONCE_BYTES} bytes"
         )));
     }
     validate_challenge_algorithms(signature_algorithm, hash_algorithm)?;
@@ -124,7 +124,8 @@ pub fn build_device_auth_challenge(
 }
 
 /// Extract `(sender_nonce, signature_algorithm, hash_algorithm)` from a
-/// serialized `DeviceAuthMessage` containing an `AuthChallenge`.
+/// serialized `DeviceAuthMessage` containing an `AuthChallenge`. The nonce is
+/// optional in the protocol; an omitted one is returned empty.
 pub fn parse_challenge(challenge_payload: &[u8]) -> Result<(Vec<u8>, i32, i32), SignerError> {
     if challenge_payload.is_empty() || challenge_payload.len() > MAX_CHALLENGE_BYTES {
         return Err(SignerError::BadRequest(
@@ -136,9 +137,9 @@ pub fn parse_challenge(challenge_payload: &[u8]) -> Result<(Vec<u8>, i32, i32), 
         SignerError::BadRequest("DeviceAuthMessage missing challenge field".into())
     })?;
     let nonce = challenge.sender_nonce.unwrap_or_default();
-    if nonce.is_empty() || nonce.len() > MAX_NONCE_BYTES {
+    if nonce.len() > MAX_NONCE_BYTES {
         return Err(SignerError::BadRequest(
-            "AuthChallenge missing valid sender_nonce".into(),
+            "AuthChallenge sender_nonce is too long".into(),
         ));
     }
     // Defaults match proto2 cast_channel.proto: RSASSA_PKCS1v15 (1) and SHA1 (0).
@@ -152,197 +153,8 @@ pub fn parse_challenge(challenge_payload: &[u8]) -> Result<(Vec<u8>, i32, i32), 
     Ok((nonce, sig_alg, hash_alg))
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ProtoFieldSpan {
-    number: u32,
-    wire_type: u8,
-    start: usize,
-    end: usize,
-    payload: Option<(usize, usize)>,
-}
-
-const FIELD_DEVICE_AUTH_RESPONSE: u32 = 2;
-const FIELD_AUTH_RESPONSE_CRL: u32 = 7;
-const WIRE_TYPE_LENGTH_DELIMITED: u8 = 2;
-
-const fn proto_field_tag(field_number: u32, wire_type: u8) -> u8 {
-    ((field_number as u8) << 3) | wire_type
-}
-
 fn malformed_proto_err() -> SignerError {
     SignerError::BadRequest("malformed DeviceAuthMessage protobuf".into())
-}
-
-fn malformed_donor_proto_err() -> SignerError {
-    SignerError::Donor("malformed DeviceAuthMessage protobuf".into())
-}
-
-fn decode_varint(input: &[u8], pos: &mut usize) -> Result<u64, SignerError> {
-    let mut result: u64 = 0;
-    for i in 0..10 {
-        let byte = *input.get(*pos).ok_or_else(malformed_donor_proto_err)?;
-        *pos += 1;
-        // The 10th byte may only carry bit 0 (value 0 or 1).
-        if i == 9 && byte > 1 {
-            return Err(malformed_donor_proto_err());
-        }
-        result |= u64::from(byte & 0x7f) << (i * 7);
-        if byte & 0x80 == 0 {
-            return Ok(result);
-        }
-    }
-    Err(malformed_donor_proto_err())
-}
-
-fn encode_varint(mut value: u64, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
-}
-
-fn read_proto_field(input: &[u8], pos: &mut usize) -> Result<ProtoFieldSpan, SignerError> {
-    let start = *pos;
-    let tag = decode_varint(input, pos)?;
-    let number_u64 = tag >> 3;
-    if number_u64 == 0 || number_u64 > u64::from((1u32 << 29) - 1) {
-        return Err(malformed_donor_proto_err());
-    }
-    let number = number_u64 as u32;
-    let wire_type = (tag & 0x07) as u8;
-    let payload = match wire_type {
-        // Varint
-        0 => {
-            let _ = decode_varint(input, pos)?;
-            None
-        }
-        // 64-bit fixed
-        1 => {
-            let end = pos.checked_add(8).ok_or_else(malformed_donor_proto_err)?;
-            if end > input.len() {
-                return Err(malformed_donor_proto_err());
-            }
-            *pos = end;
-            None
-        }
-        // Length-delimited
-        WIRE_TYPE_LENGTH_DELIMITED => {
-            let len_u64 = decode_varint(input, pos)?;
-            let len = usize::try_from(len_u64).map_err(|_| malformed_donor_proto_err())?;
-            let payload_start = *pos;
-            let payload_end = payload_start
-                .checked_add(len)
-                .ok_or_else(malformed_donor_proto_err)?;
-            if payload_end > input.len() {
-                return Err(malformed_donor_proto_err());
-            }
-            *pos = payload_end;
-            Some((payload_start, payload_end))
-        }
-        // 32-bit fixed
-        5 => {
-            let end = pos.checked_add(4).ok_or_else(malformed_donor_proto_err)?;
-            if end > input.len() {
-                return Err(malformed_donor_proto_err());
-            }
-            *pos = end;
-            None
-        }
-        // Reject deprecated groups (3, 4) and invalid wire types (6, 7).
-        _ => return Err(malformed_donor_proto_err()),
-    };
-    Ok(ProtoFieldSpan {
-        number,
-        wire_type,
-        start,
-        end: *pos,
-        payload,
-    })
-}
-
-fn rewrite_auth_response_crl(
-    inner: &[u8],
-    crl: Option<&[u8]>,
-    out: &mut Vec<u8>,
-) -> Result<(), SignerError> {
-    out.clear();
-    let mut pos = 0;
-    while pos < inner.len() {
-        let field = read_proto_field(inner, &mut pos)?;
-        if field.number == FIELD_AUTH_RESPONSE_CRL {
-            if field.wire_type != WIRE_TYPE_LENGTH_DELIMITED {
-                return Err(malformed_donor_proto_err());
-            }
-            continue;
-        }
-        out.extend_from_slice(&inner[field.start..field.end]);
-    }
-    if let Some(new_crl) = crl {
-        out.push(proto_field_tag(
-            FIELD_AUTH_RESPONSE_CRL,
-            WIRE_TYPE_LENGTH_DELIMITED,
-        ));
-        encode_varint(new_crl.len() as u64, out);
-        out.extend_from_slice(new_crl);
-    }
-    Ok(())
-}
-
-/// Replace or strip `AuthResponse.crl` (field 7) via raw protobuf wire-format
-/// splicing, preserving all other fields (including unknown fields) verbatim.
-///
-/// Returns `SignerError::Donor` on malformed donor wire data or missing `AuthResponse`.
-pub fn replace_auth_response_crl(
-    device_auth_payload: &[u8],
-    crl: Option<&[u8]>,
-) -> Result<Vec<u8>, SignerError> {
-    let mut fields = Vec::new();
-    let mut pos = 0;
-    let mut last_response_idx: Option<usize> = None;
-    while pos < device_auth_payload.len() {
-        let field = read_proto_field(device_auth_payload, &mut pos)?;
-        if field.number == FIELD_DEVICE_AUTH_RESPONSE {
-            if field.wire_type != WIRE_TYPE_LENGTH_DELIMITED {
-                return Err(malformed_donor_proto_err());
-            }
-            last_response_idx = Some(fields.len());
-        }
-        fields.push(field);
-    }
-    let last_response_idx = last_response_idx
-        .ok_or_else(|| SignerError::Donor("DeviceAuthMessage missing AuthResponse".into()))?;
-
-    let extra = crl.map_or(0, |c| c.len().saturating_add(16));
-    let mut out = Vec::with_capacity(device_auth_payload.len().saturating_add(extra));
-    let mut scratch = Vec::new();
-    for (idx, field) in fields.into_iter().enumerate() {
-        if field.number == FIELD_DEVICE_AUTH_RESPONSE {
-            let (payload_start, payload_end) =
-                field.payload.ok_or_else(malformed_donor_proto_err)?;
-            let append_crl = if idx == last_response_idx { crl } else { None };
-            rewrite_auth_response_crl(
-                &device_auth_payload[payload_start..payload_end],
-                append_crl,
-                &mut scratch,
-            )?;
-            out.push(proto_field_tag(
-                FIELD_DEVICE_AUTH_RESPONSE,
-                WIRE_TYPE_LENGTH_DELIMITED,
-            ));
-            encode_varint(scratch.len() as u64, &mut out);
-            out.extend_from_slice(&scratch);
-        } else {
-            out.extend_from_slice(&device_auth_payload[field.start..field.end]);
-        }
-    }
-    Ok(out)
 }
 
 /// Format a Unix timestamp (seconds since epoch) as UTC ISO-8601
@@ -383,7 +195,7 @@ pub fn parse_x509_der<'a>(der: &'a [u8], label: &str) -> Result<X509Certificate<
     Ok(cert)
 }
 
-/// Verify nonce binding, RSA signature over `nonce || tls_cert_der`,
+/// Verify the echoed nonce, RSA signature over `nonce || tls_cert_der`,
 /// certificate validity windows, intermediate CA constraints, and adjacent
 /// certificate chain links in a donor `DeviceAuthMessage`.
 ///
@@ -392,12 +204,15 @@ pub fn parse_x509_der<'a>(der: &'a [u8], label: &str) -> Result<X509Certificate<
 /// invalid signature, expired certs, non-CA intermediates, or broken chain links)
 /// return `Ok(VerificationSummary)` with `sender_nonce_matched`,
 /// `signature_verified`, and/or `chain_verified` set to `false`; callers must
-/// check all three flags before trusting the response.
+/// check [`VerificationSummary::fully_verified`] before trusting the response.
 ///
-/// Note: `aws-lc-rs` enforces digest-length salt (`hLen`) for `RSASSA_PSS`
+/// `aws-lc-rs` enforces digest-length salt (`hLen`) for `RSASSA_PSS`
 /// verification, and `vibecast-signer` bundles no Google Cast Root CA anchor;
 /// callers should pin the donor via `--sync-key-path` and/or
 /// `expected_tls_cert_sha256`.
+///
+/// An empty `nonce` matches a response that omits it; the response is then not bound
+/// to a specific challenge.
 pub fn verify_device_auth_response(
     device_auth_payload: &[u8],
     nonce: &[u8],
@@ -410,7 +225,7 @@ pub fn verify_device_auth_response(
 /// response's `(signature_algorithm, hash_algorithm)` to match `expected_algs`
 /// when provided. A mismatch against `expected_algs` returns
 /// `Ok(VerificationSummary)` with `signature_verified` set to `false` (not
-/// `Err`), so callers must inspect all three verification flags before
+/// `Err`), so callers must check [`VerificationSummary::fully_verified`] before
 /// trusting the response.
 pub fn verify_device_auth_response_for_challenge(
     device_auth_payload: &[u8],
@@ -464,7 +279,7 @@ pub(crate) fn verify_device_auth_response_with_spki(
     }
 
     let returned_nonce = response.sender_nonce.as_deref().unwrap_or(&[]);
-    let sender_nonce_matched = !returned_nonce.is_empty() && returned_nonce == nonce;
+    let sender_nonce_matched = returned_nonce == nonce;
 
     let sig_alg = response
         .signature_algorithm
@@ -480,13 +295,11 @@ pub(crate) fn verify_device_auth_response_with_spki(
     signed_data.extend_from_slice(tls_cert_der);
 
     let signature_verified = algs_matched
-        && verify_rsa_signature(
-            &response.signature,
-            &client_cert,
-            &signed_data,
-            sig_alg,
-            hash_alg,
-        );
+        && response_verification_alg(sig_alg, hash_alg).is_some_and(|alg| {
+            // The inner PKCS#1 `RSAPublicKey`, without its `SubjectPublicKeyInfo` wrapper.
+            let key = client_cert.public_key().subject_public_key.data.as_ref();
+            verify_with_alg(alg, key, &signed_data, &response.signature)
+        });
 
     let now = now_unix();
     let validity_ok = is_cert_valid_at(&tls_cert, now)
@@ -564,55 +377,28 @@ fn is_valid_ca_cert(cert: &X509Certificate<'_>, non_self_issued_cas_below: usize
     }
 }
 
-fn verify_rsa_signature(
-    sig: &[u8],
-    cert: &X509Certificate<'_>,
-    signed_data: &[u8],
+// The `1024_8192` PKCS#1 v1.5 verifiers accept every key size from 1024 to 8192 bits.
+static RSA_PKCS1_SHA1: &dyn signature::VerificationAlgorithm =
+    &signature::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY;
+static RSA_PKCS1_SHA256: &dyn signature::VerificationAlgorithm =
+    &signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY;
+
+/// The verifier for a Cast `(signature_algorithm, hash_algorithm)` pair, or `None` if
+/// the pair is not supported.
+fn response_verification_alg(
     signature_algorithm: i32,
     hash_algorithm: i32,
-) -> bool {
-    if sig.is_empty() {
-        return false;
-    }
-    // `aws-lc-rs` RSA verification takes the inner RSAPublicKey PKCS#1 bitstring,
-    // NOT the outer SubjectPublicKeyInfo wrapper.
-    let key_bytes = cert.public_key().subject_public_key.data.as_ref();
-    match (signature_algorithm, hash_algorithm) {
-        (1, 1) => {
-            verify_rsa_pkcs1_with_fallback(key_bytes, signed_data, sig, HashAlgorithm::Sha256)
+) -> Option<&'static dyn signature::VerificationAlgorithm> {
+    let sig_alg = SignatureAlgorithm::try_from(signature_algorithm).ok()?;
+    let hash_alg = HashAlgorithm::try_from(hash_algorithm).ok()?;
+    match (sig_alg, hash_alg) {
+        (SignatureAlgorithm::RsassaPkcs1v15, HashAlgorithm::Sha1) => Some(RSA_PKCS1_SHA1),
+        (SignatureAlgorithm::RsassaPkcs1v15, HashAlgorithm::Sha256) => Some(RSA_PKCS1_SHA256),
+        (SignatureAlgorithm::RsassaPss, HashAlgorithm::Sha256) => {
+            Some(&signature::RSA_PSS_2048_8192_SHA256)
         }
-        (1, 0) => verify_rsa_pkcs1_with_fallback(key_bytes, signed_data, sig, HashAlgorithm::Sha1),
-        (2, 1) => verify_with_alg(
-            &signature::RSA_PSS_2048_8192_SHA256,
-            key_bytes,
-            signed_data,
-            sig,
-        ),
-        _ => false,
+        _ => None,
     }
-}
-
-fn verify_rsa_pkcs1_with_fallback(
-    public_key_bytes: &[u8],
-    message: &[u8],
-    sig: &[u8],
-    hash_alg: HashAlgorithm,
-) -> bool {
-    let (primary, legacy): (
-        &'static dyn signature::VerificationAlgorithm,
-        &'static dyn signature::VerificationAlgorithm,
-    ) = match hash_alg {
-        HashAlgorithm::Sha1 => (
-            &signature::RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY,
-            &signature::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
-        ),
-        HashAlgorithm::Sha256 => (
-            &signature::RSA_PKCS1_2048_8192_SHA256,
-            &signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
-        ),
-    };
-    verify_with_alg(primary, public_key_bytes, message, sig)
-        || verify_with_alg(legacy, public_key_bytes, message, sig)
 }
 
 fn algorithm_identifiers_match(
@@ -636,162 +422,43 @@ fn algorithm_identifiers_match(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PssHash {
-    Sha1,
-    Sha256,
-}
+// The fields of the only `RSASSA-PSS-params` (RFC 4055 section 3.1) that `aws-lc-rs`
+// can verify: SHA-256, MGF1 with SHA-256, a 32-byte salt and trailerField 1. DER leaves
+// one choice per hash identifier, an explicit NULL parameter or none.
+const PSS_HASH_SHA256: [&[u8]; 2] = [
+    &[
+        0xa0, 0x0f, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+        0x05, 0x00,
+    ],
+    &[
+        0xa0, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+    ],
+];
+const PSS_MGF1_SHA256: [&[u8]; 2] = [
+    &[
+        0xa1, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08,
+        0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,
+    ],
+    &[
+        0xa1, 0x1a, 0x30, 0x18, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08,
+        0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+    ],
+];
+const PSS_SALT_LENGTH_32: &[u8] = &[0xa2, 0x03, 0x02, 0x01, 0x20];
+/// trailerField 1 is the default; an explicit encoding is accepted too.
+const PSS_TRAILER_FIELD_1: &[u8] = &[0xa3, 0x03, 0x02, 0x01, 0x01];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RsassaPssParams {
-    hash: PssHash,
-    salt_length: u32,
-}
-
-/// Read one DER TLV element `(tag_byte, content, rest)` with strict DER length rules.
-pub(crate) fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&tag, after_tag) = input.split_first()?;
-    let (&len_byte, after_len_byte) = after_tag.split_first()?;
-    let (len, content_start) = if len_byte < 0x80 {
-        (usize::from(len_byte), after_len_byte)
-    } else if len_byte == 0x80 || len_byte == 0xff {
-        // Indefinite length (0x80) and reserved (0xff) are invalid in DER.
-        return None;
-    } else {
-        let count = usize::from(len_byte & 0x7f);
-        let (len_bytes, rest) = after_len_byte.split_at_checked(count)?;
-        // DER requires minimal length encoding: no leading zero byte and value >= 0x80.
-        if *len_bytes.first()? == 0 {
-            return None;
-        }
-        let mut val: usize = 0;
-        for &b in len_bytes {
-            val = val.checked_mul(256)?.checked_add(usize::from(b))?;
-        }
-        if val < 0x80 {
-            return None;
-        }
-        (val, rest)
-    };
-    let (content, rest) = content_start.split_at_checked(len)?;
-    Some((tag, content, rest))
-}
-
-fn read_der_exact_tlv(input: &[u8], expected_tag: u8) -> Option<&[u8]> {
-    let (tag, content, rest) = read_der_tlv(input)?;
-    if tag != expected_tag || !rest.is_empty() {
-        return None;
+/// Whether `content`, the content of an `RSASSA-PSS-params` SEQUENCE, is one that
+/// `aws-lc-rs` can verify. The bytes are compared because `x509-parser`'s own
+/// `RsaSsaPssParams` skips data it does not expect.
+fn is_supported_pss_params(content: &[u8]) -> bool {
+    fn strip_any<'a>(input: &'a [u8], fields: &[&[u8]]) -> Option<&'a [u8]> {
+        fields.iter().find_map(|&field| input.strip_prefix(field))
     }
-    Some(content)
-}
-
-fn parse_der_non_negative_u32(input: &[u8]) -> Option<u32> {
-    let content = read_der_exact_tlv(input, 0x02)?;
-    let (&first, rest) = content.split_first()?;
-    // Reject negative INTEGER (sign bit set).
-    if first & 0x80 != 0 {
-        return None;
-    }
-    let digits = if first == 0 {
-        match rest.first() {
-            Some(&next) if next & 0x80 != 0 => rest,
-            None => content,
-            _ => return None,
-        }
-    } else {
-        content
-    };
-    let mut val: u32 = 0;
-    for &b in digits {
-        val = val.checked_mul(256)?.checked_add(u32::from(b))?;
-    }
-    Some(val)
-}
-
-fn parse_der_algorithm_id(input: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
-    let seq = read_der_exact_tlv(input, 0x30)?;
-    let (oid_tag, oid_bytes, rem) = read_der_tlv(seq)?;
-    if oid_tag != 0x06 || oid_bytes.is_empty() {
-        return None;
-    }
-    if rem.is_empty() {
-        return Some((oid_bytes, None));
-    }
-    let (_param_tag, _param_content, after_param) = read_der_tlv(rem)?;
-    if !after_param.is_empty() {
-        return None;
-    }
-    Some((oid_bytes, Some(rem)))
-}
-
-fn parse_pss_hash_alg(alg_id_der: &[u8]) -> Option<PssHash> {
-    let (oid, params) = parse_der_algorithm_id(alg_id_der)?;
-    if let Some(p) = params {
-        if p != [0x05, 0x00] {
-            return None;
-        }
-    }
-    match oid {
-        OID_SHA1_DER => Some(PssHash::Sha1),
-        OID_SHA256_DER => Some(PssHash::Sha256),
-        _ => None,
-    }
-}
-
-/// Parse DER-encoded `RSASSA-PSS-params` SEQUENCE content bytes (RFC 4055 §3.1).
-///
-/// Accepts SHA-1 and SHA-256 (rejecting SHA-224/384/512 and other digests) and
-/// permits explicitly encoded `DEFAULT` fields.
-fn parse_rsassa_pss_params_bytes(mut rest: &[u8]) -> Option<RsassaPssParams> {
-    let mut hash_alg: Option<PssHash> = None;
-    let mut mgf1_hash: Option<PssHash> = None;
-    let mut salt_length: Option<u32> = None;
-    let mut trailer_field: Option<u32> = None;
-    let mut last_idx: Option<u8> = None;
-
-    while !rest.is_empty() {
-        let (tag, content, after) = read_der_tlv(rest)?;
-        let field_idx = match tag {
-            0xa0 => 0,
-            0xa1 => 1,
-            0xa2 => 2,
-            0xa3 => 3,
-            _ => return None,
-        };
-        if last_idx.is_some_and(|prev| field_idx <= prev) {
-            return None;
-        }
-        last_idx = Some(field_idx);
-
-        match field_idx {
-            0 => hash_alg = Some(parse_pss_hash_alg(content)?),
-            1 => {
-                let (mgf_oid, mgf_params) = parse_der_algorithm_id(content)?;
-                if mgf_oid != OID_MGF1_DER {
-                    return None;
-                }
-                mgf1_hash = Some(parse_pss_hash_alg(mgf_params?)?);
-            }
-            2 => salt_length = Some(parse_der_non_negative_u32(content)?),
-            3 => trailer_field = Some(parse_der_non_negative_u32(content)?),
-            _ => return None,
-        }
-        rest = after;
-    }
-
-    let hash = hash_alg.unwrap_or(PssHash::Sha1);
-    let mgf_hash = mgf1_hash.unwrap_or(PssHash::Sha1);
-    let salt_len = salt_length.unwrap_or(20);
-    let trailer = trailer_field.unwrap_or(1);
-
-    if trailer != 1 || mgf_hash != hash {
-        return None;
-    }
-
-    Some(RsassaPssParams {
-        hash,
-        salt_length: salt_len,
-    })
+    strip_any(content, &PSS_HASH_SHA256)
+        .and_then(|rest| strip_any(rest, &PSS_MGF1_SHA256))
+        .and_then(|rest| rest.strip_prefix(PSS_SALT_LENGTH_32))
+        .is_some_and(|trailer| trailer.is_empty() || trailer == PSS_TRAILER_FIELD_1)
 }
 
 fn verify_rsassa_pss_cert_signature(
@@ -809,17 +476,8 @@ fn verify_rsassa_pss_cert_signature(
     {
         return false;
     }
-    let Some(pss) = parse_rsassa_pss_params_bytes(any.data) else {
-        return false;
-    };
-    match pss.hash {
-        // `aws-lc-rs` hardcodes RSA_PSS_SALTLEN_DIGEST (32 bytes for SHA-256).
-        PssHash::Sha256 if pss.salt_length == 32 => {
-            verify_with_alg(&signature::RSA_PSS_2048_8192_SHA256, issuer_key, tbs, sig)
-        }
-        // `aws-lc-rs` has no RSA-PSS-SHA1 verifier and does not support custom salt lengths.
-        _ => false,
-    }
+    is_supported_pss_params(any.data)
+        && verify_with_alg(&signature::RSA_PSS_2048_8192_SHA256, issuer_key, tbs, sig)
 }
 
 fn verify_issued_by(child: &X509Certificate<'_>, issuer: &X509Certificate<'_>) -> bool {
@@ -834,12 +492,8 @@ fn verify_issued_by(child: &X509Certificate<'_>, issuer: &X509Certificate<'_>) -
     let issuer_key = issuer.public_key().subject_public_key.data.as_ref();
 
     match child.signature_algorithm.algorithm.as_bytes() {
-        OID_RSA_SHA1_DER => {
-            verify_rsa_pkcs1_with_fallback(issuer_key, tbs, sig, HashAlgorithm::Sha1)
-        }
-        OID_RSA_SHA256_DER => {
-            verify_rsa_pkcs1_with_fallback(issuer_key, tbs, sig, HashAlgorithm::Sha256)
-        }
+        OID_RSA_SHA1_DER => verify_with_alg(RSA_PKCS1_SHA1, issuer_key, tbs, sig),
+        OID_RSA_SHA256_DER => verify_with_alg(RSA_PKCS1_SHA256, issuer_key, tbs, sig),
         OID_RSA_SHA384_DER => {
             verify_with_alg(&signature::RSA_PKCS1_2048_8192_SHA384, issuer_key, tbs, sig)
         }
@@ -951,197 +605,29 @@ mod tests {
         let parse_err = parse_challenge(&make_raw(Some(2), Some(0))).unwrap_err();
         assert_eq!(build_err.to_string(), parse_err.to_string());
 
-        // Missing/empty sender_nonce is rejected.
-        let empty_nonce = DeviceAuthMessage {
-            challenge: Some(AuthChallenge {
-                signature_algorithm: Some(1),
-                sender_nonce: Some(Vec::new()),
-                hash_algorithm: Some(1),
-            }),
-            response: None,
-            error: None,
+        // sender_nonce is optional, but bounded.
+        let make_nonce = |sender_nonce| {
+            DeviceAuthMessage {
+                challenge: Some(AuthChallenge {
+                    signature_algorithm: Some(1),
+                    sender_nonce,
+                    hash_algorithm: Some(1),
+                }),
+                response: None,
+                error: None,
+            }
+            .encode_to_vec()
+        };
+        for absent in [None, Some(Vec::new())] {
+            let (nonce, _, _) = parse_challenge(&make_nonce(absent)).unwrap();
+            assert!(nonce.is_empty());
         }
-        .encode_to_vec();
-        assert!(parse_challenge(&empty_nonce).is_err());
+        assert!(parse_challenge(&make_nonce(Some(vec![1; MAX_NONCE_BYTES + 1]))).is_err());
 
         // Omitted optional algs default to (PKCS1v15=1, SHA1=0).
         let (nonce, sig_alg, hash_alg) = parse_challenge(&make_raw(None, None)).unwrap();
         assert_eq!(nonce, b"nonce-123");
         assert_eq!((sig_alg, hash_alg), (1, 0));
-    }
-
-    #[test]
-    fn crl_splice_preserves_unknown_fields_and_handles_edge_cases() {
-        let mut resp_inner = Vec::new();
-        // Known fields: 1 (signature), 2 (cert), 7 (first old crl).
-        resp_inner.extend_from_slice(&[0x0a, 0x03, b's', b'i', b'g']);
-        resp_inner.extend_from_slice(&[0x12, 0x04, b'c', b'e', b'r', b't']);
-        // Unknown fields in AuthResponse:
-        // field 10 varint (wire type 0): (10 << 3) | 0 = 0x50
-        let unk_r_varint = [0x50, 0xac, 0x02];
-        // field 11 fixed64 (wire type 1): (11 << 3) | 1 = 0x59
-        let unk_r_fixed64 = [0x59, 1, 2, 3, 4, 5, 6, 7, 8];
-        // field 12 length-delimited (wire type 2): (12 << 3) | 2 = 0x62
-        let unk_r_bytes = [0x62, 0x03, 0xaa, 0xbb, 0xcc];
-        // field 13 fixed32 (wire type 5): (13 << 3) | 5 = 0x6d
-        let unk_r_fixed32 = [0x6d, 0xde, 0xad, 0xbe, 0xef];
-        resp_inner.extend_from_slice(&unk_r_varint);
-        resp_inner.extend_from_slice(&[0x3a, 0x04, b'o', b'l', b'd', b'1']);
-        resp_inner.extend_from_slice(&unk_r_fixed64);
-        resp_inner.extend_from_slice(&unk_r_bytes);
-        resp_inner.extend_from_slice(&[0x3a, 0x04, b'o', b'l', b'd', b'2']);
-        resp_inner.extend_from_slice(&unk_r_fixed32);
-
-        // Unknown fields in DeviceAuthMessage:
-        // field 20 varint (0): (20 << 3) | 0 = 0xa0, 0x01
-        let unk_m_varint = [0xa0, 0x01, 0x7f];
-        // field 21 fixed64 (1): (21 << 3) | 1 = 0xa9, 0x01
-        let unk_m_fixed64 = [0xa9, 0x01, 8, 7, 6, 5, 4, 3, 2, 1];
-        // field 22 length-delimited (2): (22 << 3) | 2 = 0xb2, 0x01
-        let unk_m_bytes = [0xb2, 0x01, 0x02, 0x42, 0x43];
-        // field 23 fixed32 (5): (23 << 3) | 5 = 0xbd, 0x01
-        let unk_m_fixed32 = [0xbd, 0x01, 0xca, 0xfe, 0xba, 0xbe];
-
-        let mut msg = Vec::new();
-        msg.extend_from_slice(&unk_m_varint);
-        msg.extend_from_slice(&unk_m_fixed64);
-        msg.push(0x12);
-        encode_varint(resp_inner.len() as u64, &mut msg);
-        msg.extend_from_slice(&resp_inner);
-        msg.extend_from_slice(&unk_m_bytes);
-        msg.extend_from_slice(&unk_m_fixed32);
-
-        let contains_slice =
-            |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
-
-        // Replace with Some(new_crl).
-        let replaced = replace_auth_response_crl(&msg, Some(b"new-crl")).unwrap();
-        for unk in [
-            &unk_m_varint[..],
-            &unk_m_fixed64[..],
-            &unk_m_bytes[..],
-            &unk_m_fixed32[..],
-        ] {
-            assert!(contains_slice(&replaced, unk));
-        }
-        for unk in [
-            &unk_r_varint[..],
-            &unk_r_fixed64[..],
-            &unk_r_bytes[..],
-            &unk_r_fixed32[..],
-        ] {
-            assert!(contains_slice(&replaced, unk));
-        }
-        assert!(!contains_slice(&replaced, b"old1"));
-        assert!(!contains_slice(&replaced, b"old2"));
-        let decoded = DeviceAuthMessage::decode(replaced.as_slice()).unwrap();
-        assert_eq!(
-            decoded.response.unwrap().crl.as_deref(),
-            Some(&b"new-crl"[..])
-        );
-
-        // Replace with Some(&[]) encodes field 7 with length 0.
-        let empty = replace_auth_response_crl(&msg, Some(&[])).unwrap();
-        let decoded_empty = DeviceAuthMessage::decode(empty.as_slice()).unwrap();
-        assert_eq!(
-            decoded_empty.response.unwrap().crl.as_deref(),
-            Some(&[][..])
-        );
-
-        // Strip with None omits field 7 completely while keeping unknown fields.
-        let stripped = replace_auth_response_crl(&msg, None).unwrap();
-        for unk in [
-            &unk_m_varint[..],
-            &unk_m_fixed64[..],
-            &unk_m_bytes[..],
-            &unk_m_fixed32[..],
-        ] {
-            assert!(contains_slice(&stripped, unk));
-        }
-        for unk in [
-            &unk_r_varint[..],
-            &unk_r_fixed64[..],
-            &unk_r_bytes[..],
-            &unk_r_fixed32[..],
-        ] {
-            assert!(contains_slice(&stripped, unk));
-        }
-        let decoded_stripped = DeviceAuthMessage::decode(stripped.as_slice()).unwrap();
-        assert!(decoded_stripped.response.unwrap().crl.is_none());
-
-        // Multiple field 2 (response) occurrences: strips CRL from both, appends only to last.
-        let mut multi = Vec::new();
-        multi.extend_from_slice(&[0x12, 0x06, 0x3a, 0x04, b'o', b'l', b'd', b'1']);
-        multi.extend_from_slice(&[0x12, 0x06, 0x0a, 0x01, b's', 0x12, 0x01, b'c']);
-        let multi_replaced = replace_auth_response_crl(&multi, Some(b"last")).unwrap();
-        let mut pos = 0;
-        let mut crls = Vec::new();
-        while pos < multi_replaced.len() {
-            let f = read_proto_field(&multi_replaced, &mut pos).unwrap();
-            assert_eq!(f.number, 2);
-            let (ps, pe) = f.payload.unwrap();
-            let inner = &multi_replaced[ps..pe];
-            let mut ipos = 0;
-            let mut found = None;
-            while ipos < inner.len() {
-                let inf = read_proto_field(inner, &mut ipos).unwrap();
-                if inf.number == 7 {
-                    let (cs, ce) = inf.payload.unwrap();
-                    found = Some(inner[cs..ce].to_vec());
-                }
-            }
-            crls.push(found);
-        }
-        assert_eq!(crls, vec![None, Some(b"last".to_vec())]);
-    }
-
-    #[test]
-    fn crl_splice_rejects_malformed_wire_data() {
-        let cases: &[&[u8]] = &[
-            // Missing AuthResponse.
-            &[],
-            &[0x50, 0x01],
-            // Truncated varint tag / value.
-            &[0x80],
-            &[0x50, 0x80],
-            // Truncated fixed64 / fixed32.
-            &[0x59, 1, 2, 3],
-            &[0x6d, 1, 2],
-            // Truncated length-delimited payload.
-            &[0x12, 0x05, 0x0a, 0x01],
-            // Deprecated group wire types (3, 4) and invalid wire types (6, 7).
-            &[0x13],
-            &[0x14],
-            &[0x16],
-            &[0x17],
-            // Field number 0.
-            &[0x00, 0x00],
-            // Wrong wire type for field 2 (response).
-            &[0x10, 0x01],
-            // Wrong wire type for field 7 (crl) inside response.
-            &[0x12, 0x02, 0x38, 0x01],
-            // Overlong varint (>10 bytes).
-            &[
-                0x50, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01,
-            ],
-            // 10th varint byte > 1 (u64 overflow).
-            &[
-                0x50, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02,
-            ],
-            // Length overflow (u64::MAX).
-            &[
-                0x12, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
-            ],
-        ];
-        for case in cases {
-            assert!(
-                matches!(
-                    replace_auth_response_crl(case, Some(b"crl")),
-                    Err(SignerError::Donor(_))
-                ),
-                "expected SignerError::Donor for malformed input: {case:02x?}"
-            );
-        }
     }
 
     fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -1162,136 +648,153 @@ mod tests {
         out
     }
 
-    #[test]
-    fn rsassa_pss_params_parser_validation() {
-        let alg_id = |oid: &[u8], param: Option<&[u8]>| {
-            let mut body = der_tlv(0x06, oid);
-            if let Some(p) = param {
-                body.extend_from_slice(p);
+    const SHA1_OID: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
+    const SHA256_OID: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+    const SHA384_OID: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+    const MGF1_OID: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+    const NULL: &[u8] = &[0x05, 0x00];
+
+    fn alg_id(oid: &[u8], param: &[u8]) -> Vec<u8> {
+        der_tlv(0x30, &[&der_tlv(0x06, oid), param].concat())
+    }
+
+    /// Every DER encoding of the supported parameters, built field by field.
+    fn supported_pss_params() -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for hash_param in [NULL, &[]] {
+            for mgf_hash_param in [NULL, &[]] {
+                for trailer in [Vec::new(), der_tlv(0xa3, &der_tlv(0x02, &[1]))] {
+                    let mgf = alg_id(MGF1_OID, &alg_id(SHA256_OID, mgf_hash_param));
+                    out.push(
+                        [
+                            der_tlv(0xa0, &alg_id(SHA256_OID, hash_param)),
+                            der_tlv(0xa1, &mgf),
+                            der_tlv(0xa2, &der_tlv(0x02, &[32])),
+                            trailer,
+                        ]
+                        .concat(),
+                    );
+                }
             }
-            der_tlv(0x30, &body)
+        }
+        out
+    }
+
+    #[test]
+    fn pss_params_accept_only_the_supported_encodings() {
+        let supported = supported_pss_params();
+        assert_eq!(supported.len(), 8);
+        for params in &supported {
+            assert!(is_supported_pss_params(params), "{params:02x?}");
+        }
+
+        // Any change of one byte, and any cut or extra byte, is refused unless it
+        // gives another supported encoding.
+        let check = |changed: &[u8]| {
+            let expected = supported.iter().any(|p| p == changed);
+            assert_eq!(is_supported_pss_params(changed), expected, "{changed:02x?}");
         };
-        let sha1_alg = alg_id(OID_SHA1_DER, Some(&[0x05, 0x00]));
-        let sha256_alg = alg_id(OID_SHA256_DER, Some(&[0x05, 0x00]));
-        let sha384_alg = alg_id(
-            &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02],
-            Some(&[0x05, 0x00]),
-        );
-        let mgf1_sha1 = alg_id(OID_MGF1_DER, Some(&sha1_alg));
-        let mgf1_sha256 = alg_id(OID_MGF1_DER, Some(&sha256_alg));
+        for params in &supported {
+            for at in 0..=params.len() {
+                check(&params[..at]);
+                for byte in 0..=u8::MAX {
+                    let mut extra = params.clone();
+                    extra.insert(at, byte);
+                    check(&extra);
+                    if at < params.len() {
+                        let mut changed = params.clone();
+                        changed[at] = byte;
+                        check(&changed);
+                    }
+                }
+            }
+        }
+    }
 
-        // Empty SEQUENCE -> defaults (SHA-1, MGF1-SHA-1, saltLength=20, trailerField=1).
-        assert_eq!(
-            parse_rsassa_pss_params_bytes(&[]),
-            Some(RsassaPssParams {
-                hash: PssHash::Sha1,
-                salt_length: 20,
-            })
-        );
-
-        // Explicit SHA-256 with matching MGF1-SHA-256, saltLength=32, trailerField=1.
-        let mut pss_sha256 = Vec::new();
-        pss_sha256.extend_from_slice(&der_tlv(0xa0, &sha256_alg));
-        pss_sha256.extend_from_slice(&der_tlv(0xa1, &mgf1_sha256));
-        pss_sha256.extend_from_slice(&der_tlv(0xa2, &der_tlv(0x02, &[32])));
-        pss_sha256.extend_from_slice(&der_tlv(0xa3, &der_tlv(0x02, &[1])));
-        assert_eq!(
-            parse_rsassa_pss_params_bytes(&pss_sha256),
-            Some(RsassaPssParams {
-                hash: PssHash::Sha256,
-                salt_length: 32,
-            })
-        );
-
-        // Explicit SHA-1 without NULL param still accepted.
-        let mut pss_sha1_no_null = Vec::new();
-        pss_sha1_no_null.extend_from_slice(&der_tlv(0xa0, &alg_id(OID_SHA1_DER, None)));
-        pss_sha1_no_null.extend_from_slice(&der_tlv(
-            0xa1,
-            &alg_id(OID_MGF1_DER, Some(&alg_id(OID_SHA1_DER, None))),
-        ));
-        assert_eq!(
-            parse_rsassa_pss_params_bytes(&pss_sha1_no_null),
-            Some(RsassaPssParams {
-                hash: PssHash::Sha1,
-                salt_length: 20,
-            })
-        );
-
-        // MGF1 hash mismatch (SHA-256 hash, MGF1-SHA-1).
-        let mut mismatch = Vec::new();
-        mismatch.extend_from_slice(&der_tlv(0xa0, &sha256_alg));
-        mismatch.extend_from_slice(&der_tlv(0xa1, &mgf1_sha1));
-        assert_eq!(parse_rsassa_pss_params_bytes(&mismatch), None);
-
-        // Omitted MGF1 defaults to SHA-1 -> mismatches SHA-256 hash.
-        assert_eq!(
-            parse_rsassa_pss_params_bytes(&der_tlv(0xa0, &sha256_alg)),
-            None
-        );
-
-        // Non-MGF1 maskGenAlgorithm rejected.
-        let bad_mgf = alg_id(OID_SHA256_DER, Some(&sha256_alg));
-        assert_eq!(
-            parse_rsassa_pss_params_bytes(&der_tlv(0xa1, &bad_mgf)),
-            None
-        );
-
-        // Unsupported hash OID (SHA-384) rejected.
-        let mut unsupported_hash = Vec::new();
-        unsupported_hash.extend_from_slice(&der_tlv(0xa0, &sha384_alg));
-        unsupported_hash
-            .extend_from_slice(&der_tlv(0xa1, &alg_id(OID_MGF1_DER, Some(&sha384_alg))));
-        assert_eq!(parse_rsassa_pss_params_bytes(&unsupported_hash), None);
-
-        // Bad trailerField (!= 1) rejected.
-        assert_eq!(
-            parse_rsassa_pss_params_bytes(&der_tlv(0xa3, &der_tlv(0x02, &[2]))),
-            None
-        );
-
-        // Negative, non-minimal, and overflowing saltLength rejected.
-        assert_eq!(
-            parse_rsassa_pss_params_bytes(&der_tlv(0xa2, &der_tlv(0x02, &[0x80]))),
-            None
-        );
-        assert_eq!(
-            parse_rsassa_pss_params_bytes(&der_tlv(0xa2, &der_tlv(0x02, &[0x00, 0x20]))),
-            None
-        );
-        assert_eq!(
-            parse_rsassa_pss_params_bytes(&der_tlv(0xa2, &der_tlv(0x02, &[1, 0, 0, 0, 0]))),
-            None
-        );
-
-        // Out-of-order / duplicate tags rejected.
-        let mut out_of_order = Vec::new();
-        out_of_order.extend_from_slice(&der_tlv(0xa1, &mgf1_sha1));
-        out_of_order.extend_from_slice(&der_tlv(0xa0, &sha1_alg));
-        assert_eq!(parse_rsassa_pss_params_bytes(&out_of_order), None);
-
-        let mut duplicate = Vec::new();
-        duplicate.extend_from_slice(&der_tlv(0xa2, &der_tlv(0x02, &[20])));
-        duplicate.extend_from_slice(&der_tlv(0xa2, &der_tlv(0x02, &[20])));
-        assert_eq!(parse_rsassa_pss_params_bytes(&duplicate), None);
-
-        // Incompatible saltLength for SHA-256 (aws-lc-rs requires 32) rejected in verifier.
-        let mut bad_salt_sha256 = Vec::new();
-        bad_salt_sha256.extend_from_slice(&der_tlv(0xa0, &sha256_alg));
-        bad_salt_sha256.extend_from_slice(&der_tlv(0xa1, &mgf1_sha256));
-        bad_salt_sha256.extend_from_slice(&der_tlv(0xa2, &der_tlv(0x02, &[20])));
-        let bad_salt_seq = der_tlv(0x30, &bad_salt_sha256);
-        let seq_any = Any::from_der(&bad_salt_seq).unwrap().1;
-        assert!(!verify_rsassa_pss_cert_signature(
-            Some(&seq_any),
-            &[],
-            &[],
-            &[]
+    #[test]
+    fn pss_params_reject_other_algorithms_and_malformed_fields() {
+        let hash = |oid| der_tlv(0xa0, &alg_id(oid, NULL));
+        let mgf = |oid| der_tlv(0xa1, &alg_id(MGF1_OID, &alg_id(oid, NULL)));
+        let salt = |int: &[u8]| der_tlv(0xa2, &der_tlv(0x02, int));
+        let trailer = |int: &[u8]| der_tlv(0xa3, &der_tlv(0x02, int));
+        let sha256 = hash(SHA256_OID);
+        let mgf_sha256 = mgf(SHA256_OID);
+        assert!(is_supported_pss_params(
+            &[&sha256[..], &mgf_sha256, &salt(&[32]), &trailer(&[1])].concat()
         ));
 
-        // Non-SEQUENCE / missing params rejected.
+        let not_mgf1 = der_tlv(0xa1, &alg_id(SHA256_OID, &alg_id(SHA256_OID, NULL)));
+        let no_mgf_hash = der_tlv(0xa1, &alg_id(MGF1_OID, &[]));
+        // 0x81 0x0d instead of 0x0d: a length DER does not allow.
+        let mut long_length = vec![0xa0, 0x10, 0x30, 0x81, 0x0d];
+        long_length.extend_from_slice(&sha256[4..]);
+        let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
+            ("all defaults (SHA-1)", vec![]),
+            ("SHA-1", vec![hash(SHA1_OID), mgf(SHA1_OID)]),
+            (
+                "SHA-384",
+                vec![hash(SHA384_OID), mgf(SHA384_OID), salt(&[48])],
+            ),
+            (
+                "MGF1 hash differs",
+                vec![sha256.clone(), mgf(SHA1_OID), salt(&[32])],
+            ),
+            ("hash omitted", vec![mgf_sha256.clone(), salt(&[32])]),
+            ("MGF omitted", vec![sha256.clone(), salt(&[32])]),
+            ("not MGF1", vec![sha256.clone(), not_mgf1, salt(&[32])]),
+            (
+                "MGF1 without hash",
+                vec![sha256.clone(), no_mgf_hash, salt(&[32])],
+            ),
+            (
+                "salt omitted (20)",
+                vec![sha256.clone(), mgf_sha256.clone()],
+            ),
+            (
+                "salt 20",
+                vec![sha256.clone(), mgf_sha256.clone(), salt(&[20])],
+            ),
+            (
+                "salt negative",
+                vec![sha256.clone(), mgf_sha256.clone(), salt(&[0x80])],
+            ),
+            (
+                "salt padded",
+                vec![sha256.clone(), mgf_sha256.clone(), salt(&[0, 32])],
+            ),
+            (
+                "salt overflows",
+                vec![sha256.clone(), mgf_sha256.clone(), salt(&[1, 0, 0, 0, 32])],
+            ),
+            (
+                "trailer 2",
+                vec![
+                    sha256.clone(),
+                    mgf_sha256.clone(),
+                    salt(&[32]),
+                    trailer(&[2]),
+                ],
+            ),
+            (
+                "out of order",
+                vec![mgf_sha256.clone(), sha256.clone(), salt(&[32])],
+            ),
+            (
+                "duplicate salt",
+                vec![sha256, mgf_sha256.clone(), salt(&[32]), salt(&[32])],
+            ),
+            (
+                "non-minimal length",
+                vec![long_length, mgf_sha256, salt(&[32])],
+            ),
+        ];
+        for (name, fields) in cases {
+            assert!(!is_supported_pss_params(&fields.concat()), "{name}");
+        }
+
+        // Missing or non-SEQUENCE parameters.
         assert!(!verify_rsassa_pss_cert_signature(None, &[], &[], &[]));
-        let null_any = Any::from_der(&[0x05, 0x00]).unwrap().1;
+        let null_any = Any::from_der(NULL).unwrap().1;
         assert!(!verify_rsassa_pss_cert_signature(
             Some(&null_any),
             &[],
@@ -1344,13 +847,12 @@ mod tests {
 
         // Splice an explicit NULL parameter into the outer `signatureAlgorithm`
         // without touching TBS or signature bytes (same OID, mismatched params).
-        let (cert_tag, cert_content, cert_rest) = read_der_tlv(&valid_der).unwrap();
-        assert_eq!(cert_tag, 0x30);
-        assert!(cert_rest.is_empty());
-        let (_tbs_tag, _tbs_content, after_tbs) = read_der_tlv(cert_content).unwrap();
+        let (_, cert_seq) = Any::from_der(&valid_der).unwrap();
+        let cert_content = cert_seq.data;
+        let (after_tbs, _tbs) = Any::from_der(cert_content).unwrap();
         let tbs_tlv = &cert_content[..cert_content.len() - after_tbs.len()];
-        let (alg_tag, alg_content, sig_val_tlv) = read_der_tlv(after_tbs).unwrap();
-        assert_eq!(alg_tag, 0x30);
+        let (sig_val_tlv, alg_seq) = Any::from_der(after_tbs).unwrap();
+        let alg_content = alg_seq.data;
 
         let mut tampered_alg_content = alg_content.to_vec();
         tampered_alg_content.extend_from_slice(&[0x05, 0x00]);
@@ -1396,35 +898,10 @@ mod tests {
         use aws_lc_rs::signature::{KeyPair as _, RSA_PSS_SHA256};
 
         let ca_kp = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
-        let sha256_alg = der_tlv(0x30, &der_tlv(0x06, OID_SHA256_DER));
-        let mgf1_sha256 = der_tlv(
-            0x30,
-            &[der_tlv(0x06, OID_MGF1_DER), sha256_alg.clone()].concat(),
-        );
-        let mut pss_params = Vec::new();
-        pss_params.extend_from_slice(&der_tlv(0xa0, &sha256_alg));
-        pss_params.extend_from_slice(&der_tlv(0xa1, &mgf1_sha256));
-        pss_params.extend_from_slice(&der_tlv(0xa2, &der_tlv(0x02, &[32])));
-        let pss_seq = der_tlv(0x30, &pss_params);
+        let pss_seq = der_tlv(0x30, &supported_pss_params()[0]);
         let seq_any = Any::from_der(&pss_seq).unwrap().1;
-
-        // Build SPKI DER for the ephemeral RSA-2048 public key.
-        let pkcs1_pub = ca_kp.public_key().as_ref();
-        let mut bit_str = Vec::with_capacity(1 + pkcs1_pub.len());
-        bit_str.push(0x00);
-        bit_str.extend_from_slice(pkcs1_pub);
-        let rsa_alg_id = der_tlv(
-            0x30,
-            &[
-                der_tlv(
-                    0x06,
-                    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
-                ),
-                vec![0x05, 0x00],
-            ]
-            .concat(),
-        );
-        let spki_der = der_tlv(0x30, &[rsa_alg_id, der_tlv(0x03, &bit_str)].concat());
+        // As in a parsed certificate, the key is the bare PKCS#1 `RSAPublicKey`.
+        let issuer_key = ca_kp.public_key().as_ref();
 
         let tbs = b"synthetic-tbs-certificate-bytes";
         let rng = SystemRandom::new();
@@ -1432,14 +909,14 @@ mod tests {
         ca_kp.sign(&RSA_PSS_SHA256, &rng, tbs, &mut sig).unwrap();
         assert!(verify_rsassa_pss_cert_signature(
             Some(&seq_any),
-            &spki_der,
+            issuer_key,
             tbs,
             &sig
         ));
         // Tampered TBS must fail verification.
         assert!(!verify_rsassa_pss_cert_signature(
             Some(&seq_any),
-            &spki_der,
+            issuer_key,
             b"tampered-tbs-bytes",
             &sig
         ));
@@ -1504,34 +981,5 @@ mod tests {
 
         assert!(!run_case(BasicConstraints::Constrained(0)).chain_verified);
         assert!(run_case(BasicConstraints::Constrained(1)).chain_verified);
-    }
-
-    #[test]
-    fn crl_replace_and_strip_preserve_other_fields() {
-        let msg = DeviceAuthMessage {
-            challenge: None,
-            response: Some(vibecast_proto::AuthResponse {
-                signature: b"sig".to_vec(),
-                client_auth_certificate: b"cert".to_vec(),
-                intermediate_certificate: vec![b"ica".to_vec()],
-                signature_algorithm: Some(1),
-                sender_nonce: Some(b"nonce".to_vec()),
-                hash_algorithm: Some(1),
-                crl: Some(b"old-crl".to_vec()),
-            }),
-            error: None,
-        }
-        .encode_to_vec();
-
-        let replaced = replace_auth_response_crl(&msg, Some(b"new-crl")).unwrap();
-        let decoded = DeviceAuthMessage::decode(replaced.as_slice()).unwrap();
-        let resp = decoded.response.unwrap();
-        assert_eq!(resp.crl.as_deref(), Some(&b"new-crl"[..]));
-        assert_eq!(resp.signature, b"sig");
-        assert_eq!(resp.sender_nonce.as_deref(), Some(&b"nonce"[..]));
-
-        let stripped = replace_auth_response_crl(&msg, None).unwrap();
-        let decoded = DeviceAuthMessage::decode(stripped.as_slice()).unwrap();
-        assert!(decoded.response.unwrap().crl.is_none());
     }
 }

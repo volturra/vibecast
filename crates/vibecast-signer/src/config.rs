@@ -10,6 +10,7 @@ use clap::{ArgAction, Parser};
 use serde::Deserialize;
 use vibecast_net::is_loopback_host_str;
 
+use crate::donor::parse_donor_endpoint;
 use crate::error::SignerError;
 
 /// Execution mode for `vibecast-signer`.
@@ -21,7 +22,7 @@ pub enum RunMode {
     BootstrapAdbKey,
 }
 
-/// Command-line flags matching `remote_cast_signer.py` (plus `--log-level`).
+/// Command-line flags.
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "vibecast-signer",
@@ -32,7 +33,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub config: Option<PathBuf>,
 
-    /// Donor Cast receiver IP/hostname.
+    /// Donor Cast receiver IP/hostname, without a port.
     #[arg(long)]
     pub donor_host: Option<String>,
 
@@ -40,7 +41,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub donor_port: Option<u16>,
 
-    /// Donor connect/exchange timeout in seconds (`0.001..=3600`; default: 5.0).
+    /// Donor connect/exchange timeout in seconds (`0.001..=3600`; default: 5.0). `provider = "external"` clients give up after a fixed 5 s, so a higher value does not help them.
     #[arg(long)]
     pub timeout: Option<f64>,
 
@@ -60,7 +61,7 @@ pub struct CliArgs {
     #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["self_test", "serve", "sync_tls"])]
     pub bootstrap_adb_key: bool,
 
-    /// Loopback bind address for `--serve` (default: `127.0.0.1`).
+    /// Loopback bind address for `--serve` (default: `127.0.0.1`). A name such as `localhost` binds only the first of its addresses that works.
     #[arg(long)]
     pub listen_host: Option<String>,
 
@@ -72,11 +73,11 @@ pub struct CliArgs {
     #[arg(long)]
     pub sync_cert_path: Option<PathBuf>,
 
-    /// Validate synced cert SPKI against this local private key PEM.
+    /// Private key PEM that the donor certificate must match (SPKI). Checked on every cert sync, `/health`, `/identity` and `/sign`, and by `--self-test` and `--sync-tls`.
     #[arg(long)]
     pub sync_key_path: Option<PathBuf>,
 
-    /// Bearer token file (0600, auto-created if missing); optional — when omitted, `--serve` runs without bearer auth.
+    /// Bearer token file (0600, auto-created if missing), read once at startup; optional — when omitted, `--serve` runs without bearer auth.
     #[arg(long)]
     pub token_file: Option<PathBuf>,
 
@@ -88,19 +89,19 @@ pub struct CliArgs {
     #[arg(long)]
     pub adb_serial: Option<String>,
 
-    /// Output PKCS#8 PEM path for `--bootstrap-adb-key`.
+    /// Output PKCS#8 PEM path for `--bootstrap-adb-key` (an error in other modes).
     #[arg(long)]
     pub key_out: Option<PathBuf>,
 
-    /// Output X.509 PEM path for `--sync-tls` or paired `--bootstrap-adb-key`.
+    /// Output X.509 PEM path for `--sync-tls` or paired `--bootstrap-adb-key` (an error in other modes).
     #[arg(long)]
     pub cert_out: Option<PathBuf>,
 
-    /// Existing private key PEM to validate against in `--sync-tls` mode.
+    /// Existing private key PEM to validate against in `--sync-tls` mode (default: the configured `--sync-key-path`).
     #[arg(long)]
     pub key_path: Option<PathBuf>,
 
-    /// Log level (`trace|debug|info|warn|error`); overrides `RUST_LOG`.
+    /// Log level (`trace|debug|info|warn|error|off`) or comma-separated `tracing` filter directives such as `vibecast_signer=debug,warn`; overrides `RUST_LOG`.
     #[arg(long)]
     pub log_level: Option<String>,
 }
@@ -121,7 +122,8 @@ pub struct SignerTomlConfig {
     pub adb_serial: Option<String>,
 }
 
-/// Resolved and validated runtime settings.
+/// Resolved runtime settings. The listen and poll settings are validated only for
+/// [`RunMode::Serve`].
 #[derive(Debug, Clone)]
 pub struct SignerSettings {
     pub mode: RunMode,
@@ -138,7 +140,6 @@ pub struct SignerSettings {
     pub key_out: Option<PathBuf>,
     pub cert_out: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
-    pub log_level: Option<String>,
 }
 
 fn default_config_path_from_home(home: Option<&OsStr>) -> Option<PathBuf> {
@@ -162,7 +163,7 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
         }
     } else if let Some(rest) = raw.strip_prefix("~/") {
         if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            return PathBuf::from(home).join(rest);
+            return PathBuf::from(home).join(rest.trim_start_matches('/'));
         }
     }
     path.to_path_buf()
@@ -214,8 +215,27 @@ fn load_toml_config(path: &Path) -> Result<SignerTomlConfig, SignerError> {
             path.display()
         ))
     })?;
-    toml::from_str(&text)
-        .map_err(|e| SignerError::BadRequest(format!("invalid TOML in {}: {e}", path.display())))
+    toml::from_str(&text).map_err(|e| {
+        // The error's `Display` quotes the offending source line, and some messages quote
+        // the value; either may hold a misplaced secret.
+        let start = e.span().map_or(0, |span| span.start);
+        let line = text.bytes().take(start).filter(|&b| b == b'\n').count() + 1;
+        SignerError::BadRequest(format!(
+            "invalid TOML in {} at line {line}: {}",
+            path.display(),
+            without_quoted_value(e.message())
+        ))
+    })
+}
+
+/// Drop the value from serde's "invalid type: string \"...\", expected u16".
+fn without_quoted_value(message: &str) -> String {
+    if message.starts_with("invalid type: ") || message.starts_with("invalid value: ") {
+        if let Some((_, expected)) = message.rsplit_once(", expected ") {
+            return format!("wrong type or value, expected {expected}");
+        }
+    }
+    message.to_owned()
 }
 
 fn load_toml_with_base_dir(path: &Path) -> Result<(SignerTomlConfig, PathBuf), SignerError> {
@@ -227,25 +247,40 @@ fn load_toml_with_base_dir(path: &Path) -> Result<(SignerTomlConfig, PathBuf), S
     Ok((parsed, parent))
 }
 
+/// Why the config at `path` cannot be used, or `None` if it is a file or does not
+/// exist. Opening the file may still fail.
+fn unreachable_config_error(path: &Path) -> Option<std::io::Error> {
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => Some(std::io::Error::other("not a regular file")),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound || path.is_symlink() => Some(err),
+        _ => None,
+    }
+}
+
 fn load_effective_toml_config(
     explicit_config: Option<PathBuf>,
     fallback_config_path: Option<&Path>,
 ) -> Result<(SignerTomlConfig, PathBuf), SignerError> {
     if let Some(cfg_path) = explicit_config {
-        if !cfg_path.is_file() {
-            return Err(SignerError::BadRequest(format!(
-                "signer config file not found: {}",
-                cfg_path.display()
-            )));
-        }
         return load_toml_with_base_dir(&cfg_path);
     }
 
     let fallback = fallback_config_path
         .map(Path::to_path_buf)
         .or_else(default_config_path);
-    if let Some(path) = fallback.filter(|p| p.is_file()) {
-        return load_toml_with_base_dir(&path);
+    if let Some(path) = fallback {
+        if path.is_file() {
+            return load_toml_with_base_dir(&path);
+        }
+        // Not fatal: the home directory of a sandboxed service (systemd
+        // `ProtectHome=true`) is unreadable whether or not it holds a config.
+        if let Some(err) = unreachable_config_error(&path) {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "cannot read the default signer config; continuing without its settings"
+            );
+        }
     }
     Ok((SignerTomlConfig::default(), PathBuf::from(".")))
 }
@@ -267,6 +302,10 @@ pub fn validate_loopback_bind_host(raw: &str) -> Result<String, SignerError> {
 }
 
 fn env_value_opt(env: &BTreeMap<String, String>, key: &str) -> Result<Option<String>, SignerError> {
+    debug_assert!(
+        KNOWN_SIGNER_ENV_VARS.contains(&key),
+        "{key} is missing from KNOWN_SIGNER_ENV_VARS"
+    );
     let Some(raw) = env.get(key) else {
         return Ok(None);
     };
@@ -284,10 +323,9 @@ fn env_value_opt(env: &BTreeMap<String, String>, key: &str) -> Result<Option<Str
 
 fn parse_env_u16(env: &BTreeMap<String, String>, key: &str) -> Result<Option<u16>, SignerError> {
     match env_value_opt(env, key)? {
-        Some(v) => v
-            .parse::<u16>()
-            .map(Some)
-            .map_err(|_| SignerError::BadRequest(format!("{key} must be an integer"))),
+        Some(v) => v.parse::<u16>().map(Some).map_err(|_| {
+            SignerError::BadRequest(format!("{key} must be an integer from 0 to 65535"))
+        }),
         None => Ok(None),
     }
 }
@@ -377,6 +415,9 @@ pub fn resolve_settings(
         toml_cfg.donor_host.as_deref(),
         "donor_host",
     )?;
+    if let Some(host) = donor_host.as_deref() {
+        parse_donor_endpoint(host)?;
+    }
 
     let donor_port = match args.donor_port {
         Some(v) => v,
@@ -498,6 +539,23 @@ pub fn resolve_settings(
         .as_deref()
         .map(|p| normalize_cli_path(p, "--key-path"))
         .transpose()?;
+    if key_path.is_some() && mode != RunMode::SyncTls {
+        return Err(SignerError::BadRequest(
+            "--key-path applies only to --sync-tls; pin --serve with --sync-key-path".into(),
+        ));
+    }
+
+    if key_out.is_some() && mode != RunMode::BootstrapAdbKey {
+        return Err(SignerError::BadRequest(
+            "--key-out applies only to --bootstrap-adb-key".into(),
+        ));
+    }
+    if cert_out.is_some() && !matches!(mode, RunMode::BootstrapAdbKey | RunMode::SyncTls) {
+        return Err(SignerError::BadRequest(
+            "--cert-out applies only to --sync-tls and --bootstrap-adb-key; use --sync-cert-path with --serve"
+                .into(),
+        ));
+    }
 
     Ok(SignerSettings {
         mode,
@@ -514,7 +572,6 @@ pub fn resolve_settings(
         key_out,
         cert_out,
         key_path,
-        log_level: args.log_level.clone(),
     })
 }
 
@@ -542,6 +599,9 @@ where
             continue;
         };
         if !KNOWN_SIGNER_ENV_VARS.contains(&key.as_str()) {
+            if key.starts_with("CAST_SIGNER_") {
+                tracing::warn!(%key, "ignoring unknown environment variable; is it misspelled?");
+            }
             continue;
         }
         let val = raw_val
@@ -554,7 +614,7 @@ where
 
 /// Snapshot known `CAST_SIGNER_*` environment variables.
 ///
-/// Skips unrelated and unknown non-UTF-8 environment entries, and returns
+/// Ignores every other variable, with a warning for an unknown `CAST_SIGNER_*` name. Returns
 /// `Err(SignerError::BadRequest)` if a known `CAST_SIGNER_*` variable contains
 /// non-UTF-8 bytes.
 pub fn current_signer_env() -> Result<BTreeMap<String, String>, SignerError> {
@@ -636,6 +696,22 @@ token_file = "signer.token"
         let args = CliArgs::parse_from(["vibecast-signer", "--config", cfg_path.to_str().unwrap()]);
         let err = resolve_settings(&args, &BTreeMap::new(), None).unwrap_err();
         assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn toml_parse_error_names_the_line_without_quoting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signer.toml");
+        for text in [
+            "donor_host = \"10.0.0.1\"\nbearer_token = \"hunter2-secret\"\n",
+            "donor_host = \"10.0.0.1\"\nhunter2-secret\n",
+            "donor_host = \"10.0.0.1\"\ndonor_port = \"hunter2, expected secret\"\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let msg = load_toml_config(&path).unwrap_err().to_string();
+            assert!(!msg.contains("hunter2"), "{msg}");
+            assert!(msg.contains("line 2"), "{msg}");
+        }
     }
 
     #[test]
@@ -841,6 +917,7 @@ token_file = "from-toml.token"
         let cfg_arg = format!("  {}  ", valid_cfg.display());
         let args = CliArgs::parse_from([
             "vibecast-signer",
+            "--sync-tls",
             "--config",
             &cfg_arg,
             "--sync-cert-path",
@@ -849,8 +926,6 @@ token_file = "from-toml.token"
             "  /tmp/device.key.pem  ",
             "--token-file",
             "  /tmp/signer.token  ",
-            "--key-out",
-            "  /tmp/out.key.pem  ",
             "--cert-out",
             "  /tmp/out.cert.pem  ",
             "--key-path",
@@ -869,10 +944,6 @@ token_file = "from-toml.token"
         assert_eq!(
             resolved.token_file.as_deref(),
             Some(Path::new("/tmp/signer.token"))
-        );
-        assert_eq!(
-            resolved.key_out.as_deref(),
-            Some(Path::new("/tmp/out.key.pem"))
         );
         assert_eq!(
             resolved.cert_out.as_deref(),
@@ -911,19 +982,7 @@ donor_port = 8123
             Some(dir.path().join("from-toml.cert.pem").as_path())
         );
 
-        for key in [
-            "CAST_SIGNER_CONFIG",
-            "CAST_SIGNER_DONOR_HOST",
-            "CAST_SIGNER_DONOR_PORT",
-            "CAST_SIGNER_TIMEOUT",
-            "CAST_SIGNER_LISTEN_HOST",
-            "CAST_SIGNER_LISTEN_PORT",
-            "CAST_SIGNER_SYNC_CERT_PATH",
-            "CAST_SIGNER_SYNC_KEY_PATH",
-            "CAST_SIGNER_TOKEN_FILE",
-            "CAST_SIGNER_CERT_POLL_SECONDS",
-            "CAST_SIGNER_ADB_SERIAL",
-        ] {
+        for &key in KNOWN_SIGNER_ENV_VARS {
             let mut ws_env = BTreeMap::new();
             ws_env.insert(key.into(), "   ".into());
             let err = resolve_settings(&args, &ws_env, Some(&cfg_path)).unwrap_err();
@@ -959,6 +1018,110 @@ donor_port = 8123
         let serve_bad_poll =
             CliArgs::parse_from(["vibecast-signer", "--serve", "--cert-poll-seconds=-1"]);
         assert!(resolve_settings(&serve_bad_poll, &BTreeMap::new(), Some(&missing)).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_donor_host_in_every_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.toml");
+        for mode_flag in [
+            "--serve",
+            "--sync-tls",
+            "--self-test",
+            "--bootstrap-adb-key",
+        ] {
+            for (host, ok) in [
+                ("10.0.30.40:8009", false),
+                ("http://10.0.30.40", false),
+                ("[::1", false),
+                ("10.0.30.40", true),
+                ("[2001:db8::1]", true),
+                ("donor.lan", true),
+            ] {
+                let args =
+                    CliArgs::parse_from(["vibecast-signer", mode_flag, "--donor-host", host]);
+                let res = resolve_settings(&args, &BTreeMap::new(), Some(&missing));
+                assert_eq!(res.is_ok(), ok, "{mode_flag} --donor-host {host}: {res:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn path_flags_are_rejected_in_modes_that_ignore_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.toml");
+        for (flag, modes) in [
+            ("--key-path", &["--sync-tls"][..]),
+            ("--key-out", &["--bootstrap-adb-key"]),
+            ("--cert-out", &["--sync-tls", "--bootstrap-adb-key"]),
+        ] {
+            for mode_flag in [
+                "--serve",
+                "--self-test",
+                "--bootstrap-adb-key",
+                "--sync-tls",
+            ] {
+                let args = CliArgs::parse_from(["vibecast-signer", mode_flag, flag, "file.pem"]);
+                let res = resolve_settings(&args, &BTreeMap::new(), Some(&missing));
+                assert_eq!(
+                    res.is_ok(),
+                    modes.contains(&mode_flag),
+                    "{mode_flag} {flag}: {res:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_explicit_config_error_names_the_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |path: &Path| {
+            load_effective_toml_config(Some(path.to_path_buf()), None)
+                .unwrap_err()
+                .to_string()
+        };
+        let missing = load(&dir.path().join("absent.toml"));
+        assert!(missing.contains("absent.toml"), "{missing}");
+        let directory = load(dir.path());
+        assert!(!directory.contains("not found"), "{directory}");
+    }
+
+    #[test]
+    fn out_of_range_env_port_error_gives_the_range() {
+        let env = BTreeMap::from([("CAST_SIGNER_DONOR_PORT".into(), "70000".into())]);
+        let err = parse_env_u16(&env, "CAST_SIGNER_DONOR_PORT").unwrap_err();
+        assert!(err.to_string().contains("65535"), "{err}");
+    }
+
+    #[test]
+    fn tilde_expansion_stays_inside_home() {
+        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+            return;
+        };
+        for path in ["~/signer.toml", "~//signer.toml"] {
+            assert_eq!(
+                expand_tilde(Path::new(path)),
+                Path::new(&home).join("signer.toml")
+            );
+        }
+    }
+
+    #[test]
+    fn unreachable_default_config_is_told_apart_from_an_absent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(unreachable_config_error(&file).is_none());
+        assert!(unreachable_config_error(&dir.path().join("absent.toml")).is_none());
+        assert!(unreachable_config_error(dir.path()).is_some());
+        #[cfg(unix)]
+        {
+            // `file` is not a directory, so the lookup fails without `NotFound`.
+            assert!(unreachable_config_error(&file.join("signer.toml")).is_some());
+            let dangling = dir.path().join("dangling.toml");
+            std::os::unix::fs::symlink(dir.path().join("gone"), &dangling).unwrap();
+            assert!(unreachable_config_error(&dangling).is_some());
+        }
     }
 
     #[test]

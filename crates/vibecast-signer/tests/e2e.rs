@@ -22,26 +22,31 @@ use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::Framed;
 use vibecast_platform::{ExternalAuthConfig, ExternalIdentityProvider, IdentityProvider};
 use vibecast_proto::cast_channel::cast_message::{PayloadType, ProtocolVersion};
 use vibecast_proto::{
-    AuthResponse, CastCodec, CastMessage, DeviceAuthMessage, HashAlgorithm, SignatureAlgorithm,
+    AuthChallenge, AuthResponse, CastCodec, CastMessage, DeviceAuthMessage, HashAlgorithm,
+    SignatureAlgorithm,
 };
 use vibecast_security::sha256_hex;
 use vibecast_signer::donor::{sync_cert_pem_from_donor, RemoteDonorSigner};
 use vibecast_signer::error::SignerError;
-use vibecast_signer::http::{create_router, CertSyncCoord, HttpAppConfig};
+use vibecast_signer::http::{
+    create_router, serve_http, spawn_cert_poller, CertSync, HttpAppConfig,
+};
 use vibecast_signer::keys::{
     cert_spki_sha256, encode_pem, load_or_create_token_file, DEFAULT_CAST_SHELL_CONF_PATH,
 };
 use vibecast_signer::proto::{
-    build_device_auth_challenge, replace_auth_response_crl, verify_device_auth_response,
+    build_device_auth_challenge, verify_device_auth_response,
     verify_device_auth_response_for_challenge, DEVICE_AUTH_NAMESPACE,
 };
 use vibecast_signer::selftest::run_self_test;
+
+type Tamper = fn(&mut CastMessage);
 
 struct DonorState {
     tls_cert_der: Vec<u8>,
@@ -50,6 +55,8 @@ struct DonorState {
     device_cert_der: Vec<u8>,
     intermediate_cert_der: Vec<u8>,
     crl: Option<Vec<u8>>,
+    /// Changes a reply after it was signed.
+    tamper: Option<Tamper>,
 }
 
 #[derive(Debug)]
@@ -171,6 +178,7 @@ impl FakeDonor {
             device_cert_der: dev_cert_der,
             intermediate_cert_der: ica_cert_der,
             crl: Some(b"donor-crl-v1".to_vec()),
+            tamper: None,
         }));
         let resolver = Arc::new(RwLock::new(make_certified_key(&tls_cert_der, &tls_pkcs8)));
 
@@ -208,7 +216,8 @@ impl FakeDonor {
                                 )
                                 .unwrap();
                                 let ch = req.challenge.unwrap();
-                                let nonce = ch.sender_nonce.unwrap();
+                                let sender_nonce = ch.sender_nonce;
+                                let nonce = sender_nonce.clone().unwrap_or_default();
                                 let sig_alg = ch.signature_algorithm.unwrap_or(SignatureAlgorithm::RsassaPkcs1v15 as i32);
                                 let hash_alg = ch.hash_algorithm.unwrap_or(HashAlgorithm::Sha1 as i32);
 
@@ -225,7 +234,7 @@ impl FakeDonor {
                                             client_auth_certificate: st.device_cert_der.clone(),
                                             intermediate_certificate: vec![st.intermediate_cert_der.clone()],
                                             signature_algorithm: Some(sig_alg),
-                                            sender_nonce: Some(nonce),
+                                            sender_nonce,
                                             hash_algorithm: Some(hash_alg),
                                             crl: st.crl.clone(),
                                         }),
@@ -234,7 +243,7 @@ impl FakeDonor {
                                     .encode_to_vec()
                                 };
 
-                                let reply = CastMessage {
+                                let mut reply = CastMessage {
                                     protocol_version: ProtocolVersion::Castv210 as i32,
                                     source_id: "receiver-0".into(),
                                     destination_id: "sender-0".into(),
@@ -243,6 +252,10 @@ impl FakeDonor {
                                     payload_utf8: None,
                                     payload_binary: Some(resp_bytes),
                                 };
+                                let tamper = conn_state.read().unwrap().tamper;
+                                if let Some(tamper) = tamper {
+                                    tamper(&mut reply);
+                                }
                                 let _ = framed.send(reply).await;
                             }
                         });
@@ -287,35 +300,63 @@ impl FakeDonor {
     }
 }
 
-async fn spawn_signer_http(
+/// TCP proxy to `donor` that forwards one connection per permit in `gate` and
+/// leaves every other accepted connection stalled. The returned semaphore gains
+/// one permit per accepted connection.
+async fn spawn_gated_donor_proxy(
+    donor: SocketAddr,
+    gate: Arc<Semaphore>,
+) -> (SocketAddr, Arc<Semaphore>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(Semaphore::new(0));
+    let accepted_tx = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            accepted_tx.add_permits(1);
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move {
+                gate.acquire().await.unwrap().forget();
+                let mut upstream = tokio::net::TcpStream::connect(donor).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    (addr, accepted)
+}
+
+type SignerHandle = axum_server::Handle<SocketAddr>;
+
+fn spawn_app(config: HttpAppConfig) -> (SocketAddr, SignerHandle) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = SignerHandle::new();
+    let app = create_router(Arc::new(config));
+    tokio::spawn(serve_http(listener, app, handle.clone()));
+    (addr, handle)
+}
+
+fn spawn_signer_http(
     donor_addr: SocketAddr,
     sync_cert_path: Option<std::path::PathBuf>,
     sync_key_path: Option<std::path::PathBuf>,
     auth_token: Option<String>,
-) -> (SocketAddr, oneshot::Sender<()>) {
-    let signer = Arc::new(RemoteDonorSigner::new(
-        donor_addr.ip().to_string(),
-        donor_addr.port(),
-        Duration::from_secs(5),
-    ));
-    let app = create_router(Arc::new(HttpAppConfig {
-        signer,
-        sync_cert_path,
-        sync_key_path,
+) -> (SocketAddr, SignerHandle) {
+    spawn_app(HttpAppConfig {
+        signer: Arc::new(RemoteDonorSigner::new(
+            donor_addr.ip().to_string(),
+            donor_addr.port(),
+            Duration::from_secs(5),
+        )),
         auth_token,
-        cert_sync: Arc::new(CertSyncCoord::default()),
-    }));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
-            })
-            .await;
-    });
-    (addr, tx)
+        cert_sync: Arc::new(CertSync::new(sync_cert_path, sync_key_path)),
+    })
+}
+
+/// A loopback port that was free a moment ago.
+fn free_port() -> u16 {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.local_addr().unwrap().port()
 }
 
 #[tokio::test]
@@ -466,23 +507,12 @@ async fn donor_signing_verifies_all_rsa_schemes_and_crl_rewrites() {
     .unwrap();
     assert!(!s_sha1_bad.signature_verified);
 
-    // Post-signing CRL strip and override preserve signature + chain.
-    let challenge = build_device_auth_challenge(nonce, 1, 1).unwrap();
-    let base = signer.sign_challenge(&challenge, None).await.unwrap();
-    let stripped = replace_auth_response_crl(&base.device_auth_response, None).unwrap();
-    let s1 = verify_device_auth_response(&stripped, nonce, &tls_cert_der).unwrap();
-    assert!(s1.signature_verified && s1.chain_verified && !s1.crl_present);
-
-    let replaced =
-        replace_auth_response_crl(&base.device_auth_response, Some(b"override-crl")).unwrap();
-    let s2 = verify_device_auth_response(&replaced, nonce, &tls_cert_der).unwrap();
-    assert!(s2.signature_verified && s2.chain_verified && s2.crl_bytes == 12);
-
     // Self-test runs end-to-end against fake donor.
     let report = run_self_test(
         &donor.addr.ip().to_string(),
         donor.addr.port(),
         Duration::from_secs(5),
+        None,
     )
     .await
     .unwrap();
@@ -525,8 +555,7 @@ async fn full_external_identity_provider_rotation_and_key_mismatch() {
         Some(cert_path.clone()),
         Some(key_path.clone()),
         Some(token.clone()),
-    )
-    .await;
+    );
 
     let provider = ExternalIdentityProvider::connect(ExternalAuthConfig {
         url: format!("http://{http_addr}"),
@@ -573,7 +602,7 @@ async fn full_external_identity_provider_rotation_and_key_mismatch() {
     let notify = provider.rotation_notify().unwrap();
     let rotated_err = signer.sign(challenge.clone(), cert_v1.clone()).await;
     assert!(rotated_err.is_err(), "stale cert must fail with 409");
-    // Notification should have been fired by ExternalIdentityProvider on 409.
+    // ExternalIdentityProvider fires the notification on 409.
     tokio::time::timeout(Duration::from_secs(1), notify.notified())
         .await
         .expect("409 triggers rotation_notify");
@@ -656,7 +685,7 @@ async fn full_external_identity_provider_rotation_and_key_mismatch() {
     .unwrap_err();
     assert!(matches!(direct_err, SignerError::TlsKeyMismatch { .. }));
 
-    let _ = http_shutdown.send(());
+    http_shutdown.shutdown();
     let _ = donor.shutdown.send(());
 }
 
@@ -664,8 +693,7 @@ async fn full_external_identity_provider_rotation_and_key_mismatch() {
 async fn http_security_middleware_and_strict_body_validation() {
     let (donor, tls_cert_der, _) = FakeDonor::start().await;
     let token = "test-bearer-token-12345";
-    let (http_addr, http_shutdown) =
-        spawn_signer_http(donor.addr, None, None, Some(token.into())).await;
+    let (http_addr, http_shutdown) = spawn_signer_http(donor.addr, None, None, Some(token.into()));
     let base = format!("http://{http_addr}");
     let client = reqwest::Client::new();
 
@@ -695,6 +723,19 @@ async fn http_security_middleware_and_strict_body_validation() {
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
+
+    // Browser subresource loads omit `Origin` on GET but still say who started
+    // them -> 403. A URL typed by the user (`none`) is not cross-site.
+    for (site, status) in [("cross-site", 403), ("same-site", 403), ("none", 200)] {
+        let r = client
+            .get(format!("{base}/identity"))
+            .bearer_auth(token)
+            .header("Sec-Fetch-Site", site)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status, "Sec-Fetch-Site: {site}");
+    }
 
     // Non-loopback Host header rejected -> 403.
     let r = client
@@ -757,7 +798,7 @@ async fn http_security_middleware_and_strict_body_validation() {
         .unwrap();
     assert_eq!(r.status(), 413);
 
-    let _ = http_shutdown.send(());
+    http_shutdown.shutdown();
     let _ = donor.shutdown.send(());
 }
 
@@ -851,8 +892,7 @@ async fn pinned_sign_without_sync_cert_path_checks_sync_key_on_rotation() {
     std::fs::write(&key_path, encode_pem("PRIVATE KEY", &tls_pkcs8)).unwrap();
 
     // sync_cert_path is intentionally None while sync_key_path is set.
-    let (http_addr, http_shutdown) =
-        spawn_signer_http(donor.addr, None, Some(key_path), None).await;
+    let (http_addr, http_shutdown) = spawn_signer_http(donor.addr, None, Some(key_path), None);
 
     let _cert_v2 = donor.rotate_new_key("donor-rotated-wrong-key");
     let client = reqwest::Client::new();
@@ -869,7 +909,270 @@ async fn pinned_sign_without_sync_cert_path_checks_sync_key_on_rotation() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"], "tls_key_mismatch");
 
-    let _ = http_shutdown.send(());
+    http_shutdown.shutdown();
+    let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn non_ascii_bearer_token_authenticates() {
+    let (donor, _, _) = FakeDonor::start().await;
+    let token = "l\u{f6}senord-123";
+    let (http_addr, http_shutdown) = spawn_signer_http(donor.addr, None, None, Some(token.into()));
+    let url = format!("http://{http_addr}/identity");
+    let client = reqwest::Client::new();
+    let ok = client.get(&url).bearer_auth(token).send().await.unwrap();
+    assert_eq!(ok.status(), 200);
+    let wrong = client
+        .get(&url)
+        .bearer_auth("l\u{f6}senord-124")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+
+    http_shutdown.shutdown();
+    let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn rotated_cert_seen_by_a_slow_sign_replaces_an_earlier_sync() {
+    let (donor, cert_v1, _) = FakeDonor::start().await;
+    let gate = Arc::new(Semaphore::new(0));
+    let (proxy, accepted) = spawn_gated_donor_proxy(donor.addr, Arc::clone(&gate)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cert_path = dir.path().join("donor.cert.pem");
+    let cert_sync = Arc::new(CertSync::new(Some(cert_path.clone()), None));
+    let (http_addr, http_shutdown) = spawn_app(HttpAppConfig {
+        signer: Arc::new(RemoteDonorSigner::new(
+            proxy.ip().to_string(),
+            proxy.port(),
+            Duration::from_secs(10),
+        )),
+        auth_token: None,
+        cert_sync: Arc::clone(&cert_sync),
+    });
+
+    // The sign request starts first, and stalls before its TLS handshake.
+    let pinned = sha256_hex(&cert_v1);
+    let sign = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://{http_addr}/sign"))
+            .json(&json!({
+                "nonce_b64": BASE64_STANDARD.encode(b"slow-sign"),
+                "expected_tls_cert_sha256": pinned,
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+    let _conn = tokio::time::timeout(Duration::from_secs(5), accepted.acquire())
+        .await
+        .expect("sign request reached the donor")
+        .unwrap();
+
+    // Meanwhile a poll syncs v1, then the donor rotates to v2.
+    let direct = RemoteDonorSigner::new(
+        donor.addr.ip().to_string(),
+        donor.addr.port(),
+        Duration::from_secs(5),
+    );
+    let (_poller_stop, poller_rx) = tokio::sync::watch::channel(false);
+    spawn_cert_poller(Arc::new(direct), Duration::ZERO, cert_sync, poller_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&cert_path).unwrap(),
+        encode_pem("CERTIFICATE", &cert_v1)
+    );
+    let cert_v2 = donor.rotate_same_key("donor-v2-slow-sign");
+    gate.add_permits(1);
+
+    let resp = sign.await.unwrap();
+    assert_eq!(resp.status(), 409);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["cert_synced"], true);
+    assert_eq!(
+        std::fs::read_to_string(&cert_path).unwrap(),
+        encode_pem("CERTIFICATE", &cert_v2)
+    );
+    http_shutdown.shutdown();
+    let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn rotation_is_reported_even_if_the_cert_file_cannot_be_written() {
+    let (donor, cert_v1, tls_pkcs8) = FakeDonor::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("device.key.pem");
+    std::fs::write(&key_path, encode_pem("PRIVATE KEY", &tls_pkcs8)).unwrap();
+    // A directory in place of the file makes every write fail.
+    let cert_path = dir.path().join("donor.cert.pem");
+    std::fs::create_dir(&cert_path).unwrap();
+    let (http_addr, http_shutdown) =
+        spawn_signer_http(donor.addr, Some(cert_path), Some(key_path.clone()), None);
+    let sign = || {
+        reqwest::Client::new()
+            .post(format!("http://{http_addr}/sign"))
+            .json(&json!({
+                "nonce_b64": BASE64_STANDARD.encode(b"unwritable"),
+                "expected_tls_cert_sha256": sha256_hex(&cert_v1),
+            }))
+            .send()
+    };
+    donor.rotate_same_key("donor-v2-unwritable");
+
+    let resp = sign().await.unwrap();
+    assert_eq!(resp.status(), 409);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "tls_cert_rotated");
+    assert_eq!(body["cert_synced"], false);
+
+    // The key pin is still enforced on this path.
+    let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    std::fs::write(&key_path, other.serialize_pem()).unwrap();
+    let resp = sign().await.unwrap();
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "tls_key_mismatch");
+
+    http_shutdown.shutdown();
+    let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn signs_a_challenge_without_a_sender_nonce() {
+    let (donor, _, _) = FakeDonor::start().await;
+    let (http_addr, http_shutdown) = spawn_signer_http(donor.addr, None, None, None);
+    let no_nonce = DeviceAuthMessage {
+        challenge: Some(AuthChallenge {
+            signature_algorithm: None,
+            sender_nonce: None,
+            // The fake donor cannot sign with SHA1, the default.
+            hash_algorithm: Some(HashAlgorithm::Sha256 as i32),
+        }),
+        response: None,
+        error: None,
+    }
+    .encode_to_vec();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{http_addr}/sign"))
+        .json(&json!({ "challenge_b64": BASE64_STANDARD.encode(no_nonce) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    http_shutdown.shutdown();
+    let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn donor_replies_that_fail_verification_are_refused() {
+    fn edit(msg: &mut CastMessage, change: fn(&mut DeviceAuthMessage)) {
+        let payload = msg.payload_binary.take().unwrap();
+        let mut auth = DeviceAuthMessage::decode(payload.as_slice()).unwrap();
+        change(&mut auth);
+        msg.payload_binary = Some(auth.encode_to_vec());
+    }
+    let (donor, _, _) = FakeDonor::start().await;
+    let signer = RemoteDonorSigner::new(
+        donor.addr.ip().to_string(),
+        donor.addr.port(),
+        Duration::from_secs(5),
+    );
+    let cases: [(Tamper, &str); 5] = [
+        (
+            |msg| {
+                edit(msg, |auth| {
+                    auth.response.as_mut().unwrap().sender_nonce = Some(b"other".to_vec());
+                });
+            },
+            "nonce=false sig=true chain=true",
+        ),
+        (
+            |msg| {
+                edit(msg, |auth| {
+                    auth.response.as_mut().unwrap().sender_nonce = None
+                })
+            },
+            "nonce=false sig=true chain=true",
+        ),
+        (
+            |msg| {
+                edit(msg, |auth| {
+                    auth.response.as_mut().unwrap().signature[0] ^= 0xff;
+                });
+            },
+            "nonce=true sig=false chain=true",
+        ),
+        (
+            |msg| {
+                edit(msg, |auth| {
+                    auth.response = None;
+                    auth.error = Some(vibecast_proto::AuthError::default());
+                });
+            },
+            "AuthError",
+        ),
+        (
+            |msg| msg.namespace = "urn:x-cast:com.example".into(),
+            "non-deviceauth",
+        ),
+    ];
+    for (tamper, expected) in cases {
+        donor.state.write().unwrap().tamper = Some(tamper);
+        let err = signer
+            .sign_nonce(b"tampered-nonce", 1, 1, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, SignerError::Donor(msg) if msg.contains(expected)),
+            "expected {expected:?}, got {err:?}"
+        );
+    }
+    let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn self_test_fails_if_the_donor_does_not_match_the_sync_key() {
+    let (donor, _, tls_pkcs8) = FakeDonor::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("device.key.pem");
+    let run = || {
+        run_self_test(
+            "127.0.0.1",
+            donor.addr.port(),
+            Duration::from_secs(5),
+            Some(key_path.clone()),
+        )
+    };
+    std::fs::write(&key_path, encode_pem("PRIVATE KEY", &tls_pkcs8)).unwrap();
+    run().await.unwrap();
+
+    let (other_rsa, _) = rsa_key_pair_and_rcgen();
+    let other_pkcs8 = other_rsa.as_der().unwrap();
+    std::fs::write(&key_path, encode_pem("PRIVATE KEY", other_pkcs8.as_ref())).unwrap();
+    let err = run().await.unwrap_err().to_string();
+    assert!(err.contains("tls_key_mismatch"), "{err}");
+    let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn self_test_reports_a_donor_failure_during_the_rotation_check() {
+    let (donor, _, _) = FakeDonor::start().await;
+    // 3 sequential + 3 concurrent + 1 CRL exchange succeed; the donor then hangs.
+    let (proxy, _) = spawn_gated_donor_proxy(donor.addr, Arc::new(Semaphore::new(7))).await;
+    let err = run_self_test(
+        &proxy.ip().to_string(),
+        proxy.port(),
+        Duration::from_secs(1),
+        None,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("timeout"), "donor error was hidden: {err}");
     let _ = donor.shutdown.send(());
 }
 
@@ -966,14 +1269,53 @@ fn intermediate_ca_key_usage_extension_enforced() {
 }
 
 fn isolated_signer_cmd(empty_cfg: &std::path::Path) -> tokio::process::Command {
+    let mut cmd = signer_cmd_without_config();
+    cmd.arg("--config").arg(empty_cfg);
+    cmd
+}
+
+fn signer_cmd_without_config() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_vibecast-signer"));
     for (k, _) in std::env::vars_os() {
         if k.to_str().is_some_and(|s| s.starts_with("CAST_SIGNER_")) {
             cmd.env_remove(k);
         }
     }
-    cmd.arg("--config").arg(empty_cfg).kill_on_drop(true);
+    cmd.kill_on_drop(true);
     cmd
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_unreachable_default_config_is_not_fatal_and_keeps_stdout_json() {
+    let (donor, cert_v1, _) = FakeDonor::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".vibecast")).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("gone"),
+        dir.path().join(".vibecast/signer.toml"),
+    )
+    .unwrap();
+
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        signer_cmd_without_config()
+            .env("HOME", dir.path())
+            .env_remove("RUST_LOG")
+            .args(["--sync-tls", "--donor-host", "127.0.0.1", "--donor-port"])
+            .arg(donor.addr.port().to_string())
+            .arg("--cert-out")
+            .arg(dir.path().join("donor.cert.pem"))
+            .output(),
+    )
+    .await
+    .expect("sync-tls timed out")
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "sync-tls failed: {stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["tls_cert_sha256"], sha256_hex(&cert_v1));
+    let _ = donor.shutdown.send(());
 }
 
 #[tokio::test]
@@ -1070,6 +1412,28 @@ async fn cli_sync_tls_and_self_test_against_fake_donor() {
     assert!(!out_mismatch.status.success());
     assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), cert_v1_pem);
 
+    // Without --key-path, --sync-tls pins with the configured sync_key_path.
+    let out_sync_key = tokio::time::timeout(
+        Duration::from_secs(10),
+        isolated_signer_cmd(&empty_cfg)
+            .env("CAST_SIGNER_SYNC_KEY_PATH", &key_path)
+            .args([
+                "--sync-tls",
+                "--donor-host",
+                "127.0.0.1",
+                "--donor-port",
+                &donor.addr.port().to_string(),
+                "--cert-out",
+                cert_path.to_str().unwrap(),
+            ])
+            .output(),
+    )
+    .await
+    .expect("sync-tls with sync_key_path timed out")
+    .unwrap();
+    assert!(!out_sync_key.status.success());
+    assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), cert_v1_pem);
+
     let _ = donor.shutdown.send(());
 }
 
@@ -1085,10 +1449,7 @@ async fn cli_serve_health_key_mismatch_and_sigterm_shutdown() {
     std::fs::write(&key_path, encode_pem("PRIVATE KEY", &tls_pkcs8)).unwrap();
     let token = load_or_create_token_file(&token_path).unwrap();
 
-    let listen_port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
+    let listen_port = free_port();
 
     let stderr_path = dir.path().join("signer.stderr.log");
     let stderr_file = std::fs::File::create(&stderr_path).unwrap();
@@ -1162,7 +1523,13 @@ async fn cli_serve_health_key_mismatch_and_sigterm_shutdown() {
     assert_eq!(mismatch_json["ready"], false);
     assert_eq!(mismatch_json["error"], "tls_key_mismatch");
 
-    // Clean SIGTERM shutdown exits 0.
+    // Clean SIGTERM shutdown exits 0, even while a client stalls mid-request.
+    let mut stalled = tokio::net::TcpStream::connect(("127.0.0.1", listen_port))
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stalled, b"GET /health HT")
+        .await
+        .unwrap();
     let pid = child.id().expect("spawned signer has pid");
     let kill_status = tokio::process::Command::new("kill")
         .args(["-TERM", &pid.to_string()])
@@ -1170,7 +1537,7 @@ async fn cli_serve_health_key_mismatch_and_sigterm_shutdown() {
         .await
         .unwrap();
     assert!(kill_status.success(), "kill -TERM failed: {kill_status}");
-    let exit_status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+    let exit_status = tokio::time::timeout(Duration::from_secs(10), child.wait())
         .await
         .expect("signer did not exit promptly after SIGTERM")
         .unwrap();
@@ -1184,10 +1551,6 @@ async fn cli_serve_health_key_mismatch_and_sigterm_shutdown() {
 
 #[tokio::test]
 async fn cli_serve_starts_with_donor_down_and_syncs_cert_once_it_is_up() {
-    let free_port = || {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
     let donor_port = free_port();
     let listen_port = free_port();
     let dir = tempfile::tempdir().unwrap();
@@ -1254,10 +1617,6 @@ async fn cli_serve_starts_with_donor_down_and_syncs_cert_once_it_is_up() {
 
 #[tokio::test]
 async fn cli_serve_exits_on_missing_sync_key_even_with_donor_down() {
-    let free_port = || {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
     let dir = tempfile::tempdir().unwrap();
     let empty_cfg = dir.path().join("empty.toml");
     std::fs::write(&empty_cfg, "").unwrap();
@@ -1303,10 +1662,7 @@ async fn cli_serve_still_exits_on_startup_key_mismatch() {
     let empty_cfg = dir.path().join("empty.toml");
     let key_path = dir.path().join("device.key.pem");
     let cert_path = dir.path().join("donor.cert.pem");
-    let listen_port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
+    let listen_port = free_port();
     std::fs::write(&empty_cfg, "").unwrap();
     std::fs::write(
         &key_path,
@@ -1383,7 +1739,7 @@ async fn cli_bootstrap_adb_key_with_fake_adb() {
     std::fs::write(
         &fake_adb,
         format!(
-            "#!/bin/sh\nif [ \"$1\" != \"-s\" ] || [ \"$2\" != \"FAKE123\" ] || [ \"$3\" != \"shell\" ] || [ \"$4\" != '{escaped_expected_cmd}' ]; then\n  echo \"unexpected args: $*\" >&2\n  exit 2\nfi\ncat '{escaped_conf}'\n"
+            "#!/bin/sh\nif [ \"$1\" != \"-s\" ] || [ \"$2\" != \"FAKE123\" ] || [ \"$3\" != \"shell\" ] || [ \"$4\" != '{escaped_expected_cmd}' ]; then\n  echo \"unexpected args: $*\" >&2\n  exit 2\nfi\nif read -r _; then\n  exit 3\nfi\ncat '{escaped_conf}'\n"
         ),
     )
     .unwrap();
@@ -1397,10 +1753,14 @@ async fn cli_bootstrap_adb_key_with_fake_adb() {
         std::env::join_paths(paths).unwrap()
     };
 
+    // As in a `while read` loop over serials: `adb` must not consume the rest.
+    let serials = dir.path().join("serials.txt");
+    std::fs::write(&serials, "NEXT456\n").unwrap();
     let output = tokio::time::timeout(
         Duration::from_secs(10),
         isolated_signer_cmd(&empty_cfg)
-            .env("PATH", new_path)
+            .stdin(std::fs::File::open(&serials).unwrap())
+            .env("PATH", &new_path)
             .args([
                 "--bootstrap-adb-key",
                 "--key-out",
@@ -1429,4 +1789,164 @@ async fn cli_bootstrap_adb_key_with_fake_adb() {
     assert_eq!(mode, 0o600);
     assert_eq!(std::fs::read_to_string(&key_out).unwrap(), expected_pem);
     assert_eq!(key_spki_sha256(&key_out).unwrap(), expected_spki);
+
+    // A key that does not match the donor's certificate must not replace a good one.
+    let (donor, donor_cert, donor_pkcs8) = FakeDonor::start().await;
+    let good_pem = encode_pem("PRIVATE KEY", &donor_pkcs8);
+    std::fs::write(&key_out, &good_pem).unwrap();
+    let cert_out = dir.path().join("donor.cert.pem");
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        isolated_signer_cmd(&empty_cfg)
+            .env("PATH", &new_path)
+            .args(["--bootstrap-adb-key", "--adb-serial", "FAKE123"])
+            .args(["--donor-host", "127.0.0.1", "--donor-port"])
+            .arg(donor.addr.port().to_string())
+            .arg("--key-out")
+            .arg(&key_out)
+            .arg("--cert-out")
+            .arg(&cert_out)
+            .output(),
+    )
+    .await
+    .expect("bootstrap-adb-key timed out")
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not match local key"));
+    // Not `assert_eq!`: a failure must not print the key.
+    assert!(
+        std::fs::read_to_string(&key_out).unwrap() == good_pem,
+        "good key was replaced"
+    );
+    assert!(!cert_out.exists());
+
+    // With the donor's own key, both files are written.
+    std::fs::write(
+        &conf_path,
+        json!({ "pkcs8-rsa-private-key": good_pem }).to_string(),
+    )
+    .unwrap();
+    std::fs::remove_file(&key_out).unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        isolated_signer_cmd(&empty_cfg)
+            .env("PATH", &new_path)
+            .args(["--bootstrap-adb-key", "--adb-serial", "FAKE123"])
+            .args(["--donor-host", "127.0.0.1", "--donor-port"])
+            .arg(donor.addr.port().to_string())
+            .arg("--key-out")
+            .arg(&key_out)
+            .arg("--cert-out")
+            .arg(&cert_out)
+            .output(),
+    )
+    .await
+    .expect("bootstrap-adb-key timed out")
+    .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["cert"]["tls_cert_sha256"], sha256_hex(&donor_cert));
+    assert!(std::fs::read_to_string(&key_out).unwrap() == good_pem);
+    assert_eq!(
+        std::fs::read_to_string(&cert_out).unwrap(),
+        encode_pem("CERTIFICATE", &donor_cert)
+    );
+
+    // A failing `adb` is reported with its own words.
+    std::fs::write(
+        &fake_adb,
+        "#!/bin/sh\necho 'error: device unauthorized' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        isolated_signer_cmd(&empty_cfg)
+            .env("PATH", &new_path)
+            .arg("--bootstrap-adb-key")
+            .arg("--key-out")
+            .arg(&key_out)
+            .output(),
+    )
+    .await
+    .expect("bootstrap-adb-key timed out")
+    .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("device unauthorized"), "{stderr}");
+    let _ = donor.shutdown.send(());
+}
+
+#[tokio::test]
+async fn cli_serve_survives_clients_that_hold_connections_open() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listen_port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let empty_cfg = dir.path().join("empty.toml");
+    std::fs::write(&empty_cfg, "").unwrap();
+    let mut child = isolated_signer_cmd(&empty_cfg)
+        .args([
+            "--serve",
+            "--donor-host",
+            "127.0.0.1",
+            "--donor-port",
+            "1",
+            "--listen-port",
+            &listen_port.to_string(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let connect = || tokio::net::TcpStream::connect(("127.0.0.1", listen_port));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while connect().await.is_err() {
+        assert!(child.try_wait().unwrap().is_none(), "signer exited");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "signer never listened"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // One client never finishes its body, the others never send a request.
+    let mut slow_body = connect().await.unwrap();
+    slow_body
+        .write_all(b"POST /sign HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\n{")
+        .await
+        .unwrap();
+    let mut held = vec![slow_body];
+    for _ in 0..80 {
+        held.push(connect().await.unwrap());
+    }
+
+    // The signer refuses connections above its cap at once.
+    let mut byte = [0u8; 1];
+    let last = held.last_mut().unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(2), last.read(&mut byte)).await;
+    assert!(
+        matches!(refused, Ok(Ok(0) | Err(_))),
+        "connection above the cap stayed open"
+    );
+
+    // It drops the rest by itself, so it can serve again.
+    let mut rest = Vec::new();
+    let mut slow_body = held.remove(0);
+    let closed = tokio::time::timeout(Duration::from_secs(8), slow_body.read_to_end(&mut rest));
+    closed.await.expect("slow request stayed open").unwrap();
+    let answer = String::from_utf8_lossy(&rest);
+    assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+    for conn in &mut held {
+        let closed = tokio::time::timeout(Duration::from_secs(8), conn.read_to_end(&mut rest));
+        assert!(closed.await.is_ok(), "idle connection stayed open");
+    }
+    let health = reqwest::get(format!("http://127.0.0.1:{listen_port}/health"))
+        .await
+        .unwrap();
+    assert_eq!(
+        health.status(),
+        503,
+        "donor is down, but the signer answers"
+    );
+    child.kill().await.unwrap();
 }
