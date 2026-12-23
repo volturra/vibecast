@@ -75,6 +75,8 @@ http = "1"
 mdns-sd = "0.20"
 axum = "0.8"
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 # Player bridge: manifest normalization (mutable XML tree) + URL resolution
 xot = "0.31"

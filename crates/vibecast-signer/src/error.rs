@@ -1,21 +1,23 @@
 //! Error types for `vibecast-signer`.
 
+use std::path::PathBuf;
+
 use thiserror::Error;
 
 /// Errors raised during challenge parsing, donor TLS exchange, verification,
 /// key management, or HTTP request validation.
 #[derive(Debug, Error)]
 pub enum SignerError {
-    /// Invalid caller input, configuration, token file, donor endpoint, or
-    /// challenge payload. Maps to HTTP `400` on `POST /sign` (`GET /health` and
+    /// Invalid caller input, configuration, token file, or challenge payload.
+    /// Maps to HTTP `400` on `POST /sign` (`GET /health` and
     /// `GET /identity` return `503` for all errors).
     #[error("{0}")]
     BadRequest(String),
 
     /// Donor's active TLS peer certificate differs from the expected digest
     /// (maps to HTTP `409` with `error: "tls_cert_rotated"`, or HTTP `503` if
-    /// the `sync_key_path` check or `sync_cert_path` write fails; SPKI mismatch
-    /// returns `error: "tls_key_mismatch"`).
+    /// the `sync_key_path` check fails; SPKI mismatch returns
+    /// `error: "tls_key_mismatch"`).
     #[error("donor TLS certificate rotated: expected={expected_sha256} actual={actual_sha256}")]
     TlsCertRotated {
         expected_sha256: String,
@@ -35,7 +37,12 @@ pub enum SignerError {
         actual_spki: String,
     },
 
-    /// Donor communication, verification, key loading, or configuration failure
+    /// The local private key file cannot be used (maps to HTTP `503`, whose body
+    /// gives only `reason`).
+    #[error("{}: {reason}", path.display())]
+    LocalKey { path: PathBuf, reason: String },
+
+    /// Donor communication, verification, or configuration failure
     /// (maps to HTTP `503`).
     #[error("{0}")]
     Donor(String),

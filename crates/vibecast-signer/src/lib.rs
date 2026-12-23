@@ -1,7 +1,8 @@
 //! Native Rust Cast V2 `AuthChallenge` donor-signing bridge.
 //!
-//! Serves the loopback HTTP contract (`GET /health`, `GET /identity`,
-//! `POST /sign`) consumed by `vibecast-platform`'s `ExternalIdentityProvider`.
+//! Serves the loopback HTTP routes `GET /identity` and `POST /sign`, which
+//! `vibecast-platform`'s `ExternalIdentityProvider` consumes, and `GET /health` for
+//! operators.
 
 #![forbid(unsafe_code)]
 

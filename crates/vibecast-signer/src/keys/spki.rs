@@ -1,9 +1,9 @@
 //! PEM/DER encoding, SPKI hashing, key/certificate matching, and donor key parsing.
 
-use std::fs;
+use std::fs::{File, Metadata};
+use std::io::Read;
 use std::path::Path;
 
-use aws_lc_rs::signature::KeyPair as _;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -12,6 +12,8 @@ use vibecast_security::sha256_hex;
 
 use crate::error::SignerError;
 use crate::proto::parse_x509_der;
+
+use super::store::warn_if_permissive_mode;
 
 /// Summary returned by [`super::extract_pkcs8_key_from_cast_shell_conf`] and
 /// [`super::bootstrap_adb_key`].
@@ -48,17 +50,52 @@ pub fn cert_spki_sha256(cert_der: &[u8]) -> Result<String, SignerError> {
     Ok(sha256_hex(cert.public_key().raw))
 }
 
+/// Open a PEM private key file for [`read_key_spki`].
+pub(crate) fn open_key_file(key_path: &Path) -> Result<(File, Metadata), SignerError> {
+    File::open(key_path)
+        .and_then(|file| file.metadata().map(|meta| (file, meta)))
+        .map_err(|err| local_key_err(key_path, format!("{KEY_LOAD_FAILED}: {err}")))
+}
+
+/// Read an opened PEM private key file and return its public SPKI SHA-256 hex.
+///
+/// Logs a warning on Unix when group or others may access the file.
+pub(crate) fn read_key_spki(
+    key_path: &Path,
+    mut file: File,
+    meta: &Metadata,
+) -> Result<String, SignerError> {
+    warn_if_permissive_mode(key_path, meta);
+    let mut key_bytes = Vec::new();
+    file.read_to_end(&mut key_bytes)
+        .map_err(|err| local_key_err(key_path, format!("{KEY_LOAD_FAILED}: {err}")))?;
+    key_spki_sha256_bytes(&key_bytes).map_err(|err| local_key_err(key_path, err.to_string()))
+}
+
+const KEY_LOAD_FAILED: &str = "failed to load local TLS private key";
+
+fn local_key_err(key_path: &Path, reason: String) -> SignerError {
+    SignerError::LocalKey {
+        path: key_path.to_path_buf(),
+        reason,
+    }
+}
+
 /// Load a PEM private key from `key_path` and return its public SPKI SHA-256 hex.
+///
+/// Logs a warning on Unix when group or others may access the file.
 pub fn key_spki_sha256(key_path: &Path) -> Result<String, SignerError> {
-    let key_bytes = fs::read(key_path)
-        .map_err(|e| SignerError::Donor(format!("failed to load local TLS private key: {e}")))?;
-    key_spki_sha256_bytes(&key_bytes)
+    let (file, meta) = open_key_file(key_path)?;
+    read_key_spki(key_path, file, &meta)
 }
 
 /// Parse PEM private key bytes and return the public SPKI SHA-256 hex.
-pub(crate) fn key_spki_sha256_bytes(key_bytes: &[u8]) -> Result<String, SignerError> {
-    let private_key = PrivateKeyDer::from_pem_slice(key_bytes)
-        .map_err(|e| SignerError::Donor(format!("failed to load local TLS private key: {e}")))?;
+fn key_spki_sha256_bytes(key_bytes: &[u8]) -> Result<String, SignerError> {
+    // The parser's error text can quote the input, so drop it: it would put key
+    // bytes in logs and HTTP error bodies.
+    let private_key = PrivateKeyDer::from_pem_slice(key_bytes).map_err(|_| {
+        SignerError::Donor(format!("{KEY_LOAD_FAILED}: not a valid PEM private key"))
+    })?;
     signing_key_spki_sha256(&private_key)
 }
 
@@ -71,43 +108,18 @@ fn signing_key_spki_sha256(private_key: &PrivateKeyDer<'_>) -> Result<String, Si
     Ok(sha256_hex(spki.as_ref()))
 }
 
-/// Verify that `actual_spki` matches `key_path` when `key_path` is `Some`.
-pub(super) fn ensure_key_matches_spki(
+/// Check the donor certificate's SPKI digest against the local key's.
+pub(crate) fn ensure_spki_matches(
+    expected_spki: &str,
     actual_spki: &str,
-    key_path: Option<&Path>,
 ) -> Result<(), SignerError> {
-    if let Some(kp) = key_path {
-        let expected_spki = key_spki_sha256(kp)?;
-        if actual_spki != expected_spki {
-            return Err(SignerError::TlsKeyMismatch {
-                expected_spki,
-                actual_spki: actual_spki.to_string(),
-            });
-        }
+    if actual_spki != expected_spki {
+        return Err(SignerError::TlsKeyMismatch {
+            expected_spki: expected_spki.to_owned(),
+            actual_spki: actual_spki.to_owned(),
+        });
     }
     Ok(())
-}
-
-/// Verify that `cert_der`'s SPKI matches `key_path` when `key_path` is `Some`.
-pub fn ensure_key_matches_cert(
-    cert_der: &[u8],
-    key_path: Option<&Path>,
-) -> Result<(), SignerError> {
-    if let Some(kp) = key_path {
-        let actual_spki = cert_spki_sha256(cert_der)?;
-        ensure_key_matches_spki(&actual_spki, Some(kp))?;
-    }
-    Ok(())
-}
-
-fn der_len_encoded_size(len: usize) -> usize {
-    if len < 0x80 {
-        1
-    } else {
-        let be = len.to_be_bytes();
-        let first_nonzero = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
-        1 + (be.len() - first_nonzero)
-    }
 }
 
 /// Append an ASN.1 DER definite length using short form (`< 128`) or long form (`>= 128`).
@@ -123,6 +135,12 @@ fn push_der_len(len: usize, out: &mut Vec<u8>) {
     }
 }
 
+fn push_der_tlv(tag: u8, content: &[u8], out: &mut Vec<u8>) {
+    out.push(tag);
+    push_der_len(content.len(), out);
+    out.extend_from_slice(content);
+}
+
 /// Wrap PKCS#1 `RSAPrivateKey` DER bytes inside a PKCS#8 `PrivateKeyInfo`:
 /// `SEQUENCE { INTEGER 0, SEQUENCE { OID 1.2.840.113549.1.1.1, NULL }, OCTET STRING pkcs1_der }`.
 fn wrap_pkcs1_rsa_in_pkcs8(pkcs1_der: &[u8]) -> Vec<u8> {
@@ -134,44 +152,11 @@ fn wrap_pkcs1_rsa_in_pkcs8(pkcs1_der: &[u8]) -> Vec<u8> {
         0x05, 0x00, // NULL
     ];
 
-    let inner_len =
-        PKCS8_RSA_HEADER.len() + 1 + der_len_encoded_size(pkcs1_der.len()) + pkcs1_der.len();
-    let total_len = 1 + der_len_encoded_size(inner_len) + inner_len;
-    let mut out = Vec::with_capacity(total_len);
-    out.push(0x30); // SEQUENCE
-    push_der_len(inner_len, &mut out);
-    out.extend_from_slice(PKCS8_RSA_HEADER);
-    out.push(0x04); // OCTET STRING
-    push_der_len(pkcs1_der.len(), &mut out);
-    out.extend_from_slice(pkcs1_der);
+    let mut body = PKCS8_RSA_HEADER.to_vec();
+    push_der_tlv(0x04, pkcs1_der, &mut body); // OCTET STRING
+    let mut out = Vec::new();
+    push_der_tlv(0x30, &body, &mut out); // SEQUENCE
     out
-}
-
-/// Compute the SPKI SHA-256 hex digest from a PKCS#1 `RSAPublicKey` DER slice
-/// without re-parsing the private key.
-fn rsa_pkcs1_pub_spki_sha256(pkcs1_pub_der: &[u8]) -> String {
-    const SPKI_RSA_ALG_ID: &[u8] = &[
-        0x30, 0x0d, // SEQUENCE (AlgorithmIdentifier, 13 bytes)
-        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
-        0x01, // OID 1.2.840.113549.1.1.1 (rsaEncryption)
-        0x05, 0x00, // NULL
-    ];
-
-    let bit_string_content_len = 1 + pkcs1_pub_der.len();
-    let inner_len = SPKI_RSA_ALG_ID.len()
-        + 1
-        + der_len_encoded_size(bit_string_content_len)
-        + bit_string_content_len;
-    let total_len = 1 + der_len_encoded_size(inner_len) + inner_len;
-    let mut spki = Vec::with_capacity(total_len);
-    spki.push(0x30); // SEQUENCE
-    push_der_len(inner_len, &mut spki);
-    spki.extend_from_slice(SPKI_RSA_ALG_ID);
-    spki.push(0x03); // BIT STRING
-    push_der_len(bit_string_content_len, &mut spki);
-    spki.push(0x00); // 0 unused bits
-    spki.extend_from_slice(pkcs1_pub_der);
-    sha256_hex(&spki)
 }
 
 /// Parse `pkcs8-rsa-private-key` from a donor Cast shell configuration JSON
@@ -227,33 +212,27 @@ pub(super) fn parse_cast_shell_conf_pkcs8_key(
             SignerError::Donor("donor pkcs8-rsa-private-key is not an RSA private key".into())
         })?;
     let key_bits = rsa_pair.public_modulus_len() * 8;
-    let spki_sha256 = rsa_pkcs1_pub_spki_sha256(rsa_pair.public_key().as_ref());
     let pkcs8_pem = encode_pem("PRIVATE KEY", pkcs8_key.secret_pkcs8_der());
+    let spki_sha256 = signing_key_spki_sha256(&PrivateKeyDer::Pkcs8(pkcs8_key))?;
     Ok((pkcs8_pem, key_bits, spki_sha256))
+}
+
+/// The PKCS#1 key inside a PKCS#8 `PrivateKeyInfo`.
+#[cfg(test)]
+pub(super) fn extract_pkcs1_from_pkcs8(pkcs8_der: &[u8]) -> &[u8] {
+    use x509_parser::der_parser::asn1_rs::Any;
+    use x509_parser::prelude::FromDer;
+
+    let (_, key_info) = Any::from_der(pkcs8_der).unwrap();
+    let (rest, _version) = Any::from_der(key_info.data).unwrap();
+    let (rest, _alg_id) = Any::from_der(rest).unwrap();
+    let (_, private_key) = Any::from_der(rest).unwrap();
+    private_key.data
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::read_der_tlv;
-
-    fn extract_pkcs1_from_pkcs8(pkcs8_der: &[u8]) -> &[u8] {
-        let (tag, body, rest) = read_der_tlv(pkcs8_der).unwrap();
-        assert_eq!(tag, 0x30);
-        assert!(rest.is_empty());
-
-        let (tag, version, rest) = read_der_tlv(body).unwrap();
-        assert_eq!(tag, 0x02);
-        assert_eq!(version, &[0x00]);
-
-        let (tag, _alg_id, rest) = read_der_tlv(rest).unwrap();
-        assert_eq!(tag, 0x30);
-
-        let (tag, pkcs1, rest) = read_der_tlv(rest).unwrap();
-        assert_eq!(tag, 0x04);
-        assert!(rest.is_empty());
-        pkcs1
-    }
 
     #[test]
     fn der_len_encoding_handles_short_and_long_forms() {
@@ -272,17 +251,24 @@ mod tests {
     }
 
     #[test]
-    fn single_parse_spki_matches_signing_key_spki() {
-        use aws_lc_rs::encoding::AsDer;
-        let kp = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
-        let pkcs8_der = kp.as_der().unwrap();
-        let conf = serde_json::json!({
-            "pkcs8-rsa-private-key": encode_pem("PRIVATE KEY", pkcs8_der.as_ref())
-        })
-        .to_string();
-        let (pem, bits, spki_sha) = parse_cast_shell_conf_pkcs8_key(conf.as_bytes()).unwrap();
-        assert_eq!(bits, 2048);
-        assert_eq!(spki_sha, key_spki_sha256_bytes(pem.as_bytes()).unwrap());
+    fn malformed_key_pem_error_never_echoes_key_bytes() {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let pem = kp.serialize_pem();
+        for (name, broken) in [
+            ("escaped newlines", pem.trim_end().replace('\n', "\\n")),
+            ("newlines dropped", pem.replace('\n', "")),
+            ("escaped trailing newline", pem.replace('\n', "\\n")),
+        ] {
+            let msg = key_spki_sha256_bytes(broken.as_bytes())
+                .unwrap_err()
+                .to_string();
+            // Not asserted with `assert_eq!`: a failure must not print the key either.
+            assert!(
+                msg == "failed to load local TLS private key: not a valid PEM private key",
+                "{name}: unexpected error text ({} bytes)",
+                msg.len()
+            );
+        }
     }
 
     #[test]
@@ -292,11 +278,7 @@ mod tests {
         let pkcs8_der = kp.as_der().unwrap();
         let pkcs1_der = extract_pkcs1_from_pkcs8(pkcs8_der.as_ref());
         let wrapped = wrap_pkcs1_rsa_in_pkcs8(pkcs1_der);
-        let parsed = aws_lc_rs::rsa::KeyPair::from_pkcs8(&wrapped).unwrap();
-        assert_eq!(parsed.public_modulus_len() * 8, 2048);
-        assert_eq!(
-            rsa_pkcs1_pub_spki_sha256(parsed.public_key().as_ref()),
-            key_spki_sha256_bytes(encode_pem("PRIVATE KEY", &wrapped).as_bytes()).unwrap()
-        );
+        // Not `assert_eq!`: a failure must not print the key.
+        assert!(wrapped == pkcs8_der.as_ref(), "wrapped key differs");
     }
 }

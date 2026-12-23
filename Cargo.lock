@@ -3949,16 +3949,18 @@ dependencies = [
 name = "vibecast-signer"
 version = "0.4.2"
 dependencies = [
- "anyhow",
  "aws-lc-rs",
  "axum",
+ "axum-server",
  "base64 0.22.1",
  "clap",
  "futures-util",
  "hex",
+ "hyper-util",
  "prost",
  "rcgen",
  "reqwest",
+ "rustix 1.1.4",
  "rustls",
  "rustls-pki-types",
  "serde",
