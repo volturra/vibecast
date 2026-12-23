@@ -587,6 +587,7 @@ impl AppSession for PrimeSession {
             duration: positive_duration(request.media.duration),
             autoplay: request.autoplay,
             start_time: request.current_time,
+            playback_rate: None,
             custom_data: Some(merged_custom_data(&[
                 request.media.custom_data.as_ref(),
                 request.custom_data.as_ref(),

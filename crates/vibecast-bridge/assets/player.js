@@ -3,6 +3,7 @@
     ws: null,
     reconnectTimer: null,
     activeSessionId: null,
+    pendingPlaybackRate: null,
     player: null,
     playerId: null,
     lastStateKey: "",
@@ -12,7 +13,15 @@
     settingsApps: [],
     pendingSettings: new Map(),
     settingsRequestSequence: 0,
+    loading: false,
+    loadSequence: 0,
   };
+
+  // Matches `MAX_PLAYBACK_RATE` in `crates/vibecast-sdk/src/types.rs`.
+  const MAX_PLAYBACK_RATE = 4.0;
+  function isValidPlaybackRate(rate) {
+    return typeof rate === "number" && Number.isFinite(rate) && rate > 0 && rate <= MAX_PLAYBACK_RATE;
+  }
 
   const connectionEl = document.getElementById("connection");
   const sessionEl = document.getElementById("session");
@@ -338,7 +347,7 @@
   }
 
   function sendCurrentState(force = false) {
-    if (app.activeSessionId === null) return;
+    if (app.activeSessionId === null || app.loading) return;
 
     if (videoEl.ended) {
       sendStateReport(app.activeSessionId, "IDLE", "FINISHED", force);
@@ -811,8 +820,35 @@
       keySystemsByURI["urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e"] = "org.w3.clearkey";
     }
 
+    const advanced = {};
+    const advConfig = {};
+    if (typeof drm.serverCertificate === "string" && drm.serverCertificate.trim()) {
+      try {
+        advConfig.serverCertificate = shaka.util.Uint8ArrayUtils.fromBase64(
+          drm.serverCertificate.trim()
+        );
+      } catch (shakaErr) {
+        const shakaMsg = shakaErr instanceof Error ? shakaErr.message : String(shakaErr);
+        pushLog("info", "  drm: Shaka base64 decode failed, trying atob: " + shakaMsg);
+        try {
+          const bin = atob(drm.serverCertificate.trim());
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+          advConfig.serverCertificate = bytes;
+        } catch {
+          pushLog("warn", "  drm: ignoring invalid serverCertificate");
+        }
+      }
+    }
+    if (Array.isArray(drm.audioRobustness) && drm.audioRobustness.length > 0) {
+      advConfig.audioRobustness = drm.audioRobustness;
+    }
+    if (Object.keys(advConfig).length > 0) {
+      advanced[keySystem] = advConfig;
+    }
+
     player.configure({
-      drm: { servers, advanced: {}, clearKeys: {} },
+      drm: { servers, advanced, clearKeys: {} },
       manifest: { dash: { keySystemsByURI } },
     });
     return true;
@@ -946,9 +982,21 @@
       return;
     }
 
+    const loadSeq = ++app.loadSequence;
+    app.loading = true;
     const previousSessionId = app.activeSessionId;
-    if (previousSessionId !== null && previousSessionId !== command.sessionId) {
+    if (previousSessionId === command.sessionId) {
+      app.pendingPlaybackRate = null;
+      // Unload the previous item silently so its timestamp/interval ticks
+      // cannot leak onto the replacement media's BUFFERING/PLAYING reports.
+      await stopPlayback(null, null);
+      if (app.loadSequence !== loadSeq) return;
+    } else if (previousSessionId !== null) {
       await stopPlayback(previousSessionId, "INTERRUPTED");
+      if (app.loadSequence !== loadSeq) return;
+      app.pendingPlaybackRate = null;
+    } else {
+      app.pendingPlaybackRate = null;
     }
 
     app.activeSessionId = command.sessionId;
@@ -962,6 +1010,7 @@
 
     try {
       const player = await ensurePlayer();
+      if (app.loadSequence !== loadSeq) return;
       sendStateReport(command.sessionId, "BUFFERING", null, true);
       const startTime = Number.isFinite(media.startTime) ? media.startTime : 0;
 
@@ -992,11 +1041,13 @@
 
         try {
           await player.load(streamUrl, startTime, streamType || undefined);
+          if (app.loadSequence !== loadSeq) return;
           pushLog("info", "Stream " + (i + 1) + " loaded OK");
           refreshTrackControls();
           loaded = true;
           break;
         } catch (error) {
+          if (app.loadSequence !== loadSeq) return;
           const detail = error && typeof error === "object" && "code" in error ? error : null;
           if (detail) {
             lastErrorMessage = formatShakaError(detail);
@@ -1008,19 +1059,32 @@
         }
       }
 
+      if (app.loadSequence !== loadSeq) return;
       if (!loaded) throw new Error(lastErrorMessage);
+
+      const initialRate = isValidPlaybackRate(media.playbackRate) ? media.playbackRate : 1.0;
+      const targetRate = isValidPlaybackRate(app.pendingPlaybackRate)
+        ? app.pendingPlaybackRate
+        : initialRate;
+      app.pendingPlaybackRate = null;
+      videoEl.playbackRate = targetRate;
 
       if (media.autoplay === false) {
         videoEl.pause();
+        app.loading = false;
         sendStateReport(command.sessionId, "PAUSED", null, true);
         sendVolumeReport();
         return;
       }
 
       const started = await safePlay({ allowMutedFallback: true });
+      if (app.loadSequence !== loadSeq) return;
+      app.loading = false;
       sendStateReport(command.sessionId, started ? "PLAYING" : "PAUSED", null, true);
       sendVolumeReport();
     } catch (error) {
+      if (app.loadSequence !== loadSeq) return;
+      app.loading = false;
       const message = error instanceof Error ? error.message : String(error);
       pushLog("err", "Load failed: " + message);
       sendError("PLAYBACK_LOAD_FAILED", message);
@@ -1091,9 +1155,13 @@
         pushLog("ws-recv", "<< stop", command);
         if (command.sessionId !== app.activeSessionId) return;
         {
+          const stopSeq = ++app.loadSequence;
+          app.loading = false;
           const sessionId = app.activeSessionId;
           await stopPlayback(sessionId, "CANCELLED");
+          if (app.loadSequence !== stopSeq) return;
           app.activeSessionId = null;
+          app.pendingPlaybackRate = null;
           resetSessionUi();
         }
         break;
@@ -1108,6 +1176,22 @@
         sendCurrentState(true);
         // Confirm the command, even if nothing changed.
         sendVolumeReport();
+        break;
+      case "playbackrate":
+        pushLog("ws-recv", "<< playbackrate rate=" + command.rate, command);
+        if (command.sessionId !== app.activeSessionId) return;
+        if (isValidPlaybackRate(command.rate)) {
+          app.pendingPlaybackRate = command.rate;
+          videoEl.playbackRate = command.rate;
+        }
+        sendCurrentState(true);
+        break;
+      case "updatetitle":
+        pushLog("ws-recv", "<< updatetitle", command);
+        if (command.sessionId !== app.activeSessionId) return;
+        if (typeof command.title === "string" && command.title.trim()) {
+          titleEl.textContent = command.title.trim();
+        }
         break;
       default:
         pushLog("ws-recv", "<< " + command.type + " (unhandled)", command);
@@ -1176,7 +1260,7 @@
     videoEl.addEventListener("seeking", () => sendCurrentState(true));
     videoEl.addEventListener("seeked", () => sendCurrentState(true));
     videoEl.addEventListener("ended", () => {
-      if (app.activeSessionId === null) return;
+      if (app.activeSessionId === null || app.loading) return;
       sendStateReport(app.activeSessionId, "IDLE", "FINISHED", true);
     });
   }

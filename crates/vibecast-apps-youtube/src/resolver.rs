@@ -783,6 +783,7 @@ fn playback_media(
         duration,
         autoplay: true,
         start_time: start_time.max(0.0),
+        playback_rate: None,
         custom_data: None,
     })
 }

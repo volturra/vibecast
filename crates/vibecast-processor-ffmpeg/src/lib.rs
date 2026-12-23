@@ -1386,6 +1386,8 @@ mod tests {
             system: DrmSystem::Widevine,
             license_url: "https://lic.example/".into(),
             headers: HashMap::new(),
+            server_certificate: None,
+            audio_robustness: Vec::new(),
         });
         let drm_res = proc
             .process(

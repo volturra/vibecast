@@ -224,6 +224,9 @@ pub struct MediaMetadata {
     /// Title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Book title (audiobooks, e.g. Audible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_title: Option<String>,
     /// Subtitle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,

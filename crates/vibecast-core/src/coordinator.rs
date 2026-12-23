@@ -22,6 +22,7 @@ pub(crate) struct Coordinator {
     pub media_session_id: i64,
     pub player_state: PlayerState,
     pub current_time: f64,
+    pub playback_rate: f64,
     pub idle_reason: Option<vibecast_messages::IdleReason>,
     pub current_media: Option<MediaInfo>,
     pub playback_media: Option<PlaybackMedia>,
@@ -34,6 +35,7 @@ impl Coordinator {
             media_session_id: 1,
             player_state: PlayerState::Idle,
             current_time: 0.0,
+            playback_rate: 1.0,
             idle_reason: None,
             current_media: None,
             playback_media: None,
@@ -52,6 +54,34 @@ impl Coordinator {
     pub(crate) fn clear_media(&mut self) {
         self.current_media = None;
         self.playback_media = None;
+    }
+
+    /// Update the active media's metadata title. Returns `true` if it changed.
+    ///
+    /// Returns `false` while `player_state == PlayerState::Idle` because idle
+    /// `MEDIA_STATUS` responses omit `media`.
+    pub(crate) fn update_title(&mut self, title: String) -> bool {
+        if self.player_state == PlayerState::Idle {
+            return false;
+        }
+        let Some(media) = self.current_media.as_mut() else {
+            return false;
+        };
+        let meta = media.metadata.get_or_insert_with(MediaMetadata::default);
+        if meta.title.as_deref() == Some(title.as_str()) {
+            return false;
+        }
+        meta.title = Some(title);
+        true
+    }
+
+    /// Reported playback rate (`self.playback_rate` while playing, else `0.0`).
+    pub(crate) fn effective_playback_rate(&self) -> f64 {
+        if self.player_state == PlayerState::Playing {
+            self.playback_rate
+        } else {
+            0.0
+        }
     }
 
     /// Active single-item media matching the optional `media_session_id` filter.
@@ -120,11 +150,7 @@ impl Coordinator {
         } else {
             media_command::IDLE
         };
-        let playback_rate = if self.player_state == PlayerState::Playing {
-            1.0
-        } else {
-            0.0
-        };
+        let playback_rate = self.effective_playback_rate();
         Some(MediaStatus {
             media_session_id: self.media_session_id,
             media: if is_idle {
@@ -411,5 +437,40 @@ mod tests {
         );
         blank_only.artist = Some("".into());
         assert!(media_info(&blank_only, true).metadata.is_none());
+    }
+
+    #[test]
+    fn coordinator_tracks_playback_rate_and_title_updates() {
+        let mut coord = Coordinator::new(Volume::default());
+        assert!(!coord.update_title("Ch 1".into()));
+
+        let media = PlaybackMedia::new(
+            "sess-rate",
+            vec![PlaybackStream::url(
+                "https://cdn.example/book.mpd",
+                "application/dash+xml",
+            )],
+            StreamType::Buffered,
+        );
+        coord.current_media = Some(media_info(&media, true));
+        coord.playback_rate = 1.5;
+        coord.player_state = PlayerState::Playing;
+        let status = coord.status_response(1);
+        assert_eq!(status.status[0].playback_rate, Some(1.5));
+
+        coord.player_state = PlayerState::Paused;
+        let paused = coord.status_response(2);
+        assert_eq!(paused.status[0].playback_rate, Some(0.0));
+
+        assert!(coord.update_title("Chapter One".into()));
+        assert!(!coord.update_title("Chapter One".into()));
+        assert_eq!(
+            coord
+                .current_media
+                .as_ref()
+                .and_then(|m| m.metadata.as_ref())
+                .and_then(|m| m.title.as_deref()),
+            Some("Chapter One")
+        );
     }
 }

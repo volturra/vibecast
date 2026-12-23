@@ -1415,6 +1415,21 @@ mod tests {
         assert!(!body.is_empty());
     }
 
+    #[test]
+    fn player_js_max_playback_rate_matches_sdk() {
+        let line = crate::web::PLAYER_JS
+            .lines()
+            .find(|l| l.trim_start().starts_with("const MAX_PLAYBACK_RATE = "))
+            .expect("MAX_PLAYBACK_RATE constant in player.js");
+        let raw = line
+            .trim()
+            .strip_prefix("const MAX_PLAYBACK_RATE = ")
+            .and_then(|s| s.strip_suffix(';'))
+            .expect("numeric literal");
+        let parsed: f64 = raw.parse().expect("valid f64");
+        assert_eq!(parsed, vibecast_sdk::MAX_PLAYBACK_RATE);
+    }
+
     #[tokio::test]
     async fn start_and_stop() {
         let (bridge, _events) = bridge().await;

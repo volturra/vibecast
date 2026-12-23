@@ -737,6 +737,8 @@ pub(crate) fn to_payload(media: &PlaybackMedia) -> PlaybackMediaPayload {
                     },
                     license_url: drm.license_url.clone(),
                     headers: drm.headers.clone(),
+                    server_certificate: drm.server_certificate.clone(),
+                    audio_robustness: drm.audio_robustness.clone(),
                 }),
                 headers: stream.request_headers.clone(),
             })
@@ -748,6 +750,7 @@ pub(crate) fn to_payload(media: &PlaybackMedia) -> PlaybackMediaPayload {
         duration: media.duration,
         autoplay: media.autoplay,
         start_time: media.start_time,
+        playback_rate: media.playback_rate,
         custom_data: media
             .custom_data
             .clone()

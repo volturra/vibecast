@@ -136,6 +136,23 @@ pub struct MediaSetVolumeRequest {
     pub volume: VolumeUpdate,
 }
 
+/// SET_PLAYBACK_RATE request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPlaybackRateRequest {
+    /// Request id.
+    pub request_id: i64,
+    /// Optional media session id (may be omitted for pre-`LOAD` requests,
+    /// during an in-flight `LOAD`, or while idle after `STOP`/`Idle(Finished)`).
+    #[serde(default)]
+    pub media_session_id: Option<i64>,
+    /// Target playback speed multiplier.
+    pub playback_rate: f64,
+    /// App-specific custom data.
+    #[serde(default)]
+    pub custom_data: Option<Value>,
+}
+
 /// QUEUE_LOAD request (accepted but not queued — single-item playback only).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -222,6 +239,8 @@ pub enum MediaRequest {
     Stop(MediaStopRequest),
     /// SET_VOLUME.
     SetVolume(MediaSetVolumeRequest),
+    /// SET_PLAYBACK_RATE.
+    SetPlaybackRate(SetPlaybackRateRequest),
     /// QUEUE_LOAD.
     QueueLoad(QueueLoadRequest),
     /// QUEUE_GET_ITEM_IDS.
@@ -244,6 +263,7 @@ impl MediaRequest {
             MediaRequest::Seek(r) => r.request_id,
             MediaRequest::Stop(r) => r.request_id,
             MediaRequest::SetVolume(r) => r.request_id,
+            MediaRequest::SetPlaybackRate(r) => r.request_id,
             MediaRequest::QueueLoad(r) => r.request_id,
             MediaRequest::QueueGetItemIds(r) => r.request_id,
             MediaRequest::QueueGetItems(r) => r.request_id,

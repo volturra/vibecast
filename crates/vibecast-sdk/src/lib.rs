@@ -105,9 +105,10 @@ pub use pipeline::{
     MediaProcessor, ProcessingContext, ProfileNegotiator,
 };
 pub use types::{
-    DrmInfo, DrmSystem, LaunchCredentials, MediaByteError, MediaByteSource, PlaybackMedia,
-    PlaybackState, PlaybackStream, StreamSource, VolumeState,
+    is_valid_playback_rate, DrmInfo, DrmSystem, LaunchCredentials, MediaByteError, MediaByteSource,
+    PlaybackMedia, PlaybackState, PlaybackStream, StreamSource, VolumeState, MAX_PLAYBACK_RATE,
 };
+pub use vibecast_net::civil_from_days;
 
 // Re-export the Cast protocol types apps need so they depend on this crate only.
 pub use vibecast_messages::{
@@ -258,6 +259,21 @@ pub trait AppSession: Send + Sync {
 
     /// Called when a sender connects to this app transport.
     async fn on_sender_connected(&self, _ctx: &AppContext, _sender_id: &str) {}
+
+    /// Called when the last sender disconnects from this app transport.
+    async fn on_sender_disconnected(&self, _ctx: &AppContext, _sender_id: &str) {}
+
+    /// Called when a sender issues `SET_PLAYBACK_RATE` with a finite rate in
+    /// (0.0, [`MAX_PLAYBACK_RATE`]].
+    ///
+    /// The hub rejects invalid rates before calling this method. During active
+    /// playback this runs after session validation. While a `LOAD` is in
+    /// flight, the hub keeps only the latest rate and delivers it when that
+    /// `LOAD` resolves or fails to idle (a `STOP` or superseding `LOAD`
+    /// discards it). Pre-`LOAD` and idle requests run in order, and the next
+    /// `LOAD` waits up to 2 seconds for pending callbacks before calling
+    /// `resolve_media`.
+    async fn on_playback_rate_changed(&self, _ctx: &AppContext, _rate: f64) {}
 
     /// Resolve a proxied DRM license request. The default forwards it unchanged;
     /// override to transform the challenge/response (e.g. Prime Video).

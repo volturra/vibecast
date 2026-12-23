@@ -128,6 +128,7 @@ impl AppSession for SvtSession {
             duration: resolved.duration.or(media.duration),
             autoplay: request.autoplay,
             start_time: request.current_time,
+            playback_rate: None,
             custom_data: Some(resolved.custom_data),
         })
     }

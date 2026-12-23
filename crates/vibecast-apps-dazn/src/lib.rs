@@ -1223,6 +1223,7 @@ mod tests {
                     current_time: 12.7,
                     duration: Some(5400.2),
                     idle_reason: None,
+                    playback_rate: 1.0,
                 },
             )
             .await;
@@ -1235,6 +1236,7 @@ mod tests {
                     current_time: 0.0,
                     duration: None,
                     idle_reason: Some(IdleReason::Finished),
+                    playback_rate: 1.0,
                 },
             )
             .await;
