@@ -590,6 +590,7 @@ mod tests {
             },
             autoplay: true,
             current_time: 0.0,
+            playback_rate: None,
             custom_data,
         }
     }

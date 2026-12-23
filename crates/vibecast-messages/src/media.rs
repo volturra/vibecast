@@ -19,11 +19,13 @@ pub mod media_command {
     pub const STREAM_VOLUME: i64 = 4;
     /// Stream mute is supported.
     pub const STREAM_MUTE: i64 = 8;
+    /// Playback rate change (`SET_PLAYBACK_RATE`) is supported.
+    pub const PLAYBACK_RATE: i64 = 1 << 13;
 
     /// Commands offered while IDLE (no PAUSE — nothing to pause).
     pub const IDLE: i64 = SEEK | STREAM_VOLUME;
     /// Commands offered during active playback.
-    pub const ACTIVE: i64 = PAUSE | SEEK | STREAM_VOLUME | STREAM_MUTE;
+    pub const ACTIVE: i64 = PAUSE | SEEK | STREAM_VOLUME | STREAM_MUTE | PLAYBACK_RATE;
 }
 
 /// Queue repeat mode in MEDIA_STATUS.
@@ -43,8 +45,45 @@ pub enum RepeatMode {
     RepeatAllAndShuffle,
 }
 
-fn default_true() -> bool {
-    true
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawLoadQueueItem {
+    media: MediaInfo,
+    #[serde(default)]
+    autoplay: Option<bool>,
+    #[serde(default)]
+    start_time: Option<f64>,
+    #[serde(default)]
+    custom_data: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawLoadQueueData {
+    #[serde(default)]
+    items: Vec<RawLoadQueueItem>,
+    #[serde(default)]
+    start_index: Option<usize>,
+    #[serde(default)]
+    start_time: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawLoadRequest {
+    request_id: i64,
+    #[serde(default)]
+    media: Option<MediaInfo>,
+    #[serde(default)]
+    queue_data: Option<RawLoadQueueData>,
+    #[serde(default)]
+    autoplay: Option<bool>,
+    #[serde(default)]
+    current_time: Option<f64>,
+    #[serde(default)]
+    playback_rate: Option<f64>,
+    #[serde(default)]
+    custom_data: Option<Value>,
 }
 
 // --- Inbound (sender -> receiver) -----------------------------------------
@@ -62,21 +101,61 @@ pub struct MediaGetStatusRequest {
 
 /// LOAD request (app-facing — resolved by the active app's session).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(try_from = "RawLoadRequest")]
 pub struct LoadRequest {
     /// Request id.
     pub request_id: i64,
     /// Media descriptor to load.
     pub media: MediaInfo,
     /// Whether playback starts automatically.
-    #[serde(default = "default_true")]
     pub autoplay: bool,
     /// Resume position in seconds.
-    #[serde(default)]
     pub current_time: f64,
+    /// Initial playback speed multiplier, if provided by the sender.
+    pub playback_rate: Option<f64>,
     /// Top-level custom data (distinct from `media.custom_data`).
-    #[serde(default)]
     pub custom_data: Option<Value>,
+}
+
+impl TryFrom<RawLoadRequest> for LoadRequest {
+    type Error = &'static str;
+
+    fn try_from(raw: RawLoadRequest) -> Result<Self, Self::Error> {
+        let (media, current_time, autoplay, custom_data) = if let Some(media) = raw.media {
+            let current_time = raw
+                .current_time
+                .or_else(|| raw.queue_data.as_ref().and_then(|q| q.start_time))
+                .unwrap_or(0.0);
+            let autoplay = raw.autoplay.unwrap_or(true);
+            (media, current_time, autoplay, raw.custom_data)
+        } else {
+            let queue = raw
+                .queue_data
+                .ok_or("LOAD request missing both media and queueData")?;
+            let idx = queue.start_index.unwrap_or(0);
+            let item = queue
+                .items
+                .into_iter()
+                .nth(idx)
+                .ok_or("LOAD queueData missing item at startIndex")?;
+            let current_time = raw
+                .current_time
+                .or(item.start_time)
+                .or(queue.start_time)
+                .unwrap_or(0.0);
+            let autoplay = raw.autoplay.or(item.autoplay).unwrap_or(true);
+            let custom_data = raw.custom_data.or(item.custom_data);
+            (item.media, current_time, autoplay, custom_data)
+        };
+        Ok(Self {
+            request_id: raw.request_id,
+            media,
+            autoplay,
+            current_time,
+            playback_rate: raw.playback_rate,
+            custom_data,
+        })
+    }
 }
 
 /// PLAY request.
@@ -570,9 +649,140 @@ mod tests {
         assert_eq!(value["type"], "MEDIA_STATUS");
         assert_eq!(value["requestId"], 5);
         assert_eq!(value["status"][0]["playerState"], "PLAYING");
-        assert_eq!(value["status"][0]["supportedMediaCommands"], 15);
+        assert_eq!(
+            value["status"][0]["supportedMediaCommands"],
+            media_command::ACTIVE
+        );
+        assert_eq!(media_command::ACTIVE, 8207);
         assert_eq!(value["status"][0]["repeatMode"], "REPEAT_OFF");
         assert!(value["status"][0].get("media").is_none());
+    }
+
+    #[test]
+    fn parses_queue_data_only_load_request_with_playback_rate() {
+        let request: MediaRequest = serde_json::from_value(json!({
+            "type": "LOAD",
+            "requestId": 646110001,
+            "autoplay": true,
+            "currentTime": 417.848,
+            "playbackRate": 1.5,
+            "queueData": {
+                "items": [{
+                    "autoplay": true,
+                    "media": {
+                        "contentId": "1705009050",
+                        "contentType": "audio/mpeg",
+                        "duration": null,
+                        "metadata": {
+                            "images": [{"height": 0, "url": "", "width": 0}],
+                            "metadataType": 5,
+                            "title": ""
+                        },
+                        "streamType": "BUFFERED"
+                    },
+                    "preloadTime": 0
+                }],
+                "repeatMode": "REPEAT_OFF",
+                "shuffle": false,
+                "startIndex": 0,
+                "startTime": 417.848
+            }
+        }))
+        .unwrap();
+        match request {
+            MediaRequest::Load(load) => {
+                assert_eq!(load.request_id, 646110001);
+                assert_eq!(load.media.content_id, "1705009050");
+                assert_eq!(load.media.duration, None);
+                assert_eq!(load.media.metadata.as_ref().unwrap().metadata_type, 5);
+                assert!(load.autoplay);
+                assert_eq!(load.current_time, 417.848);
+                assert_eq!(load.playback_rate, Some(1.5));
+                assert_eq!(load.custom_data, None);
+            }
+            _ => panic!("expected LOAD"),
+        }
+    }
+
+    #[test]
+    fn parses_queue_data_fallbacks_and_start_index() {
+        let request: MediaRequest = serde_json::from_value(json!({
+            "type": "LOAD",
+            "requestId": 10,
+            "queueData": {
+                "startIndex": 1,
+                "startTime": 90.0,
+                "items": [
+                    {
+                        "media": {"contentId": "first", "contentType": "audio/mpeg"}
+                    },
+                    {
+                        "autoplay": false,
+                        "startTime": 42.5,
+                        "customData": {"origin": "item"},
+                        "media": {"contentId": "second", "contentType": "audio/mpeg"}
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        match request {
+            MediaRequest::Load(load) => {
+                assert_eq!(load.media.content_id, "second");
+                assert!(!load.autoplay);
+                assert_eq!(load.current_time, 42.5);
+                assert_eq!(load.custom_data, Some(json!({"origin": "item"})));
+                assert_eq!(load.playback_rate, None);
+            }
+            _ => panic!("expected LOAD"),
+        }
+
+        let queue_start: MediaRequest = serde_json::from_value(json!({
+            "type": "LOAD",
+            "requestId": 11,
+            "queueData": {
+                "startTime": 77.0,
+                "items": [
+                    {"media": {"contentId": "only", "contentType": "audio/mpeg"}}
+                ]
+            }
+        }))
+        .unwrap();
+        match queue_start {
+            MediaRequest::Load(load) => {
+                assert_eq!(load.media.content_id, "only");
+                assert!(load.autoplay);
+                assert_eq!(load.current_time, 77.0);
+            }
+            _ => panic!("expected LOAD"),
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_load_requests() {
+        for payload in [
+            json!({"type": "LOAD", "requestId": 1}),
+            json!({"type": "LOAD", "requestId": 2, "queueData": {"items": []}}),
+            json!({
+                "type": "LOAD",
+                "requestId": 3,
+                "queueData": {
+                    "startIndex": 2,
+                    "items": [{"media": {"contentId": "a", "contentType": "audio/mpeg"}}]
+                }
+            }),
+            json!({
+                "type": "LOAD",
+                "requestId": 4,
+                "queueData": {
+                    "startIndex": -1,
+                    "items": [{"media": {"contentId": "a", "contentType": "audio/mpeg"}}]
+                }
+            }),
+        ] {
+            let result: Result<MediaRequest, _> = serde_json::from_value(payload);
+            assert!(result.is_err());
+        }
     }
 
     #[test]

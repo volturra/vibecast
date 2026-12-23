@@ -85,8 +85,12 @@ impl Coordinator {
     }
 
     /// Active single-item media matching the optional `media_session_id` filter.
-    fn active_queue_media(&self, media_session_id: Option<i64>) -> Option<&MediaInfo> {
-        if self.player_state == PlayerState::Idle
+    fn active_queue_media(
+        &self,
+        media_session_id: Option<i64>,
+        allow_loading: bool,
+    ) -> Option<&MediaInfo> {
+        if (self.player_state == PlayerState::Idle && !allow_loading)
             || media_session_id.is_some_and(|id| id != self.media_session_id)
         {
             return None;
@@ -95,8 +99,15 @@ impl Coordinator {
     }
 
     /// Queue item ids for the active media, optionally filtered by `media_session_id`.
-    pub(crate) fn queue_item_ids(&self, media_session_id: Option<i64>) -> Vec<i64> {
-        if self.active_queue_media(media_session_id).is_some() {
+    pub(crate) fn queue_item_ids(
+        &self,
+        media_session_id: Option<i64>,
+        allow_loading: bool,
+    ) -> Vec<i64> {
+        if self
+            .active_queue_media(media_session_id, allow_loading)
+            .is_some()
+        {
             vec![SINGLE_ITEM_ID]
         } else {
             Vec::new()
@@ -109,11 +120,12 @@ impl Coordinator {
         &self,
         media_session_id: Option<i64>,
         item_ids: &[i64],
+        allow_loading: bool,
     ) -> Vec<QueueItem> {
         if !item_ids.contains(&SINGLE_ITEM_ID) {
             return Vec::new();
         }
-        self.active_queue_media(media_session_id)
+        self.active_queue_media(media_session_id, allow_loading)
             .map(|media| {
                 vec![QueueItem {
                     item_id: SINGLE_ITEM_ID,
@@ -190,7 +202,7 @@ impl Coordinator {
             volume: Some(self.volume.clone()),
             idle_reason: None,
             custom_data: None,
-            playback_rate: Some(1.0),
+            playback_rate: Some(self.playback_rate),
             current_item_id: Some(SINGLE_ITEM_ID),
             repeat_mode: Some(RepeatMode::RepeatOff),
             extended_status: Some(ExtendedStatus {

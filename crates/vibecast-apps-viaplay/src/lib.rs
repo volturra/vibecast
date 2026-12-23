@@ -935,6 +935,7 @@ mod tests {
             },
             autoplay: true,
             current_time: 12.5,
+            playback_rate: None,
             custom_data,
         }
     }

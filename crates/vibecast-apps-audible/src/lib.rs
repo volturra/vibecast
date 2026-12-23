@@ -638,7 +638,11 @@ impl AppSession for AudibleSession {
         let custom_rate = custom
             .narration_speed
             .filter(|v| is_valid_playback_rate(*v));
-        let effective_rate = custom_rate.or(pending_rate).or(license_rate);
+        let request_rate = request.playback_rate.filter(|v| is_valid_playback_rate(*v));
+        let effective_rate = custom_rate
+            .or(request_rate)
+            .or(pending_rate)
+            .or(license_rate);
 
         let version = license.version_hint();
         let chapters = license
@@ -725,7 +729,7 @@ impl AppSession for AudibleSession {
             album_name,
             track_number: metadata.and_then(|m| m.track_number),
             disc_number: metadata.and_then(|m| m.disc_number),
-            images: metadata.map(|m| m.images.clone()).unwrap_or_default(),
+            images: non_empty_images(metadata),
             duration,
             autoplay: request.autoplay,
             start_time,
@@ -1089,11 +1093,14 @@ fn build_direct_media(
         album_name: non_empty(metadata.and_then(|m| m.album_name.as_deref())),
         track_number: metadata.and_then(|m| m.track_number),
         disc_number: metadata.and_then(|m| m.disc_number),
-        images: metadata.map(|m| m.images.clone()).unwrap_or_default(),
+        images: non_empty_images(metadata),
         duration: request.media.duration.filter(|d| d.is_finite() && *d > 0.0),
         autoplay: request.autoplay,
         start_time,
-        playback_rate: pending_rate,
+        playback_rate: request
+            .playback_rate
+            .filter(|v| is_valid_playback_rate(*v))
+            .or(pending_rate),
         custom_data: None,
     })
 }
@@ -1253,6 +1260,20 @@ fn non_empty(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn non_empty_images(
+    metadata: Option<&vibecast_sdk::MediaMetadata>,
+) -> Vec<vibecast_sdk::MediaImage> {
+    metadata
+        .map(|m| {
+            m.images
+                .iter()
+                .filter(|img| !img.url.trim().is_empty())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn map_audible_error(error: AudibleError) -> MediaResolveError {
     match error {
         AudibleError::Status(status) => MediaResolveError::from_http_status(status, None),
@@ -1354,6 +1375,7 @@ mod tests {
             },
             autoplay: true,
             current_time: 42.5,
+            playback_rate: None,
             custom_data: None,
         }
     }
@@ -4406,5 +4428,204 @@ mod tests {
             }),
             "expected on_stop to retry MarkAsFinished after deferred Idle(Finished)"
         );
+    }
+
+    #[tokio::test]
+    async fn live_capture_queue_data_load_uses_playback_rate_and_filters_empty_images() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/content/1705009050/licenserequest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content_license": {
+                    "acr": "CR!TESTACR",
+                    "asin": "1705009050",
+                    "drm_type": "Widevine",
+                    "license_id": "lic-1",
+                    "license_response": "https://cdn.example/book.mpd",
+                    "license_response_type": "FullTitle",
+                    "status_code": "Granted",
+                    "playback_info": {"narration_speed": {"value": 1.1}},
+                    "content_metadata": {
+                        "content_reference": {"version": "116572121"},
+                        "chapter_info": {
+                            "runtime_length_sec": 37512,
+                            "runtime_length_ms": 37512243,
+                            "chapters": [
+                                {"title": "Chapter 1", "start_offset_ms": 0, "length_ms": 3367403}
+                            ]
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/stats/events"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "stats_response": {"stats_posted_timestamp": "2026-12-23T15:56:09.960Z"}
+            })))
+            .mount(&server)
+            .await;
+
+        let request: LoadRequest = serde_json::from_value(json!({
+            "type": "LOAD",
+            "requestId": 646110001,
+            "autoplay": true,
+            "currentTime": 417.848,
+            "playbackRate": 1.25,
+            "queueData": {
+                "items": [{
+                    "autoplay": true,
+                    "media": {
+                        "contentId": "1705009050",
+                        "contentType": "audio/mpeg",
+                        "contentUrl": "https://cdn.example/direct.mpd",
+                        "customData": {
+                            "access_token": "tok-test-value",
+                            "artists": "",
+                            "asin": "1705009050",
+                            "loading_type": "STREAMING",
+                            "marketplace": "AF2M0KC94RCEA",
+                            "title": ""
+                        },
+                        "duration": null,
+                        "metadata": {
+                            "images": [{"height": 0, "url": "", "width": 0}],
+                            "metadataType": 5,
+                            "title": ""
+                        },
+                        "streamType": "BUFFERED"
+                    },
+                    "preloadTime": 0
+                }],
+                "repeatMode": "REPEAT_OFF",
+                "shuffle": false,
+                "startIndex": 0,
+                "startTime": 417.848
+            }
+        }))
+        .unwrap();
+
+        let app = AudibleApp::with_api_base(server.uri());
+        let ctx = context(true);
+        let session = app
+            .launch(
+                &ctx,
+                LaunchCredentials {
+                    credentials: None,
+                    credentials_type: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let media = session.resolve_media(&ctx, &request).await.unwrap();
+        assert_eq!(media.playback_rate, Some(1.25));
+        assert!(media.images.is_empty());
+        assert_eq!(media.start_time, 417.848);
+
+        session
+            .on_playback_update(
+                &ctx,
+                PlaybackState {
+                    content_id: Some("1705009050".into()),
+                    player_state: PlayerState::Playing,
+                    current_time: 417.848,
+                    duration: Some(37512.243),
+                    idle_reason: None,
+                    playback_rate: 1.25,
+                },
+            )
+            .await;
+        session.on_stop(&ctx).await;
+
+        let reqs = server.received_requests().await.unwrap();
+        let start_stats = reqs
+            .iter()
+            .filter(|r| r.url.path() == "/stats/events")
+            .find_map(|r| {
+                let body: serde_json::Value = serde_json::from_slice(&r.body).ok()?;
+                (body["stats"][0]["event_type"] == "StartListening").then_some(body)
+            })
+            .expect("StartListening stats event");
+        assert_eq!(start_stats["stats"][0]["narration_speed"], 1.25);
+        assert_eq!(start_stats["marketplace"], "AF2M0KC94RCEA");
+    }
+
+    #[tokio::test]
+    async fn playback_rate_precedence_and_image_filtering() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/content/B09PRERATE/licenserequest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content_license": {
+                    "acr": "CR!TESTACR",
+                    "asin": "B09PRERATE",
+                    "drm_type": "Widevine",
+                    "license_id": "lic-2",
+                    "license_response": "https://cdn.example/book.mpd",
+                    "license_response_type": "FullTitle",
+                    "status_code": "Granted",
+                    "playback_info": {"narration_speed": {"value": 1.1}},
+                    "content_metadata": {
+                        "content_reference": {"version": "1"}
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let app = AudibleApp::with_api_base(server.uri());
+        let ctx = context(true);
+        let session = app
+            .launch(
+                &ctx,
+                LaunchCredentials {
+                    credentials: None,
+                    credentials_type: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let images_meta = Some(MediaMetadata {
+            images: vec![
+                MediaImage {
+                    url: "   ".into(),
+                    height: Some(0),
+                    width: Some(0),
+                },
+                MediaImage {
+                    url: "https://cdn.example/cover.jpg".into(),
+                    height: Some(500),
+                    width: Some(500),
+                },
+            ],
+            ..MediaMetadata::default()
+        });
+
+        // customData.narration_speed overrides LoadRequest.playback_rate.
+        let mut custom_wins = load_request(
+            "B09PRERATE",
+            Some(json!({"asin": "B09PRERATE", "narration_speed": 1.75})),
+            images_meta.clone(),
+        );
+        custom_wins.playback_rate = Some(1.25);
+        let media = session.resolve_media(&ctx, &custom_wins).await.unwrap();
+        assert_eq!(media.playback_rate, Some(1.75));
+        assert_eq!(media.images.len(), 1);
+        assert_eq!(media.images[0].url, "https://cdn.example/cover.jpg");
+
+        // LoadRequest.playback_rate overrides license.playback_info.narration_speed.
+        let mut request_wins = load_request(
+            "B09PRERATE",
+            Some(json!({"asin": "B09PRERATE"})),
+            images_meta,
+        );
+        request_wins.playback_rate = Some(1.5);
+        let media = session.resolve_media(&ctx, &request_wins).await.unwrap();
+        assert_eq!(media.playback_rate, Some(1.5));
+
+        session.on_stop(&ctx).await;
     }
 }

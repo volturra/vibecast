@@ -219,6 +219,7 @@ struct MediaResolved {
     request_id: i64,
     connection_id: u64,
     sender_id: String,
+    load_playback_rate: Option<f64>,
     result: Result<PlaybackMedia, MediaResolveError>,
 }
 
@@ -1396,7 +1397,11 @@ impl DeviceHub {
                 let item_ids = self
                     .sessions
                     .get(transport)
-                    .map(|session| session.coordinator.queue_item_ids(r.media_session_id))
+                    .map(|session| {
+                        session
+                            .coordinator
+                            .queue_item_ids(r.media_session_id, session.media_load_in_flight)
+                    })
                     .unwrap_or_default();
                 let response = QueueItemIdsResponse::new(r.request_id, item_ids);
                 self.send_to(conn_id, transport, source, ns::MEDIA, &response)
@@ -1407,9 +1412,11 @@ impl DeviceHub {
                     .sessions
                     .get(transport)
                     .map(|session| {
-                        session
-                            .coordinator
-                            .queue_items(r.media_session_id, &r.item_ids)
+                        session.coordinator.queue_items(
+                            r.media_session_id,
+                            &r.item_ids,
+                            session.media_load_in_flight,
+                        )
                     })
                     .unwrap_or_default();
                 let response = QueueItemsResponse::new(r.request_id, items);
@@ -1682,6 +1689,7 @@ impl DeviceHub {
             "LOAD"
         );
         // Phase 1: broadcast IDLE + LOADING with the request's media info.
+        let load_playback_rate = load.playback_rate.filter(|r| is_valid_playback_rate(*r));
         let loading = loading_media_info(&load, self.capabilities.is_audio_only());
         let response = match self.sessions.get_mut(transport) {
             Some(session) => {
@@ -1697,6 +1705,7 @@ impl DeviceHub {
                 coordinator.player_state = PlayerState::Idle;
                 coordinator.idle_reason = None;
                 coordinator.current_time = 0.0;
+                coordinator.playback_rate = load_playback_rate.unwrap_or(1.0);
                 session.media_load_in_flight = true;
                 session.pending_load_rate = None;
                 coordinator.loading_response(0, &loading)
@@ -1768,6 +1777,7 @@ impl DeviceHub {
                     request_id,
                     connection_id: conn_id,
                     sender_id,
+                    load_playback_rate,
                     result,
                 }))
                 .await;
@@ -1787,6 +1797,7 @@ impl DeviceHub {
             request_id,
             connection_id,
             sender_id,
+            load_playback_rate,
             result,
         } = resolved;
         if !self.is_current_generation(&session_id, generation) {
@@ -1811,6 +1822,7 @@ impl DeviceHub {
             &session_id,
             Some((connection_id, &sender_id)),
             request_id,
+            load_playback_rate,
             media,
         )
         .await;
@@ -1939,7 +1951,8 @@ impl DeviceHub {
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.coordinator.media_session_id += 1;
                 }
-                self.start_resolved_media(&session_id, None, 0, media).await;
+                self.start_resolved_media(&session_id, None, 0, None, media)
+                    .await;
             }
             Err(error) => {
                 tracing::warn!(%session_id, reason = %error.reason(), "app playback rejected by pipeline");
@@ -1953,6 +1966,7 @@ impl DeviceHub {
         session_id: &str,
         requester: Option<(u64, &str)>,
         request_id: i64,
+        load_playback_rate: Option<f64>,
         mut media: PlaybackMedia,
     ) {
         media.session_id = session_id.to_string();
@@ -1978,6 +1992,7 @@ impl DeviceHub {
             .and_then(|session| session.pending_load_rate.take());
         let effective_rate = pending_load_rate
             .or(media.playback_rate)
+            .or(load_playback_rate)
             .filter(|r| is_valid_playback_rate(*r))
             .unwrap_or(1.0);
         media.playback_rate = Some(effective_rate);

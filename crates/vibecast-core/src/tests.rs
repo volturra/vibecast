@@ -547,7 +547,10 @@ async fn launch_load_and_play_end_to_end() {
     .await;
     let playing = next_json(client).await;
     assert_eq!(playing["status"][0]["playerState"], "PLAYING");
-    assert_eq!(playing["status"][0]["supportedMediaCommands"], 15);
+    assert_eq!(
+        playing["status"][0]["supportedMediaCommands"],
+        vibecast_messages::media_command::ACTIVE
+    );
 
     // The player received Load then Play; the manifest proxy was registered.
     let commands = harness.player.commands();
@@ -5625,6 +5628,205 @@ async fn active_playback_rate_update_title_stop_interrupted_and_eof_disconnect()
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert_eq!(app.disconnected.lock().unwrap().len(), 1);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn queue_data_only_load_applies_playback_rate_and_serves_queue_queries_while_loading() {
+    use tokio::sync::Notify;
+
+    struct GatedApp {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl AppSession for GatedApp {
+        async fn resolve_media(
+            &self,
+            ctx: &AppContext,
+            request: &LoadRequest,
+        ) -> Result<PlaybackMedia, MediaResolveError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(PlaybackMedia {
+                session_id: ctx.session_id.clone(),
+                streams: vec![PlaybackStream::url(
+                    format!("https://cdn.example/{}.mp3", request.media.content_id),
+                    "audio/mpeg".to_string(),
+                )],
+                stream_type: StreamType::Buffered,
+                content_id: Some(request.media.content_id.clone()),
+                title: Some("Chapter 1".to_string()),
+                subtitle: None,
+                artist: None,
+                album_artist: None,
+                album_name: None,
+                track_number: None,
+                disc_number: None,
+                images: vec![],
+                duration: Some(300.0),
+                autoplay: request.autoplay,
+                start_time: request.current_time,
+                playback_rate: None,
+                custom_data: None,
+            })
+        }
+    }
+
+    struct GatedProvider(Arc<GatedApp>);
+    #[async_trait]
+    impl AppProvider for GatedProvider {
+        fn manifest(&self) -> AppManifest {
+            AppManifest::without_settings("gated-app", &["GATED_APP"], "Gated App")
+        }
+
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let provider: Arc<dyn AppProvider> = Arc::new(GatedProvider(Arc::new(GatedApp {
+        entered: entered.clone(),
+        release: release.clone(),
+    })));
+    let (harness, mut clients) = TestHubHarness::spawn(provider, "dev-q", "queue-load", 1).await;
+    let transport = connect_and_launch(&mut clients, "GATED_APP").await;
+    let client = &mut clients[0];
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{
+            "type": "LOAD",
+            "requestId": 100,
+            "autoplay": true,
+            "currentTime": 417.848,
+            "playbackRate": 1.5,
+            "queueData": {
+                "items": [{
+                    "autoplay": true,
+                    "media": {
+                        "contentId": "1705009050",
+                        "contentType": "audio/mpeg",
+                        "duration": null,
+                        "metadata": {"metadataType": 5, "title": "", "images": [{"url": "", "width": 0, "height": 0}]},
+                        "streamType": "BUFFERED"
+                    },
+                    "preloadTime": 0
+                }],
+                "repeatMode": "REPEAT_OFF",
+                "shuffle": false,
+                "startIndex": 0,
+                "startTime": 417.848
+            }
+        }"#,
+    )
+    .await;
+
+    let loading = next_json(client).await;
+    assert_eq!(loading["type"], "MEDIA_STATUS");
+    assert_eq!(
+        loading["status"][0]["extendedStatus"]["playerState"],
+        "LOADING"
+    );
+    assert_eq!(loading["status"][0]["playbackRate"], 1.5);
+    let msid = loading["status"][0]["mediaSessionId"]
+        .as_i64()
+        .expect("loading mediaSessionId");
+
+    entered.notified().await;
+
+    // While still in LOADING (playerState == IDLE), queue queries succeed for the active msid.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(r#"{{"type":"QUEUE_GET_ITEM_IDS","requestId":101,"mediaSessionId":{msid}}}"#),
+    )
+    .await;
+    let ids = next_json(client).await;
+    assert_eq!(ids["type"], "QUEUE_ITEM_IDS");
+    assert_eq!(ids["requestId"], 101);
+    assert_eq!(ids["itemIds"], serde_json::json!([1]));
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_GET_ITEMS","requestId":102,"mediaSessionId":{msid},"itemIds":[1]}}"#
+        ),
+    )
+    .await;
+    let items = next_json(client).await;
+    assert_eq!(items["type"], "QUEUE_ITEMS");
+    assert_eq!(items["requestId"], 102);
+    assert_eq!(items["items"][0]["itemId"], 1);
+    assert_eq!(items["items"][0]["media"]["contentId"], "1705009050");
+
+    // Wrong mediaSessionId returns empty results even while LOADING.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_GET_ITEM_IDS","requestId":103,"mediaSessionId":{}}}"#,
+            msid + 99
+        ),
+    )
+    .await;
+    let wrong_ids = next_json(client).await;
+    assert_eq!(wrong_ids["type"], "QUEUE_ITEM_IDS");
+    assert_eq!(wrong_ids["itemIds"], serde_json::json!([]));
+
+    release.notify_one();
+
+    let mut buffering = None;
+    for _ in 0..4 {
+        let msg = next_json(client).await;
+        if msg["type"] == "MEDIA_STATUS" && msg["status"][0]["playerState"] == "BUFFERING" {
+            buffering = Some(msg);
+            break;
+        }
+    }
+    let buffering = buffering.expect("BUFFERING status");
+    assert_eq!(buffering["status"][0]["supportedMediaCommands"], 8207);
+    assert_eq!(buffering["status"][0]["playbackRate"], 0.0);
+
+    harness
+        .handle
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Playing,
+            current_time: 417.848,
+            duration: Some(300.0),
+            idle_reason: None,
+        })
+        .await
+        .unwrap();
+    let playing = next_json(client).await;
+    assert_eq!(playing["type"], "MEDIA_STATUS");
+    assert_eq!(playing["status"][0]["playerState"], "PLAYING");
+    assert_eq!(playing["status"][0]["playbackRate"], 1.5);
+
+    let commands = harness.player.commands();
+    let load_cmd = commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            PlayerCommand::Load { media, .. } => Some(media),
+            _ => None,
+        })
+        .expect("PlayerCommand::Load");
+    assert_eq!(load_cmd.playback_rate, Some(1.5));
 
     harness.shutdown().await;
 }
