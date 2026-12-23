@@ -218,26 +218,43 @@ pub fn build_hardened_http_client(
     builder.build()
 }
 
-/// Stream a `reqwest::Response` body up to `max_bytes`, failing if either the
-/// declared `Content-Length` or accumulated streamed bytes exceed the limit.
+/// Why [`try_read_body_bounded`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum BodyError {
+    /// The body is larger than the given number of bytes.
+    #[error("response exceeded {0}-byte limit")]
+    TooLarge(usize),
+    /// The connection failed or timed out part-way.
+    #[error("body read failed: {0}")]
+    Read(#[from] reqwest::Error),
+}
+
+/// [`try_read_body_bounded`] for callers that only report the failure's text.
 pub async fn read_body_bounded(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    try_read_body_bounded(response, max_bytes)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// Stream a `reqwest::Response` body up to `max_bytes`, failing if either the
+/// declared `Content-Length` or accumulated streamed bytes exceed the limit.
+pub async fn try_read_body_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyError> {
     if response
         .content_length()
         .is_some_and(|len| len > max_bytes as u64)
     {
-        return Err(format!("response exceeded {max_bytes}-byte limit"));
+        return Err(BodyError::TooLarge(max_bytes));
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| format!("body read failed: {err}"))?
-    {
+    while let Some(chunk) = response.chunk().await? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("response stream exceeded {max_bytes}-byte limit"));
+            return Err(BodyError::TooLarge(max_bytes));
         }
         buf.extend_from_slice(&chunk);
     }

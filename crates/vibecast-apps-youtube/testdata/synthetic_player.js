@@ -7,7 +7,8 @@
 // both transforms.
 //
 // Signature transform: reverse the string, then swap the first and last
-// characters back. n transform: reverse, then append its length.
+// characters back. n transform: reverse, then append `_` and the
+// length.
 var _yt_player = {};
 (function (g) {
   var window = this;

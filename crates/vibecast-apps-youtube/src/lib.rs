@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod challenge;
+mod error;
 mod lounge;
 mod player;
 mod resolver;
@@ -15,18 +16,19 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 use vibecast_sdk::{
     AppContext, AppManifest, AppProvider, AppSession, AppSettingsReader, AppSettingsSchema,
-    ChoiceOption, LaunchCredentials, LaunchError, LoadRequest, MediaResolveCode, MediaResolveError,
+    LaunchCredentials, LaunchError, LoadRequest, MediaResolveCode, MediaResolveError,
     MessageDisposition, PlaybackController, PlaybackMedia, PlaybackState, SettingDescriptor,
     SettingScope, VolumeState,
 };
 
+use error::ResolveError;
 use lounge::{
     insert_video, lounge_volume, move_video, next_video_index, playback_channel, remove_video,
     resolve_volume, LoungeCommand, LoungeConnection, LoungeIdentity, PlaybackReceiver,
     PlaybackSender, RemoveOutcome,
 };
 use player::PlayerCache;
-use resolver::{PreferredVideoCodec, ResolveError, Resolver, PREFERRED_VIDEO_CODEC_KEY};
+use resolver::{PreferredVideoCodec, Resolver, PREFERRED_VIDEO_CODEC_KEY};
 use sponsorblock::SponsorBlock;
 
 /// `233637DE` is YouTube. `2DB7CC49` is YouTube Music. Both use the MDX/Lounge flow.
@@ -60,12 +62,7 @@ impl AppProvider for YouTube {
             ),
             scope: SettingScope::AppPlayer,
             default: "auto".to_owned(),
-            choices: vec![
-                ChoiceOption::new("auto", "Automatic"),
-                ChoiceOption::new("av1", "AV1"),
-                ChoiceOption::new("vp9", "VP9"),
-                ChoiceOption::new("h264", "H.264"),
-            ],
+            choices: PreferredVideoCodec::choices(),
         }];
         descriptors.extend(sponsorblock::setting_descriptors());
         let settings = AppSettingsSchema::with_display_name("youtube", "YouTube", descriptors)
@@ -830,7 +827,7 @@ fn map_resolve_error(error: ResolveError) -> MediaResolveError {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use vibecast_sdk::PlayerState;
+    use vibecast_sdk::{ChoiceOption, PlayerState};
 
     #[derive(Default)]
     struct RecordingPlayback {
