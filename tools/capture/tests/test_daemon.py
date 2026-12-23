@@ -2156,5 +2156,127 @@ class TestLegacyAuthContext(unittest.TestCase):
         self.assertIs(m_start.await_args.kwargs["ssl"], attached_ctx)
 
 
+class TestCastPayloadDecodingAndConnectDowngrade(unittest.TestCase):
+    def test_rewrite_connect_strips_protocol_version_only_on_connect(self) -> None:
+        import capture as cap
+
+        vc = cap.load_primitives()
+        events: list[tuple[str, dict[str, object]]] = []
+        proxy = cap.CastProxy(mock.Mock(), "10.0.30.40", 8009)
+        proxy._meta = lambda ev, **fields: events.append((ev, fields))  # type: ignore[method-assign]
+
+        def _make_msg(ns: str, payload: dict[str, object]) -> object:
+            return vc.CastMessage(
+                protocol_version=0,
+                source_id="sender-1",
+                destination_id="receiver-0",
+                namespace=ns,
+                payload_type=vc.PayloadType.STRING,
+                payload_utf8=json.dumps(payload),
+                payload_binary=None,
+            )
+
+        connect_v3 = _make_msg(
+            "urn:x-cast:com.google.cast.tp.connection",
+            {
+                "type": "CONNECT",
+                "protocolVersion": 3,
+                "origin": {"package": "com.audible.application"},
+                "userAgent": "Android CastSDK",
+                "senderInfo": {"model": "SM-S936U"},
+            },
+        )
+        out = proxy._rewrite_connect(7, connect_v3)
+        parsed = json.loads(out.payload_utf8)
+        self.assertNotIn("protocolVersion", parsed)
+        self.assertEqual(parsed["type"], "CONNECT")
+        self.assertEqual(parsed["origin"], {"package": "com.audible.application"})
+        self.assertEqual(parsed["userAgent"], "Android CastSDK")
+        self.assertEqual(parsed["senderInfo"], {"model": "SM-S936U"})
+        self.assertEqual(
+            events,
+            [
+                (
+                    "connect_protocol_downgraded",
+                    {"connection_id": 7, "original_protocol_version": 3},
+                )
+            ],
+        )
+
+        # CONNECT without protocolVersion and CLOSE are untouched.
+        connect_plain = _make_msg(
+            "urn:x-cast:com.google.cast.tp.connection",
+            {"type": "CONNECT", "origin": {}},
+        )
+        self.assertIs(proxy._rewrite_connect(8, connect_plain), connect_plain)
+        close_msg = _make_msg(
+            "urn:x-cast:com.google.cast.tp.connection",
+            {"type": "CLOSE", "protocolVersion": 3},
+        )
+        self.assertIs(proxy._rewrite_connect(9, close_msg), close_msg)
+        self.assertEqual(len(events), 1)
+
+    def test_decode_cast_frame_handles_fallback_binary_payloads(self) -> None:
+        import gzip
+        import zlib
+        import capture as cap
+
+        vc = cap.load_primitives()
+
+        def _make_bin(ns: str, data: bytes, payload_type: object = None) -> object:
+            return vc.CastMessage(
+                protocol_version=0,
+                source_id="s",
+                destination_id="d",
+                namespace=ns,
+                payload_type=vc.PayloadType.STRING if payload_type is None else payload_type,
+                payload_utf8=None,
+                payload_binary=data,
+            )
+
+        raw_json = b'{"type":"MEDIA_STATUS","status":[]}'
+        pt, payload = cap._decode_cast_frame(
+            _make_bin("urn:x-cast:com.google.cast.media", raw_json)
+        )
+        self.assertEqual(pt, "string")
+        self.assertEqual(payload, {"type": "MEDIA_STATUS", "status": []})
+
+        pt, payload = cap._decode_cast_frame(
+            _make_bin("urn:x-cast:com.google.cast.media", gzip.compress(raw_json))
+        )
+        self.assertEqual(payload, {"type": "MEDIA_STATUS", "status": []})
+
+        pt, payload = cap._decode_cast_frame(
+            _make_bin("urn:x-cast:com.google.cast.media", zlib.compress(raw_json))
+        )
+        self.assertEqual(payload, {"type": "MEDIA_STATUS", "status": []})
+
+        opaque = bytes(range(200, 240))
+        pt, payload = cap._decode_cast_frame(
+            _make_bin("urn:x-cast:com.google.cast.media", opaque)
+        )
+        self.assertEqual(
+            payload,
+            {"_binary_len": len(opaque), "_binary_hex_prefix": opaque[:32].hex()},
+        )
+
+        # Oversized gzip bomb must NOT be returned as decompressed text.
+        bomb = gzip.compress(b"A" * (1024 * 1024 + 64))
+        _pt, payload = cap._decode_cast_frame(
+            _make_bin("urn:x-cast:com.google.cast.media", bomb)
+        )
+        self.assertIn("_binary_len", payload)
+        self.assertNotIn("A" * 32, json.dumps(payload))
+
+        # DeviceAuth binary frames must never go through raw fallback decoding.
+        auth_msg = _make_bin(
+            "urn:x-cast:com.google.cast.tp.deviceauth",
+            b'{"secret":"never-leak"}',
+            payload_type=vc.PayloadType.BINARY,
+        )
+        _pt, auth_payload = cap._decode_cast_frame(auth_msg)
+        self.assertNotIn("never-leak", json.dumps(auth_payload))
+
+
 if __name__ == "__main__":
     unittest.main()

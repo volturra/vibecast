@@ -38,6 +38,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import zlib
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
@@ -45,6 +46,7 @@ from typing import Any
 
 from auth import ExternalAuthBundle, build_tls_server_ctx
 from common import (
+    CONNECTION_NAMESPACE as CONNECTION,
     DEFAULT_WG_ADDRESS,
     DEFAULT_WG_CLIENT_IP,
     DEFAULT_WG_DNS,
@@ -118,10 +120,55 @@ def _sanitize_console(text: str) -> str:
     return _CONSOLE_CONTROL_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
 
 
+_MAX_FALLBACK_DECOMPRESS_BYTES = 1024 * 1024
+
+
+def _decode_fallback_binary(raw: bytes) -> Any:
+    """Decode a non-deviceauth binary payload (e.g. CastV2 v3 compressed/UTF-8 JSON)."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    else:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return text
+
+    wbits: int | None = None
+    if raw.startswith(b"\x1f\x8b"):
+        wbits = 16 + zlib.MAX_WBITS
+    elif raw[:1] == b"\x78":
+        wbits = zlib.MAX_WBITS
+
+    if wbits is not None:
+        try:
+            decomp = zlib.decompressobj(wbits=wbits)
+            inflated = decomp.decompress(raw, _MAX_FALLBACK_DECOMPRESS_BYTES + 1)
+            if (
+                len(inflated) <= _MAX_FALLBACK_DECOMPRESS_BYTES
+                and not decomp.unconsumed_tail
+                and decomp.eof
+            ):
+                tail = decomp.flush()
+                if len(inflated) + len(tail) <= _MAX_FALLBACK_DECOMPRESS_BYTES:
+                    text = (inflated + tail).decode("utf-8")
+                    try:
+                        return json.loads(text)
+                    except json.JSONDecodeError:
+                        return text
+        except (zlib.error, UnicodeDecodeError):
+            pass
+
+    return {"_binary_len": len(raw), "_binary_hex_prefix": raw[:32].hex()}
+
+
 def _decode_cast_frame(msg: Any) -> tuple[str, Any]:
     vc = load_primitives()
     payload_type = "binary" if msg.payload_type == vc.PayloadType.BINARY else "string"
     payload = json.loads(vc.decode_payload_json(msg))
+    if payload is None and msg.payload_binary and msg.namespace != DEVICE_AUTH:
+        payload = _decode_fallback_binary(bytes(msg.payload_binary))
     return payload_type, payload
 
 
@@ -429,8 +476,25 @@ class CastProxy:
                 await writer.drain()
             else:
                 self._record_cast(conn_id, "sender_to_device", msg)
-                up_writer.write(vc.serialize_frame(msg))
+                out = self._rewrite_connect(conn_id, msg)
+                up_writer.write(vc.serialize_frame(out))
                 await up_writer.drain()
+
+    def _rewrite_connect(self, conn_id: int, msg: Any) -> Any:
+        """Strip ``protocolVersion`` from CONNECT so receivers emit UTF-8 JSON payloads."""
+        if msg.namespace != CONNECTION or not msg.payload_utf8:
+            return msg
+        data = _parse_obj(msg.payload_utf8)
+        if data is None or data.get("type") != "CONNECT" or "protocolVersion" not in data:
+            return msg
+        downgraded = dict(data)
+        orig_ver = downgraded.pop("protocolVersion")
+        self._meta(
+            "connect_protocol_downgraded",
+            connection_id=conn_id,
+            original_protocol_version=orig_ver,
+        )
+        return _with_payload(msg, downgraded)
 
     async def _upstream_to_sender(self, conn_id, up_reader, writer) -> None:
         vc = load_primitives()
