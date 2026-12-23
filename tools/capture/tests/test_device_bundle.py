@@ -203,14 +203,33 @@ class TestDeviceBundle(unittest.TestCase):
                     "post-fs-data.sh",
                     "service.sh",
                     f"certs/{cert_name}",
+                    f"certs_der/{cert_name}",
                     f"system/etc/security/cacerts/{cert_name}",
                 }
                 self.assertEqual(names, expected_entries)
                 self.assertEqual(zf.read(f"certs/{cert_name}"), cert_pem)
+                self.assertEqual(
+                    x509.load_der_x509_certificate(zf.read(f"certs_der/{cert_name}")).public_bytes(
+                        serialization.Encoding.PEM
+                    ),
+                    cert_pem,
+                )
                 self.assertEqual(zf.read(f"system/etc/security/cacerts/{cert_name}"), cert_pem)
                 self.assertIn(b"id=vibecast_mitm_ca", zf.read("module.prop"))
 
                 service_sh = zf.read("service.sh").decode("utf-8")
+                self.assertIn('USER_DIR="/data/misc/user/0"', service_sh)
+                self.assertIn('USER_CACERTS="$USER_DIR/cacerts-added"', service_sh)
+                self.assertIn("install_user_certs", service_sh)
+                self.assertIn("chown 1000:1000", service_sh)
+                self.assertIn("chmod 0755", service_sh)
+                self.assertIn("chmod 0644", service_sh)
+                self.assertIn('[ ! -L "$USER_CACERTS" ]', service_sh)
+                self.assertIn("restorecon", service_sh)
+                self.assertLess(
+                    service_sh.index("install_user_certs\n"),
+                    service_sh.index("stage_certs || exit 0"),
+                )
                 self.assertIn('STAGE="/data/adb/vibecast-cacerts"', service_sh)
                 self.assertNotIn("/data/local/tmp", service_sh)
                 self.assertIn("mode=0755,uid=0,gid=0", service_sh)
@@ -301,6 +320,9 @@ class TestDeviceBundle(unittest.TestCase):
                     content = zf.read(entry)
                     self.assertIn(b"BEGIN CERTIFICATE", content)
                     self.assertNotIn(b"PRIVATE KEY", content)
+                der_content = zf.read(f"certs_der/{combo_name}")
+                self.assertNotIn(b"PRIVATE KEY", der_content)
+                x509.load_der_x509_certificate(der_content)
 
             # Pre-existing symlink target must NOT be overwritten or chmodded.
             out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

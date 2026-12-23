@@ -206,8 +206,8 @@ class TestExternalAuth(unittest.TestCase):
                 self.assertEqual(bundle.cert_digest_md5(), md5_1)
                 self.assertEqual(bundle.cert_sha256(), sha1)
 
-                ssl_ctx = cap.build_server_ctx(bundle)
-                bundle.attach_ssl_ctx(ssl_ctx)
+                ctx1 = bundle.server_ssl_ctx()
+                self.assertIsInstance(ctx1, ssl.SSLContext)
 
                 # Async DEVICE_AUTH reply swaps source/destination and verifies expected SHA-256.
                 fake_vc = SimpleNamespace(
@@ -228,13 +228,15 @@ class TestExternalAuth(unittest.TestCase):
                 self.assertEqual(signer.seen_auth_headers[-1], "Bearer secret-token-value")
                 self.assertEqual(signer.seen_sign_payloads[-1]["expected_tls_cert_sha256"], sha1)
 
-                # 409 triggers refresh() and hot-swaps the attached SSLContext; next sign uses sha2.
+                # 409 triggers refresh() and swaps in a fresh SSLContext; next sign uses sha2.
                 signer.next_cert_pem = cert2_pem
                 signer.rotate_next_sign = True
                 with self.assertRaises(RuntimeError) as ctx_409:
                     bundle.sign_challenge(b"nonce-456")
                 self.assertIn("409", str(ctx_409.exception))
                 self.assertEqual(bundle.cert_sha256(), sha2)
+                ctx2 = bundle.server_ssl_ctx()
+                self.assertIsNot(ctx2, ctx1)
 
                 reply2 = bundle.sign_challenge(b"nonce-789")
                 self.assertEqual(reply2, b"signed:nonce-789")
@@ -337,6 +339,96 @@ class TestExternalAuth(unittest.TestCase):
                 certs_path=Path("/var/lib/cast-bridge/certs.json"),
                 auth_url="http://127.0.0.1:8011",
             )
+
+    def test_rotation_prevents_tls_session_resumption(self) -> None:
+        key_pem, cert1_pem, cert1_der = _make_key_and_cert("cast-donor-1")
+        now = datetime.datetime.now(datetime.UTC)
+        priv_key = serialization.load_pem_private_key(key_pem, password=None)
+        subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "cast-donor-2")])
+        cert2 = (
+            x509.CertificateBuilder()
+            .subject_name(subj)
+            .issuer_name(subj)
+            .public_key(priv_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=30))
+            .sign(priv_key, hashes.SHA256())
+        )
+        cert2_pem = cert2.public_bytes(serialization.Encoding.PEM)
+        cert2_der = cert2.public_bytes(serialization.Encoding.DER)
+
+        for max_ver in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+            with self.subTest(max_version=max_ver.name), tempfile.TemporaryDirectory() as tmp:
+                key_file = Path(tmp) / "device.key.pem"
+                tok_file = Path(tmp) / "signer.token"
+                key_file.write_bytes(key_pem)
+                tok_file.write_text("tok\n", encoding="utf-8")
+                os.chmod(key_file, 0o600)
+                os.chmod(tok_file, 0o600)
+
+                signer = _MockSignerServer(cert1_pem, key_pem=None, token="tok")
+                signer.start()
+                try:
+                    bundle = auth.ExternalAuthBundle.connect(
+                        signer.url, tls_key=key_file, token_file=tok_file
+                    )
+
+                    async def _run_case() -> tuple[bytes, bytes, bool]:
+                        def _ctx_for_version() -> ssl.SSLContext:
+                            ctx = bundle.server_ssl_ctx()
+                            ctx.maximum_version = max_ver
+                            return ctx
+
+                        async def _handler(
+                            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+                        ) -> None:
+                            try:
+                                await writer.start_tls(_ctx_for_version(), ssl_handshake_timeout=5.0)
+                                await reader.read(1)
+                                writer.write(b"y")
+                                await writer.drain()
+                            except OSError:
+                                pass
+                            finally:
+                                writer.close()
+
+                        srv = await asyncio.start_server(_handler, "127.0.0.1", 0)
+                        port = int(srv.sockets[0].getsockname()[1])
+                        cctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                        cctx.check_hostname = False
+                        cctx.verify_mode = ssl.CERT_NONE
+                        cctx.maximum_version = max_ver
+
+                        def _connect(sess: ssl.SSLSession | None = None) -> tuple[bytes, ssl.SSLSession | None, bool]:
+                            with socket.create_connection(("127.0.0.1", port)) as sock:
+                                with cctx.wrap_socket(
+                                    sock, server_hostname=None, session=sess
+                                ) as ssock:
+                                    ssock.sendall(b"x")
+                                    ssock.recv(1)
+                                    peer_der = ssock.getpeercert(binary_form=True)
+                                    assert peer_der is not None
+                                    return peer_der, ssock.session, bool(ssock.session_reused)
+
+                        try:
+                            peer1, sess, _ = await asyncio.to_thread(_connect, None)
+                            signer.next_cert_pem = cert2_pem
+                            signer.rotate_next_sign = True
+                            with self.assertRaises(RuntimeError):
+                                bundle.sign_challenge(b"rotate")
+                            peer2, _, reused = await asyncio.to_thread(_connect, sess)
+                            return peer1, peer2, reused
+                        finally:
+                            srv.close()
+                            await srv.wait_closed()
+
+                    peer1, peer2, reused = asyncio.run(_run_case())
+                    self.assertEqual(peer1, cert1_der)
+                    self.assertEqual(peer2, cert2_der)
+                    self.assertFalse(reused)
+                finally:
+                    signer.stop()
 
 
 if __name__ == "__main__":

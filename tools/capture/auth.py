@@ -92,6 +92,16 @@ def load_cert_chain_pem(ctx: ssl.SSLContext, cert_pem: bytes, key_pem: bytes) ->
                     os.unlink(path)
 
 
+def build_tls_server_ctx(cert_pem: bytes, key_pem: bytes) -> ssl.SSLContext:
+    """Build a TLS 1.2+ server context with session tickets disabled."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.options |= ssl.OP_NO_TICKET
+    ctx.num_tickets = 0
+    load_cert_chain_pem(ctx, cert_pem, key_pem)
+    return ctx
+
+
 def _warn_if_permissive(path: Path, label: str) -> None:
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
@@ -213,12 +223,13 @@ class ExternalAuthBundle:
             key_pem=b"",
             cert_der=b"",
         )
-        cert_pem, key_pem, cert_der = bundle._fetch_identity_with_retry()
+        cert_pem, key_pem, cert_der, ssl_ctx = bundle._fetch_identity_with_retry()
         bundle._cert_pem = cert_pem
         bundle._key_pem = key_pem
         bundle._cert_der = cert_der
         bundle._sha256_hex = hashlib.sha256(cert_der).hexdigest()
         bundle._md5_hex = hashlib.md5(cert_der).hexdigest()
+        bundle._ssl_ctx = ssl_ctx
         return bundle
 
     def _http_request(
@@ -252,7 +263,7 @@ class ExternalAuthBundle:
         finally:
             conn.close()
 
-    def _fetch_identity(self) -> tuple[bytes, bytes, bytes]:
+    def _fetch_identity(self) -> tuple[bytes, bytes, bytes, ssl.SSLContext]:
         status, raw = self._http_request("GET", "/identity")
         if status < 200 or status >= 300:
             raise RuntimeError(f"{self.canonical_url}/identity returned HTTP {status}")
@@ -279,11 +290,10 @@ class ExternalAuthBundle:
                 )
             key_pem = raw_key.encode("utf-8")
 
-        probe_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        load_cert_chain_pem(probe_ctx, cert_pem, key_pem)
-        return cert_pem, key_pem, cert_der
+        ssl_ctx = build_tls_server_ctx(cert_pem, key_pem)
+        return cert_pem, key_pem, cert_der, ssl_ctx
 
-    def _fetch_identity_with_retry(self) -> tuple[bytes, bytes, bytes]:
+    def _fetch_identity_with_retry(self) -> tuple[bytes, bytes, bytes, ssl.SSLContext]:
         try:
             return self._fetch_identity()
         except ssl.SSLError:
@@ -293,9 +303,12 @@ class ExternalAuthBundle:
             time.sleep(0.05)
             return self._fetch_identity()
 
-    def attach_ssl_ctx(self, ctx: ssl.SSLContext) -> None:
+    def server_ssl_ctx(self) -> ssl.SSLContext:
+        """Return the active TLS server context (replaced atomically on cert rotation)."""
         with self._lock:
-            self._ssl_ctx = ctx
+            if self._ssl_ctx is None:
+                raise RuntimeError("external auth TLS context is not initialized")
+            return self._ssl_ctx
 
     def peer_cert_pem(self) -> bytes:
         with self._lock:
@@ -314,13 +327,12 @@ class ExternalAuthBundle:
             return self._sha256_hex
 
     def refresh(self) -> bool:
-        """Re-fetch ``/identity`` and hot-swap the attached TLS context if changed."""
-        cert_pem, key_pem, cert_der = self._fetch_identity_with_retry()
+        """Re-fetch ``/identity`` and swap in a fresh TLS context if changed."""
+        cert_pem, key_pem, cert_der, next_ctx = self._fetch_identity_with_retry()
         with self._lock:
             if cert_der == self._cert_der and key_pem == self._key_pem:
                 return False
-            if self._ssl_ctx is not None:
-                load_cert_chain_pem(self._ssl_ctx, cert_pem, key_pem)
+            self._ssl_ctx = next_ctx
             self._cert_pem = cert_pem
             self._key_pem = key_pem
             self._cert_der = cert_der

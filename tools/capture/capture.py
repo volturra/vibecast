@@ -43,7 +43,7 @@ from itertools import count
 from pathlib import Path
 from typing import Any
 
-from auth import ExternalAuthBundle, load_cert_chain_pem
+from auth import ExternalAuthBundle, build_tls_server_ctx
 from common import (
     DEFAULT_WG_ADDRESS,
     DEFAULT_WG_CLIENT_IP,
@@ -206,10 +206,7 @@ class CastLog:
 
 def build_server_ctx(bundle: Any) -> ssl.SSLContext:
     """Server context presenting the active peer certificate to senders."""
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    load_cert_chain_pem(ctx, bundle.peer_cert_pem(), bundle.peer_key_pem())
-    return ctx
+    return build_tls_server_ctx(bundle.peer_cert_pem(), bundle.peer_key_pem())
 
 
 def build_client_ctx() -> ssl.SSLContext:
@@ -720,9 +717,7 @@ def _load_auth_bundle(
             tls_key=tls_key,
             token_file=token_file,
         )
-        ssl_ctx = build_server_ctx(bundle)
-        bundle.attach_ssl_ctx(ssl_ctx)
-        return bundle, ssl_ctx, None, bundle.canonical_url
+        return bundle, bundle.server_ssl_ctx, None, bundle.canonical_url
 
     if certs_arg is not None:
         certs_path = certs_arg.expanduser()
@@ -1306,10 +1301,15 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
         )
         out_dir = _expand_for_home(args.out, target_home) if args.out else None
         socket_path = _expand_for_home(args.socket, target_home) if args.socket else None
+        capture_dir = Path(__file__).resolve().parent
+        launcher = capture_dir / "vibecast-capture"
+        exec_bin: Path | None = None
+        if args.uv_bin == "uv" and launcher.is_file() and os.access(launcher, os.X_OK):
+            exec_bin = launcher
         uv_bin = shutil.which(args.uv_bin) or args.uv_bin
         try:
             unit = render_systemd_unit(
-                capture_dir=Path(__file__).resolve().parent,
+                capture_dir=capture_dir,
                 certs_path=certs_path,
                 auth_url=args.auth_url,
                 auth_tls_key=auth_tls_key,
@@ -1327,6 +1327,7 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
                 tunnel=args.tunnel,
                 tunnel_ip=args.tunnel_ip,
                 adb_serial=args.adb_serial,
+                exec_bin=exec_bin,
                 uv_bin=uv_bin,
                 user=user,
                 home=home_dir,
@@ -1454,9 +1455,28 @@ async def amain(args: argparse.Namespace) -> None:
         available_apps,
         args.all_available,
     )
-    server = await asyncio.start_server(
-        proxy.handle_sender, host="0.0.0.0", port=args.listen_port, ssl=ssl_ctx
-    )
+    if callable(ssl_ctx):
+        ssl_provider = ssl_ctx
+
+        async def _dispatch_tls(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                await writer.start_tls(ssl_provider(), ssl_handshake_timeout=15.0)
+            except (OSError, ssl.SSLError, TimeoutError):
+                writer.close()
+                with contextlib.suppress(OSError, ssl.SSLError):
+                    await writer.wait_closed()
+                return
+            await proxy.handle_sender(reader, writer)
+
+        server = await asyncio.start_server(
+            _dispatch_tls, host="0.0.0.0", port=args.listen_port, ssl=None
+        )
+    else:
+        server = await asyncio.start_server(
+            proxy.handle_sender, host="0.0.0.0", port=args.listen_port, ssl=ssl_ctx
+        )
 
     master: Any = None
     addon: Any = None

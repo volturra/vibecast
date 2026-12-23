@@ -227,6 +227,17 @@ class TestTargetStoreAndHelpers(unittest.TestCase):
         )
         self.assertIn('Environment="HOME=/home/alice smith"', unit_spaces)
         self.assertIn("$$DIR/certs.json", unit_spaces)
+        unit_launcher = dm.render_systemd_unit(
+            capture_dir=Path("/opt/vibecast-capture"),
+            certs_path=Path("/var/lib/cast-bridge/certs.json"),
+            state_dir=Path("/var/lib/cast-bridge/capture"),
+            exec_bin=Path("/opt/vibecast-capture/vibecast-capture"),
+        )
+        self.assertIn(
+            "ExecStart=/opt/vibecast-capture/vibecast-capture daemon",
+            unit_launcher,
+        )
+        self.assertNotIn("uv run capture.py", unit_launcher)
         with self.assertRaises(ValueError):
             dm.render_systemd_unit(
                 capture_dir=Path("/tmp/bad\nExecStart=/bin/sh"),

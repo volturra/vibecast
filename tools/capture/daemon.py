@@ -771,7 +771,7 @@ class ShadowRuntime:
         config: ShadowConfig,
         tracker: SessionTracker,
         proxy_factory: Callable[[ShadowConfig, SessionTracker], Any],
-        ssl_ctx: ssl.SSLContext | None,
+        ssl_ctx: ssl.SSLContext | Callable[[], ssl.SSLContext] | None,
         advertiser_factory: Callable[[str, str, str, int], Any],
         *,
         effective_capture_http: bool = False,
@@ -796,6 +796,14 @@ class ShadowRuntime:
         if task is not None:
             self._client_tasks.add(task)
         try:
+            if callable(self._ssl_ctx):
+                try:
+                    await writer.start_tls(self._ssl_ctx(), ssl_handshake_timeout=15.0)
+                except (OSError, ssl.SSLError, TimeoutError):
+                    writer.close()
+                    with contextlib.suppress(OSError, ssl.SSLError):
+                        await writer.wait_closed()
+                    return
             await self._proxy.handle_sender(reader, writer)
         finally:
             if task is not None:
@@ -807,7 +815,7 @@ class ShadowRuntime:
             self._dispatch_client,
             host="0.0.0.0",
             port=0,
-            ssl=self._ssl_ctx,
+            ssl=None if callable(self._ssl_ctx) else self._ssl_ctx,
         )
         sock = server.sockets[0]
         port = int(sock.getsockname()[1])
@@ -918,7 +926,7 @@ class CaptureDaemon:
         certs_path: Path | None = None,
         auth_url: str | None = None,
         proxy_factory: Callable[[ShadowConfig, SessionTracker], Any],
-        ssl_ctx: ssl.SSLContext | None,
+        ssl_ctx: ssl.SSLContext | Callable[[], ssl.SSLContext] | None,
         advertiser_factory: Callable[[str, str, str, int], Any],
         wg_port: int = 51820,
         no_http: bool = False,
@@ -1415,13 +1423,14 @@ def render_systemd_unit(
     tunnel: str | None = None,
     tunnel_ip: str | None = None,
     adb_serial: str | None = None,
+    exec_bin: Path | None = None,
     uv_bin: str = "uv",
     user: str | None = None,
     home: Path | None = None,
     umask: str = "0077",
     description: str = "vibecast Cast/HTTPS capture daemon",
 ) -> str:
-    """Render a systemd unit file for ``uv run capture.py daemon``."""
+    """Render a systemd unit file for ``uv run capture.py daemon`` or a standalone launcher."""
     if certs_path is not None and auth_url is not None:
         raise ValueError("cannot specify both certs_path and auth_url")
     if certs_path is None and auth_url is None:
@@ -1429,12 +1438,18 @@ def render_systemd_unit(
     if auth_url is None and (auth_tls_key is not None or auth_token_file is not None):
         raise ValueError("auth_tls_key and auth_token_file require auth_url")
 
-    args = [
-        _check_systemd_value(uv_bin, "uv_bin", exec_arg=True),
-        "run",
-        "capture.py",
-        "daemon",
-    ]
+    if exec_bin is not None:
+        args = [
+            _check_systemd_value(str(exec_bin), "exec_bin", exec_arg=True),
+            "daemon",
+        ]
+    else:
+        args = [
+            _check_systemd_value(uv_bin, "uv_bin", exec_arg=True),
+            "run",
+            "capture.py",
+            "daemon",
+        ]
     if auth_url is not None:
         from auth import normalize_loopback_base_url
 

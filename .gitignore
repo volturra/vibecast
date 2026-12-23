@@ -16,6 +16,7 @@ capture_*.jsonl
 # daemon state, exported device bundles (including wg_mitm.conf), and session output.
 tools/*/.venv/
 tools/capture/generated/
+tools/capture/dist/
 tools/capture/captures/
 tools/capture/state/
 tools/capture/device-bundle/

@@ -58,6 +58,7 @@ exit 0
 _CUSTOMIZE_SH = """# Set permissions for packaged certificates.
 set_perm_recursive "$MODPATH/system/etc/security/cacerts" 0 0 0755 0644
 set_perm_recursive "$MODPATH/certs" 0 0 0755 0644
+set_perm_recursive "$MODPATH/certs_der" 0 0 0755 0644
 """
 
 _STAGE_HELPER_SH = """STAGE="/data/adb/vibecast-cacerts"
@@ -152,6 +153,30 @@ MODDIR="${0%/*}"
 """
     + _STAGE_HELPER_SH
     + """
+install_user_certs() {
+  USER_DIR="/data/misc/user/0"
+  USER_CACERTS="$USER_DIR/cacerts-added"
+  [ -d "$MODDIR/certs_der" ] || return 0
+  [ -d "$USER_DIR" ] && [ ! -L "$USER_DIR" ] || return 0
+  [ ! -L "$USER_CACERTS" ] || return 0
+  mkdir -p "$USER_CACERTS" || return 0
+  chown 1000:1000 "$USER_CACERTS"
+  chmod 0755 "$USER_CACERTS"
+  for cert in "$MODDIR/certs_der"/*.0; do
+    [ -f "$cert" ] || continue
+    dst="$USER_CACERTS/${cert##*/}"
+    [ ! -L "$dst" ] || continue
+    cp -f "$cert" "$dst" || continue
+    chown 1000:1000 "$dst"
+    chmod 0644 "$dst"
+  done
+  restorecon -R "$USER_CACERTS" 2>/dev/null \
+    || chcon -R u:object_r:misc_user_data_file:s0 "$USER_CACERTS" 2>/dev/null \
+    || true
+}
+
+install_user_certs
+
 stage_certs || exit 0
 exit 0
 """
@@ -172,6 +197,30 @@ while [ "$i" -lt 60 ]; do
   sleep 1
   i=$((i + 1))
 done
+
+install_user_certs() {
+  USER_DIR="/data/misc/user/0"
+  USER_CACERTS="$USER_DIR/cacerts-added"
+  [ -d "$MODDIR/certs_der" ] || return 0
+  [ -d "$USER_DIR" ] && [ ! -L "$USER_DIR" ] || return 0
+  [ ! -L "$USER_CACERTS" ] || return 0
+  mkdir -p "$USER_CACERTS" || return 0
+  chown 1000:1000 "$USER_CACERTS"
+  chmod 0755 "$USER_CACERTS"
+  for cert in "$MODDIR/certs_der"/*.0; do
+    [ -f "$cert" ] || continue
+    dst="$USER_CACERTS/${cert##*/}"
+    [ ! -L "$dst" ] || continue
+    cp -f "$cert" "$dst" || continue
+    chown 1000:1000 "$dst"
+    chmod 0644 "$dst"
+  done
+  restorecon -R "$USER_CACERTS" 2>/dev/null \
+    || chcon -R u:object_r:misc_user_data_file:s0 "$USER_CACERTS" 2>/dev/null \
+    || true
+}
+
+install_user_certs
 
 stage_certs || exit 0
 
@@ -319,8 +368,8 @@ def render_wireguard_client_conf(
     )
 
 
-def _parse_cert_and_hash(cert_pem: bytes) -> tuple[str, bytes]:
-    """Parse PEM certificate, return ``(openssl_hash_old, clean_cert_pem)``.
+def _parse_cert_and_hash(cert_pem: bytes) -> tuple[str, bytes, bytes]:
+    """Parse PEM certificate, return ``(openssl_hash_old, clean_cert_pem, cert_der)``.
 
     Re-serializing strips any trailing blocks (such as a private key in a combined PEM).
     """
@@ -328,12 +377,12 @@ def _parse_cert_and_hash(cert_pem: bytes) -> tuple[str, bytes]:
     subject_der = cert.subject.public_bytes()
     digest = hashlib.md5(subject_der).digest()  # noqa: S324 — matches OpenSSL hash name
     val = struct.unpack("<I", digest[:4])[0]
-    return f"{val:08x}", cert.public_bytes(Encoding.PEM)
+    return f"{val:08x}", cert.public_bytes(Encoding.PEM), cert.public_bytes(Encoding.DER)
 
 
 def cert_subject_hash_old(cert_pem: bytes) -> str:
     """Compute OpenSSL ``-subject_hash_old`` (8 lowercase hex chars) for a PEM cert."""
-    cert_hash, _clean_pem = _parse_cert_and_hash(cert_pem)
+    cert_hash, _clean_pem, _cert_der = _parse_cert_and_hash(cert_pem)
     return cert_hash
 
 
@@ -349,13 +398,13 @@ def build_magisk_ca_zip(
     out_zip: Path,
     module_id: str = DEFAULT_MODULE_ID,
 ) -> str:
-    """Write a Magisk module ZIP installing ``cert_pem`` into Android 14+ Conscrypt APEX and legacy ``/system/etc/security/cacerts``.
+    """Write a Magisk module ZIP installing ``cert_pem`` into Android 14+ Conscrypt APEX, Chrome 140+ user CA store (``cacerts-added``), and legacy ``/system/etc/security/cacerts``.
 
     Returns the installed certificate filename (``<hash>.0``).
     """
     if not _MODULE_ID_RE.match(module_id):
         raise ValueError(f"invalid Magisk module id: {module_id!r}")
-    cert_hash, clean_cert_pem = _parse_cert_and_hash(cert_pem)
+    cert_hash, clean_cert_pem, cert_der = _parse_cert_and_hash(cert_pem)
     cert_name = f"{cert_hash}.0"
 
     module_prop = (
@@ -364,8 +413,8 @@ def build_magisk_ca_zip(
         "version=v1.0\n"
         "versionCode=1\n"
         "author=vibecast\n"
-        "description=Installs mitmproxy CA into Android 14+ Conscrypt APEX "
-        "and legacy system cert stores\n"
+        "description=Installs mitmproxy CA into Android 14+ Conscrypt APEX, "
+        "Chrome 140+ user CA store (cacerts-added), and legacy system cert stores\n"
     )
 
     out_zip = Path(out_zip)
@@ -388,6 +437,7 @@ def build_magisk_ca_zip(
             _zip_add_bytes(zf, "post-fs-data.sh", _POST_FS_DATA_SH.encode("utf-8"), 0o755)
             _zip_add_bytes(zf, "service.sh", _SERVICE_SH.encode("utf-8"), 0o755)
             _zip_add_bytes(zf, f"certs/{cert_name}", clean_cert_pem, 0o644)
+            _zip_add_bytes(zf, f"certs_der/{cert_name}", cert_der, 0o644)
             _zip_add_bytes(zf, f"system/etc/security/cacerts/{cert_name}", clean_cert_pem, 0o644)
     return cert_name
 
@@ -422,7 +472,7 @@ def export_device_bundle(
         dns=dns,
     )
     cert_pem = cert_path.read_bytes()
-    _cert_hash, clean_cert_pem = _parse_cert_and_hash(cert_pem)
+    _cert_hash, clean_cert_pem, _cert_der = _parse_cert_and_hash(cert_pem)
 
     out_dir = Path(out_dir)
     ensure_private_dir(out_dir)
