@@ -121,6 +121,81 @@ def _sanitize_console(text: str) -> str:
 
 
 _MAX_FALLBACK_DECOMPRESS_BYTES = 1024 * 1024
+_MAX_UNKNOWN_PROTO_FIELDS = 16
+_MAX_VARINT_BYTES = 10
+
+
+def _read_varint(data: bytes, pos: int) -> tuple[int, int] | None:
+    """Decode a bounded protobuf base-128 varint starting at ``pos``."""
+    value = 0
+    shift = 0
+    for idx in range(_MAX_VARINT_BYTES):
+        if pos + idx >= len(data):
+            return None
+        byte = data[pos + idx]
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, pos + idx + 1
+        shift += 7
+    return None
+
+
+def _inspect_raw_cast_protobuf(body: bytes) -> tuple[int | None, int | None, dict[str, Any]]:
+    """Scan a raw CastMessage protobuf body for header fields and unknown fields >= 8."""
+    raw_proto_version: int | None = None
+    raw_payload_type: int | None = None
+    unknown_fields: dict[str, Any] = {}
+    pos = 0
+    end = len(body)
+
+    while pos < end:
+        tag_res = _read_varint(body, pos)
+        if tag_res is None:
+            break
+        tag, pos = tag_res
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0:
+            break
+
+        if wire_type == 0:
+            val_res = _read_varint(body, pos)
+            if val_res is None:
+                break
+            val, pos = val_res
+            if field_num == 1:
+                raw_proto_version = val
+            elif field_num == 5:
+                raw_payload_type = val
+            elif field_num >= 8 and len(unknown_fields) < _MAX_UNKNOWN_PROTO_FIELDS:
+                unknown_fields[str(field_num)] = val
+        elif wire_type == 1:
+            if pos + 8 > end:
+                break
+            if field_num >= 8 and len(unknown_fields) < _MAX_UNKNOWN_PROTO_FIELDS:
+                unknown_fields[str(field_num)] = int.from_bytes(body[pos : pos + 8], "little")
+            pos += 8
+        elif wire_type == 2:
+            len_res = _read_varint(body, pos)
+            if len_res is None:
+                break
+            length, pos = len_res
+            if pos + length > end:
+                break
+            val_bytes = body[pos : pos + length]
+            pos += length
+            if field_num >= 8 and len(unknown_fields) < _MAX_UNKNOWN_PROTO_FIELDS:
+                unknown_fields[str(field_num)] = _decode_fallback_binary(val_bytes)
+        elif wire_type == 5:
+            if pos + 4 > end:
+                break
+            if field_num >= 8 and len(unknown_fields) < _MAX_UNKNOWN_PROTO_FIELDS:
+                unknown_fields[str(field_num)] = int.from_bytes(body[pos : pos + 4], "little")
+            pos += 4
+        else:
+            break
+
+    return raw_proto_version, raw_payload_type, unknown_fields
 
 
 def _decode_fallback_binary(raw: bytes) -> Any:
@@ -163,12 +238,36 @@ def _decode_fallback_binary(raw: bytes) -> Any:
     return {"_binary_len": len(raw), "_binary_hex_prefix": raw[:32].hex()}
 
 
-def _decode_cast_frame(msg: Any) -> tuple[str, Any]:
+def _decode_cast_frame(msg: Any, raw_frame: bytes | None = None) -> tuple[str, Any]:
     vc = load_primitives()
     payload_type = "binary" if msg.payload_type == vc.PayloadType.BINARY else "string"
     payload = json.loads(vc.decode_payload_json(msg))
     if payload is None and msg.payload_binary and msg.namespace != DEVICE_AUTH:
         payload = _decode_fallback_binary(bytes(msg.payload_binary))
+    if (
+        payload is None
+        and msg.namespace != DEVICE_AUTH
+        and raw_frame is not None
+        and len(raw_frame) > 4
+    ):
+        raw_proto_version, raw_payload_type, unknown_fields = _inspect_raw_cast_protobuf(
+            raw_frame[4:]
+        )
+        if raw_payload_type is not None and raw_payload_type not in (0, 1):
+            payload_type = f"unknown({raw_payload_type})"
+        if len(unknown_fields) == 1:
+            only_val = next(iter(unknown_fields.values()))
+            if isinstance(only_val, dict) and "_binary_len" not in only_val:
+                return payload_type, only_val
+        diag: dict[str, Any] = {}
+        if raw_proto_version not in (None, 0):
+            diag["_raw_proto_version"] = raw_proto_version
+        if raw_payload_type not in (None, 0, 1):
+            diag["_raw_payload_type"] = raw_payload_type
+        if unknown_fields:
+            diag["_unknown_fields"] = unknown_fields
+        if diag:
+            payload = diag
     return payload_type, payload
 
 
@@ -240,8 +339,10 @@ class CastLog:
     def meta(self, event: str, **fields: Any) -> None:
         self._write({"layer": "meta", "event": event, **fields})
 
-    def cast(self, conn_id: int, direction: str, msg: Any) -> None:
-        payload_type, payload = _decode_cast_frame(msg)
+    def cast(
+        self, conn_id: int, direction: str, msg: Any, raw_frame: bytes | None = None
+    ) -> None:
+        payload_type, payload = _decode_cast_frame(msg, raw_frame=raw_frame)
         self._write(_build_cast_entry(conn_id, direction, msg, payload_type, payload))
         _print_cast_frame(direction, msg.namespace, payload)
 
@@ -283,8 +384,9 @@ async def _frames(reader: asyncio.StreamReader):
             parsed = vc.try_parse_frame(bytes(buf))
             if parsed is None:
                 break
+            raw_frame = bytes(buf[: parsed.consumed])
             del buf[: parsed.consumed]
-            yield parsed.message
+            yield parsed.message, raw_frame
 
 
 def _parse_obj(payload_utf8: str) -> dict[str, Any] | None:
@@ -357,9 +459,11 @@ class CastProxy:
         elif self._log is not None:
             self._log.meta(event, **fields)
 
-    def _record_cast(self, conn_id: int, direction: str, msg: Any) -> None:
+    def _record_cast(
+        self, conn_id: int, direction: str, msg: Any, raw_frame: bytes | None = None
+    ) -> None:
         if self._tracker is not None:
-            payload_type, payload = _decode_cast_frame(msg)
+            payload_type, payload = _decode_cast_frame(msg, raw_frame=raw_frame)
             try:
                 self._tracker.cast_record(
                     conn_id,
@@ -380,7 +484,7 @@ class CastProxy:
                 direction, msg.namespace, payload, shadow_name=self._tracker.shadow.name
             )
         elif self._log is not None:
-            self._log.cast(conn_id, direction, msg)
+            self._log.cast(conn_id, direction, msg, raw_frame=raw_frame)
 
     async def handle_sender(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -462,11 +566,11 @@ class CastProxy:
 
     async def _sender_to_upstream(self, conn_id, reader, writer, up_writer) -> None:
         vc = load_primitives()
-        async for msg in _frames(reader):
+        async for msg, raw_frame in _frames(reader):
             if msg.namespace == DEVICE_AUTH:
                 # Answer device auth here (harvested signature or vibecast-signer); the
                 # real receiver's response binds *its* cert and can't be relayed.
-                self._record_cast(conn_id, "sender_to_proxy", msg)
+                self._record_cast(conn_id, "sender_to_proxy", msg, raw_frame=raw_frame)
                 if hasattr(self._bundle, "device_auth_reply_async"):
                     reply = await self._bundle.device_auth_reply_async(msg, vc)
                 else:
@@ -475,9 +579,9 @@ class CastProxy:
                 writer.write(vc.serialize_frame(reply))
                 await writer.drain()
             else:
-                self._record_cast(conn_id, "sender_to_device", msg)
+                self._record_cast(conn_id, "sender_to_device", msg, raw_frame=raw_frame)
                 out = self._rewrite_connect(conn_id, msg)
-                up_writer.write(vc.serialize_frame(out))
+                up_writer.write(raw_frame if out is msg else vc.serialize_frame(out))
                 await up_writer.drain()
 
     def _rewrite_connect(self, conn_id: int, msg: Any) -> Any:
@@ -498,11 +602,11 @@ class CastProxy:
 
     async def _upstream_to_sender(self, conn_id, up_reader, writer) -> None:
         vc = load_primitives()
-        async for msg in _frames(up_reader):
-            self._record_cast(conn_id, "device_to_sender", msg)
+        async for msg, raw_frame in _frames(up_reader):
+            self._record_cast(conn_id, "device_to_sender", msg, raw_frame=raw_frame)
             out = self._rewrite_device_info(conn_id, msg)
             out = self._rewrite_app_availability(conn_id, out)
-            writer.write(vc.serialize_frame(out))
+            writer.write(raw_frame if out is msg else vc.serialize_frame(out))
             await writer.drain()
 
     def _rewrite_device_info(self, conn_id: int, msg: Any) -> Any:

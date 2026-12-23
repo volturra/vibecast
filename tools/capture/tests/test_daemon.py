@@ -2277,6 +2277,217 @@ class TestCastPayloadDecodingAndConnectDowngrade(unittest.TestCase):
         _pt, auth_payload = cap._decode_cast_frame(auth_msg)
         self.assertNotIn("never-leak", json.dumps(auth_payload))
 
+    @staticmethod
+    def _encode_varint(val: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            if val:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    @classmethod
+    def _pb_varint(cls, field_num: int, val: int) -> bytes:
+        return cls._encode_varint((field_num << 3) | 0) + cls._encode_varint(val)
+
+    @classmethod
+    def _pb_bytes(cls, field_num: int, data: bytes) -> bytes:
+        return cls._encode_varint((field_num << 3) | 2) + cls._encode_varint(len(data)) + data
+
+    @classmethod
+    def _build_raw_cast_frame(
+        cls,
+        *,
+        protocol_version: int = 0,
+        source_id: str = "sender-1",
+        destination_id: str = "receiver-0",
+        namespace: str = "urn:x-cast:com.google.cast.media",
+        payload_type: int = 0,
+        extra: bytes = b"",
+    ) -> bytes:
+        import struct
+
+        body = (
+            cls._pb_varint(1, protocol_version)
+            + cls._pb_bytes(2, source_id.encode("utf-8"))
+            + cls._pb_bytes(3, destination_id.encode("utf-8"))
+            + cls._pb_bytes(4, namespace.encode("utf-8"))
+            + cls._pb_varint(5, payload_type)
+            + extra
+        )
+        return struct.pack(">I", len(body)) + body
+
+    def test_decode_cast_frame_raw_protobuf_fallback(self) -> None:
+        import gzip
+        import capture as cap
+
+        vc = cap.load_primitives()
+
+        # Unknown field 10 containing UTF-8 JSON with unknown payload_type=2.
+        json_bytes = b'{"type":"LOAD","requestId":42}'
+        frame_json = self._build_raw_cast_frame(
+            payload_type=2,
+            extra=self._pb_bytes(10, json_bytes),
+        )
+        parsed = vc.try_parse_frame(frame_json)
+        self.assertIsNotNone(parsed)
+        pt, payload = cap._decode_cast_frame(parsed.message, raw_frame=frame_json)
+        self.assertEqual(pt, "unknown(2)")
+        self.assertEqual(payload, {"type": "LOAD", "requestId": 42})
+
+        # Unknown field 10 containing gzipped JSON with payload_type=2.
+        frame_gz = self._build_raw_cast_frame(
+            payload_type=2,
+            extra=self._pb_bytes(10, gzip.compress(json_bytes)),
+        )
+        parsed_gz = vc.try_parse_frame(frame_gz)
+        self.assertIsNotNone(parsed_gz)
+        pt, payload = cap._decode_cast_frame(parsed_gz.message, raw_frame=frame_gz)
+        self.assertEqual(pt, "unknown(2)")
+        self.assertEqual(payload, {"type": "LOAD", "requestId": 42})
+
+        # Unknown opaque binary field + varint field + non-zero protocol_version + unknown payload_type.
+        opaque = bytes(range(100, 150))
+        frame_diag = self._build_raw_cast_frame(
+            protocol_version=2,
+            payload_type=3,
+            extra=self._pb_bytes(8, opaque) + self._pb_varint(9, 77),
+        )
+        parsed_diag = vc.try_parse_frame(frame_diag)
+        self.assertIsNotNone(parsed_diag)
+        pt, payload = cap._decode_cast_frame(parsed_diag.message, raw_frame=frame_diag)
+        self.assertEqual(pt, "unknown(3)")
+        self.assertEqual(payload["_raw_proto_version"], 2)
+        self.assertEqual(payload["_raw_payload_type"], 3)
+        self.assertEqual(payload["_unknown_fields"]["9"], 77)
+        self.assertEqual(payload["_unknown_fields"]["8"]["_binary_len"], len(opaque))
+        self.assertEqual(len(payload["_unknown_fields"]["8"]["_binary_hex_prefix"]), 64)
+        self.assertEqual(
+            payload["_unknown_fields"]["8"]["_binary_hex_prefix"], opaque[:32].hex()
+        )
+
+        # Single unknown opaque binary field still wraps in _unknown_fields (not treated as JSON).
+        frame_opaque_only = self._build_raw_cast_frame(
+            payload_type=0,
+            extra=self._pb_bytes(8, opaque),
+        )
+        parsed_opaque = vc.try_parse_frame(frame_opaque_only)
+        self.assertIsNotNone(parsed_opaque)
+        pt, payload = cap._decode_cast_frame(parsed_opaque.message, raw_frame=frame_opaque_only)
+        self.assertEqual(pt, "string")
+        self.assertEqual(
+            payload,
+            {
+                "_unknown_fields": {
+                    "8": {
+                        "_binary_len": len(opaque),
+                        "_binary_hex_prefix": opaque[:32].hex(),
+                    }
+                }
+            },
+        )
+
+        # DEVICE_AUTH frames must never expose raw unknown fields through the fallback scanner.
+        frame_auth = self._build_raw_cast_frame(
+            namespace="urn:x-cast:com.google.cast.tp.deviceauth",
+            payload_type=2,
+            extra=self._pb_bytes(8, b'{"secret":"never-leak-raw"}'),
+        )
+        parsed_auth = vc.try_parse_frame(frame_auth)
+        self.assertIsNotNone(parsed_auth)
+        _pt, auth_payload = cap._decode_cast_frame(parsed_auth.message, raw_frame=frame_auth)
+        self.assertNotIn("never-leak-raw", json.dumps(auth_payload))
+
+    def test_proxy_preserves_raw_frames_unless_rewritten(self) -> None:
+        import capture as cap
+
+        vc = cap.load_primitives()
+
+        class _FakeWriter:
+            def __init__(self) -> None:
+                self.writes: list[bytes] = []
+
+            def write(self, data: bytes) -> None:
+                self.writes.append(data)
+
+            async def drain(self) -> None:
+                return None
+
+        async def _run() -> None:
+            # Frame with unknown field 8 (must pass through bit-for-bit in both directions).
+            raw_ext = self._build_raw_cast_frame(
+                namespace="urn:x-cast:com.google.cast.media",
+                payload_type=2,
+                extra=self._pb_bytes(8, b'{"type":"MEDIA_STATUS","ext":true}'),
+            )
+            # Rewritten CONNECT frame (sender -> upstream).
+            connect_frame = vc.serialize_frame(
+                vc.CastMessage(
+                    protocol_version=0,
+                    source_id="sender-1",
+                    destination_id="receiver-0",
+                    namespace="urn:x-cast:com.google.cast.tp.connection",
+                    payload_type=vc.PayloadType.STRING,
+                    payload_utf8=json.dumps({"type": "CONNECT", "protocolVersion": 3}),
+                    payload_binary=None,
+                )
+            )
+            # Rewritten DEVICE_INFO frame (upstream -> sender).
+            devinfo_frame = vc.serialize_frame(
+                vc.CastMessage(
+                    protocol_version=0,
+                    source_id="receiver-0",
+                    destination_id="sender-1",
+                    namespace="urn:x-cast:com.google.cast.receiver.discovery",
+                    payload_type=vc.PayloadType.STRING,
+                    payload_utf8=json.dumps({"type": "DEVICE_INFO", "friendlyName": "old"}),
+                    payload_binary=None,
+                )
+            )
+
+            proxy = cap.CastProxy(
+                mock.Mock(),
+                "10.0.30.40",
+                8009,
+                device_info={"friendlyName": "onn [capture]"},
+            )
+
+            s_reader = asyncio.StreamReader()
+            s_reader.feed_data(raw_ext + connect_frame)
+            s_reader.feed_eof()
+            s_writer = _FakeWriter()
+            up_writer = _FakeWriter()
+            await proxy._sender_to_upstream(1, s_reader, s_writer, up_writer)
+
+            self.assertEqual(len(up_writer.writes), 2)
+            self.assertEqual(up_writer.writes[0], raw_ext)
+            rewritten_connect = vc.try_parse_frame(up_writer.writes[1])
+            self.assertIsNotNone(rewritten_connect)
+            self.assertEqual(
+                json.loads(rewritten_connect.message.payload_utf8),
+                {"type": "CONNECT"},
+            )
+
+            u_reader = asyncio.StreamReader()
+            u_reader.feed_data(raw_ext + devinfo_frame)
+            u_reader.feed_eof()
+            s_writer_2 = _FakeWriter()
+            await proxy._upstream_to_sender(2, u_reader, s_writer_2)
+
+            self.assertEqual(len(s_writer_2.writes), 2)
+            self.assertEqual(s_writer_2.writes[0], raw_ext)
+            rewritten_devinfo = vc.try_parse_frame(s_writer_2.writes[1])
+            self.assertIsNotNone(rewritten_devinfo)
+            self.assertEqual(
+                json.loads(rewritten_devinfo.message.payload_utf8)["friendlyName"],
+                "onn [capture]",
+            )
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
