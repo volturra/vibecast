@@ -2,34 +2,42 @@
 //! subscriptions, receiver-0 platform state, and all app sessions.
 //!
 //! The hub task is a fast state machine: it owns all routing state and mutates
-//! it without locks. Anything that can block — `resolve_media` and every app
-//! callback (`on_message`, `on_sender_connected`, `on_playback_update`,
-//! `on_stop`) — runs off the mailbox. `resolve_media` is spawned and its result
-//! fed back internally; the other callbacks run on a per-session ordered task,
-//! so a slow app never stalls Cast routing.
+//! it without locks. `resolve_media` and every app callback (`on_message`,
+//! `on_sender_connected`, `on_playback_update`, `on_volume_update`, `on_stop`)
+//! run off the mailbox. `resolve_media` is spawned and its result fed back
+//! internally; the other callbacks run on a per-session ordered task that the
+//! hub never waits for, so a slow callback never stalls Cast routing. Player
+//! commands likewise go through a queue ([`PlayerOutbox`]).
+//!
+//! The exception is `AppProvider::launch`: the hub awaits it, so a provider
+//! must return promptly and do its network work in a later callback.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::Serialize;
+use futures_util::FutureExt;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use vibecast_cast::{namespace as ns, ConnectionHandle, SendStatus, ServerEvent};
 use vibecast_messages::{
     extract_request_id, ApplicationStatus, CastNamespace, CloseMessage, ConnectionMessage,
     DeviceInfoResponse, GetDeviceInfoRequest, IdleReason, InvalidRequestResponse,
-    LaunchErrorResponse, LaunchRequest, LoadFailedResponse, LoadRequest,
-    MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse, MediaRequest,
-    MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState, QueueItemIdsResponse,
-    QueueItemsResponse, ReceiverRequest, ReceiverStatus, ReceiverStatusResponse, SetupRequest,
-    SetupResponse, Volume,
+    LaunchErrorResponse, LaunchRequest, LoadCancelledResponse, LoadFailedResponse, LoadRequest,
+    MediaCategory, MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse, MediaRequest,
+    MediaStatusResponse, MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState,
+    QueueItemIdsResponse, QueueItemsResponse, ReceiverRequest, ReceiverStatus,
+    ReceiverStatusResponse, SetPlaybackRateRequest, SetupRequest, SetupResponse, Volume,
 };
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
 use vibecast_proto::CastMessage;
@@ -42,10 +50,14 @@ use vibecast_settings::PlayerSettings;
 
 use crate::coordinator::{loading_media_info, media_info, Coordinator};
 use crate::identity::DeviceIdentity;
+use crate::jobs::AppJob;
+use crate::outbox::PlayerOutbox;
 use crate::pipeline::{MediaPipeline, ProcessingContext};
 use crate::proxy::{
-    build_proxy_http_client, collect_routes, rewrite_streams, to_payload, SessionProxy,
+    build_hardened_clients, collect_routes, redact_url, redact_urls, rewrite_streams, to_payload,
+    HardenedClients, SessionProxy,
 };
+use crate::queue::Queue;
 use crate::registry::AppRegistry;
 use vibecast_player_api::ProxyRegistrar;
 
@@ -54,26 +66,41 @@ const RECEIVER_0: &str = "receiver-0";
 /// connection on a single transport, bounding per-connection status fanout.
 pub(crate) const MAX_SENDERS_PER_CONN_TRANSPORT: usize = 32;
 /// A volume report within this of the current level, with the same mute
-/// state, is an echo and is not broadcast. It is also the tolerance at which
-/// a report confirms a pending volume command.
+/// state, is an echo and is not broadcast.
 const VOLUME_EPSILON: f64 = 1e-3;
+/// A report within this of a pending volume command confirms it: a player with
+/// whole-percent steps reports 0.337 as 0.34.
+const VOLUME_CONFIRM_TOLERANCE: f64 = 0.005 + VOLUME_EPSILON;
 /// How long after a volume command the hub holds back player volume reports
 /// that disagree with it. Such a report may have been in flight when the
 /// command went out, so the hub keeps only the latest one and applies it when
-/// the window ends, unless a report confirming the command arrives first.
+/// the window ends, unless a report confirming the command or another volume
+/// change comes first.
 /// Players confirm a command by reporting the level they reached (see
 /// `PlayerReport::Volume`); the audio sinks read the output back right after
 /// each write. If a write plus read takes longer than this, the held report
 /// is broadcast when the window ends and the late confirmation corrects it.
 pub(crate) const VOLUME_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long shutdown waits for media-pipeline stops, for app sessions to finish
+/// `on_stop` and for the player to take its last commands before it gives up on
+/// them.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// A per-callback [`SenderChannel`] that writes custom-namespace app messages
-/// directly to the relevant connection(s), never through the hub mailbox (which
-/// is what awaits the app callback).
+tokio::task_local! {
+    /// The load whose state the running `on_playback_update` was given, until
+    /// that callback loads something else. A seek it makes is about that media.
+    static UPDATED_LOAD: Cell<Option<u64>>;
+}
+
+/// The [`SenderChannel`] of one app context. It writes custom-namespace app
+/// messages directly to the bound sender, or to every current subscriber, never
+/// through the hub mailbox.
 struct HubSender {
     transport_id: String,
     bound: Option<(ConnectionHandle, String)>,
-    subscribers: Vec<ConnectionHandle>,
+    /// The transport's current subscribers; an app may keep its context long
+    /// after the callback, while senders come and go.
+    subscribers: watch::Receiver<Vec<ConnectionHandle>>,
 }
 
 #[async_trait]
@@ -90,7 +117,8 @@ impl SenderChannel for HubSender {
     }
 
     async fn broadcast_custom(&self, namespace: &str, data: Value) {
-        for handle in &self.subscribers {
+        let subscribers = self.subscribers.borrow().clone();
+        for handle in subscribers {
             let _ = handle
                 .send_json(&self.transport_id, "*", namespace, &data)
                 .await;
@@ -103,31 +131,26 @@ impl SenderChannel for HubSender {
 struct HubPlaybackController {
     tx: mpsc::Sender<HubEvent>,
     session_id: String,
-    media_session_id: Option<i64>,
+    load_id: u64,
 }
 
 #[async_trait]
 impl PlaybackController for HubPlaybackController {
     async fn load(&self, media: PlaybackMedia) {
-        let _ = self
-            .tx
-            .send(HubEvent::AppPlayback(AppPlaybackEvent {
-                session_id: self.session_id.clone(),
-                command: AppPlaybackCommand::Load(Box::new(media)),
-            }))
-            .await;
+        let _ = UPDATED_LOAD.try_with(|load| load.set(None));
+        self.send(AppPlaybackCommand::Load(Box::new(media))).await;
     }
 
     async fn play(&self) {
-        self.send(AppPlaybackCommand::Play).await;
+        self.control(AppControl::Play).await;
     }
 
     async fn pause(&self) {
-        self.send(AppPlaybackCommand::Pause).await;
+        self.control(AppControl::Pause).await;
     }
 
     async fn seek(&self, position: f64) {
-        self.send(AppPlaybackCommand::Seek(position)).await;
+        self.control(AppControl::Seek(position)).await;
     }
 
     async fn stop(&self) {
@@ -140,15 +163,19 @@ impl PlaybackController for HubPlaybackController {
     }
 
     async fn update_title(&self, title: String) {
-        self.send(AppPlaybackCommand::UpdateTitle {
-            title,
-            expected_media_session_id: self.media_session_id,
-        })
-        .await;
+        let about = Some(self.load_id).filter(|load_id| *load_id > 0);
+        self.send(AppPlaybackCommand::UpdateTitle { title, about })
+            .await;
     }
 }
 
 impl HubPlaybackController {
+    async fn control(&self, control: AppControl) {
+        let about = UPDATED_LOAD.try_with(Cell::get).ok().flatten();
+        self.send(AppPlaybackCommand::Control { control, about })
+            .await;
+    }
+
     async fn send(&self, command: AppPlaybackCommand) {
         let _ = self
             .tx
@@ -168,25 +195,17 @@ enum HubEvent {
     Server(ServerEvent),
     /// A player report from the player bridge.
     Report(PlayerReport),
-    /// The result of an app's `resolve_media` (internal feedback).
+    /// The result of resolving and processing a load's media (internal feedback).
     MediaResolved(MediaResolved),
     /// Playback initiated by an app-specific control channel.
     AppPlayback(AppPlaybackEvent),
-    /// Result of running `MediaPipeline` off-mailbox for an app-initiated load.
-    AppPlaybackProcessed {
-        session_id: String,
-        generation: u64,
-        result: Result<PlaybackMedia, MediaResolveError>,
-    },
-    /// The settle window of the volume command with this generation ended.
-    VolumeSettled(u64),
     /// Stop all app sessions cleanly, then acknowledge (graceful shutdown).
     Shutdown(tokio::sync::oneshot::Sender<()>),
 }
 
 /// A volume command waiting for the player to confirm it; see [`VOLUME_SETTLE`].
 struct VolumeSettle {
-    generation: u64,
+    ends_at: Instant,
     /// The latest disagreeing report, applied when the window ends.
     held: Option<(f64, bool)>,
 }
@@ -198,9 +217,11 @@ struct AppPlaybackEvent {
 
 enum AppPlaybackCommand {
     Load(Box<PlaybackMedia>),
-    Play,
-    Pause,
-    Seek(f64),
+    Control {
+        control: AppControl,
+        /// The load this answers a playback update about, if it does.
+        about: Option<u64>,
+    },
     Stop,
     SetVolume {
         level: f64,
@@ -208,19 +229,50 @@ enum AppPlaybackCommand {
     },
     UpdateTitle {
         title: String,
-        expected_media_session_id: Option<i64>,
+        /// The load whose title this is, if the app's controller tells.
+        about: Option<u64>,
     },
 }
 
-/// The (spawned) result of resolving & processing media for one LOAD request.
+/// An app's command for the media it is playing or loading.
+enum AppControl {
+    Play,
+    Pause,
+    Seek(f64),
+}
+
+/// The (spawned) result of resolving & processing media for one load.
 struct MediaResolved {
     session_id: String,
-    generation: u64,
-    request_id: i64,
+    load_id: u64,
+    result: Result<PlaybackMedia, MediaResolveError>,
+}
+
+/// The sender LOAD request behind a load.
+struct SenderLoad {
     connection_id: u64,
     sender_id: String,
-    load_playback_rate: Option<f64>,
-    result: Result<PlaybackMedia, MediaResolveError>,
+    request_id: i64,
+    /// The category the request named, if any.
+    media_category: Option<MediaCategory>,
+    /// The valid playback rate the request named, if any.
+    playback_rate: Option<f64>,
+}
+
+/// A load whose media is being resolved or processed.
+struct PendingLoad {
+    run: PipelineRun,
+    /// Answered when the load ends; `None` for an app's own load.
+    sender: Option<SenderLoad>,
+}
+
+/// One load's pass through the [`MediaPipeline`]. What the processors keep for
+/// it (e.g. relay files) lives until [`DeviceHub::end_run`].
+struct PipelineRun {
+    key: String,
+    /// Whether the pipeline ran, so that there may be something to release.
+    entered: Arc<AtomicBool>,
+    task: JoinHandle<()>,
 }
 
 /// The device hub has shut down and no longer accepts events.
@@ -249,7 +301,7 @@ impl DeviceHubHandle {
             .map_err(|_| HubClosed)
     }
 
-    /// Deliver a player player report.
+    /// Deliver a player report.
     ///
     /// # Errors
     /// Returns [`HubClosed`] if the hub has stopped.
@@ -260,44 +312,17 @@ impl DeviceHubHandle {
             .map_err(|_| HubClosed)
     }
 
-    /// Stop all app sessions cleanly and wait for the hub to acknowledge.
+    /// Stop all app sessions and wait for the hub to acknowledge.
     ///
-    /// Returns once teardown completes or the hub has already stopped.
+    /// Waits up to a few seconds for every media-pipeline stop, every app's
+    /// `on_stop` and the player's last commands.
+    /// Returns at once if the hub has already stopped.
     pub async fn shutdown(&self) {
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         if self.tx.send(HubEvent::Shutdown(ack_tx)).await.is_ok() {
             let _ = ack_rx.await;
         }
     }
-}
-
-/// A unit of app-callback work run on a session's dedicated, ordered task so a
-/// slow app (HTTP auth, token exchange, ...) never blocks the hub mailbox. Jobs
-/// for one session run in the order the hub enqueues them.
-enum AppJob {
-    /// A sender connected to the app transport.
-    SenderConnected { ctx: AppContext, sender_id: String },
-    /// The last subscriber disconnected from the app transport.
-    SenderDisconnected { ctx: AppContext, sender_id: String },
-    /// A sender sent `SET_PLAYBACK_RATE` (including before `LOAD`).
-    PlaybackRateChanged {
-        ctx: AppContext,
-        rate: f64,
-        rate_done: Option<(u64, Arc<watch::Sender<u64>>)>,
-    },
-    /// A custom-namespace message arrived.
-    Message {
-        ctx: AppContext,
-        namespace: String,
-        data: Value,
-    },
-    /// Canonical playback state changed.
-    PlaybackUpdate {
-        ctx: AppContext,
-        state: PlaybackState,
-    },
-    /// The session is being torn down (final job).
-    Stop { ctx: AppContext },
 }
 
 /// The latest device volume for one app session, with the context to deliver
@@ -309,22 +334,29 @@ type VolumeSlot = Option<(AppContext, VolumeState)>;
 /// order, and the latest volume whenever no job is waiting.
 async fn run_app_session(
     app: Arc<dyn AppSession>,
-    mut jobs: mpsc::Receiver<AppJob>,
+    jobs: Arc<Queue<AppJob>>,
     mut volume: watch::Receiver<VolumeSlot>,
 ) {
     loop {
         let job = tokio::select! {
             biased;
-            job = jobs.recv() => job,
-            Ok(()) = volume.changed() => {
-                let latest = volume.borrow_and_update().clone();
-                if let Some((ctx, volume)) = latest {
-                    app.on_volume_update(&ctx, volume).await;
+            job = jobs.next() => job,
+            changed = volume.changed() => match changed {
+                Ok(()) => {
+                    let latest = volume.borrow_and_update().clone();
+                    if let Some((ctx, volume)) = latest {
+                        app.on_volume_update(&ctx, volume).await;
+                    }
+                    continue;
                 }
-                continue;
-            }
+                // The hub dropped the session; its last job may have been
+                // queued just before that.
+                Err(_) => match jobs.try_next() {
+                    Some(job) => job,
+                    None => break,
+                },
+            },
         };
-        let Some(job) = job else { break };
         match job {
             AppJob::SenderConnected { ctx, sender_id } => {
                 app.on_sender_connected(&ctx, &sender_id).await;
@@ -358,7 +390,18 @@ async fn run_app_session(
                     tracing::debug!(namespace = %namespace, "app left message unhandled");
                 }
             }
-            AppJob::PlaybackUpdate { ctx, state } => app.on_playback_update(&ctx, state).await,
+            AppJob::PlaybackUpdate {
+                ctx,
+                state,
+                load_id,
+            } => {
+                UPDATED_LOAD
+                    .scope(
+                        Cell::new(Some(load_id)),
+                        app.on_playback_update(&ctx, state),
+                    )
+                    .await;
+            }
             AppJob::Stop { ctx } => {
                 app.on_stop(&ctx).await;
                 break;
@@ -373,42 +416,58 @@ struct Session {
     app_key: String,
     display_name: String,
     icon_url: Option<String>,
-    status_text: String,
     namespaces: Vec<String>,
     app: Arc<dyn AppSession>,
     ctx: AppContext,
     coordinator: Coordinator,
-    /// Monotonic generation to drop stale async `resolve`/`pipeline` completions.
-    media_generation: u64,
-    /// Serializes `MediaPipeline::run` and `MediaProcessor::on_session_stop` for this session.
-    pipeline_lock: Arc<AsyncMutex<()>>,
-    /// In-flight async resolve/pipeline task for this session.
-    pipeline_task: Option<JoinHandle<()>>,
-    /// Whether a sender-announced `LOAD` is currently resolving or running the pipeline.
-    media_load_in_flight: bool,
-    /// Rate requested via `SET_PLAYBACK_RATE` while a `LOAD` is resolving/running pipeline.
-    pending_load_rate: Option<f64>,
-    /// Active media content id interrupted by an in-flight replacement `LOAD`.
+    /// The id of the latest load, counting up. Players get it as the `loadId`
+    /// they echo in reports.
+    load_id: u64,
+    /// The load being resolved or processed; its id is `load_id`.
+    pending_load: Option<PendingLoad>,
+    /// Play, pause and playback rate commands, and an app's seeks, that arrived
+    /// since `pending_load` started.
+    held_controls: HeldControls,
+    /// The media that was playing when the pending sender LOAD, or the first of
+    /// several in a row, took its place.
     interrupted_content_id: Option<String>,
-    /// Whether `MediaPipeline::run` has been entered for the current playback lifecycle.
-    pipeline_entered: Arc<AtomicBool>,
-    /// Completion signal for the most recently queued async `on_session_stop` notification.
-    last_pipeline_stop: Option<watch::Receiver<bool>>,
-    /// Ordered mailbox for this session's app callbacks other than volume
-    /// (run off the hub task).
-    jobs: mpsc::Sender<AppJob>,
     /// Monotonic sequence number of the latest pre-`LOAD` `SET_PLAYBACK_RATE` job.
     rate_seq: u64,
     /// Updated by `run_app_session` after each pre-`LOAD` `on_playback_rate_changed`.
     rate_done_tx: Arc<watch::Sender<u64>>,
-    /// Cloned into spawned `media_load` tasks so superseding `LOAD`s still wait.
+    /// Cloned into spawned `start_load` tasks so superseding `LOAD`s still wait.
     rate_done_rx: watch::Receiver<u64>,
+    /// The pipeline run of the media the player was given.
+    loaded_run: Option<PipelineRun>,
+    /// What this session's proxies are registered under: one key per load, so
+    /// that a late request for replaced media cannot reach its successor.
+    proxy_key: Option<String>,
+    /// Ordered mailbox for this session's app callbacks other than volume
+    /// (run off the hub task).
+    jobs: Arc<Queue<AppJob>>,
+    /// Connections subscribed to this session's transport, shared with every
+    /// [`HubSender`]; see [`DeviceHub::refresh_subscribers`].
+    subscribers: watch::Sender<Vec<ConnectionHandle>>,
     /// Latest device volume for the app; replaced without waiting.
     volume_slot: watch::Sender<VolumeSlot>,
     /// The player has sent at least one volume report for this session, so
     /// it reports its real level and receiver-level volume steps may be sent
     /// to it.
     volume_reported: bool,
+    /// When the volume was changed while the player held no media. Players may
+    /// ignore it then, so it is sent right after the next Load instead, unless
+    /// the output's level changes after [`VOLUME_SETTLE`].
+    volume_held: Option<Instant>,
+}
+
+/// Play and pause commands, and an app's seeks, that arrive while a load is in the
+/// pipeline. The media being loaded starts the way they ask.
+#[derive(Default)]
+struct HeldControls {
+    playing: Option<bool>,
+    position: Option<f64>,
+    /// The app hears of it when the load ends.
+    rate: Option<f64>,
 }
 
 /// Construction parameters for the hub.
@@ -421,13 +480,15 @@ pub struct HubConfig {
     pub player: Arc<dyn Player>,
     /// Session proxy registration (the player bridge).
     pub proxy: Arc<dyn ProxyRegistrar>,
-    /// Shared HTTP client for apps and the license/manifest proxy.
+    /// HTTP client handed to apps. The license/manifest proxy and the media
+    /// pipeline use their own hardened clients instead.
     pub http: reqwest::Client,
     /// Base data directory.
     pub data_dir: PathBuf,
     /// Initial receiver volume.
     pub volume: Volume,
-    /// User-Agent placed in each app session's `ReceiverContext`.
+    /// User-Agent for apps (in `ReceiverContext`) and for the hub's own proxy
+    /// and pipeline requests.
     pub user_agent: String,
     /// `CAST-DEVICE-CAPABILITIES` header value for app sessions.
     pub cast_device_capabilities: String,
@@ -444,11 +505,15 @@ pub struct DeviceHub {
     identity: DeviceIdentity,
     registry: AppRegistry,
     player: Arc<dyn Player>,
+    /// Every command for `player` goes through here.
+    outbox: PlayerOutbox,
     proxy: Arc<dyn ProxyRegistrar>,
     http: reqwest::Client,
     http_timeout: std::time::Duration,
-    proxy_http: Option<reqwest::Client>,
-    pipeline_http: reqwest::Client,
+    /// The hardened clients of the proxies and the media pipeline, built by
+    /// [`run`](Self::run). `None` if that failed: proxy requests and loads then
+    /// fail.
+    hardened_http: Option<HardenedClients>,
     allow_loopback_proxy: bool,
     data_dir: PathBuf,
     volume: Volume,
@@ -461,6 +526,8 @@ pub struct DeviceHub {
     capabilities: PlayerCapabilities,
     pipeline: MediaPipeline,
     pipeline_stops: JoinSet<()>,
+    /// The per-session callback tasks ([`run_app_session`]).
+    app_tasks: JoinSet<()>,
     player_settings: PlayerSettings,
     connections: HashMap<u64, ConnectionHandle>,
     /// `(connection, sender, transport id)` for every virtual connection. A
@@ -469,7 +536,6 @@ pub struct DeviceHub {
     /// session id (== transport id) -> session.
     sessions: HashMap<String, Session>,
     volume_settle: Option<VolumeSettle>,
-    volume_generation: u64,
     self_tx: mpsc::Sender<HubEvent>,
     events: Option<mpsc::Receiver<HubEvent>>,
 }
@@ -480,8 +546,6 @@ impl DeviceHub {
     #[must_use]
     pub fn new(config: HubConfig) -> Self {
         let (tx, rx) = mpsc::channel(128);
-        let proxy_http = build_proxy_http_client(Some(&config.user_agent), false);
-        let pipeline_http = build_pipeline_http_client(&config.user_agent, false, &config.http);
         Self {
             identity: config.identity,
             registry: config.registry,
@@ -489,8 +553,7 @@ impl DeviceHub {
             proxy: config.proxy,
             http: config.http,
             http_timeout: AppContext::DEFAULT_HTTP_TIMEOUT,
-            proxy_http,
-            pipeline_http,
+            hardened_http: None,
             allow_loopback_proxy: false,
             data_dir: config.data_dir,
             volume: config.volume,
@@ -500,12 +563,13 @@ impl DeviceHub {
             capabilities: config.capabilities,
             pipeline: config.pipeline,
             pipeline_stops: JoinSet::new(),
+            app_tasks: JoinSet::new(),
             player_settings: config.player_settings,
             connections: HashMap::new(),
             subscriptions: HashSet::new(),
             sessions: HashMap::new(),
+            outbox: PlayerOutbox::default(),
             volume_settle: None,
-            volume_generation: 0,
             self_tx: tx,
             events: Some(rx),
         }
@@ -515,8 +579,6 @@ impl DeviceHub {
     #[must_use]
     pub fn with_loopback_proxy(mut self, allow: bool) -> Self {
         self.allow_loopback_proxy = allow;
-        self.proxy_http = build_proxy_http_client(Some(&self.user_agent), allow);
-        self.pipeline_http = build_pipeline_http_client(&self.user_agent, allow, &self.http);
         self
     }
 
@@ -535,13 +597,29 @@ impl DeviceHub {
         }
     }
 
-    /// Run the hub until it is shut down or the event channel closes.
-    ///
-    /// A [`DeviceHubHandle::shutdown`] tears down every session and then stops
-    /// the loop, so the task completes and can be awaited during shutdown.
+    /// Run the hub until [`DeviceHubHandle::shutdown`], which tears down every
+    /// session and then stops the loop, so the task completes and can be
+    /// awaited. Dropping every handle does not stop the hub.
     pub async fn run(mut self) {
         let mut events = self.events.take().expect("run called once");
-        while let Some(event) = events.recv().await {
+        self.hardened_http = build_hardened_clients(&self.user_agent, self.allow_loopback_proxy);
+        // Dropped, and so cancelled, when the hub stops.
+        let mut delivery = JoinSet::new();
+        delivery.spawn(self.outbox.clone().deliver(self.player.clone()));
+        loop {
+            let settle_ends = self.volume_settle.as_ref().map(|settle| settle.ends_at);
+            let event = tokio::select! {
+                // A confirmation that arrived in time is taken first.
+                biased;
+                event = events.recv() => event,
+                () = tokio::time::sleep_until(settle_ends.unwrap_or_else(Instant::now)),
+                    if settle_ends.is_some() =>
+                {
+                    self.settle_volume().await;
+                    continue;
+                }
+            };
+            let Some(event) = event else { break };
             let stop = matches!(event, HubEvent::Shutdown(_));
             self.dispatch(event).await;
             if stop {
@@ -556,8 +634,7 @@ impl DeviceHub {
                 self.connections.insert(handle.id(), handle);
             }
             HubEvent::Server(ServerEvent::Disconnected { id, .. }) => {
-                self.connections.remove(&id);
-                self.remove_connection_subscriptions(id).await;
+                self.drop_connection(id);
             }
             HubEvent::Server(ServerEvent::Message { handle, message }) => {
                 self.on_message(&handle, message).await;
@@ -565,43 +642,36 @@ impl DeviceHub {
             HubEvent::Report(report) => self.on_report(report).await,
             HubEvent::MediaResolved(resolved) => self.on_media_resolved(resolved).await,
             HubEvent::AppPlayback(event) => self.on_app_playback(event).await,
-            HubEvent::AppPlaybackProcessed {
-                session_id,
-                generation,
-                result,
-            } => {
-                self.on_app_playback_processed(session_id, generation, result)
-                    .await;
-            }
-            HubEvent::VolumeSettled(generation) => {
-                if self
-                    .volume_settle
-                    .as_ref()
-                    .is_some_and(|settle| settle.generation == generation)
-                {
-                    match self.volume_settle.take().and_then(|s| s.held) {
-                        Some((level, muted)) => {
-                            tracing::debug!(
-                                generation,
-                                level,
-                                muted,
-                                "volume settle ended unconfirmed; adopting the held player report"
-                            );
-                            self.adopt_reported_volume(level, muted).await;
-                        }
-                        None => {
-                            tracing::debug!(generation, "volume settle ended with no player report")
-                        }
-                    }
-                }
-            }
             HubEvent::Shutdown(ack) => {
                 for session_id in self.sessions.keys().cloned().collect::<Vec<_>>() {
                     self.stop_session(&session_id).await;
                 }
-                while self.pipeline_stops.join_next().await.is_some() {}
+                let pipeline_stops =
+                    async { while self.pipeline_stops.join_next().await.is_some() {} };
+                let last_words = async {
+                    while self.app_tasks.join_next().await.is_some() {}
+                    self.outbox.flush().await;
+                };
+                let stops = async { tokio::join!(pipeline_stops, last_words) };
+                if tokio::time::timeout(STOP_GRACE, stops).await.is_err() {
+                    tracing::warn!(
+                        "media processing, apps or the player did not stop in time; giving up on them"
+                    );
+                }
                 let _ = ack.send(());
             }
+        }
+    }
+
+    /// The settle window ended without a confirmation.
+    async fn settle_volume(&mut self) {
+        if let Some((level, muted)) = self.volume_settle.take().and_then(|s| s.held) {
+            tracing::debug!(
+                level,
+                muted,
+                "volume settle ended unconfirmed; adopting the held player report"
+            );
+            self.adopt_reported_volume(level, muted).await;
         }
     }
 
@@ -646,10 +716,12 @@ impl DeviceHub {
                 Ok(ConnectionMessage::Connect(_)) => {
                     self.subscribe(conn_id, source, RECEIVER_0.to_string());
                 }
-                _ => {
-                    self.subscriptions
-                        .remove(&(conn_id, source, RECEIVER_0.to_string()));
+                Ok(ConnectionMessage::Close(_)) => {
+                    self.unsubscribe(|(conn, sender, transport)| {
+                        *conn == conn_id && *sender == source && transport == RECEIVER_0
+                    });
                 }
+                Err(error) => tracing::debug!(%error, "ignoring invalid connection message"),
             },
             ns::RECEIVER => self.handle_receiver(conn_id, &source, payload).await,
             ns::DISCOVERY => {
@@ -683,12 +755,13 @@ impl DeviceHub {
                         .await;
                 }
             }
-            other => tracing::warn!(namespace = %other, "unhandled platform namespace"),
+            // At debug: a sender chooses the name and how many it sends.
+            other => tracing::debug!(namespace = %other, "unhandled platform namespace"),
         }
     }
 
     async fn handle_receiver(&mut self, conn_id: u64, source: &str, payload: serde_json::Value) {
-        let request = match serde_json::from_value::<ReceiverRequest>(payload.clone()) {
+        let request = match ReceiverRequest::deserialize(&payload) {
             Ok(request) => request,
             Err(_) => {
                 let response = InvalidRequestResponse::new(
@@ -749,14 +822,12 @@ impl DeviceHub {
                 let targets: Vec<String> = self
                     .sessions
                     .iter()
-                    .filter(|(_, session)| {
-                        session.volume_reported && session.coordinator.current_media.is_some()
-                    })
+                    .filter(|(_, session)| session.volume_reported)
                     .map(|(session_id, _)| session_id.clone())
                     .collect();
                 if targets.is_empty() && !self.sessions.is_empty() {
                     tracing::debug!(
-                        "volume not sent to the player: no session with media has reported its level yet"
+                        "volume not sent to the player: no session has reported its level yet"
                     );
                 }
                 self.command_player_volume(targets).await;
@@ -816,6 +887,7 @@ impl DeviceHub {
         }
 
         // LAUNCH replaces the current app: stop existing sessions first.
+        let replaces_app = !self.sessions.is_empty();
         for session_id in self.sessions.keys().cloned().collect::<Vec<_>>() {
             self.stop_session(&session_id).await;
         }
@@ -828,8 +900,8 @@ impl DeviceHub {
             tracing::warn!(?data_dir, %error, "failed to create app data directory");
         }
 
-        // The stored session context carries only data + a no-op sender; the
-        // hub builds a fresh, sender-bound context per callback that can send.
+        // This context cannot send: no sender can have joined yet. Callbacks get
+        // copies that can (see `callback_context`).
         let ctx = AppContext::new(
             session_id.clone(),
             session_id.clone(),
@@ -851,7 +923,7 @@ impl DeviceHub {
         .with_playback_controller(Arc::new(HubPlaybackController {
             tx: self.self_tx.clone(),
             session_id: session_id.clone(),
-            media_session_id: None,
+            load_id: 0,
         }));
 
         let app: Arc<dyn AppSession> = match registered
@@ -880,6 +952,11 @@ impl DeviceHub {
                     LaunchErrorResponse::new(request.request_id, "Application launch failed");
                 self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response)
                     .await;
+                if replaces_app {
+                    // The app that was running is gone.
+                    let status = self.receiver_status(0);
+                    self.broadcast(RECEIVER_0, ns::RECEIVER, &status).await;
+                }
                 return;
             }
         };
@@ -894,37 +971,37 @@ impl DeviceHub {
         namespaces.push(ns::MEDIA.to_string());
 
         // Per-session callback task: app callbacks run here, off the hub
-        // mailbox. Queued jobs block the hub only once 32 are waiting; volume
-        // never blocks it (see `VolumeSlot`).
-        let (jobs_tx, jobs_rx) = mpsc::channel(32);
+        // mailbox. Neither its jobs nor its volume ever block the hub.
+        let jobs = Arc::new(Queue::default());
         let (volume_slot, volume_rx) = watch::channel(None);
         let (rate_done_tx, rate_done_rx) = watch::channel(0u64);
-        tokio::spawn(run_app_session(app.clone(), jobs_rx, volume_rx));
+        while self.app_tasks.try_join_next().is_some() {}
+        self.app_tasks
+            .spawn(run_app_session(app.clone(), jobs.clone(), volume_rx));
 
         let session = Session {
             app_id: request.app_id.clone(),
             app_key: app_key.to_string(),
             display_name: manifest.display_name.to_string(),
             icon_url: manifest.icon_url.map(str::to_string),
-            status_text: manifest.display_name.to_string(),
             namespaces,
             app,
             ctx,
             coordinator: Coordinator::new(self.volume.clone(), self.capabilities.playback_rate),
-            media_generation: 0,
-            pipeline_lock: Arc::new(AsyncMutex::new(())),
-            pipeline_task: None,
-            media_load_in_flight: false,
-            pending_load_rate: None,
+            load_id: 0,
+            pending_load: None,
+            held_controls: HeldControls::default(),
             interrupted_content_id: None,
-            pipeline_entered: Arc::new(AtomicBool::new(false)),
-            last_pipeline_stop: None,
-            jobs: jobs_tx,
             rate_seq: 0,
             rate_done_tx: Arc::new(rate_done_tx),
             rate_done_rx,
+            loaded_run: None,
+            proxy_key: None,
+            jobs,
+            subscribers: watch::channel(Vec::new()).0,
             volume_slot,
             volume_reported: false,
+            volume_held: None,
         };
         self.sessions.insert(session_id.clone(), session);
         self.notify_app_volume(&session_id);
@@ -940,33 +1017,23 @@ impl DeviceHub {
     }
 
     async fn stop_session(&mut self, session_id: &str) {
-        let Some(mut session) = self.sessions.remove(session_id) else {
+        self.cancel_load(session_id).await;
+        self.release_media(session_id);
+        let Some(session) = self.sessions.get(session_id) else {
             return;
         };
         tracing::info!(session_id = %session_id, app_key = %session.app_key, "stopping session");
-        if session.coordinator.playback_media.is_some() {
-            self.player
-                .send(PlayerCommand::Stop {
-                    session_id: session_id.to_string(),
-                })
-                .await;
+        if session.coordinator.player_load.is_some() {
+            self.stop_player(session_id);
         }
-        self.unregister_proxies(session_id);
-        // Build the teardown context while this session's subscribers are still
-        // registered, so on_stop can broadcast a final message. Enqueue it as the
-        // session's final job; dropping `session` then closes its task once the
-        // job has drained.
+        let Some(session) = self.sessions.remove(session_id) else {
+            return;
+        };
+        // The context keeps the subscribers of this moment, so on_stop can still
+        // broadcast. Its messages may arrive after the CLOSE sent below. This is
+        // the last job: the session's callback task ends after it.
         let ctx = self.callback_context(&session, None);
-        let _ = session.jobs.send(AppJob::Stop { ctx }).await;
-        schedule_pipeline_stop_parts(
-            &self.pipeline,
-            &mut self.pipeline_stops,
-            session_id,
-            session.pipeline_lock.clone(),
-            &mut session.pipeline_task,
-            &session.pipeline_entered,
-            &mut session.last_pipeline_stop,
-        );
+        session.jobs.push(AppJob::Stop { ctx });
         let mut subscribers: Vec<(u64, String)> = self
             .subscriptions
             .iter()
@@ -979,23 +1046,68 @@ impl DeviceHub {
             self.send_to(conn_id, session_id, &sender, ns::CONNECTION, &close)
                 .await;
         }
-        self.subscriptions
-            .retain(|(_, _, transport)| transport != session_id);
+        self.unsubscribe(|(_, _, transport)| transport == session_id);
     }
 
-    fn schedule_pipeline_stop(&mut self, session_id: &str) {
+    /// Give up the load being prepared, if any, and tell its sender. The media
+    /// the player holds stays.
+    async fn cancel_load(&mut self, session_id: &str) {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
         };
-        schedule_pipeline_stop_parts(
-            &self.pipeline,
-            &mut self.pipeline_stops,
-            session_id,
-            session.pipeline_lock.clone(),
-            &mut session.pipeline_task,
-            &session.pipeline_entered,
-            &mut session.last_pipeline_stop,
-        );
+        let Some(load) = session.pending_load.take() else {
+            return;
+        };
+        self.end_run(load.run);
+        if let Some(sender) = load.sender {
+            let cancelled = LoadCancelledResponse::new(sender.request_id);
+            self.send_to(
+                sender.connection_id,
+                session_id,
+                &sender.sender_id,
+                ns::MEDIA,
+                &cancelled,
+            )
+            .await;
+        }
+    }
+
+    /// Release the proxies and the pipeline run of the media the player was
+    /// given.
+    fn release_media(&mut self, session_id: &str) {
+        self.unregister_proxies(session_id);
+        self.end_loaded_run(session_id);
+    }
+
+    fn end_loaded_run(&mut self, session_id: &str) {
+        let session = self.sessions.get_mut(session_id);
+        if let Some(run) = session.and_then(|session| session.loaded_run.take()) {
+            self.end_run(run);
+        }
+    }
+
+    /// End a pipeline run, off the hub task: cancel it if it is still going,
+    /// then have the processors release what they keep for it.
+    fn end_run(&mut self, run: PipelineRun) {
+        while self.pipeline_stops.try_join_next().is_some() {}
+        let pipeline = self.pipeline.clone();
+        run.task.abort();
+        self.pipeline_stops.spawn(async move {
+            let _ = run.task.await;
+            if run.entered.load(Ordering::Acquire) {
+                pipeline.notify_session_stop(&run.key).await;
+            }
+        });
+    }
+
+    /// Tell the player to stop the media it was given.
+    fn stop_player(&mut self, session_id: &str) {
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.coordinator.player_load = None;
+        }
+        self.outbox.send(PlayerCommand::Stop {
+            session_id: session_id.to_string(),
+        });
     }
 
     fn receiver_status(&self, request_id: i64) -> ReceiverStatusResponse {
@@ -1012,7 +1124,7 @@ impl DeviceHub {
                     display_name: session.display_name.clone(),
                     session_id: session_id.clone(),
                     transport_id: session_id.clone(),
-                    status_text: session.status_text.clone(),
+                    status_text: session.display_name.clone(),
                     namespaces: session
                         .namespaces
                         .iter()
@@ -1065,7 +1177,10 @@ impl DeviceHub {
                                 "sender joined app session"
                             );
                             (
-                                self.callback_context(session, Some((conn_id, source.clone()))),
+                                self.callback_context(
+                                    session,
+                                    Some((handle.clone(), source.clone())),
+                                ),
                                 session.coordinator.status_response(0),
                                 session.jobs.clone(),
                             )
@@ -1074,30 +1189,16 @@ impl DeviceHub {
                     };
                     self.send_to(conn_id, &transport, &source, ns::MEDIA, &response)
                         .await;
-                    let _ = jobs
-                        .send(AppJob::SenderConnected {
-                            ctx,
-                            sender_id: source,
-                        })
-                        .await;
+                    jobs.push(AppJob::SenderConnected {
+                        ctx,
+                        sender_id: source,
+                    });
                 }
                 Ok(ConnectionMessage::Close(_)) => {
-                    if self
-                        .subscriptions
-                        .remove(&(conn_id, source.clone(), transport.clone()))
-                    {
-                        self.notify_departed_transports(vec![(source, transport)])
-                            .await;
-                    }
+                    let closed = (conn_id, source, transport);
+                    self.unsubscribe(|subscription| *subscription == closed);
                 }
-                Err(err) => {
-                    tracing::debug!(
-                        conn_id,
-                        transport = %transport,
-                        error = %err,
-                        "ignoring malformed connection frame"
-                    );
-                }
+                Err(error) => tracing::debug!(%error, "ignoring invalid connection message"),
             },
             ns::MEDIA => {
                 self.handle_media(conn_id, &transport, &source, payload)
@@ -1106,18 +1207,16 @@ impl DeviceHub {
             other => {
                 let (ctx, jobs) = match self.sessions.get(&transport) {
                     Some(session) => (
-                        self.callback_context(session, Some((conn_id, source.clone()))),
+                        self.callback_context(session, Some((handle.clone(), source.clone()))),
                         session.jobs.clone(),
                     ),
                     None => return,
                 };
-                let _ = jobs
-                    .send(AppJob::Message {
-                        ctx,
-                        namespace: other.to_string(),
-                        data: payload,
-                    })
-                    .await;
+                jobs.push(AppJob::Message {
+                    ctx,
+                    namespace: other.to_string(),
+                    data: payload,
+                });
             }
         }
     }
@@ -1129,7 +1228,7 @@ impl DeviceHub {
         source: &str,
         payload: serde_json::Value,
     ) {
-        let request = match serde_json::from_value::<MediaRequest>(payload.clone()) {
+        let request = match MediaRequest::deserialize(&payload) {
             Ok(request) => request,
             Err(_) => {
                 let response = MediaInvalidRequestResponse::new(
@@ -1264,137 +1363,18 @@ impl DeviceHub {
                 .await;
                 self.command_player_volume(vec![transport.to_string()])
                     .await;
-                self.notify_app(transport).await;
             }
             MediaRequest::SetPlaybackRate(r) => {
-                if !self.capabilities.playback_rate {
-                    let response = MediaInvalidRequestResponse::new(r.request_id, "NOT_SUPPORTED");
-                    self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                        .await;
-                    return;
-                }
-                if !is_valid_playback_rate(r.playback_rate) {
-                    let response =
-                        MediaInvalidRequestResponse::new(r.request_id, "Invalid playback rate");
-                    self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                        .await;
-                    return;
-                }
-                tracing::debug!(
-                    session_id = %transport,
-                    request_id = r.request_id,
-                    rate = r.playback_rate,
-                    "SET_PLAYBACK_RATE"
-                );
-                let (is_active, is_loading) = match self.sessions.get(transport) {
-                    Some(session) => {
-                        let has_current = session.coordinator.current_media.is_some();
-                        let active =
-                            has_current && session.coordinator.player_state != PlayerState::Idle;
-                        let loading = has_current && !active && session.media_load_in_flight;
-                        (active, loading)
-                    }
-                    None => return,
-                };
-                if is_active {
-                    let Some(media_session_id) = r.media_session_id else {
-                        let response = MediaInvalidRequestResponse::new(
-                            r.request_id,
-                            "INVALID_MEDIA_SESSION_ID",
-                        );
-                        self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                            .await;
-                        return;
-                    };
-                    if !self
-                        .validate_media_session(
-                            conn_id,
-                            transport,
-                            source,
-                            r.request_id,
-                            media_session_id,
-                            false,
-                        )
-                        .await
-                    {
-                        return;
-                    }
-                    let response = match self.sessions.get_mut(transport) {
-                        Some(session) => {
-                            session.coordinator.playback_rate = r.playback_rate;
-                            session.coordinator.status_response(0)
-                        }
-                        None => return,
-                    };
-                    self.send_playback_rate_job(
-                        transport,
-                        Some((conn_id, source.to_string())),
-                        r.playback_rate,
-                        None,
-                    )
-                    .await;
-                    self.player
-                        .send(PlayerCommand::PlaybackRate {
-                            session_id: transport.to_string(),
-                            rate: r.playback_rate,
-                        })
-                        .await;
-                    self.broadcast_with_request_id(
-                        transport,
-                        ns::MEDIA,
-                        Some((conn_id, source)),
-                        r.request_id,
-                        |_, id| {
-                            let mut msg = response.clone();
-                            msg.request_id = id;
-                            msg
-                        },
-                    )
-                    .await;
-                    self.notify_app(transport).await;
-                } else if is_loading {
-                    if let Some(media_session_id) = r.media_session_id {
-                        if !self
-                            .validate_media_session(
-                                conn_id,
-                                transport,
-                                source,
-                                r.request_id,
-                                media_session_id,
-                                true,
-                            )
-                            .await
-                        {
-                            return;
-                        }
-                    }
-                    let response = match self.sessions.get_mut(transport) {
-                        Some(session) => {
-                            session.pending_load_rate = Some(r.playback_rate);
-                            session.coordinator.status_response(r.request_id)
-                        }
-                        None => return,
-                    };
-                    self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                        .await;
-                } else {
-                    let response = match self.sessions.get(transport) {
-                        Some(session) => session.coordinator.status_response(r.request_id),
-                        None => return,
-                    };
-                    self.dispatch_preload_playback_rate(
-                        transport,
-                        Some((conn_id, source.to_string())),
-                        r.playback_rate,
-                    )
-                    .await;
-                    self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                        .await;
-                }
+                self.set_playback_rate(conn_id, transport, source, r).await;
             }
-            MediaRequest::GetStatus(r) => {
+            // QUEUE_LOAD is not supported, so nothing changes.
+            MediaRequest::GetStatus(vibecast_messages::MediaGetStatusRequest {
+                request_id,
+                ..
+            })
+            | MediaRequest::QueueLoad(vibecast_messages::QueueLoadRequest { request_id, .. }) => {
                 if let Some(session) = self.sessions.get(transport) {
-                    let response = session.coordinator.status_response(r.request_id);
+                    let response = session.coordinator.status_response(request_id);
                     self.send_to(conn_id, transport, source, ns::MEDIA, &response)
                         .await;
                 }
@@ -1403,11 +1383,7 @@ impl DeviceHub {
                 let item_ids = self
                     .sessions
                     .get(transport)
-                    .map(|session| {
-                        session
-                            .coordinator
-                            .queue_item_ids(r.media_session_id, session.media_load_in_flight)
-                    })
+                    .map(|session| session.coordinator.queue_item_ids(r.media_session_id, session.coordinator.loading))
                     .unwrap_or_default();
                 let response = QueueItemIdsResponse::new(r.request_id, item_ids);
                 self.send_to(conn_id, transport, source, ns::MEDIA, &response)
@@ -1418,20 +1394,12 @@ impl DeviceHub {
                     .sessions
                     .get(transport)
                     .map(|session| {
-                        session.coordinator.queue_items(
-                            r.media_session_id,
-                            &r.item_ids,
-                            session.media_load_in_flight,
-                        )
+                        session
+                            .coordinator
+                            .queue_items(r.media_session_id, &r.item_ids, session.coordinator.loading)
                     })
                     .unwrap_or_default();
                 let response = QueueItemsResponse::new(r.request_id, items);
-                self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                    .await;
-            }
-            MediaRequest::QueueLoad(r) => {
-                let response =
-                    vibecast_messages::MediaStatusResponse::new(r.request_id, Vec::new());
                 self.send_to(conn_id, transport, source, ns::MEDIA, &response)
                     .await;
             }
@@ -1439,8 +1407,7 @@ impl DeviceHub {
                 let Some(session) = self.sessions.get(transport) else {
                     return;
                 };
-                let has_media = session.coordinator.current_media.is_some()
-                    && session.coordinator.player_state != PlayerState::Idle;
+                let has_media = session.coordinator.is_active();
                 let jump = r.jump.unwrap_or(0);
                 tracing::debug!(
                     session_id = %transport,
@@ -1454,14 +1421,21 @@ impl DeviceHub {
                     .current_time
                     .filter(|pos| pos.is_finite() && jump == 0 && has_media)
                 {
-                    self.seek(
-                        transport,
-                        Some((conn_id, source)),
-                        r.request_id,
-                        pos.max(0.0),
-                        None,
-                    )
-                    .await;
+                    if !self
+                        .validate_media_session(
+                            conn_id,
+                            transport,
+                            source,
+                            r.request_id,
+                            r.media_session_id,
+                            false,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    self.seek(transport, Some((conn_id, source)), r.request_id, pos, None)
+                        .await;
                 } else {
                     let response = session.coordinator.status_response(r.request_id);
                     self.send_to(conn_id, transport, source, ns::MEDIA, &response)
@@ -1483,10 +1457,8 @@ impl DeviceHub {
         let Some(session) = self.sessions.get(transport) else {
             return false;
         };
-        let has_active_media = session.coordinator.current_media.is_some()
-            && (session.coordinator.player_state != PlayerState::Idle
-                || (allow_loading && session.media_load_in_flight));
-        if !has_active_media {
+        let coordinator = &session.coordinator;
+        if !coordinator.is_active() && !(allow_loading && coordinator.loading) {
             let response = MediaInvalidPlayerStateResponse::new(request_id, "No media loaded");
             self.send_to(conn_id, transport, source, ns::MEDIA, &response)
                 .await;
@@ -1510,13 +1482,23 @@ impl DeviceHub {
         request_id: i64,
         mutate: impl FnOnce(&mut Coordinator),
     ) {
-        let response = match self.sessions.get_mut(transport) {
-            Some(session) => {
-                mutate(&mut session.coordinator);
-                session.coordinator.status_response(0)
-            }
-            None => return,
+        let Some(session) = self.sessions.get_mut(transport) else {
+            return;
         };
+        mutate(&mut session.coordinator);
+        let response = session.coordinator.status_response(0);
+        self.broadcast_media_status(transport, requester, request_id, response)
+            .await;
+    }
+
+    /// Broadcast a MEDIA_STATUS; see [`Self::broadcast_with_request_id`].
+    async fn broadcast_media_status(
+        &mut self,
+        transport: &str,
+        requester: Option<(u64, &str)>,
+        request_id: i64,
+        response: MediaStatusResponse,
+    ) {
         self.broadcast_with_request_id(transport, ns::MEDIA, requester, request_id, |_, id| {
             let mut response = response.clone();
             response.request_id = id;
@@ -1525,32 +1507,39 @@ impl DeviceHub {
         .await;
     }
 
+    /// Make a load being prepared, if any, start playing or paused.
+    fn hold_playing(&mut self, session_id: &str, playing: bool) {
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            if session.pending_load.is_some() {
+                session.held_controls.playing = Some(playing);
+            }
+        }
+    }
+
     async fn play(&mut self, session_id: &str, requester: Option<(u64, &str)>, request_id: i64) {
+        self.hold_playing(session_id, true);
         self.transition(session_id, requester, request_id, |coordinator| {
             coordinator.player_state = PlayerState::Playing;
             coordinator.idle_reason = None;
         })
         .await;
-        self.player
-            .send(PlayerCommand::Play {
-                session_id: session_id.to_string(),
-            })
-            .await;
-        self.notify_app(session_id).await;
+        self.outbox.send(PlayerCommand::Play {
+            session_id: session_id.to_string(),
+        });
+        self.notify_app(session_id);
     }
 
     async fn pause(&mut self, session_id: &str, requester: Option<(u64, &str)>, request_id: i64) {
+        self.hold_playing(session_id, false);
         self.transition(session_id, requester, request_id, |coordinator| {
             coordinator.player_state = PlayerState::Paused;
             coordinator.idle_reason = None;
         })
         .await;
-        self.player
-            .send(PlayerCommand::Pause {
-                session_id: session_id.to_string(),
-            })
-            .await;
-        self.notify_app(session_id).await;
+        self.outbox.send(PlayerCommand::Pause {
+            session_id: session_id.to_string(),
+        });
+        self.notify_app(session_id);
     }
 
     async fn seek(
@@ -1567,6 +1556,7 @@ impl DeviceHub {
             // PLAYBACK_UNCHANGED, omitted, and unknown values are seek-only.
             _ => None,
         };
+        let position = position.max(0.0);
         self.transition(session_id, requester, request_id, |coordinator| {
             coordinator.current_time = position;
             coordinator.idle_reason = None;
@@ -1575,30 +1565,26 @@ impl DeviceHub {
             }
         })
         .await;
-        self.player
-            .send(PlayerCommand::Seek {
-                session_id: session_id.to_string(),
-                position,
-            })
-            .await;
+        self.outbox.send(PlayerCommand::Seek {
+            session_id: session_id.to_string(),
+            position,
+        });
         match target_state {
             Some(PlayerState::Playing) => {
-                self.player
-                    .send(PlayerCommand::Play {
-                        session_id: session_id.to_string(),
-                    })
-                    .await;
+                self.hold_playing(session_id, true);
+                self.outbox.send(PlayerCommand::Play {
+                    session_id: session_id.to_string(),
+                });
             }
             Some(PlayerState::Paused) => {
-                self.player
-                    .send(PlayerCommand::Pause {
-                        session_id: session_id.to_string(),
-                    })
-                    .await;
+                self.hold_playing(session_id, false);
+                self.outbox.send(PlayerCommand::Pause {
+                    session_id: session_id.to_string(),
+                });
             }
             _ => {}
         }
-        self.notify_app(session_id).await;
+        self.notify_app(session_id);
     }
 
     async fn stop_playback(
@@ -1607,77 +1593,181 @@ impl DeviceHub {
         requester: Option<(u64, &str)>,
         request_id: i64,
     ) {
-        let (interrupted, current) = match self.sessions.get_mut(session_id) {
-            Some(session) => {
-                session.media_generation = session.media_generation.wrapping_add(1);
-                if let Some(handle) = session.pipeline_task.take() {
-                    handle.abort();
-                }
-                session.media_load_in_flight = false;
-                session.pending_load_rate = None;
-                let current = current_content_id(&session.coordinator);
-                (session.interrupted_content_id.take(), current)
-            }
-            None => (None, None),
-        };
+        self.cancel_load(session_id).await;
         self.transition(session_id, requester, request_id, |coordinator| {
+            coordinator.loading = false;
             coordinator.set_idle(Some(IdleReason::Cancelled));
         })
         .await;
-        self.player
-            .send(PlayerCommand::Stop {
-                session_id: session_id.to_string(),
-            })
-            .await;
-        // Notify the app while `current_media.content_id` is still populated so
-        // listeners can ignore a queued `Idle(Cancelled)` after a newer `LOAD`.
-        self.notify_app(session_id).await;
-        self.notify_interrupted_media(session_id, interrupted, current)
-            .await;
-        if let Some(session) = self.sessions.get_mut(session_id) {
-            session.coordinator.clear_media();
+        self.stop_player(session_id);
+        self.release_media(session_id);
+        self.drop_media(session_id);
+    }
+
+    async fn set_playback_rate(
+        &mut self,
+        conn_id: u64,
+        transport: &str,
+        source: &str,
+        request: SetPlaybackRateRequest,
+    ) {
+        let SetPlaybackRateRequest {
+            request_id,
+            media_session_id,
+            playback_rate: rate,
+            ..
+        } = request;
+        let Some(session) = self.sessions.get(transport) else {
+            return;
+        };
+        let active = session.coordinator.is_active();
+        let loading = session.coordinator.loading;
+        let refusal = if !self.capabilities.playback_rate {
+            Some("NOT_SUPPORTED")
+        } else if !is_valid_playback_rate(rate) {
+            Some("Invalid playback rate")
+        } else if active && media_session_id.is_none() {
+            Some("INVALID_MEDIA_SESSION_ID")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            let response = InvalidRequestResponse::new(request_id, reason);
+            self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                .await;
+            return;
         }
-        self.unregister_proxies(session_id);
-        self.schedule_pipeline_stop(session_id);
+        if let Some(id) = media_session_id.filter(|_| active || loading) {
+            if !self
+                .validate_media_session(conn_id, transport, source, request_id, id, true)
+                .await
+            {
+                return;
+            }
+        }
+        tracing::debug!(session_id = %transport, request_id, rate, "SET_PLAYBACK_RATE");
+        let mut held = false;
+        if let Some(session) = self.sessions.get_mut(transport) {
+            if session.pending_load.is_some() {
+                session.held_controls.rate = Some(rate);
+                held = true;
+                if !active {
+                    session.coordinator.playback_rate = rate;
+                }
+            }
+        }
+        if !active {
+            if !held {
+                let bound = self
+                    .connections
+                    .get(&conn_id)
+                    .map(|h| (h.clone(), source.to_string()));
+                self.notify_app_rate(transport, bound, rate, true);
+            }
+            if let Some(session) = self.sessions.get(transport) {
+                let response = session.coordinator.status_response(request_id);
+                self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                    .await;
+            }
+            return;
+        }
+        let requester = Some((conn_id, source));
+        self.transition(transport, requester, request_id, |coordinator| {
+            coordinator.playback_rate = rate;
+        })
+        .await;
+        self.outbox.send(PlayerCommand::PlaybackRate {
+            session_id: transport.to_string(),
+            rate,
+        });
+        let bound = self
+            .connections
+            .get(&conn_id)
+            .map(|h| (h.clone(), source.to_string()));
+        self.notify_app_rate(transport, bound, rate, false);
+        self.notify_app(transport);
     }
 
-    fn is_current_generation(&self, session_id: &str, generation: u64) -> bool {
-        self.sessions
-            .get(session_id)
-            .is_some_and(|session| session.media_generation == generation)
+    fn drop_media(&mut self, session_id: &str) {
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return;
+        };
+        let interrupted = session.interrupted_content_id.take();
+        let current = current_content_id(&session.coordinator);
+        if let Some(content_id) = interrupted.filter(|id| Some(id) != current.as_ref()) {
+            self.push_playback_update(
+                session_id,
+                PlaybackState {
+                    content_id: Some(content_id),
+                    player_state: PlayerState::Idle,
+                    current_time: 0.0,
+                    duration: None,
+                    idle_reason: Some(IdleReason::Cancelled),
+                    playback_rate: 0.0,
+                },
+            );
+        }
+        if let Some(session) = self.sessions.get(session_id) {
+            self.push_playback_update(session_id, playback_state(&session.coordinator));
+        }
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.coordinator.current_media = None;
+        }
     }
 
-    #[allow(clippy::type_complexity)]
-    fn prepare_pipeline_context(
+    /// Start preparing a load in place of any other: `resolve` its media, then
+    /// run the pipeline, off the hub mailbox. The result comes back as
+    /// [`HubEvent::MediaResolved`].
+    async fn start_load(
         &mut self,
         session_id: &str,
-    ) -> Option<(
-        ProcessingContext,
-        u64,
-        Arc<AsyncMutex<()>>,
-        Arc<AtomicBool>,
-        Option<watch::Receiver<bool>>,
-    )> {
-        let capabilities = self.capabilities.clone();
-        let http = self.pipeline_http.clone();
-        let session = self.sessions.get_mut(session_id)?;
-        session.media_generation = session.media_generation.wrapping_add(1);
-        if let Some(prev_task) = session.pipeline_task.take() {
-            prev_task.abort();
-        }
-        let proc_ctx = ProcessingContext {
-            session_id: session_id.to_string(),
-            app_id: session.app_id.clone(),
-            capabilities,
-            http,
+        sender: Option<SenderLoad>,
+        resolve: impl Future<Output = Result<PlaybackMedia, MediaResolveError>> + Send + 'static,
+    ) {
+        self.cancel_load(session_id).await;
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return;
         };
-        Some((
-            proc_ctx,
-            session.media_generation,
-            session.pipeline_lock.clone(),
-            session.pipeline_entered.clone(),
-            session.last_pipeline_stop.clone(),
-        ))
+        session.load_id += 1;
+        session.held_controls = HeldControls::default();
+        let load_id = session.load_id;
+        let key = load_key(session_id, load_id);
+        let entered = Arc::new(AtomicBool::new(false));
+        let context = self.hardened_http.clone().map(|http| ProcessingContext {
+            session_id: key.clone(),
+            app_id: session.app_id.clone(),
+            capabilities: self.capabilities.clone(),
+            http: http.outbound,
+        });
+        let pipeline = self.pipeline.clone();
+        let tx = self.self_tx.clone();
+        let session_id = session_id.to_string();
+        let has_entered = entered.clone();
+        let task = tokio::spawn(async move {
+            let prepare = async {
+                let media = resolve.await?;
+                let context = context
+                    .ok_or_else(|| MediaResolveError::internal("HTTP_CLIENT_UNAVAILABLE"))?;
+                has_entered.store(true, Ordering::Release);
+                run_pipeline(&pipeline, &context, media).await
+            };
+            // An app or processor that panics must not leave the load pending.
+            let result = AssertUnwindSafe(prepare)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(MediaResolveError::internal("LOAD_PANICKED")));
+            let _ = tx
+                .send(HubEvent::MediaResolved(MediaResolved {
+                    session_id,
+                    load_id,
+                    result,
+                }))
+                .await;
+        });
+        session.pending_load = Some(PendingLoad {
+            run: PipelineRun { key, entered, task },
+            sender,
+        });
     }
 
     async fn media_load(
@@ -1687,154 +1777,110 @@ impl DeviceHub {
         source: &str,
         mut load: Box<LoadRequest>,
     ) {
-        tracing::info!(
-            session_id = %transport,
-            request_id = load.request_id,
-            content_id = %load.media.content_id,
-            stream_type = ?load.media.stream_type,
-            "LOAD"
-        );
-        // Phase 1: broadcast IDLE + LOADING with the request's media info.
         if !self.capabilities.playback_rate {
             load.playback_rate = None;
         }
-        let load_playback_rate = load.playback_rate.filter(|r| is_valid_playback_rate(*r));
-        let loading = loading_media_info(&load, self.capabilities.is_audio_only());
-        let response = match self.sessions.get_mut(transport) {
-            Some(session) => {
-                let coordinator = &mut session.coordinator;
-                if !session.media_load_in_flight {
-                    session.interrupted_content_id = (coordinator.player_state
-                        != PlayerState::Idle)
-                        .then(|| current_content_id(coordinator))
-                        .flatten();
-                }
-                coordinator.media_session_id += 1;
-                coordinator.current_media = Some(loading.clone());
-                coordinator.player_state = PlayerState::Idle;
-                coordinator.idle_reason = None;
-                coordinator.current_time = 0.0;
-                coordinator.playback_rate = load_playback_rate.unwrap_or(1.0);
-                session.media_load_in_flight = true;
-                session.pending_load_rate = None;
-                coordinator.loading_response(0, &loading)
+        let playback_rate = load
+            .playback_rate
+            .filter(|rate| is_valid_playback_rate(*rate));
+        tracing::info!(
+            session_id = %transport,
+            request_id = load.request_id,
+            content_id = %redact_url(&load.media.content_id),
+            stream_type = ?load.media.stream_type,
+            "LOAD"
+        );
+        // The load this one replaces is answered before it is announced.
+        self.cancel_load(transport).await;
+        if let Some(session) = self.sessions.get_mut(transport) {
+            if !session.coordinator.loading {
+                session.interrupted_content_id = session
+                    .coordinator
+                    .is_active()
+                    .then(|| current_content_id(&session.coordinator))
+                    .flatten();
             }
-            None => return,
-        };
-        self.broadcast_with_request_id(
-            transport,
-            ns::MEDIA,
-            Some((conn_id, source)),
-            load.request_id,
-            |_, id| {
-                let mut response = response.clone();
-                response.request_id = id;
-                response
-            },
-        )
+        }
+
+        // Phase 1: broadcast IDLE + LOADING with the request's media info.
+        let loading = loading_media_info(&load, self.capabilities.is_audio_only());
+        let requester = Some((conn_id, source));
+        self.transition(transport, requester, load.request_id, |coordinator| {
+            coordinator.media_session_id += 1;
+            coordinator.current_media = Some(loading);
+            coordinator.player_state = PlayerState::Idle;
+            coordinator.idle_reason = None;
+            coordinator.current_time = 0.0;
+            coordinator.playback_rate = playback_rate.unwrap_or(1.0);
+            coordinator.loading = true;
+        })
         .await;
 
         // Phase 2: resolve media and run `MediaPipeline` off the hub mailbox.
-        let (app, ctx, target_rate_seq, mut rate_done_rx) = match self.sessions.get(transport) {
-            Some(session) => (
-                session.app.clone(),
-                self.callback_context(session, None),
-                session.rate_seq,
-                session.rate_done_rx.clone(),
-            ),
-            None => return,
-        };
-        let Some((proc_ctx, generation, pipeline_lock, pipeline_entered, wait_prev_stop)) =
-            self.prepare_pipeline_context(transport)
-        else {
+        let Some(session) = self.sessions.get(transport) else {
             return;
         };
-        let pipeline = self.pipeline.clone();
-        let self_tx = self.self_tx.clone();
-        let session_id = transport.to_string();
-        let sender_id = source.to_string();
-        let request_id = load.request_id;
-        let handle = tokio::spawn(async move {
+        let app = session.app.clone();
+        let ctx = self.callback_context(session, None);
+        let target_rate_seq = session.rate_seq;
+        let mut rate_done_rx = session.rate_done_rx.clone();
+        let sender = SenderLoad {
+            connection_id: conn_id,
+            sender_id: source.to_string(),
+            request_id: load.request_id,
+            media_category: load.media.media_category,
+            playback_rate,
+        };
+        self.start_load(transport, Some(sender), async move {
             if target_rate_seq > *rate_done_rx.borrow() {
                 let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
+                    std::time::Duration::from_secs(2),
                     rate_done_rx.wait_for(|cur| *cur >= target_rate_seq),
                 )
                 .await;
             }
-            let result = match app.resolve_media(&ctx, &load).await {
-                Ok(media) if media.streams.is_empty() => {
-                    Err(MediaResolveError::internal("INVALID_APP_MEDIA"))
-                }
-                Ok(media) => {
-                    run_pipeline_stage(
-                        &pipeline,
-                        &proc_ctx,
-                        &pipeline_lock,
-                        &pipeline_entered,
-                        wait_prev_stop,
-                        media,
-                    )
-                    .await
-                }
-                Err(err) => Err(err),
-            };
-            let _ = self_tx
-                .send(HubEvent::MediaResolved(MediaResolved {
-                    session_id,
-                    generation,
-                    request_id,
-                    connection_id: conn_id,
-                    sender_id,
-                    load_playback_rate,
-                    result,
-                }))
-                .await;
-        });
-        if let Some(session) = self.sessions.get_mut(transport) {
-            session.pipeline_task = Some(handle);
-            session.media_load_in_flight = true;
-        } else {
-            handle.abort();
-        }
+            let mut media = app.resolve_media(&ctx, &load).await?;
+            if media.streams.is_empty() {
+                return Err(MediaResolveError::internal("INVALID_APP_MEDIA"));
+            }
+            let requested = load.media.content_id.trim();
+            if media.content_id.is_none() && !requested.is_empty() {
+                media.content_id = Some(requested.to_string());
+            }
+            Ok(media)
+        })
+        .await;
     }
 
     async fn on_media_resolved(&mut self, resolved: MediaResolved) {
         let MediaResolved {
             session_id,
-            generation,
-            request_id,
-            connection_id,
-            sender_id,
-            load_playback_rate,
+            load_id,
             result,
         } = resolved;
-        if !self.is_current_generation(&session_id, generation) {
-            tracing::debug!(session_id = %session_id, "media resolved for stopped/superseded session; dropping");
+        let current = self
+            .sessions
+            .get_mut(&session_id)
+            .filter(|session| session.load_id == load_id)
+            .and_then(|session| Some((session.pending_load.take()?, session)));
+        let Some((PendingLoad { run, sender }, session)) = current else {
+            tracing::debug!(%session_id, load_id, "media resolved for a cancelled load; dropping");
             return;
-        }
-        if let Some(session) = self.sessions.get_mut(&session_id) {
-            session.pipeline_task = None;
-            session.media_load_in_flight = false;
-        }
-
-        let media = match result {
-            Ok(media) => media,
-            Err(failure) => {
-                self.fail_load(&session_id, connection_id, &sender_id, request_id, &failure)
-                    .await;
-                return;
-            }
         };
-
-        self.start_resolved_media(
-            &session_id,
-            Some((connection_id, &sender_id)),
-            request_id,
-            load_playback_rate,
-            media,
-        )
-        .await;
+        session.coordinator.loading = false;
+        match result {
+            Ok(media) => {
+                if sender.is_none() {
+                    session.coordinator.media_session_id += 1;
+                }
+                self.start_resolved_media(&session_id, load_id, run, sender, media)
+                    .await;
+            }
+            Err(failure) => {
+                self.end_run(run);
+                self.fail_load(&session_id, sender, &failure).await;
+            }
+        }
     }
 
     async fn on_app_playback(&mut self, event: AppPlaybackEvent) {
@@ -1852,44 +1898,11 @@ impl DeviceHub {
                 tracing::warn!(%session_id, "app tried to load media without streams");
             }
             AppPlaybackCommand::Load(media) => {
-                let Some((proc_ctx, generation, pipeline_lock, pipeline_entered, wait_prev_stop)) =
-                    self.prepare_pipeline_context(&session_id)
-                else {
-                    return;
-                };
-                let pipeline = self.pipeline.clone();
-                let self_tx = self.self_tx.clone();
-                let task_session_id = session_id.clone();
-                let handle = tokio::spawn(async move {
-                    let result = run_pipeline_stage(
-                        &pipeline,
-                        &proc_ctx,
-                        &pipeline_lock,
-                        &pipeline_entered,
-                        wait_prev_stop,
-                        *media,
-                    )
+                self.start_load(&session_id, None, async move { Ok(*media) })
                     .await;
-                    let _ = self_tx
-                        .send(HubEvent::AppPlaybackProcessed {
-                            session_id: task_session_id,
-                            generation,
-                            result,
-                        })
-                        .await;
-                });
-                if let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.pipeline_task = Some(handle);
-                    session.media_load_in_flight = false;
-                    session.pending_load_rate = None;
-                } else {
-                    handle.abort();
-                }
             }
-            AppPlaybackCommand::Play => self.play(&session_id, None, 0).await,
-            AppPlaybackCommand::Pause => self.pause(&session_id, None, 0).await,
-            AppPlaybackCommand::Seek(position) => {
-                self.seek(&session_id, None, 0, position, None).await
+            AppPlaybackCommand::Control { control, about } => {
+                self.app_control(&session_id, control, about).await;
             }
             AppPlaybackCommand::Stop => {
                 tracing::debug!(session_id = %session_id, "app requested STOP");
@@ -1899,74 +1912,80 @@ impl DeviceHub {
                 if !level.is_finite() {
                     return;
                 }
-                let clamped = level.clamp(0.0, 1.0);
                 let mut volume = self.volume.clone();
-                volume.level = if clamped == 0.0 { 0.0 } else { clamped };
+                volume.level = level;
                 volume.muted = muted;
                 self.set_device_volume(volume, 0, None, None).await;
-                if self
-                    .sessions
-                    .get(&session_id)
-                    .is_some_and(|session| session.coordinator.playback_media.is_some())
-                {
-                    self.command_player_volume(vec![session_id]).await;
-                }
+                self.command_player_volume(vec![session_id]).await;
             }
-            AppPlaybackCommand::UpdateTitle {
-                title,
-                expected_media_session_id,
-            } => {
-                let response = match self.sessions.get_mut(&session_id) {
-                    Some(session) => {
-                        if expected_media_session_id
-                            .is_some_and(|id| id != session.coordinator.media_session_id)
-                        {
-                            return;
-                        }
-                        if session.coordinator.update_title(title.clone()) {
-                            session.coordinator.status_response(0)
-                        } else {
-                            return;
-                        }
-                    }
-                    None => return,
-                };
-                self.player
-                    .send(PlayerCommand::UpdateTitle {
-                        session_id: session_id.clone(),
-                        title,
-                    })
-                    .await;
-                self.broadcast(&session_id, ns::MEDIA, &response).await;
+            AppPlaybackCommand::UpdateTitle { title, about } => {
+                self.update_title(&session_id, title, about).await;
             }
         }
     }
 
-    async fn on_app_playback_processed(
-        &mut self,
-        session_id: String,
-        generation: u64,
-        result: Result<PlaybackMedia, MediaResolveError>,
-    ) {
-        if !self.is_current_generation(&session_id, generation) {
-            tracing::debug!(%session_id, "app playback processed for stopped/superseded load; dropping");
+    async fn update_title(&mut self, session_id: &str, title: String, about: Option<u64>) {
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return;
+        };
+        if session.pending_load.is_some() || about.is_some_and(|load_id| load_id != session.load_id)
+        {
+            tracing::debug!(%session_id, "dropping a title for media that was replaced");
             return;
         }
-        if let Some(session) = self.sessions.get_mut(&session_id) {
-            session.pipeline_task = None;
-            session.media_load_in_flight = false;
+        if !session.coordinator.update_title(title.clone()) {
+            return;
         }
-        match result {
-            Ok(media) => {
-                if let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.coordinator.media_session_id += 1;
-                }
-                self.start_resolved_media(&session_id, None, 0, None, media)
-                    .await;
+        let response = session.coordinator.status_response(0);
+        self.outbox.send(PlayerCommand::UpdateTitle {
+            session_id: session_id.to_string(),
+            title,
+        });
+        self.broadcast(session_id, ns::MEDIA, &response).await;
+    }
+
+    /// Apply an app's play, pause or seek. While a load is being prepared it is
+    /// held for that load.
+    async fn app_control(&mut self, session_id: &str, control: AppControl, about: Option<u64>) {
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return;
+        };
+        let control = match control {
+            AppControl::Seek(position) if !position.is_finite() => return,
+            AppControl::Seek(_) if about.is_some_and(|load_id| load_id != session.load_id) => {
+                tracing::debug!(%session_id, "dropping an app seek in media that was replaced");
+                return;
             }
-            Err(error) => {
-                tracing::warn!(%session_id, reason = %error.reason(), "app playback rejected by pipeline");
-                self.fail_to_idle(&session_id, None, 0).await;
+            AppControl::Seek(position) => AppControl::Seek(position.max(0.0)),
+            control => control,
+        };
+        if session.pending_load.is_some() {
+            match control {
+                AppControl::Play => self.hold_playing(session_id, true),
+                AppControl::Pause => self.hold_playing(session_id, false),
+                AppControl::Seek(position) => session.held_controls.position = Some(position),
+            }
+            return;
+        }
+        if session.coordinator.is_active() {
+            match control {
+                AppControl::Play => self.play(session_id, None, 0).await,
+                AppControl::Pause => self.pause(session_id, None, 0).await,
+                AppControl::Seek(position) => {
+                    self.seek(session_id, None, 0, position, None).await;
+                }
+            }
+        } else if session.coordinator.player_load.is_some() {
+            // Some players can replay media that ended. Whether this one does is
+            // known only from its next report, so nothing is announced here.
+            let session_id = session_id.to_string();
+            match control {
+                AppControl::Play => self.outbox.send(PlayerCommand::Play { session_id }),
+                AppControl::Pause => {}
+                AppControl::Seek(position) => self.outbox.send(PlayerCommand::Seek {
+                    session_id,
+                    position,
+                }),
             }
         }
     }
@@ -1974,23 +1993,45 @@ impl DeviceHub {
     async fn start_resolved_media(
         &mut self,
         session_id: &str,
-        requester: Option<(u64, &str)>,
-        request_id: i64,
-        load_playback_rate: Option<f64>,
+        load_id: u64,
+        run: PipelineRun,
+        sender: Option<SenderLoad>,
         mut media: PlaybackMedia,
     ) {
         media.session_id = session_id.to_string();
-        let media_session_id = self
-            .sessions
-            .get(session_id)
-            .map(|session| session.coordinator.media_session_id)
-            .unwrap_or(0);
+        let Some(session) = self.sessions.get(session_id) else {
+            return;
+        };
+        let media_session_id = session.coordinator.media_session_id;
+        if let Some(playing) = session.held_controls.playing {
+            media.autoplay = playing;
+        }
+        if let Some(position) = session.held_controls.position {
+            media.start_time = position;
+        }
+        let held_rate = session.held_controls.rate;
+        let playback_rate = if self.capabilities.playback_rate {
+            held_rate
+                .or(media
+                    .playback_rate
+                    .filter(|rate| is_valid_playback_rate(*rate)))
+                .or(sender.as_ref().and_then(|sender| sender.playback_rate))
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        media.playback_rate = Some(playback_rate);
         let byte_sourced = media
             .streams
             .first()
             .is_some_and(|stream| matches!(stream.source, StreamSource::ByteSource(_)));
-        let mut media = self.attach_proxies(session_id, media_session_id, media);
+        let media = self.attach_proxies(session_id, load_id, media_session_id, media);
         let audio_sink = self.capabilities.is_audio_only();
+        let requester = sender
+            .as_ref()
+            .map(|sender| (sender.connection_id, sender.sender_id.as_str()));
+        let request_id = sender.as_ref().map_or(0, |sender| sender.request_id);
+        let media_category = sender.as_ref().and_then(|sender| sender.media_category);
 
         tracing::info!(
             session_id = %session_id,
@@ -2000,79 +2041,59 @@ impl DeviceHub {
             "media resolved"
         );
 
-        let pending_load_rate = self
-            .sessions
-            .get_mut(session_id)
-            .and_then(|session| session.pending_load_rate.take());
-        let effective_rate = if self.capabilities.playback_rate {
-            pending_load_rate
-                .filter(|r| is_valid_playback_rate(*r))
-                .or_else(|| media.playback_rate.filter(|r| is_valid_playback_rate(*r)))
-                .or(load_playback_rate)
-                .unwrap_or(1.0)
-        } else {
-            1.0
-        };
-        media.playback_rate = Some(effective_rate);
-
         // Phase 3 + 4: broadcast resolved LOADING, then BUFFERING, then load.
         let (loading, buffering) = match self.sessions.get_mut(session_id) {
             Some(session) => {
-                session.interrupted_content_id = None;
                 let coordinator = &mut session.coordinator;
-                let mut info = media_info(&media, audio_sink);
+                let mut info = media_info(&media, media_category, audio_sink);
                 if byte_sourced {
-                    // The proxy URL is the only credential for the raw bytes;
-                    // status goes to every sender, so keep it player-only.
                     info.content_url = None;
                     info.content_id = media.content_id.clone().unwrap_or_default();
                 }
-                coordinator.playback_media = Some(media.clone());
+                coordinator.player_load = Some(load_id);
                 coordinator.current_media = Some(info.clone());
                 coordinator.current_time = media.start_time;
-                coordinator.playback_rate = effective_rate;
+                coordinator.playback_rate = playback_rate;
                 let loading = coordinator.loading_response(0, &info);
                 coordinator.player_state = PlayerState::Buffering;
                 coordinator.idle_reason = None;
-                let buffering = coordinator.status_response(0);
-                (loading, buffering)
+                (loading, coordinator.status_response(0))
             }
             None => return,
         };
-        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |_, id| {
-            let mut response = loading.clone();
-            response.request_id = id;
-            response
-        })
-        .await;
-        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |_, id| {
-            let mut response = buffering.clone();
-            response.request_id = id;
-            response
-        })
-        .await;
+        self.broadcast_media_status(session_id, requester, request_id, loading)
+            .await;
+        self.broadcast_media_status(session_id, requester, request_id, buffering)
+            .await;
 
-        self.player
-            .send(PlayerCommand::Load {
-                session_id: session_id.to_string(),
-                media: to_payload(&media),
-            })
-            .await;
-        if let Some(rate) = pending_load_rate {
-            self.send_playback_rate_job(
-                session_id,
-                requester.map(|(c, s)| (c, s.to_string())),
-                rate,
-                None,
-            )
-            .await;
+        self.outbox.send(PlayerCommand::Load {
+            session_id: session_id.to_string(),
+            load_id,
+            media: to_payload(&media),
+        });
+        // Only now is the media this replaces no longer needed.
+        self.end_loaded_run(session_id);
+        let volume_held = self.sessions.get_mut(session_id).is_some_and(|session| {
+            session.loaded_run = Some(run);
+            session.interrupted_content_id = None;
+            session.volume_held.take().is_some()
+        });
+        if volume_held {
+            self.command_player_volume(vec![session_id.to_string()])
+                .await;
         }
-        self.notify_app(session_id).await;
+        if let Some(rate) = held_rate {
+            let bound = requester
+                .and_then(|(c, s)| self.connections.get(&c).map(|h| (h.clone(), s.to_string())));
+            self.notify_app_rate(session_id, bound, rate, false);
+        }
+        self.notify_app(session_id);
     }
 
     fn attach_proxies(
-        &self,
+        &mut self,
         session_id: &str,
+        load_id: u64,
         media_session_id: i64,
         mut media: PlaybackMedia,
     ) -> PlaybackMedia {
@@ -2091,17 +2112,19 @@ impl DeviceHub {
         let proxy = Arc::new(SessionProxy::with_client(
             session.app.clone(),
             self.callback_context(session, None),
-            self.proxy_http.clone(),
+            self.hardened_http.clone(),
             self.allow_loopback_proxy,
             manifest_routes,
             license_routes,
             media_routes,
         ));
-        let manifest_base =
-            has_manifest.then(|| self.proxy.register_manifest(session_id, proxy.clone()));
-        let license_base =
-            has_license.then(|| self.proxy.register_license(session_id, proxy.clone()));
-        let media_base = has_media.then(|| self.proxy.register_media(session_id, proxy.clone()));
+        let key = load_key(session_id, load_id);
+        let manifest_base = has_manifest.then(|| self.proxy.register_manifest(&key, proxy.clone()));
+        let license_base = has_license.then(|| self.proxy.register_license(&key, proxy.clone()));
+        let media_base = has_media.then(|| self.proxy.register_media(&key, proxy));
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.proxy_key = Some(key);
+        }
         rewrite_streams(
             &mut media,
             manifest_base.as_deref(),
@@ -2112,77 +2135,58 @@ impl DeviceHub {
         media
     }
 
-    async fn fail_to_idle(
-        &mut self,
-        session_id: &str,
-        requester: Option<(u64, &str)>,
-        request_id: i64,
-    ) {
-        let Some((status, pending_load_rate, interrupted, current)) =
-            self.sessions.get_mut(session_id).map(|session| {
-                session.media_load_in_flight = false;
-                let pending_load_rate = session.pending_load_rate.take();
-                let interrupted = session.interrupted_content_id.take();
-                let current = current_content_id(&session.coordinator);
-                let coordinator = &mut session.coordinator;
-                coordinator.set_idle(Some(IdleReason::Error));
-                (
-                    coordinator.status_response(0),
-                    pending_load_rate,
-                    interrupted,
-                    current,
-                )
-            })
-        else {
-            return;
-        };
-        // Notify the app while `current_media.content_id` is still populated so
-        // listeners can clear any state committed for the failed `LOAD`.
-        self.notify_app(session_id).await;
-        self.notify_interrupted_media(session_id, interrupted, current)
-            .await;
-        if let Some(session) = self.sessions.get_mut(session_id) {
-            session.coordinator.clear_media();
-        }
-        self.unregister_proxies(session_id);
-        self.schedule_pipeline_stop(session_id);
-        self.broadcast_with_request_id(session_id, ns::MEDIA, requester, request_id, |_, id| {
-            let mut response = status.clone();
-            response.request_id = id;
-            response
-        })
-        .await;
-        if let Some(rate) = pending_load_rate {
-            self.dispatch_preload_playback_rate(
-                session_id,
-                requester.map(|(c, s)| (c, s.to_string())),
-                rate,
-            )
-            .await;
-        }
-    }
-
+    /// End a load whose media could not be prepared: answer its sender, stop
+    /// the media it was to replace and go idle.
     async fn fail_load(
         &mut self,
         session_id: &str,
-        conn_id: u64,
-        sender_id: &str,
-        request_id: i64,
+        sender: Option<SenderLoad>,
         failure: &MediaResolveError,
     ) {
         tracing::warn!(
             session = %session_id,
-            reason = %failure.reason(),
-            detail = ?failure.detail_code,
+            from_app = sender.is_none(),
+            reason = %redact_urls(failure.reason()),
+            detail = ?failure.detail_code.as_deref().map(redact_urls),
             retryable = failure.retryable,
             "load failed"
         );
-        let failed = LoadFailedResponse::new(request_id, failure.reason())
-            .with_detailed_error_code(Some(detailed_error_code(failure.code)));
-        self.send_to(conn_id, session_id, sender_id, ns::MEDIA, &failed)
+        let mut request_id = 0;
+        if let Some(sender) = &sender {
+            request_id = sender.request_id;
+            let failed = LoadFailedResponse::new(request_id, failure.reason())
+                .with_detailed_error_code(Some(detailed_error_code(failure.code)));
+            self.send_to(
+                sender.connection_id,
+                session_id,
+                &sender.sender_id,
+                ns::MEDIA,
+                &failed,
+            )
             .await;
-        self.fail_to_idle(session_id, Some((conn_id, sender_id)), request_id)
-            .await;
+        }
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return;
+        };
+        // The player still holds the media this load was to replace.
+        let held_rate = session.held_controls.rate.take();
+        if session.coordinator.player_load.is_some() {
+            self.stop_player(session_id);
+        }
+        self.release_media(session_id);
+        let requester = sender
+            .as_ref()
+            .map(|sender| (sender.connection_id, sender.sender_id.as_str()));
+        self.transition(session_id, requester, request_id, |coordinator| {
+            coordinator.set_idle(Some(IdleReason::Error));
+        })
+        .await;
+        self.drop_media(session_id);
+        if let Some(rate) = held_rate {
+            let bound = requester
+                .and_then(|(c, s)| self.connections.get(&c).map(|h| (h.clone(), s.to_string())));
+            self.notify_app_rate(session_id, bound, rate, true);
+        }
     }
 
     // -- player reports ---------------------------------------------------
@@ -2195,8 +2199,9 @@ impl DeviceHub {
                 current_time,
                 duration,
                 idle_reason,
+                load_id,
             } => {
-                if !self.sessions.contains_key(&session_id) {
+                if !self.report_is_current(&session_id, load_id) {
                     return;
                 }
                 tracing::debug!(
@@ -2233,11 +2238,20 @@ impl DeviceHub {
                 if let Some(ref sid) = session_id {
                     if let Some(session) = self.sessions.get_mut(sid) {
                         session.volume_reported = true;
+                        if let Some(since) = session.volume_held {
+                            if since.elapsed() < VOLUME_SETTLE {
+                                // May be older than the level its player gets
+                                // after the next Load.
+                                return;
+                            }
+                            // Changed on the device since.
+                            session.volume_held = None;
+                        }
                     }
                 }
                 if self.volume_settle.is_some() {
-                    if self.volume_matches(level, muted) {
-                        // The player confirmed the command.
+                    let tolerance = VOLUME_CONFIRM_TOLERANCE;
+                    if same_volume((level, muted), self.device_level(), tolerance) {
                         tracing::debug!(
                             ?session_id,
                             level,
@@ -2245,7 +2259,7 @@ impl DeviceHub {
                             "player confirmed volume command"
                         );
                         self.volume_settle = None;
-                        self.set_output_volume();
+                        self.adopt_reported_volume(level, muted).await;
                     } else if let Some(settle) = self.volume_settle.as_mut() {
                         tracing::debug!(
                             ?session_id,
@@ -2266,7 +2280,11 @@ impl DeviceHub {
                 session_id,
                 code,
                 message,
+                load_id,
             } => {
+                if !self.report_is_current(&session_id, load_id) {
+                    return;
+                }
                 let (current_time, duration) = match self.sessions.get(&session_id) {
                     Some(session) => (
                         session.coordinator.current_time,
@@ -2278,7 +2296,12 @@ impl DeviceHub {
                     ),
                     None => return,
                 };
-                tracing::warn!(session = %session_id, %code, %message, "player error");
+                tracing::warn!(
+                    session = %session_id,
+                    code = %redact_urls(&code),
+                    message = %redact_urls(&message),
+                    "player error"
+                );
                 self.apply_state(
                     &session_id,
                     PlayerState::Idle,
@@ -2287,8 +2310,28 @@ impl DeviceHub {
                     Some(IdleReason::Error),
                 )
                 .await;
+                // The load is over, so the player must not carry on with it.
+                self.stop_player(&session_id);
             }
         }
+    }
+
+    /// Whether a player state or error report describes the media this session
+    /// is showing. It does not after a Stop, while a sender's LOAD is replacing
+    /// that media, or when the report names an earlier load. A player that
+    /// names no load is trusted.
+    fn report_is_current(&self, session_id: &str, load_id: Option<u64>) -> bool {
+        let current = self.sessions.get(session_id).is_some_and(|session| {
+            !session.coordinator.loading
+                && session
+                    .coordinator
+                    .player_load
+                    .is_some_and(|loaded| load_id.is_none_or(|id| id == loaded))
+        });
+        if !current {
+            tracing::debug!(%session_id, ?load_id, "ignoring stale player report");
+        }
+        current
     }
 
     /// Adopt `volume` as the device volume and tell every sender. Apps hear
@@ -2297,8 +2340,10 @@ impl DeviceHub {
     /// Volume model: a per-player receiver drives exactly one output, so there
     /// is a single device volume. Receiver-level and media-level SET_VOLUME
     /// both set it, and player volume reports overwrite it with the output's
-    /// real level. While a volume command's settle window is open, the hub
-    /// holds reports (see [`VOLUME_SETTLE`]). Every session's media volume
+    /// real level. There are two exceptions: while a volume command's settle
+    /// window is open the hub holds reports (see [`VOLUME_SETTLE`]), and for as
+    /// long after a change made while the player holds no media it ignores that
+    /// session's reports (see `Session::volume_held`). Every session's media volume
     /// mirrors it, so RECEIVER_STATUS and MEDIA_STATUS never disagree.
     ///
     /// Broadcasts RECEIVER_STATUS with `receiver_request_id` (only to
@@ -2314,7 +2359,7 @@ impl DeviceHub {
         requester: Option<(u64, &str)>,
     ) {
         volume.level = if volume.level.is_finite() {
-            volume.level.clamp(0.0, 1.0)
+            volume.level.clamp(0.0, 1.0) + 0.0 // -0.0 becomes 0.0
         } else {
             self.volume.level
         };
@@ -2368,17 +2413,17 @@ impl DeviceHub {
             })
             .collect();
         for (session_id, req, request_id, response) in media_statuses {
-            self.broadcast_with_request_id(&session_id, ns::MEDIA, req, request_id, |_, id| {
-                let mut response = response.clone();
-                response.request_id = id;
-                response
-            })
-            .await;
+            self.broadcast_media_status(&session_id, req, request_id, response)
+                .await;
         }
     }
 
     fn volume_matches(&self, level: f64, muted: bool) -> bool {
-        (level - self.volume.level).abs() < VOLUME_EPSILON && muted == self.volume.muted
+        same_volume((level, muted), self.device_level(), VOLUME_EPSILON)
+    }
+
+    fn device_level(&self) -> (f64, bool) {
+        (self.volume.level, self.volume.muted)
     }
 
     /// Adopt a level the player reported, unless it only echoes the current one.
@@ -2395,47 +2440,45 @@ impl DeviceHub {
     /// Push the device volume to the player for `targets` (each per-player
     /// receiver has one player; commands are session-scoped), then, if any
     /// player was commanded, hold back disagreeing reports for
-    /// [`VOLUME_SETTLE`].
+    /// [`VOLUME_SETTLE`]. A session whose player holds no media (none loaded, or
+    /// stopped) gets it after its next Load, provided its player has reported its
+    /// volume. Media that ended by itself still counts as held by the player.
     ///
-    /// Callers pick `targets`: a receiver SET_VOLUME (phone volume keys or the
-    /// device volume slider) passes sessions with media whose player has
-    /// reported its volume (until a report the hub's level may be the
-    /// configured default, and key steps computed from it would jump the
-    /// output, e.g. 30% to 95%; slider moves share the same receiver message,
-    /// so they are held too); a media SET_VOLUME passes its own session; an app
-    /// `set_volume` passes its own session once `PlayerCommand::Load` has
-    /// started (`playback_media.is_some()`).
-    async fn command_player_volume(&mut self, targets: Vec<String>) {
+    /// Receiver SET_VOLUME targets only sessions whose player has reported its
+    /// volume. Before that report the hub may hold only the configured default,
+    /// and a volume-key step from it would jump the output (e.g. 30% to 95%).
+    async fn command_player_volume(&mut self, mut targets: Vec<String>) {
         let (level, muted) = (self.volume.level, self.volume.muted);
+        if let Some(settle) = self.volume_settle.as_mut() {
+            settle.held = None; // it answered an older command
+        }
+        targets.retain(|session_id| {
+            let Some(session) = self.sessions.get_mut(session_id) else {
+                return false;
+            };
+            let has_media = session.coordinator.player_load.is_some();
+            session.volume_held = (!has_media && session.volume_reported).then(Instant::now);
+            has_media
+        });
         if targets.is_empty() {
             return;
         }
         for session_id in targets {
             tracing::debug!(session_id = %session_id, level, muted, "volume command to player");
-            self.player
-                .send(PlayerCommand::Volume {
-                    session_id,
-                    level,
-                    muted,
-                })
-                .await;
+            self.outbox.send(PlayerCommand::Volume {
+                session_id,
+                level,
+                muted,
+            });
         }
-        self.volume_generation += 1;
-        let generation = self.volume_generation;
         self.volume_settle = Some(VolumeSettle {
-            generation,
+            ends_at: Instant::now() + VOLUME_SETTLE,
             held: None,
         });
         // The output was sent this level, so count it as the output's level
-        // even for outputs that never read their volume back (e.g. AirPlay);
-        // a later report overwrites it. A sink may still drop the command
-        // (fixed volume, or before its LOAD read the output level).
+        // even for outputs that never read their volume back; a later report
+        // overwrites it. A fixed-volume output still ignores the command.
         self.set_output_volume();
-        let tx = self.self_tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(VOLUME_SETTLE).await;
-            let _ = tx.send(HubEvent::VolumeSettled(generation)).await;
-        });
     }
 
     async fn apply_state(
@@ -2446,28 +2489,9 @@ impl DeviceHub {
         duration: Option<f64>,
         idle_reason: Option<IdleReason>,
     ) {
-        let (response, should_stop_pipeline) = match self.sessions.get_mut(session_id) {
+        let response = match self.sessions.get_mut(session_id) {
             Some(session) => {
-                // Ignore stale player reports from a previous stream while a
-                // sender-initiated replacement LOAD is in flight so we neither
-                // abort the replacement task nor stamp the replacement media's
-                // content_id onto the old stream's position/state.
-                if session.media_load_in_flight {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        state = ?player_state,
-                        ?idle_reason,
-                        current_time,
-                        "ignoring player state report while replacement load is in flight"
-                    );
-                    return;
-                }
-                let pipeline_in_flight = session.pipeline_task.is_some();
                 let coordinator = &mut session.coordinator;
-                let stopped_from_active = player_state == PlayerState::Idle
-                    && !pipeline_in_flight
-                    && (coordinator.player_state != PlayerState::Idle
-                        || idle_reason == Some(IdleReason::Error));
                 if coordinator.player_state != player_state
                     || coordinator.idle_reason != idle_reason
                 {
@@ -2477,7 +2501,6 @@ impl DeviceHub {
                         to = ?player_state,
                         ?idle_reason,
                         current_time,
-                        stops_pipeline = stopped_from_active,
                         "player state transition"
                     );
                 }
@@ -2488,20 +2511,21 @@ impl DeviceHub {
                     if let Some(media) = &mut coordinator.current_media {
                         media.duration = Some(duration);
                     }
-                    if let Some(media) = &mut coordinator.playback_media {
-                        media.duration = Some(duration);
-                    }
                 }
-                (coordinator.status_response(0), stopped_from_active)
+                coordinator.status_response(0)
             }
             None => return,
         };
-        if should_stop_pipeline {
-            self.unregister_proxies(session_id);
-            self.schedule_pipeline_stop(session_id);
+        // A load being prepared is not affected: it has its own run.
+        if player_state == PlayerState::Idle {
+            self.end_loaded_run(session_id);
+            // Media that finished may be played again, through its proxies.
+            if idle_reason != Some(IdleReason::Finished) {
+                self.unregister_proxies(session_id);
+            }
         }
         self.broadcast(session_id, ns::MEDIA, &response).await;
-        self.notify_app(session_id).await;
+        self.notify_app(session_id);
     }
 
     // -- helpers ------------------------------------------------------------
@@ -2520,73 +2544,123 @@ impl DeviceHub {
             .collect()
     }
 
-    /// Build a per-callback app context whose custom-message sender writes to
-    /// the bound sender (if any) or broadcasts to the transport's subscribers.
-    fn callback_context(&self, session: &Session, bound: Option<(u64, String)>) -> AppContext {
-        let transport_id = session.ctx.transport_id.clone();
-        let subscribers = self.subscriber_handles(&transport_id);
-        let bound = bound.and_then(|(conn_id, sender_id)| {
-            self.connections
-                .get(&conn_id)
-                .map(|handle| (handle.clone(), sender_id))
+    /// Remove every subscription that `matches`, and tell the app of each session
+    /// that has none left.
+    fn unsubscribe(&mut self, matches: impl Fn(&(u64, String, String)) -> bool) {
+        let mut departed = HashMap::new();
+        self.subscriptions.retain(|subscription| {
+            let departs = matches(subscription);
+            if departs {
+                let (_, sender, transport) = subscription;
+                departed.insert(transport.clone(), sender.clone());
+            }
+            !departs
         });
-        let sender = Arc::new(HubSender {
-            transport_id: transport_id.clone(),
-            bound,
-            subscribers,
-        });
-        AppContext::new(
-            session.ctx.session_id.clone(),
-            transport_id,
-            session.ctx.app_id.clone(),
-            session.ctx.http.clone(),
-            session.ctx.receiver.clone(),
-            sender,
-        )
-        .with_settings(session.ctx.settings.clone())
-        .with_http_timeout(session.ctx.http_timeout())
-        .with_playback_controller(Arc::new(HubPlaybackController {
-            tx: self.self_tx.clone(),
-            session_id: session.ctx.session_id.clone(),
-            media_session_id: Some(session.coordinator.media_session_id),
-        }))
+        self.refresh_subscribers();
+        for (transport, sender_id) in departed {
+            let Some(session) = self.sessions.get(&transport) else {
+                continue;
+            };
+            if self.subscriptions.iter().any(|(_, _, t)| *t == transport) {
+                continue;
+            }
+            let ctx = self.callback_context(session, None);
+            session
+                .jobs
+                .push(AppJob::SenderDisconnected { ctx, sender_id });
+        }
     }
 
-    async fn notify_app(&self, session_id: &str) {
-        let (jobs, ctx, state) = match self.sessions.get(session_id) {
-            Some(session) => {
-                let coordinator = &session.coordinator;
-                let state = PlaybackState {
-                    content_id: current_content_id(coordinator),
-                    player_state: coordinator.player_state,
-                    current_time: coordinator.current_time,
-                    duration: coordinator.current_media.as_ref().and_then(|m| m.duration),
-                    idle_reason: coordinator.idle_reason,
-                    playback_rate: coordinator.effective_playback_rate(),
-                };
-                (
-                    session.jobs.clone(),
-                    self.callback_context(session, None),
-                    state,
-                )
-            }
-            None => return,
+    /// Give every session's [`HubSender`]s the current subscribers. Only
+    /// [`Self::subscribe`] and [`Self::unsubscribe`] change them.
+    fn refresh_subscribers(&self) {
+        for (session_id, session) in &self.sessions {
+            session
+                .subscribers
+                .send_replace(self.subscriber_handles(session_id));
+        }
+    }
+
+    /// Build a per-callback app context whose custom-message sender writes to
+    /// the bound sender (if any) or broadcasts to the transport's subscribers.
+    fn callback_context(
+        &self,
+        session: &Session,
+        bound: Option<(ConnectionHandle, String)>,
+    ) -> AppContext {
+        session
+            .ctx
+            .clone()
+            .with_sender(Arc::new(HubSender {
+                transport_id: session.ctx.transport_id.clone(),
+                bound,
+                subscribers: session.subscribers.subscribe(),
+            }))
+            .with_playback_controller(Arc::new(HubPlaybackController {
+                tx: self.self_tx.clone(),
+                session_id: session.ctx.session_id.clone(),
+                load_id: session.load_id,
+            }))
+    }
+
+    /// Queue the current playback state for the app. Not while a load is being
+    /// prepared: the app has moved on to that media, and could take the old
+    /// media's state for the new one's and, say, seek in response.
+    fn notify_app(&self, session_id: &str) {
+        let Some(session) = self.sessions.get(session_id) else {
+            return;
         };
-        let _ = jobs.send(AppJob::PlaybackUpdate { ctx, state }).await;
+        if session.pending_load.is_none() {
+            self.push_playback_update(session_id, playback_state(&session.coordinator));
+        }
+    }
+
+    fn push_playback_update(&self, session_id: &str, state: PlaybackState) {
+        if let Some(session) = self.sessions.get(session_id) {
+            session.jobs.push(AppJob::PlaybackUpdate {
+                ctx: self.callback_context(session, None),
+                state,
+                load_id: session.load_id,
+            });
+        }
+    }
+
+    fn notify_app_rate(
+        &mut self,
+        session_id: &str,
+        bound: Option<(ConnectionHandle, String)>,
+        rate: f64,
+        preload: bool,
+    ) {
+        let rate_done = if preload {
+            self.sessions.get_mut(session_id).map(|session| {
+                let seq = session.rate_seq.wrapping_add(1);
+                session.rate_seq = seq;
+                (seq, session.rate_done_tx.clone())
+            })
+        } else {
+            None
+        };
+        if let Some(session) = self.sessions.get(session_id) {
+            let ctx = self.callback_context(session, bound);
+            session.jobs.push(AppJob::PlaybackRateChanged {
+                ctx,
+                rate,
+                rate_done,
+            });
+        }
     }
 
     /// [`Self::volume`] reached the output: a player reported or confirmed
     /// it, or was sent it. Tell every app if it differs from the level last
     /// sent to them (or none was sent).
     fn set_output_volume(&mut self) {
-        let (level, muted) = (self.volume.level, self.volume.muted);
+        let output = self.device_level();
         let heard = self
             .output_volume
-            .is_some_and(|(heard_level, heard_muted)| {
-                (heard_level - level).abs() < VOLUME_EPSILON && heard_muted == muted
-            });
+            .is_some_and(|heard| same_volume(heard, output, VOLUME_EPSILON));
         if !heard {
-            self.output_volume = Some((level, muted));
+            self.output_volume = Some(output);
             self.notify_all_app_volumes();
         }
     }
@@ -2615,134 +2689,20 @@ impl DeviceHub {
         session.volume_slot.send_replace(Some((ctx, volume)));
     }
 
-    fn unregister_proxies(&self, session_id: &str) {
-        self.proxy.unregister_manifest(session_id);
-        self.proxy.unregister_license(session_id);
-        self.proxy.unregister_media(session_id);
-    }
-
-    async fn send_playback_rate_job(
-        &self,
-        session_id: &str,
-        requester: Option<(u64, String)>,
-        rate: f64,
-        rate_done: Option<(u64, Arc<watch::Sender<u64>>)>,
-    ) -> bool {
-        let (ctx, jobs) = match self.sessions.get(session_id) {
-            Some(session) => (
-                self.callback_context(session, requester),
-                session.jobs.clone(),
-            ),
-            None => return false,
-        };
-        if jobs
-            .send(AppJob::PlaybackRateChanged {
-                ctx,
-                rate,
-                rate_done,
-            })
-            .await
-            .is_ok()
-        {
-            true
-        } else {
-            tracing::warn!(
-                session_id = %session_id,
-                rate,
-                "dropped SET_PLAYBACK_RATE because app job channel is closed"
-            );
-            false
+    fn unregister_proxies(&mut self, session_id: &str) {
+        let session = self.sessions.get_mut(session_id);
+        if let Some(key) = session.and_then(|session| session.proxy_key.take()) {
+            self.proxy.unregister_manifest(&key);
+            self.proxy.unregister_license(&key);
+            self.proxy.unregister_media(&key);
         }
     }
 
-    async fn notify_interrupted_media(
-        &self,
-        session_id: &str,
-        interrupted: Option<String>,
-        current: Option<String>,
-    ) {
-        let Some(prev_cid) = interrupted else {
-            return;
-        };
-        if current.as_deref() == Some(prev_cid.as_str()) {
-            return;
-        }
-        let Some(session) = self.sessions.get(session_id) else {
-            return;
-        };
-        let ctx = self.callback_context(session, None);
-        let state = PlaybackState {
-            content_id: Some(prev_cid),
-            player_state: PlayerState::Idle,
-            current_time: 0.0,
-            duration: None,
-            idle_reason: Some(IdleReason::Cancelled),
-            playback_rate: 0.0,
-        };
-        let _ = session
-            .jobs
-            .send(AppJob::PlaybackUpdate { ctx, state })
-            .await;
-    }
-
-    async fn dispatch_preload_playback_rate(
-        &mut self,
-        transport: &str,
-        requester: Option<(u64, String)>,
-        rate: f64,
-    ) {
-        let (next_seq, rate_done_tx) = match self.sessions.get(transport) {
-            Some(session) => (
-                session.rate_seq.wrapping_add(1),
-                session.rate_done_tx.clone(),
-            ),
-            None => return,
-        };
-        if self
-            .send_playback_rate_job(transport, requester, rate, Some((next_seq, rate_done_tx)))
-            .await
-        {
-            if let Some(session) = self.sessions.get_mut(transport) {
-                session.rate_seq = next_seq;
-            }
-        }
-    }
-
-    async fn notify_departed_transports(&mut self, departed: Vec<(String, String)>) {
-        let mut notified_transports = HashSet::new();
-        for (sender_id, transport) in departed {
-            if !notified_transports.insert(transport.clone()) {
-                continue;
-            }
-            if self.subscriptions.iter().any(|(_, _, t)| t == &transport) {
-                continue;
-            }
-            if let Some(session) = self.sessions.get(&transport) {
-                let ctx = self.callback_context(session, None);
-                let _ = session
-                    .jobs
-                    .send(AppJob::SenderDisconnected { ctx, sender_id })
-                    .await;
-            }
-        }
-    }
-
-    async fn remove_connection_subscriptions(&mut self, conn_id: u64) {
-        let departed: Vec<(String, String)> = self
-            .subscriptions
-            .iter()
-            .filter(|(conn, _, _)| *conn == conn_id)
-            .map(|(_, sender, transport)| (sender.clone(), transport.clone()))
-            .collect();
-        self.subscriptions.retain(|(conn, _, _)| *conn != conn_id);
-        self.notify_departed_transports(departed).await;
-    }
-
-    async fn drop_connection(&mut self, conn_id: u64) {
+    fn drop_connection(&mut self, conn_id: u64) {
         if let Some(handle) = self.connections.remove(&conn_id) {
             handle.disconnect();
         }
-        self.remove_connection_subscriptions(conn_id).await;
+        self.unsubscribe(|(conn, _, _)| *conn == conn_id);
     }
 
     async fn send_to<T: Serialize>(
@@ -2756,68 +2716,22 @@ impl DeviceHub {
         let Some(handle) = self.connections.get(&conn_id) else {
             return;
         };
-        let Ok(value) = serde_json::to_value(message) else {
-            tracing::warn!(conn_id, dest = %dest, namespace = %namespace, "failed to serialize outbound message");
+        let Some(value) = to_json(source, namespace, message) else {
             return;
         };
-        match handle.try_send_json(source, dest, namespace, &value) {
-            SendStatus::Sent => {}
-            SendStatus::Full => {
-                tracing::warn!(
-                    conn_id,
-                    dest = %dest,
-                    namespace = %namespace,
-                    "disconnecting slow peer (outbound queue full)"
-                );
-                self.drop_connection(conn_id).await;
-            }
-            SendStatus::Closed => {
-                self.drop_connection(conn_id).await;
-            }
-            SendStatus::SerializeFailed => {
-                tracing::warn!(
-                    conn_id,
-                    dest = %dest,
-                    namespace = %namespace,
-                    "failed to serialize outbound message"
-                );
-            }
+        if !try_send(handle, source, dest, namespace, &value) {
+            self.drop_connection(conn_id);
         }
     }
 
     async fn broadcast<T: Serialize>(&mut self, transport: &str, namespace: &str, message: &T) {
-        let Ok(value) = serde_json::to_value(message) else {
-            tracing::warn!(transport = %transport, namespace = %namespace, "failed to serialize broadcast message");
+        let Some(value) = to_json(transport, namespace, message) else {
             return;
         };
-        let mut drop_ids = Vec::new();
         for handle in self.subscriber_handles(transport) {
-            match handle.try_send_json(transport, "*", namespace, &value) {
-                SendStatus::Sent => {}
-                SendStatus::Full => {
-                    tracing::warn!(
-                        conn_id = handle.id(),
-                        transport = %transport,
-                        namespace = %namespace,
-                        "disconnecting slow peer (outbound queue full)"
-                    );
-                    drop_ids.push(handle.id());
-                }
-                SendStatus::Closed => {
-                    drop_ids.push(handle.id());
-                }
-                SendStatus::SerializeFailed => {
-                    tracing::warn!(
-                        conn_id = handle.id(),
-                        transport = %transport,
-                        namespace = %namespace,
-                        "failed to serialize broadcast message"
-                    );
-                }
+            if !try_send(&handle, transport, "*", namespace, &value) {
+                self.drop_connection(handle.id());
             }
-        }
-        for conn_id in drop_ids {
-            self.drop_connection(conn_id).await;
         }
     }
 
@@ -2844,6 +2758,7 @@ impl DeviceHub {
             return false;
         }
         self.subscriptions.insert(key);
+        self.refresh_subscribers();
         true
     }
 
@@ -2871,40 +2786,18 @@ impl DeviceHub {
         let req_payload = self
             .connections
             .contains_key(&req_conn)
-            .then(|| serde_json::to_value(build(self, request_id)).ok())
+            .then(|| to_json(transport, namespace, &build(self, request_id)))
             .flatten();
-        let other_payload = serde_json::to_value(build(self, 0)).ok();
+        let other_payload = to_json(transport, namespace, &build(self, 0));
 
         let mut drop_ids = Vec::new();
-        let mut try_send =
-            |handle: &ConnectionHandle, dest: &str, value: &serde_json::Value| -> bool {
-                match handle.try_send_json(transport, dest, namespace, value) {
-                    SendStatus::Sent => true,
-                    SendStatus::Full => {
-                        tracing::warn!(
-                            conn_id = handle.id(),
-                            transport = %transport,
-                            namespace = %namespace,
-                            "disconnecting slow peer (outbound queue full)"
-                        );
-                        drop_ids.push(handle.id());
-                        false
-                    }
-                    SendStatus::Closed => {
-                        drop_ids.push(handle.id());
-                        false
-                    }
-                    SendStatus::SerializeFailed => {
-                        tracing::warn!(
-                            conn_id = handle.id(),
-                            transport = %transport,
-                            namespace = %namespace,
-                            "failed to serialize broadcast message"
-                        );
-                        true
-                    }
-                }
-            };
+        let mut try_send = |handle: &ConnectionHandle, dest: &str, value: &Value| -> bool {
+            let open = try_send(handle, transport, dest, namespace, value);
+            if !open {
+                drop_ids.push(handle.id());
+            }
+            open
+        };
 
         let req_handle = self.connections.get(&req_conn);
         let mut same_conn_others: Vec<&str> = Vec::new();
@@ -2944,78 +2837,94 @@ impl DeviceHub {
         }
 
         for conn_id in drop_ids {
-            self.drop_connection(conn_id).await;
+            self.drop_connection(conn_id);
         }
     }
 }
 
-fn build_pipeline_http_client(
-    user_agent: &str,
-    allow_loopback: bool,
-    fallback: &reqwest::Client,
-) -> reqwest::Client {
-    build_proxy_http_client(Some(user_agent), allow_loopback).unwrap_or_else(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| fallback.clone())
-    })
+fn current_content_id(coordinator: &Coordinator) -> Option<String> {
+    coordinator
+        .current_media
+        .as_ref()
+        .map(|m| m.content_id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
-fn schedule_pipeline_stop_parts(
-    pipeline: &MediaPipeline,
-    pipeline_stops: &mut JoinSet<()>,
-    session_id: &str,
-    pipeline_lock: Arc<AsyncMutex<()>>,
-    pipeline_task: &mut Option<JoinHandle<()>>,
-    pipeline_entered: &AtomicBool,
-    last_pipeline_stop: &mut Option<watch::Receiver<bool>>,
-) {
-    while pipeline_stops.try_join_next().is_some() {}
-    if let Some(handle) = pipeline_task.take() {
-        handle.abort();
-    }
-    if pipeline_entered.swap(false, Ordering::AcqRel) {
-        let pipeline = pipeline.clone();
-        let session_id = session_id.to_string();
-        let (done_tx, done_rx) = watch::channel(false);
-        let prev_stop = last_pipeline_stop.replace(done_rx);
-        pipeline_stops.spawn(async move {
-            if let Some(mut prev) = prev_stop {
-                let _ = prev.wait_for(|done| *done).await;
-            }
-            let _guard = pipeline_lock.lock().await;
-            pipeline.notify_session_stop(&session_id).await;
-            let _ = done_tx.send(true);
-        });
+fn playback_state(coordinator: &Coordinator) -> PlaybackState {
+    PlaybackState {
+        content_id: current_content_id(coordinator),
+        player_state: coordinator.player_state,
+        current_time: coordinator.current_time,
+        duration: coordinator.current_media.as_ref().and_then(|m| m.duration),
+        idle_reason: coordinator.idle_reason,
+        playback_rate: coordinator.effective_playback_rate(),
     }
 }
 
-async fn run_pipeline_stage(
+fn same_volume(a: (f64, bool), b: (f64, bool), tolerance: f64) -> bool {
+    (a.0 - b.0).abs() < tolerance && a.1 == b.1
+}
+
+/// Names one load of one session towards the media pipeline and the proxies.
+fn load_key(session_id: &str, load_id: u64) -> String {
+    format!("{session_id}-{load_id}")
+}
+
+fn to_json<T: Serialize>(source: &str, namespace: &str, message: &T) -> Option<Value> {
+    serde_json::to_value(message)
+        .inspect_err(|error| {
+            tracing::warn!(%error, %source, %namespace, "failed to serialize outbound message");
+        })
+        .ok()
+}
+
+/// Send without waiting. Returns `false` when the connection must be dropped:
+/// it is closed, or its peer reads too slowly.
+fn try_send(
+    handle: &ConnectionHandle,
+    source: &str,
+    dest: &str,
+    namespace: &str,
+    value: &Value,
+) -> bool {
+    match handle.try_send_json(source, dest, namespace, value) {
+        SendStatus::Sent => true,
+        SendStatus::Full => {
+            tracing::warn!(
+                conn_id = handle.id(),
+                %source,
+                %namespace,
+                "disconnecting slow peer (outbound queue full)"
+            );
+            false
+        }
+        SendStatus::Closed => false,
+        SendStatus::SerializeFailed => {
+            tracing::warn!(
+                conn_id = handle.id(),
+                %source,
+                %namespace,
+                "failed to serialize outbound message"
+            );
+            true
+        }
+    }
+}
+
+async fn run_pipeline(
     pipeline: &MediaPipeline,
-    proc_ctx: &ProcessingContext,
-    pipeline_lock: &AsyncMutex<()>,
-    pipeline_entered: &AtomicBool,
-    wait_prev_stop: Option<watch::Receiver<bool>>,
+    context: &ProcessingContext,
     mut media: PlaybackMedia,
 ) -> Result<PlaybackMedia, MediaResolveError> {
-    if let Some(mut prev) = wait_prev_stop {
-        let _ = prev.wait_for(|done| *done).await;
-    }
-    let _guard = pipeline_lock.lock().await;
-    if pipeline_entered.swap(false, Ordering::AcqRel) {
-        pipeline.notify_session_stop(&proc_ctx.session_id).await;
-    }
-    pipeline_entered.store(true, Ordering::Release);
-    media.session_id = proc_ctx.session_id.clone();
-    match pipeline.run(proc_ctx, media).await {
-        Ok(processed) if processed.streams.is_empty() => Err(MediaResolveError::invalid_request(
+    media.session_id = context.session_id.clone();
+    let processed = pipeline.run(context, media).await?;
+    if processed.streams.is_empty() {
+        return Err(MediaResolveError::invalid_request(
             "media processing produced no playable streams",
-        )),
-        Ok(processed) => Ok(processed),
-        Err(err) => Err(MediaResolveError::from(err)),
+        ));
     }
+    Ok(processed)
 }
 
 /// Map a canonical [`MediaResolveCode`] to a standard Google Cast
@@ -3035,15 +2944,6 @@ fn detailed_error_code(code: MediaResolveCode) -> i32 {
         // GENERIC
         MediaResolveCode::InternalError => 999,
     }
-}
-
-fn current_content_id(coordinator: &Coordinator) -> Option<String> {
-    coordinator
-        .current_media
-        .as_ref()
-        .map(|m| m.content_id.trim())
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
 }
 
 fn parse_payload(message: &CastMessage) -> Option<serde_json::Value> {

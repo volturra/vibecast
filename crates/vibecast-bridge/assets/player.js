@@ -6,6 +6,10 @@
     pendingPlaybackRate: null,
     player: null,
     playerId: null,
+    // The load the video element is playing, echoed in reports about it. Set
+    // only once a load succeeds, so until then a late report about the
+    // previous media still names the previous load.
+    activeLoadId: 0,
     lastStateKey: "",
     autoplayMuted: false,
     connected: false,
@@ -299,17 +303,24 @@
     pushLog("ws-send", ">> " + payload.type, logPayload);
   }
 
-  function sendError(code, message) {
+  function sendError(code, message, loadId = app.activeLoadId) {
     if (!canSend() || app.activeSessionId === null) return;
     wsSend({
       type: "error",
       sessionId: app.activeSessionId,
+      loadId,
       code,
       message,
     });
   }
 
-  function sendStateReport(sessionId, playerState, idleReason = null, force = false) {
+  function sendStateReport(
+    sessionId,
+    playerState,
+    idleReason = null,
+    force = false,
+    loadId = app.activeLoadId,
+  ) {
     if (!canSend()) return;
 
     const currentTime = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
@@ -324,6 +335,7 @@
     const payload = {
       type: "state",
       sessionId,
+      loadId,
       playerState,
       currentTime,
     };
@@ -786,7 +798,11 @@
       }
       const message = error instanceof Error ? error.message : String(error);
       pushLog("err", "Playback start blocked: " + message);
-      sendError("PLAYBACK_PLAY_FAILED", message);
+      // A pause that interrupts play() and an autoplay block leave the media
+      // loaded; an error would end it.
+      if (error?.name !== "AbortError" && !isAutoplayBlocked(error)) {
+        sendError("PLAYBACK_PLAY_FAILED", message);
+      }
       return false;
     }
   }
@@ -943,6 +959,8 @@
       const detail = event && event.detail ? event.detail : null;
       const formatted = formatShakaError(detail);
       pushLog("err", "Shaka error: " + formatted, detail);
+      // Shaka keeps playing and retries after a recoverable error.
+      if (detail && detail.severity === shaka.util.Error.Severity.RECOVERABLE) return;
       const code = detail && typeof detail.code === "number" ? detail.code : "unknown";
       const message = detail && detail.message ? detail.message : formatted;
       sendError("SHAKA_" + String(code), message);
@@ -970,7 +988,7 @@
     const streams = media && Array.isArray(media.streams) ? media.streams : [];
     if (streams.length === 0) {
       pushLog("err", "Load rejected: no streams in command", command);
-      sendError("PLAYBACK_INVALID_LOAD", "Missing streams in load command.");
+      sendError("PLAYBACK_INVALID_LOAD", "Missing streams in load command.", command.loadId);
       return;
     }
 
@@ -979,7 +997,7 @@
       firstStream && typeof firstStream.url === "string" ? firstStream.url : "";
     if (!firstUrl) {
       pushLog("err", "Load rejected: first stream has no URL", command);
-      sendError("PLAYBACK_INVALID_LOAD", "First stream has no URL.");
+      sendError("PLAYBACK_INVALID_LOAD", "First stream has no URL.", command.loadId);
       return;
     }
 
@@ -999,6 +1017,8 @@
     } else {
       app.pendingPlaybackRate = null;
     }
+    // Load ids restart with each session.
+    if (previousSessionId !== command.sessionId) app.activeLoadId = 0;
 
     app.activeSessionId = command.sessionId;
     app.lastStateKey = "";
@@ -1012,7 +1032,7 @@
     try {
       const player = await ensurePlayer();
       if (app.loadSequence !== loadSeq) return;
-      sendStateReport(command.sessionId, "BUFFERING", null, true);
+      sendStateReport(command.sessionId, "BUFFERING", null, true, command.loadId);
       const startTime = Number.isFinite(media.startTime) ? media.startTime : 0;
 
       pushLog("info", "Loading " + streams.length + " stream(s), startTime=" + startTime);
@@ -1043,6 +1063,7 @@
         try {
           await player.load(streamUrl, startTime, streamType || undefined);
           if (app.loadSequence !== loadSeq) return;
+          app.activeLoadId = command.loadId;
           pushLog("info", "Stream " + (i + 1) + " loaded OK");
           refreshTrackControls();
           loaded = true;
@@ -1088,7 +1109,7 @@
       app.loading = false;
       const message = error instanceof Error ? error.message : String(error);
       pushLog("err", "Load failed: " + message);
-      sendError("PLAYBACK_LOAD_FAILED", message);
+      sendError("PLAYBACK_LOAD_FAILED", message, command.loadId);
     }
   }
 
@@ -1134,9 +1155,9 @@
       case "play":
         pushLog("ws-recv", "<< play", command);
         if (command.sessionId !== app.activeSessionId) return;
-        if (await safePlay({ allowMutedFallback: true })) {
-          sendStateReport(command.sessionId, "PLAYING", null, true);
-        }
+        await safePlay({ allowMutedFallback: true });
+        // The receiver may already show PLAYING; correct it if that failed.
+        sendCurrentState(true);
         break;
       case "pause":
         pushLog("ws-recv", "<< pause", command);

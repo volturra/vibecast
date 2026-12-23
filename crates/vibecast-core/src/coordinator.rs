@@ -11,6 +11,8 @@ use vibecast_messages::{
 };
 use vibecast_sdk::PlaybackMedia;
 
+use crate::proxy::manifest_kind_for;
+
 const LOADING_PLAYER_STATE: &str = "LOADING";
 const METADATA_TYPE_GENERIC: u8 = 0;
 const METADATA_TYPE_MUSIC_TRACK: u8 = 3;
@@ -25,7 +27,12 @@ pub(crate) struct Coordinator {
     pub playback_rate: f64,
     pub idle_reason: Option<vibecast_messages::IdleReason>,
     pub current_media: Option<MediaInfo>,
-    pub playback_media: Option<PlaybackMedia>,
+    /// Whether a sender-announced `LOAD` is currently resolving or running the
+    /// pipeline, or was superseded by an app load that is still doing so.
+    pub loading: bool,
+    /// The load id of the last `PlayerCommand::Load`, `None` before the first
+    /// one and after a `PlayerCommand::Stop` (see `DeviceHub::stop_player`).
+    pub player_load: Option<u64>,
     pub volume: Volume,
     pub supports_playback_rate: bool,
 }
@@ -39,7 +46,8 @@ impl Coordinator {
             playback_rate: 1.0,
             idle_reason: None,
             current_media: None,
-            playback_media: None,
+            loading: false,
+            player_load: None,
             volume,
             supports_playback_rate,
         }
@@ -52,10 +60,9 @@ impl Coordinator {
         self.idle_reason = idle_reason;
     }
 
-    /// Clear the current media descriptors.
-    pub(crate) fn clear_media(&mut self) {
-        self.current_media = None;
-        self.playback_media = None;
+    /// Whether media is playing, paused or buffering.
+    pub(crate) fn is_active(&self) -> bool {
+        self.current_media.is_some() && self.player_state != PlayerState::Idle
     }
 
     /// Update the active media's metadata title. Returns `true` if it changed.
@@ -139,8 +146,8 @@ impl Coordinator {
             .unwrap_or_default()
     }
 
-    /// Build the current MEDIA_STATUS response (empty status when idle with no
-    /// media and no idle reason).
+    /// Build the current MEDIA_STATUS response (LOADING while a sender's `LOAD`
+    /// resolves, an empty status when idle with no media and no idle reason).
     pub(crate) fn status_response(&self, request_id: i64) -> MediaStatusResponse {
         MediaStatusResponse::new(
             request_id,
@@ -151,6 +158,9 @@ impl Coordinator {
     }
 
     fn media_status(&self) -> Option<MediaStatus> {
+        if let Some(media) = self.current_media.as_ref().filter(|_| self.loading) {
+            return Some(self.loading_status(media));
+        }
         if self.current_media.is_none() && self.idle_reason.is_none() {
             return None;
         }
@@ -192,13 +202,17 @@ impl Coordinator {
         })
     }
 
-    /// Build an IDLE + LOADING extended status during media resolution.
+    /// Build an IDLE + LOADING extended status for `media`, once resolved.
     pub(crate) fn loading_response(
         &self,
         request_id: i64,
         media: &MediaInfo,
     ) -> MediaStatusResponse {
-        let status = MediaStatus {
+        MediaStatusResponse::new(request_id, vec![self.loading_status(media)])
+    }
+
+    fn loading_status(&self, media: &MediaInfo) -> MediaStatus {
+        MediaStatus {
             media_session_id: self.media_session_id,
             media: Some(media.clone()),
             player_state: PlayerState::Idle,
@@ -215,8 +229,7 @@ impl Coordinator {
                 media: Some(media.clone()),
                 media_session_id: Some(self.media_session_id),
             }),
-        };
-        MediaStatusResponse::new(request_id, vec![status])
+        }
     }
 }
 
@@ -264,8 +277,13 @@ pub(crate) fn loading_media_info(request: &LoadRequest, audio_sink: bool) -> Med
     }
 }
 
-/// Build a fully resolved `MediaInfo` from app-resolved media.
-pub(crate) fn media_info(media: &PlaybackMedia, audio_sink: bool) -> MediaInfo {
+/// Build a fully resolved `MediaInfo` from app-resolved media. `category` is
+/// the one the sender's LOAD named, if any.
+pub(crate) fn media_info(
+    media: &PlaybackMedia,
+    category: Option<MediaCategory>,
+    audio_sink: bool,
+) -> MediaInfo {
     let primary = media.streams.first();
     let artist = non_empty(media.artist.as_deref());
     let album_artist = non_empty(media.album_artist.as_deref());
@@ -305,6 +323,7 @@ pub(crate) fn media_info(media: &PlaybackMedia, audio_sink: bool) -> MediaInfo {
         .or_else(|| {
             primary
                 .and_then(|stream| stream.source.as_url())
+                .and_then(|url| url.split(['?', '#']).next())
                 .map(str::to_string)
         })
         .unwrap_or_default();
@@ -312,7 +331,7 @@ pub(crate) fn media_info(media: &PlaybackMedia, audio_sink: bool) -> MediaInfo {
     let content_type = primary
         .map(|stream| stream.content_type.clone())
         .unwrap_or_default();
-    let media_category = category_for_media(None, &content_type, audio_sink);
+    let media_category = category_for_media(category, &content_type, audio_sink);
     MediaInfo {
         content_id,
         content_type,
@@ -320,7 +339,10 @@ pub(crate) fn media_info(media: &PlaybackMedia, audio_sink: bool) -> MediaInfo {
         metadata,
         duration: media.duration,
         custom_data: media.custom_data.clone().filter(is_non_empty_object),
+        // A manifest's URL is the bridge's by now. Any other is upstream's own
+        // and may be signed, so it stays between the hub and the player.
         content_url: primary
+            .filter(|stream| manifest_kind_for(stream).is_some())
             .and_then(|stream| stream.source.as_url())
             .map(str::to_string),
         media_category: Some(media_category),
@@ -362,7 +384,7 @@ mod tests {
         media.track_number = Some(4);
         media.disc_number = Some(1);
 
-        let info = media_info(&media, true);
+        let info = media_info(&media, None, true);
         let meta = info
             .metadata
             .as_ref()
@@ -399,7 +421,7 @@ mod tests {
             StreamType::Buffered,
         );
         music_only.album_name = Some("Solo Album".into());
-        let music_meta = media_info(&music_only, true)
+        let music_meta = media_info(&music_only, None, true)
             .metadata
             .expect("album_name alone should create metadata");
         assert_eq!(music_meta.metadata_type, 3);
@@ -415,11 +437,29 @@ mod tests {
         );
         generic.title = Some("Movie".into());
         generic.subtitle = Some("Tagline".into());
-        let generic_meta = media_info(&generic, false)
+        let generic_meta = media_info(&generic, None, false)
             .metadata
             .expect("title/subtitle should create metadata");
         assert_eq!(generic_meta.metadata_type, 0);
         assert_eq!(generic_meta.artist, None);
+    }
+
+    #[test]
+    fn a_signed_media_url_stays_out_of_the_status() {
+        let info = |url, content_type| {
+            let stream = PlaybackStream::url(url, content_type);
+            let media = PlaybackMedia::new("s", vec![stream], StreamType::Buffered);
+            media_info(&media, None, true)
+        };
+        let direct = info("https://cdn.example/a.mp3?token=secret", "audio/mpeg");
+        assert_eq!(direct.content_url, None);
+        assert_eq!(direct.content_id, "https://cdn.example/a.mp3");
+        // A manifest URL is the bridge's own by this point.
+        let proxied = info("http://bridge/m0.mpd?v=1", "application/dash+xml");
+        assert_eq!(
+            proxied.content_url.as_deref(),
+            Some("http://bridge/m0.mpd?v=1")
+        );
     }
 
     #[test]
@@ -436,7 +476,7 @@ mod tests {
         blank_with_title.artist = Some("".into());
         blank_with_title.album_artist = Some("   ".into());
         blank_with_title.album_name = Some("\t".into());
-        let meta = media_info(&blank_with_title, true)
+        let meta = media_info(&blank_with_title, None, true)
             .metadata
             .expect("title should still emit metadata");
         assert_eq!(meta.metadata_type, 0);
@@ -453,7 +493,7 @@ mod tests {
             StreamType::Buffered,
         );
         blank_only.artist = Some("".into());
-        assert!(media_info(&blank_only, true).metadata.is_none());
+        assert!(media_info(&blank_only, None, true).metadata.is_none());
     }
 
     #[test]
@@ -469,7 +509,7 @@ mod tests {
             )],
             StreamType::Buffered,
         );
-        coord.current_media = Some(media_info(&media, true));
+        coord.current_media = Some(media_info(&media, None, true));
         coord.playback_rate = 1.5;
         coord.player_state = PlayerState::Playing;
         let status = coord.status_response(1);

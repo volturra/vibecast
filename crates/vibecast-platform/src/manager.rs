@@ -881,12 +881,11 @@ impl PlayerManager {
                 crl: self.current_crl.clone(),
                 signer: self.config.identity_provider.signer(),
             };
+            // Every rotation sets this before it advances `bundle_generation`.
             if let Some(tls_config) = &self.latest_tls_config {
                 receiver
                     .rotation_handle()
                     .update_auth_prevalidated(Arc::clone(tls_config), auth);
-            } else {
-                receiver.rotation_handle().update_auth(auth);
             }
         }
 

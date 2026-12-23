@@ -51,8 +51,6 @@ settings_ui.AppSettingsDialog = object
 sys.modules["settings_ui"] = settings_ui
 
 import json
-import queue
-import threading
 
 import service
 
@@ -94,12 +92,10 @@ class FakeKodi:
 
 def make_service(kodi, session_id="s1"):
     svc = object.__new__(service.VibecastService)
-    svc._state_lock = threading.Lock()
-    svc._ws_lock = threading.Lock()
+    svc._init_state()
     svc._active_session_id = session_id
     svc._ws = FakeSocket()
     svc._ws_connected = True
-    svc._command_queue = queue.Queue()
     service.xbmc.executeJSONRPC = kodi.execute
     return svc
 
@@ -120,6 +116,17 @@ class VolumeReportTests(unittest.TestCase):
             volume_frames(svc),
             [{"type": "volume", "sessionId": "s1", "level": 0.25, "muted": False}],
         )
+
+    def test_volume_command_after_the_media_ended_is_applied(self):
+        kodi = FakeKodi(volume=30, muted=False)
+        svc = make_service(kodi, session_id=None)
+
+        svc._handle_volume({"sessionId": "s1", "level": 0.25, "muted": False})
+        self.assertEqual(kodi.volume, 25)
+
+        svc._active_session_id = "s2"
+        svc._handle_volume({"sessionId": "s1", "level": 0.5, "muted": False})
+        self.assertEqual(kodi.volume, 25)
 
     def test_volume_changed_on_kodi_is_reported(self):
         kodi = FakeKodi(volume=30, muted=False)
@@ -146,8 +153,7 @@ class VolumeReportTests(unittest.TestCase):
         kodi = FakeKodi(volume=30, muted=False)
         svc = make_service(kodi)
         svc._player = FakePlayer()
-        svc._pending_seek = 0.0
-        svc._autoplay_enabled = True
+        svc._newest_url = "http://a.example/new.mpd"
         svc._report_state = lambda *args, **kwargs: None
 
         svc.on_av_started()
@@ -171,6 +177,9 @@ class VolumeReportTests(unittest.TestCase):
 class FakePlayer:
     def isPlaying(self):  # noqa: N802
         return True
+
+    def getPlayingFile(self):  # noqa: N802
+        return "http://a.example/new.mpd"
 
 
 class RecordingService:

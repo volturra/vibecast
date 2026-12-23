@@ -1874,17 +1874,22 @@ impl AudioBackend for AirPlaySink {
         self.state.lock().unwrap().callback = Some(cb);
     }
 
+    /// The speaker cannot be asked: this is the level last set here or by the
+    /// speaker's own controls, or the one the stream will start at.
+    async fn read_volume(&self) -> Result<Option<(f64, bool)>, String> {
+        let st = self.state.lock().unwrap();
+        Ok(Some((st.volume, st.muted)))
+    }
+
     async fn set_volume(&self, level: f64, muted: bool) -> Result<(), String> {
         let clamped = crate::state::clamp_volume(level);
-        {
-            let mut st = self.state.lock().unwrap();
-            st.volume = clamped;
-            st.muted = muted;
-        }
         let pct = volume_pct(clamped, muted);
         if self.cmd_pipe.lock().await.is_some() {
             self.send_pipe_cmd(&format!("VOLUME={pct}\n")).await?;
         }
+        let mut st = self.state.lock().unwrap();
+        st.volume = clamped;
+        st.muted = muted;
         Ok(())
     }
 
@@ -2460,6 +2465,15 @@ mod tests {
 
         sink.shutdown().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn volume_reads_back_the_level_it_was_set_to() {
+        let sink = AirPlaySink::new(AirPlayTarget::default(), AirPlayOptions::default());
+        sink.initialize_volume().await.unwrap();
+        assert_eq!(sink.read_volume().await, Ok(Some((0.25, false))));
+        sink.set_volume(0.6, true).await.unwrap();
+        assert_eq!(sink.read_volume().await, Ok(Some((0.6, true))));
     }
 
     #[tokio::test]

@@ -56,6 +56,7 @@ COMMAND_TICK_SECONDS = 0.1
 STATE_REPORT_INTERVAL_SECONDS = 1.0
 SEEK_COMMAND_DEBOUNCE_SECONDS = 0.25
 SEEK_SETTLE_REPORT_SECONDS = 0.4
+NEWEST_ITEM_TIMEOUT_SECONDS = 30.0
 
 
 def log(message: str, level: int = xbmc.LOGINFO) -> None:
@@ -323,7 +324,7 @@ class VibecastPlayer(xbmc.Player):
 
     def onPlayBackStarted(self) -> None:  # noqa: N802
         # InputStream is not seekable until onAVStarted fires.
-        pass
+        self._service.on_item_opened()
 
     def onPlayBackPaused(self) -> None:  # noqa: N802
         self._service.on_playback_paused()
@@ -370,7 +371,9 @@ class VibecastService:
         self._settings_dialog: AppSettingsDialog | None = None
         self._monitor = VibecastMonitor(self)
         self._player = VibecastPlayer(self)
+        self._init_state()
 
+    def _init_state(self) -> None:
         self._state_lock = threading.RLock()
         self._ws_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -382,6 +385,21 @@ class VibecastService:
         self._connection_state = CONNECTION_STATE_STARTING
 
         self._active_session_id: str | None = None
+        # Echoed in reports so the receiver knows which load they are about.
+        self._active_load_id: Any = None
+        # Items that newer LOADs replaced and whose end Kodi has not reported.
+        # Until it has, or it opens the newest item, callbacks and reports are
+        # about a replaced item, so they carry a replaced load's id.
+        self._replaced_items = 0
+        # Items passed to play() that Kodi has not reported as opened.
+        self._opening_items = 0
+        self._newest_url: str | None = None
+        self._replaced_load_id: Any = None
+        # When to give up on Kodi opening the newest item; set once an item that
+        # counted as a replaced one ended.
+        self._newest_due_at: float | None = None
+        # Whether the newest item plays, so that pause() toggles it.
+        self._newest_started = False
         self._active_media: dict[str, Any] | None = None
         self._stream_queue: deque[dict[str, Any]] = deque()
         self._command_queue: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -789,18 +807,25 @@ class VibecastService:
         session_id = _coerce_str(payload.get("sessionId"))
         if session_id is None:
             return
+        load_id = payload.get("loadId")
 
         media = payload.get("media")
         if not isinstance(media, dict):
             self._report_error(
-                session_id, "PLAYBACK_INVALID_LOAD", "Missing media object."
+                session_id,
+                "PLAYBACK_INVALID_LOAD",
+                "Missing media object.",
+                load_id=load_id,
             )
             return
 
         raw_streams = media.get("streams")
         if not isinstance(raw_streams, list):
             self._report_error(
-                session_id, "PLAYBACK_INVALID_LOAD", "Missing streams list."
+                session_id,
+                "PLAYBACK_INVALID_LOAD",
+                "Missing streams list.",
+                load_id=load_id,
             )
             return
 
@@ -809,16 +834,33 @@ class VibecastService:
         )
         if not stream_queue:
             self._report_error(
-                session_id, "PLAYBACK_INVALID_LOAD", "No valid stream entries."
+                session_id,
+                "PLAYBACK_INVALID_LOAD",
+                "No valid stream entries.",
+                load_id=load_id,
             )
             return
 
         with self._state_lock:
             previous_session_id = self._active_session_id
+            if (
+                self._player.isPlaying()
+                or previous_session_id is not None
+                or self._expected_stop_session_id is not None
+            ):
+                self._replaced_items += 1
+            else:
+                self._opening_items = 0
+            # Load ids restart with each session; 0 matches no load.
+            self._replaced_load_id = (
+                self._active_load_id if previous_session_id == session_id else 0
+            )
             if previous_session_id is not None and previous_session_id != session_id:
                 self._interrupt_session(previous_session_id)
 
             self._active_session_id = session_id
+            self._active_load_id = load_id
+            self._newest_due_at = None
             self._active_media = media
             self._stream_queue = stream_queue
             self._state_hint = PLAYER_STATE_BUFFERING
@@ -834,10 +876,17 @@ class VibecastService:
             )
             self._clear_deferred_seek_locked()
 
-        self._report_state(session_id, PLAYER_STATE_BUFFERING, force=True)
+        self._report_state(
+            session_id, PLAYER_STATE_BUFFERING, force=True, load_id=load_id
+        )
+        # A sender may change the volume before playback starts, and the
+        # receiver must know the level that change is relative to.
+        self._report_current_volume()
         if self._play_next_stream_candidate(session_id):
             return
 
+        with self._state_lock:
+            self._forget_replaced_items_locked()
         self._report_error(
             session_id,
             "PLAYBACK_LOAD_FAILED",
@@ -850,6 +899,13 @@ class VibecastService:
             force=True,
         )
         self._clear_active_session(session_id)
+        # The item this load was to replace may still be playing.
+        if self._player.isPlaying():
+            with self._state_lock:
+                if self._expected_stop_session_id is None:
+                    self._expected_stop_session_id = session_id
+                    self._expected_stop_reason = IDLE_REASON_ERROR
+            self._player.stop()
 
     def _handle_play(self, payload: dict[str, Any]) -> None:
         session_id = _coerce_str(payload.get("sessionId"))
@@ -859,8 +915,10 @@ class VibecastService:
         with self._state_lock:
             is_playing = self._player.isPlaying()
             self._state_hint = PLAYER_STATE_PLAYING
-            should_toggle = self._is_paused and is_playing
+            should_toggle = self._is_paused and is_playing and self._newest_started
             self._is_paused = False
+            # For an item that is still opening.
+            self._autoplay_enabled = True
             pending_seek = self._take_deferred_seek_for_playback_locked(
                 session_id, is_playing
             )
@@ -880,8 +938,12 @@ class VibecastService:
         with self._state_lock:
             is_playing = self._player.isPlaying()
             self._state_hint = PLAYER_STATE_PAUSED
-            should_toggle = (not self._is_paused) and is_playing
+            should_toggle = (
+                not self._is_paused and is_playing and self._newest_started
+            )
             self._is_paused = True
+            # For an item that is still opening.
+            self._autoplay_enabled = False
             pending_seek = self._take_deferred_seek_for_playback_locked(
                 session_id, is_playing
             )
@@ -930,6 +992,7 @@ class VibecastService:
         with self._state_lock:
             self._expected_stop_session_id = session_id
             self._expected_stop_reason = IDLE_REASON_CANCELLED
+            self._forget_replaced_items_locked()
             self._clear_deferred_seek_locked()
 
         if self._player.isPlaying():
@@ -946,7 +1009,10 @@ class VibecastService:
 
     def _handle_volume(self, payload: dict[str, Any]) -> None:
         session_id = _coerce_str(payload.get("sessionId"))
-        if not self._is_active_session(session_id):
+        # vibecast sends the volume once, also after the session's media ended.
+        if self._active_session_id is not None and not self._is_active_session(
+            session_id
+        ):
             return
 
         level = _coerce_float(payload.get("level"), default=None)
@@ -1025,6 +1091,13 @@ class VibecastService:
                 xbmc.LOGDEBUG,
             )
 
+        with self._state_lock:
+            self._opening_items += 1
+            self._newest_url = stream_url
+            self._newest_started = False
+            if self._newest_due_at is not None:
+                # Preparing the item may have taken most of the time allowed.
+                self._newest_due_at = time.monotonic() + NEWEST_ITEM_TIMEOUT_SECONDS
         self._player.play(item=stream_url, listitem=list_item)
         return True, ""
 
@@ -1210,6 +1283,7 @@ class VibecastService:
                 return
 
             self._active_session_id = None
+            self._forget_replaced_items_locked()
             self._active_media = None
             self._stream_queue.clear()
             self._state_hint = PLAYER_STATE_IDLE
@@ -1219,10 +1293,19 @@ class VibecastService:
             self._last_state_key = None
             self._clear_deferred_seek_locked()
 
-    def _report_error(self, session_id: str, code: str, message: str) -> None:
+    def _reported_load_id(self) -> Any:
+        with self._state_lock:
+            if self._replaced_items:
+                return self._replaced_load_id
+            return self._active_load_id
+
+    def _report_error(
+        self, session_id: str, code: str, message: str, *, load_id: Any = None
+    ) -> None:
         payload = {
             "type": "error",
             "sessionId": session_id,
+            "loadId": self._reported_load_id() if load_id is None else load_id,
             "code": code,
             "message": message,
         }
@@ -1274,6 +1357,7 @@ class VibecastService:
         *,
         idle_reason: str | None = None,
         force: bool,
+        load_id: Any = None,
     ) -> None:
         current_time, duration = self._player_metrics(player_state)
         rounded_duration: float | str = (
@@ -1296,6 +1380,7 @@ class VibecastService:
         payload: dict[str, Any] = {
             "type": "state",
             "sessionId": session_id,
+            "loadId": self._reported_load_id() if load_id is None else load_id,
             "playerState": player_state,
             "currentTime": current_time,
         }
@@ -1307,7 +1392,8 @@ class VibecastService:
         self._send_payload(payload)
 
     def _player_metrics(self, player_state: str) -> tuple[float, float | None]:
-        if player_state == PLAYER_STATE_IDLE:
+        # While an item is being replaced, the player still describes that item.
+        if player_state == PLAYER_STATE_IDLE or self._replaced_items:
             return self._last_known_time, self._last_known_duration
 
         if not self._player.isPlaying():
@@ -1510,6 +1596,7 @@ class VibecastService:
 
         self._process_deferred_seek()
         self._flush_settled_seek_report()
+        self._fail_missing_newest_item()
 
         with self._ws_lock:
             connected = self._ws_connected
@@ -1530,8 +1617,27 @@ class VibecastService:
         self._next_state_report_at = now + STATE_REPORT_INTERVAL_SECONDS
         self._report_current_state(force=False)
 
-    def on_av_started(self) -> None:
+    def on_item_opened(self) -> None:
+        """Once Kodi opens the newest item, later callbacks are about it."""
         with self._state_lock:
+            self._opening_items = max(self._opening_items - 1, 0)
+            if self._opening_items == 0:
+                self._forget_older_items_locked()
+
+    def _plays_newest_item(self) -> bool:
+        """Whether Kodi plays the item last passed to play()."""
+        try:
+            return self._player.getPlayingFile() == self._newest_url
+        except RuntimeError:  # nothing is playing
+            return False
+
+    def on_av_started(self) -> None:
+        plays_newest = self._plays_newest_item()
+        with self._state_lock:
+            if self._opening_items and not plays_newest:
+                # Late, from an item that a newer load is replacing.
+                return
+            self._forget_older_items_locked()
             session_id = self._active_session_id
             pending_seek = self._pending_seek
             autoplay_enabled = self._autoplay_enabled
@@ -1539,8 +1645,12 @@ class VibecastService:
             self._pending_seek = 0.0
             self._state_hint = PLAYER_STATE_PLAYING
             self._is_paused = False
+            self._newest_started = True
 
         if session_id is None:
+            if plays_newest:
+                # It was stopped before Kodi had opened it.
+                self._player.stop()
             return
 
         if pending_seek > 0 and self._player.isPlaying():
@@ -1602,7 +1712,42 @@ class VibecastService:
             idle_reason=idle_reason,
             force=True,
         )
-        self._clear_active_session(session_id)
+        if not self._finish_replacement():
+            self._clear_active_session(session_id)
+
+    def _finish_replacement(self) -> bool:
+        """Count off an ended item; whether it was one that a newer load replaced."""
+        with self._state_lock:
+            if self._replaced_items == 0:
+                return False
+            self._replaced_items -= 1
+            self._newest_due_at = time.monotonic() + NEWEST_ITEM_TIMEOUT_SECONDS
+            if self._replaced_items == 0:
+                self._expected_stop_session_id = None
+                self._expected_stop_reason = None
+            return True
+
+    def _fail_missing_newest_item(self) -> None:
+        """Fail the load if nothing plays by `_newest_due_at`. Kodi need not report
+        the end of every replaced item, so the newest one's may have been counted
+        as an older one's."""
+        with self._state_lock:
+            due_at = self._newest_due_at
+            if due_at is None or time.monotonic() < due_at or self._player.isPlaying():
+                return
+            self._forget_older_items_locked()
+        self.on_playback_error()
+
+    def _forget_replaced_items_locked(self) -> None:
+        self._replaced_items = 0
+        self._newest_due_at = None
+
+    def _forget_older_items_locked(self) -> None:
+        """Kodi has opened the newest item or failed to, so older ones are over."""
+        self._opening_items = 0
+        self._forget_replaced_items_locked()
+        self._expected_stop_session_id = None
+        self._expected_stop_reason = None
 
     def on_playback_ended(self) -> None:
         with self._state_lock:
@@ -1616,13 +1761,25 @@ class VibecastService:
             idle_reason=IDLE_REASON_FINISHED,
             force=True,
         )
-        self._clear_active_session(session_id)
+        if not self._finish_replacement():
+            self._clear_active_session(session_id)
 
     def on_playback_error(self) -> None:
         with self._state_lock:
             session_id = self._active_session_id
+            if session_id is None:
+                # The item was stopped before it opened; this ends it.
+                self._forget_older_items_locked()
         if session_id is None:
             return
+
+        # Kodi reports an error for the item it was opening, not a playing one.
+        with self._state_lock:
+            # It opens items in order, so the error is about the older one.
+            if self._opening_items > 1 and self._finish_replacement():
+                self._opening_items -= 1
+                return
+            self._forget_older_items_locked()
 
         if self._play_next_stream_candidate(session_id):
             self._report_state(session_id, PLAYER_STATE_BUFFERING, force=True)
