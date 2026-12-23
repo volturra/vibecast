@@ -371,6 +371,27 @@ impl LoadFailedResponse {
     }
 }
 
+/// LOAD_CANCELLED response: another load or a stop ended this one first.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadCancelledResponse {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// Request id.
+    pub request_id: i64,
+}
+
+impl LoadCancelledResponse {
+    /// Build a LOAD_CANCELLED response.
+    #[must_use]
+    pub fn new(request_id: i64) -> Self {
+        Self {
+            kind: "LOAD_CANCELLED",
+            request_id,
+        }
+    }
+}
+
 /// INVALID_REQUEST response for the media namespace.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

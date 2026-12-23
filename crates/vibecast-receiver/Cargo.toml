@@ -29,3 +29,7 @@ rustls = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+async-trait.workspace = true
+rcgen.workspace = true

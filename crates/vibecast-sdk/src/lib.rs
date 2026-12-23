@@ -96,10 +96,10 @@ pub use context::{
 pub use error::{LaunchError, MediaResolveCode, MediaResolveError};
 pub use license::{LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRoute};
 pub use net::{
-    build_hardened_http_client, filter_resolved_addrs, format_url_host, is_loopback_host_str,
-    is_loopback_ip, is_restricted_ip, parse_byte_range, read_body_bounded, try_read_body_bounded,
-    validate_outbound_dns, validate_outbound_parsed_url, validate_outbound_url, BodyError,
-    SsrfSafeResolver,
+    build_hardened_http_client, build_same_host_http_client, filter_resolved_addrs,
+    format_url_host, is_loopback_host_str, is_loopback_ip, is_restricted_ip, parse_byte_range,
+    read_body_bounded, try_read_body_bounded, validate_outbound_dns, validate_outbound_parsed_url,
+    validate_outbound_url, BodyError, SsrfSafeResolver,
 };
 pub use pipeline::{
     base_mime, infer_container, is_audio_mime, is_video_mime, MediaPipeline, MediaProcessError,
@@ -228,6 +228,11 @@ pub trait AppProvider: Send + Sync {
 
     /// Launch a session for one of the manifest's Cast application ids.
     ///
+    /// The receiver handles nothing else until this returns, so return
+    /// promptly: leave network work to the session's callbacks. Do not await a
+    /// [`PlaybackController`] call here: the receiver cannot take the command,
+    /// and once its queue is full the call never returns.
+    ///
     /// The returned session is shared: the runtime keeps it behind an [`Arc`]
     /// so per-sender callbacks can run outside the routing task.
     async fn launch(
@@ -241,6 +246,10 @@ pub trait AppProvider: Send + Sync {
 #[async_trait]
 pub trait AppSession: Send + Sync {
     /// Translate a Cast `LOAD` request into canonical playback media.
+    ///
+    /// Runs beside the other callbacks, so it can overtake messages that arrived
+    /// before the `LOAD`. When another load or a stop makes it pointless, its
+    /// future is dropped at an `.await`.
     async fn resolve_media(
         &self,
         ctx: &AppContext,
@@ -248,6 +257,8 @@ pub trait AppSession: Send + Sync {
     ) -> Result<PlaybackMedia, MediaResolveError>;
 
     /// Handle a custom-namespace message (namespaces other than media).
+    /// Messages, and [`on_sender_connected`](Self::on_sender_connected) calls,
+    /// are dropped while hundreds of callbacks are already waiting.
     async fn on_message(
         &self,
         _ctx: &AppContext,
@@ -272,7 +283,11 @@ pub trait AppSession: Send + Sync {
         forward.forward(request, route).await
     }
 
-    /// Called when canonical playback state changes.
+    /// Called when canonical playback state changes. An app busy in another
+    /// callback may skip updates in between: it hears the latest state, and
+    /// updates that report an ending (`idle_reason`) are kept unless hundreds
+    /// of callbacks are already waiting. While a load is resolving or in the
+    /// media pipeline it hears nothing, not even that the old media ended.
     async fn on_playback_update(&self, _ctx: &AppContext, _state: PlaybackState) {}
 
     /// Called with the receiver's output volume once the hub knows it (a
@@ -284,7 +299,8 @@ pub trait AppSession: Send + Sync {
     /// callback may run out of order with the session's other callbacks.
     async fn on_volume_update(&self, _ctx: &AppContext, _volume: VolumeState) {}
 
-    /// Called before the session is torn down.
+    /// Called when the session ends. Senders may already have been told that it
+    /// closed, and so ignore a message broadcast from here.
     async fn on_stop(&self, _ctx: &AppContext) {}
 }
 

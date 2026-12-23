@@ -15,7 +15,8 @@ use crate::{MediaResolveError, PlaybackMedia, PlayerCapabilities};
 /// Context supplied to each [`MediaProcessor`] stage.
 #[derive(Debug, Clone)]
 pub struct ProcessingContext {
-    /// Owning Cast session id.
+    /// Identifies this load of a Cast session: every load has its own, so what a
+    /// processor keeps under it belongs to that load's media.
     pub session_id: String,
     /// Active Cast application id (for example `"CC1AD845"` or `"233637DE"`).
     pub app_id: String,
@@ -76,7 +77,9 @@ pub trait MediaProcessor: Send + Sync + std::fmt::Debug {
         media: PlaybackMedia,
     ) -> Result<PlaybackMedia, MediaProcessError>;
 
-    /// Optional teardown hook invoked when a playback session stops or fails.
+    /// Optional teardown hook, called with [`ProcessingContext::session_id`] once
+    /// that load's media is over or was given up on. While a new load is prepared,
+    /// the media before it still plays, so its call comes later.
     async fn on_session_stop(&self, _session_id: &str) {}
 }
 
@@ -140,7 +143,7 @@ impl MediaPipeline {
         Ok(media)
     }
 
-    /// Notify every stage that playback for `session_id` has stopped.
+    /// Notify every stage that the load named `session_id` is over.
     pub async fn notify_session_stop(&self, session_id: &str) {
         for processor in &self.processors {
             processor.on_session_stop(session_id).await;
@@ -187,6 +190,7 @@ pub fn infer_container(content_type: &str) -> Option<&'static str> {
         "application/dash+xml" => Some("dash"),
         "application/vnd.apple.mpegurl"
         | "application/x-mpegurl"
+        | "application/mpegurl"
         | "audio/mpegurl"
         | "audio/x-mpegurl" => Some("hls"),
         _ => None,
@@ -281,6 +285,7 @@ mod tests {
         assert_eq!(infer_container("audio/m4a; codecs=aac"), Some("mp4"));
         assert_eq!(infer_container("audio/opus"), Some("ogg"));
         assert_eq!(infer_container("audio/x-mpegurl"), Some("hls"));
+        assert_eq!(infer_container("application/mpegurl"), Some("hls"));
     }
 
     #[tokio::test]

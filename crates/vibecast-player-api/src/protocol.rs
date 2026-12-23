@@ -126,6 +126,10 @@ pub enum PlayerCommand {
     Load {
         /// Owning session id.
         session_id: String,
+        /// Identifies this load within its session (ids start again at 1 in the
+        /// next one, so 0 is never used). The player echoes it in the state and error reports about
+        /// this media.
+        load_id: u64,
         /// Media to load.
         media: PlaybackMediaPayload,
     },
@@ -200,8 +204,13 @@ pub enum PlayerReport {
         /// Reason for entering IDLE, if applicable.
         #[serde(default)]
         idle_reason: Option<IdleReason>,
+        /// The load this report is about. Without it the receiver cannot tell a
+        /// late report about replaced media from one about its replacement.
+        #[serde(default)]
+        load_id: Option<u64>,
     },
-    /// Player error.
+    /// Playback of this load failed for good. The receiver releases the load's
+    /// proxies and answers with [`PlayerCommand::Stop`].
     Error {
         /// Owning session id.
         session_id: String,
@@ -209,6 +218,9 @@ pub enum PlayerReport {
         code: String,
         /// Human-readable message.
         message: String,
+        /// The load this error is about; see [`Self::State`].
+        #[serde(default)]
+        load_id: Option<u64>,
     },
     /// The player's actual output volume (e.g. read back from the device or
     /// changed on it out-of-band).
@@ -462,12 +474,16 @@ pub enum ClientMessage {
         duration: Option<f64>,
         #[serde(default)]
         idle_reason: Option<IdleReason>,
+        #[serde(default)]
+        load_id: Option<u64>,
     },
     #[serde(rename = "error")]
     Error {
         session_id: String,
         code: String,
         message: String,
+        #[serde(default)]
+        load_id: Option<u64>,
     },
     #[serde(rename = "volume")]
     Volume {
@@ -494,21 +510,25 @@ impl ClientMessage {
                 current_time,
                 duration,
                 idle_reason,
+                load_id,
             } => Some(PlayerReport::State {
                 session_id,
                 player_state,
                 current_time,
                 duration,
                 idle_reason,
+                load_id,
             }),
             Self::Error {
                 session_id,
                 code,
                 message,
+                load_id,
             } => Some(PlayerReport::Error {
                 session_id,
                 code,
                 message,
+                load_id,
             }),
             Self::Volume {
                 session_id,
@@ -593,6 +613,7 @@ mod tests {
     #[test]
     fn load_command_serializes_camel_case_with_type_tag() {
         let command = PlayerCommand::Load {
+            load_id: 1,
             session_id: "s1".into(),
             media: PlaybackMediaPayload {
                 streams: vec![PlaybackStreamPayload {
@@ -608,6 +629,7 @@ mod tests {
         let value = serde_json::to_value(&command).unwrap();
         assert_eq!(value["type"], "load");
         assert_eq!(value["sessionId"], "s1");
+        assert_eq!(value["loadId"], 1);
         assert_eq!(value["media"]["streamType"], "BUFFERED");
         assert_eq!(
             value["media"]["streams"][0]["url"],

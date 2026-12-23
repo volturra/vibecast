@@ -128,7 +128,7 @@ impl FromStr for RouteId {
 /// A DRM license request forwarded from the player.
 #[derive(Debug, Clone)]
 pub struct LicenseRequest {
-    /// Owning session id.
+    /// The key its handler is registered under; see [`ProxyRegistrar`].
     pub session_id: String,
     /// Raw license challenge body.
     pub body: Vec<u8>,
@@ -166,7 +166,7 @@ impl LicenseResponse {
 /// A manifest request received by the proxy route.
 #[derive(Debug, Clone)]
 pub struct ManifestProxyRequest {
-    /// Owning session id.
+    /// The key its handler is registered under; see [`ProxyRegistrar`].
     pub session_id: String,
     /// Route selector (parsed from the `{route}` path segment).
     pub route_id: RouteId,
@@ -212,7 +212,7 @@ pub struct MediaProxyMeta {
 /// A byte-range media request received by the `/media/{session}/{route}` proxy route.
 #[derive(Debug, Clone)]
 pub struct MediaProxyRequest {
-    /// Owning session id.
+    /// The key its handler is registered under; see [`ProxyRegistrar`].
     pub session_id: String,
     /// Route selector (parsed from the `{route}` path segment).
     pub route_id: RouteId,
@@ -272,6 +272,10 @@ pub trait MediaHandler: Send + Sync {
 /// The receiver hub registers per-session license/manifest/media handlers
 /// through this trait and receives back the proxy URLs to advertise in the
 /// media payload, so the hub never depends on a concrete player implementation.
+///
+/// `session_id` is an opaque key here, in the URLs and in the requests. The hub
+/// uses a new one for every load, so it is not the Cast session id that a
+/// [`PlayerCommand`](crate::PlayerCommand) names.
 pub trait ProxyRegistrar: Send + Sync {
     /// Register a session license handler; returns its proxy URL.
     fn register_license(&self, session_id: &str, handler: Arc<dyn LicenseHandler>) -> String;

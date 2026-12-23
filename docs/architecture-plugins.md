@@ -45,8 +45,8 @@ Sources resolve a Cast `LOAD` into canonical `PlaybackMedia` candidates without 
 Built-in sources include `DefaultMedia` (`CC1AD845`, which blocks loopback, unspecified, and link-local/metadata URLs by default via `DefaultMedia::new()`, with opt-in `DefaultMedia::allowing_loopback()` paired with `PlatformInputs::allow_loopback_proxy`), `YouTube`, `PrimeVideo`, `DAZN`, `SVT Play`, `TV4 Play`, and `Viaplay`. Extra sources supplied via `PlatformInputs::extra_apps` can override built-in providers claiming the same `app_key` or `app_id`.
 
 ## 3. Media Processing Pipeline (`vibecast-sdk::pipeline`)
-Off the `DeviceHub` mailbox, before `SessionProxy` rewrites stream URLs and sends `PlayerCommand::Load`, resolved streams pass through `MediaPipeline` (`(ProcessingContext { session_id, app_id, capabilities, http }, PlaybackMedia)`):
-- Custom `PlatformInputs::media_processors` stages execute first so adapters/transcoders can inspect or rewrite all source candidates, and receive `MediaProcessor::on_session_stop` on session teardown/failure.
+Off the `DeviceHub` mailbox, before the hub points stream URLs at the `SessionProxy` and sends `PlayerCommand::Load`, resolved streams pass through `MediaPipeline` (`(ProcessingContext { session_id, app_id, capabilities, http }, PlaybackMedia)`):
+- Custom `PlatformInputs::media_processors` stages execute first so adapters/transcoders can inspect or rewrite all source candidates, and receive `MediaProcessor::on_session_stop` once a load's media ends, fails, is stopped or is replaced.
 - **`ProfileNegotiator`** (appended by default):
   - When `capabilities.is_audio_only()` is true (`SinkKind::Audio` or empty `video_codecs`), strips pure `video/*` streams, rejects video-only media with `IncompatibleMedia`, and ranks `audio/*` streams ahead of adaptive manifests.
   - When `capabilities.has_container_preferences()` is true, promotes matching containers first within each audio tier in a single stable sort.

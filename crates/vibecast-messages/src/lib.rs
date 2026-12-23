@@ -29,11 +29,12 @@ pub use common::{
 pub use connection::{CloseMessage, CloseRequest, ConnectRequest, ConnectionMessage, SenderInfo};
 pub use discovery::{DeviceInfoResponse, GetDeviceInfoRequest};
 pub use media::{
-    media_command, ExtendedStatus, LoadFailedResponse, LoadRequest, MediaGetStatusRequest,
-    MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse, MediaRequest,
-    MediaSetVolumeRequest, MediaStatus, MediaStatusResponse, MediaStopRequest, PauseRequest,
-    PlayRequest, QueueGetItemIdsRequest, QueueGetItemsRequest, QueueItem, QueueItemIdsResponse,
-    QueueItemsResponse, QueueLoadRequest, QueueUpdateRequest, RepeatMode, SeekRequest,
+    media_command, ExtendedStatus, LoadCancelledResponse, LoadFailedResponse, LoadRequest,
+    MediaGetStatusRequest, MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse,
+    MediaRequest, MediaSetVolumeRequest, MediaStatus, MediaStatusResponse, MediaStopRequest,
+    PauseRequest, PlayRequest, QueueGetItemIdsRequest, QueueGetItemsRequest, QueueItem,
+    QueueItemIdsResponse, QueueItemsResponse, QueueLoadRequest, QueueUpdateRequest, RepeatMode,
+    SeekRequest,
 };
 pub use multizone::{MultizoneGetStatusRequest, MultizoneStatus, MultizoneStatusResponse};
 pub use patch::Patch;

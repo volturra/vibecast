@@ -373,6 +373,34 @@ async fn tls_handshake_then_device_auth_roundtrip() {
     serve.abort();
 }
 
+#[tokio::test]
+async fn cancelling_serve_closes_its_connections() {
+    let (auth, _) = real_auth_material();
+    let resolver = vibecast_security::CertResolver::new(&auth.bundle).unwrap();
+    let config = vibecast_security::server_config(resolver).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events_tx, mut events_rx) = mpsc::channel(16);
+    let server = CastServer::new(config, auth, events_tx);
+    let serve = tokio::spawn(async move { server.serve(listener).await });
+
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config()));
+    let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+    let tls = connector.connect(server_name, stream).await.unwrap();
+    let mut client = Framed::new(tls, CastCodec);
+    assert!(matches!(
+        events_rx.recv().await.unwrap(),
+        ServerEvent::Connected(_)
+    ));
+
+    serve.abort();
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), client.next())
+        .await
+        .expect("the connection closes with the server");
+    assert!(!matches!(closed, Some(Ok(_))), "{closed:?}");
+}
+
 #[derive(Debug)]
 struct FakeSigner {
     expected_cert: Vec<u8>,

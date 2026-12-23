@@ -1511,6 +1511,7 @@ mod tests {
         // A command sent to this player's sink reaches its socket.
         player
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s1".into(),
                 media: media(),
             })

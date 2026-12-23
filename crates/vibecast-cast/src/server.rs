@@ -8,6 +8,7 @@ use arc_swap::ArcSwap;
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use vibecast_security::{server_config_for_bundle, SecurityError};
 
@@ -92,9 +93,12 @@ impl CastServer {
     /// Accept connections until the listener errors (e.g. is closed).
     ///
     /// Each accepted connection is handled in its own task; a slow or failed
-    /// TLS handshake never blocks the accept loop.
+    /// TLS handshake never blocks the accept loop. Dropping this future (e.g.
+    /// to shut the receiver down) also closes every connection it accepted.
     pub async fn serve(&self, listener: TcpListener) -> std::io::Result<()> {
+        let mut connections = JoinSet::new();
         loop {
+            while connections.try_join_next().is_some() {}
             let Ok(permit) = self.conn_permits.clone().acquire_owned().await else {
                 return Ok(());
             };
@@ -102,6 +106,7 @@ impl CastServer {
                 Ok(accepted) => accepted,
                 Err(error) => {
                     drop(permit);
+                    connections.detach_all();
                     return Err(error);
                 }
             };
@@ -111,7 +116,7 @@ impl CastServer {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let peer: Arc<str> = Arc::from(peer.to_string());
 
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let _permit = permit;
                 let acceptor = TlsAcceptor::from(tls_config);
                 match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {

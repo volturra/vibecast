@@ -3,15 +3,14 @@
 //! [`spawn`] assembles and supervises **one** Cast receiver instance — the
 //! device hub, the CastV2 TLS server, the eureka HTTP/HTTPS endpoints, and the
 //! mDNS advertisement — bound to a single [`Player`] and app [`AppRegistry`].
-//! It is deliberately independent of any particular app set, the player bridge,
-//! or vibecast branding: the caller injects the identity, ports, certificate
+//! It does not depend on any app set, the player bridge, or vibecast branding:
+//! the caller injects the identity, ports, certificate
 //! material, app registry, player command sink, and proxy registrar.
 //!
 //! Multiple receivers can be spawned on one host (each with its own identity and
-//! ports); certificate rotation is intentionally *not* owned here (the active
-//! certificate is shared across receivers) — instead each receiver exposes a
-//! [`RotationHandle`] so a single external rotation loop can hot-swap the
-//! device-auth material of every receiver.
+//! ports). The caller owns certificate rotation, because all receivers share the
+//! active certificate. Each receiver exposes a [`RotationHandle`] so one external
+//! loop can hot-swap every receiver's device-auth material.
 
 #![forbid(unsafe_code)]
 
@@ -24,9 +23,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use vibecast_cast::{AuthMaterial, CastServer, DeviceAuthSigner, ServerEvent};
+use vibecast_cast::{AuthMaterial, CastServer, DeviceAuthSigner};
 use vibecast_core::{
-    AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubConfig, MediaPipeline,
+    AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubClosed, HubConfig, MediaPipeline,
 };
 use vibecast_discovery::{
     CastAdvertisement, DiscoveryError, EurekaIdentity, EurekaServer, DEFAULT_AUDIO_CAPS,
@@ -37,6 +36,13 @@ use vibecast_player_api::{Player, PlayerReport, ProxyRegistrar};
 use vibecast_sdk::PlayerCapabilities;
 use vibecast_security::{server_config, CertResolver, CertificateBundle, SecurityError};
 use vibecast_settings::PlayerSettings;
+
+/// Limit for the hub's own shutdown. The hub gives apps, the media pipeline and
+/// the player less than this to finish, so running into it means that the hub is
+/// stuck, e.g. in an app's `launch`.
+const HUB_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Limit for the supervised tasks to end once cancelled.
+const TASK_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Everything needed to compose one receiver instance.
 pub struct ReceiverParams {
@@ -50,7 +56,7 @@ pub struct ReceiverParams {
     pub player: Arc<dyn Player>,
     /// Session proxy registrar for this receiver.
     pub proxy: Arc<dyn ProxyRegistrar>,
-    /// Player reports for this receiver (state/error from its player).
+    /// Reports from this receiver's player (state, volume and errors).
     pub reports: mpsc::Receiver<PlayerReport>,
     /// Shared HTTP client.
     pub http: reqwest::Client,
@@ -58,7 +64,8 @@ pub struct ReceiverParams {
     pub http_timeout: std::time::Duration,
     /// Base data directory.
     pub data_dir: PathBuf,
-    /// Allow proxy fetches against loopback targets (disabled by default).
+    /// Allow the media proxy and the media pipeline to fetch from loopback
+    /// addresses.
     pub allow_loopback_proxy: bool,
     /// Initial receiver volume.
     pub volume: Volume,
@@ -144,27 +151,17 @@ impl Advertiser {
 /// running receiver from an external rotation loop.
 #[derive(Clone)]
 pub struct RotationHandle {
-    resolver: Arc<CertResolver>,
     cast_server: Arc<CastServer>,
     eureka: Arc<EurekaServer>,
 }
 
 impl RotationHandle {
-    /// Hot-swap the device-auth material, TLS config (including Eureka TLS
-    /// via [`CertResolver`]), and Eureka `public_key` for future requests.
-    pub fn update_auth(&self, auth: AuthMaterial) {
-        if let Err(error) = self.resolver.update(&auth.bundle) {
-            tracing::error!(%error, "failed to hot-swap CertResolver on rotation");
-            return;
-        }
-        if let Err(error) = self.eureka.update_certificate(&auth.bundle) {
-            tracing::warn!(%error, "failed to update eureka public key on rotation");
-        }
-        self.cast_server.update_auth(auth);
-    }
-
-    /// Hot-swap using a `CertResolver`-updated pre-built TLS config so N
-    /// receivers share one parsed `ServerConfig` on rotation.
+    /// Hot-swap the device-auth material, the CastV2 TLS config and the Eureka
+    /// `public_key` for future requests. `tls_config` must be built from
+    /// `auth.bundle`; receivers can share it.
+    ///
+    /// Eureka HTTPS serves from the shared [`CertResolver`], which this does not
+    /// touch: call [`CertResolver::update`] first.
     pub fn update_auth_prevalidated(
         &self,
         tls_config: Arc<rustls::ServerConfig>,
@@ -179,14 +176,16 @@ impl RotationHandle {
 }
 
 /// A running receiver instance and the discovery facts a frontend needs.
+///
+/// Dropping it leaves the receiver running; end it with
+/// [`shutdown`](Self::shutdown).
 pub struct RunningReceiver {
     shutdown: CancellationToken,
     tasks: TaskTracker,
     hub_handle: DeviceHubHandle,
-    resolver: Arc<CertResolver>,
     cast_server: Arc<CastServer>,
     eureka: Arc<EurekaServer>,
-    advertiser: Arc<tokio::sync::Mutex<Advertiser>>,
+    advertiser: Advertiser,
     /// CastV2 TLS port actually bound.
     pub cast_port: u16,
     /// Eureka HTTP port actually bound.
@@ -204,30 +203,36 @@ impl RunningReceiver {
     #[must_use]
     pub fn rotation_handle(&self) -> RotationHandle {
         RotationHandle {
-            resolver: self.resolver.clone(),
             cast_server: self.cast_server.clone(),
             eureka: self.eureka.clone(),
         }
     }
 
     /// Cooperatively tear this receiver down: stop advertising, stop app
-    /// sessions cleanly, then cancel and await the supervised tasks.
-    pub async fn shutdown(self) {
-        self.advertiser.lock().await.stop().await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.hub_handle.shutdown()).await;
-        self.shutdown.cancel();
-        self.tasks.close();
-        if tokio::time::timeout(Duration::from_secs(5), self.tasks.wait())
+    /// sessions cleanly, then cancel and await the supervised tasks. The last
+    /// two steps are given up on after five seconds each.
+    pub async fn shutdown(mut self) {
+        self.advertiser.stop().await;
+        if tokio::time::timeout(HUB_STOP_TIMEOUT, self.hub_handle.shutdown())
             .await
             .is_err()
         {
-            tracing::warn!("receiver background tasks did not stop within 5s; exiting anyway");
+            tracing::warn!("device hub did not stop its sessions in time; giving up on it");
+        }
+        self.shutdown.cancel();
+        self.tasks.close();
+        if tokio::time::timeout(TASK_STOP_TIMEOUT, self.tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("receiver background tasks did not stop in time; giving up on them");
         }
     }
 }
 
 /// Assemble and start one receiver instance. Returns once every listener is
-/// bound and (when `advertise_mdns`) advertising has started.
+/// bound and, if `advertise_mdns` is set and this build has the `mdns` feature,
+/// advertising has started.
 pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverError> {
     let ReceiverParams {
         identity,
@@ -270,7 +275,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
 
     // TLS configs backed by the shared resolver, so a single rotation updates all.
     let cast_tls = server_config(resolver.clone())?;
-    let eureka_tls = server_config(resolver.clone())?;
+    let eureka_tls = server_config(resolver)?;
 
     // Bind all listeners up front (before spawning tasks). A `0` port binds an
     // OS-assigned port, read back so the advertisement announces the real port.
@@ -366,23 +371,10 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
     // Player reports -> hub.
     {
         let hub_handle = hub_handle.clone();
-        let shutdown = shutdown.clone();
-        let mut reports = reports;
-        tasks.spawn(async move {
-            loop {
-                tokio::select! {
-                    () = shutdown.cancelled() => break,
-                    report = reports.recv() => match report {
-                        Some(report) => {
-                            if hub_handle.send_player_report(report).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    },
-                }
-            }
-        });
+        tasks.spawn(forward(shutdown.clone(), reports, move |report| {
+            let hub_handle = hub_handle.clone();
+            async move { hub_handle.send_player_report(report).await }
+        }));
     }
 
     // CastV2 TLS server.
@@ -393,7 +385,13 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         signer,
     };
     let cast_server = Arc::new(CastServer::new(cast_tls, auth, events_tx));
-    spawn_server_forward(&tasks, shutdown.clone(), events_rx, hub_handle.clone());
+    {
+        let hub_handle = hub_handle.clone();
+        tasks.spawn(forward(shutdown.clone(), events_rx, move |event| {
+            let hub_handle = hub_handle.clone();
+            async move { hub_handle.send_server_event(event).await }
+        }));
+    }
     tasks.spawn(hub.run());
     {
         let cast_server = cast_server.clone();
@@ -440,16 +438,15 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         });
     }
 
-    let advertiser = Arc::new(tokio::sync::Mutex::new(Advertiser {
+    let advertiser = Advertiser {
         #[cfg(feature = "mdns")]
         responder,
-    }));
+    };
 
     Ok(RunningReceiver {
         shutdown,
         tasks,
         hub_handle,
-        resolver,
         cast_server,
         eureka,
         advertiser,
@@ -468,27 +465,25 @@ fn local_port(listener: &TcpListener, fallback: u16) -> u16 {
         .unwrap_or(fallback)
 }
 
-fn spawn_server_forward(
-    tasks: &TaskTracker,
+/// Pass every item of `from` to the hub until shutdown or until the hub is gone.
+async fn forward<T, F>(
     shutdown: CancellationToken,
-    mut events_rx: mpsc::Receiver<ServerEvent>,
-    hub_handle: DeviceHubHandle,
-) {
-    tasks.spawn(async move {
-        loop {
-            tokio::select! {
-                () = shutdown.cancelled() => break,
-                event = events_rx.recv() => match event {
-                    Some(event) => {
-                        if hub_handle.send_server_event(event).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                },
+    mut from: mpsc::Receiver<T>,
+    to_hub: impl Fn(T) -> F,
+) where
+    F: std::future::Future<Output = Result<(), HubClosed>>,
+{
+    let forwarding = async {
+        while let Some(item) = from.recv().await {
+            if to_hub(item).await.is_err() {
+                break;
             }
         }
-    });
+    };
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = forwarding => {}
+    }
 }
 
 /// The advertised Cast TXT record as owned key/value pairs.
@@ -499,4 +494,151 @@ fn txt_pairs(advertisement: &CastAdvertisement) -> Vec<(String, String)> {
         .into_iter()
         .map(|(key, value)| (key.to_string(), value))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use vibecast_player_api::{LicenseHandler, ManifestHandler, MediaHandler, PlayerCommand};
+    use vibecast_settings::{MemorySettingsPersistence, SettingsCatalog, SettingsService};
+
+    use super::*;
+
+    struct NoPlayer;
+
+    #[async_trait::async_trait]
+    impl Player for NoPlayer {
+        async fn send(&self, _command: PlayerCommand) {}
+    }
+
+    struct NoProxy;
+
+    impl ProxyRegistrar for NoProxy {
+        fn register_license(&self, _: &str, _: Arc<dyn LicenseHandler>) -> String {
+            String::new()
+        }
+        fn unregister_license(&self, _: &str) {}
+        fn register_manifest(&self, _: &str, _: Arc<dyn ManifestHandler>) -> String {
+            String::new()
+        }
+        fn unregister_manifest(&self, _: &str) {}
+        fn register_media(&self, _: &str, _: Arc<dyn MediaHandler>) -> String {
+            String::new()
+        }
+        fn unregister_media(&self, _: &str) {}
+    }
+
+    /// Params for a receiver on OS-assigned loopback ports, and the sender side
+    /// of its player reports.
+    async fn params() -> (ReceiverParams, mpsc::Sender<PlayerReport>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let mut bundle = CertificateBundle::from_tls_pem(
+            cert.cert.pem().into_bytes(),
+            cert.signing_key.serialize_pem().into_bytes(),
+            None,
+        )
+        .unwrap();
+        bundle.device_cert_der = bundle.peer_cert_der.clone();
+        let settings = SettingsService::new(
+            SettingsCatalog::default(),
+            Arc::new(MemorySettingsPersistence::default()),
+        )
+        .await
+        .unwrap();
+        let (reports_tx, reports) = mpsc::channel(1);
+        let name = "Living Room".to_string();
+        let params = ReceiverParams {
+            identity: DeviceIdentity::new(name.clone(), "Chromecast".into(), "dev-1".into()),
+            eureka_identity: EurekaIdentity::new(
+                name,
+                "Chromecast".into(),
+                "udn-1".into(),
+                "127.0.0.1".into(),
+            ),
+            registry: AppRegistry::new(Vec::new()).unwrap(),
+            player: Arc::new(NoPlayer),
+            proxy: Arc::new(NoProxy),
+            reports,
+            http: reqwest::Client::new(),
+            http_timeout: Duration::from_secs(1),
+            data_dir: std::env::temp_dir(),
+            allow_loopback_proxy: false,
+            volume: Volume::default(),
+            user_agent: String::new(),
+            cast_device_capabilities: String::new(),
+            capabilities: PlayerCapabilities::default(),
+            pipeline: MediaPipeline::with_default_processors(),
+            player_settings: settings.player("player-1").unwrap(),
+            resolver: CertResolver::new(&bundle).unwrap(),
+            bundle,
+            crl: None,
+            signer: None,
+            bind_host: "127.0.0.1".into(),
+            cast_port: 0,
+            eureka_http_port: 0,
+            eureka_https_port: 0,
+            advertise_mdns: false,
+        };
+        (params, reports_tx)
+    }
+
+    async fn eureka_info(port: u16) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(b"GET /setup/eureka_info HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn a_receiver_serves_on_the_ports_it_reports_until_shutdown() {
+        let (params, reports) = params().await;
+        let receiver = spawn(params).await.unwrap();
+        let ports = [
+            receiver.cast_port,
+            receiver.eureka_http_port,
+            receiver.eureka_https_port,
+        ];
+        assert!(ports.iter().all(|port| *port != 0), "{ports:?}");
+        for port in ports {
+            TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        }
+        let info = eureka_info(receiver.eureka_http_port).await;
+        assert!(info.contains("Living Room"), "{info}");
+        let name = receiver.txt.iter().find(|(key, _)| key == "fn");
+        assert_eq!(name.map(|(_, value)| value.as_str()), Some("Living Room"));
+
+        receiver.shutdown().await;
+        for port in ports {
+            assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+        }
+        // Nothing takes reports any more, so the player's side can tell.
+        assert!(reports.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_taken_port_fails_the_start_and_frees_the_others() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let (mut params, _reports) = params().await;
+        // Bound last, after the CastV2 and eureka HTTP listeners.
+        params.eureka_https_port = port;
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        params.cast_port = free.local_addr().unwrap().port();
+        let cast_port = params.cast_port;
+        drop(free);
+
+        match spawn(params).await {
+            Err(ReceiverError::Bind { what, port: at, .. }) => {
+                assert_eq!((what, at), ("eureka https", port));
+            }
+            Err(error) => panic!("unexpected error: {error}"),
+            Ok(_) => panic!("started on a taken port"),
+        }
+        TcpListener::bind(("127.0.0.1", cast_port)).await.unwrap();
+    }
 }
