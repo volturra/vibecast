@@ -16,6 +16,8 @@ pub fn strip_proxy_env(cmd: &mut Command) {
         "HTTPS_PROXY",
         "all_proxy",
         "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
     ] {
         cmd.env_remove(var);
     }

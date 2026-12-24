@@ -13,7 +13,7 @@ use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKin
 use vibecast_audio_common::same_origin_url;
 
 use crate::state::{
-    default_initialize_volume, validate_sink_media_url, AudioBackend, PlaybackSnapshot,
+    default_initialize_volume, validate_sink_media_url, AudioBackend, PlaybackSnapshot, SinkError,
     SinkMetadata, StatusCallback,
 };
 use crate::upnp::{
@@ -298,29 +298,29 @@ impl AudioBackend for DlnaSink {
         self.state.lock().unwrap().callback = Some(cb);
     }
 
-    async fn read_volume(&self) -> Result<Option<(f64, bool)>, String> {
+    async fn read_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
         let ep = self.resolve_endpoints().await?;
         let Some(rc_url) = ep.rendering_control else {
-            return Ok(None);
+            return Ok(Some(crate::state::FIXED_VOLUME));
         };
-        read_upnp_volume(&self.http, &rc_url).await.map(Some)
+        Ok(Some(read_upnp_volume(&self.http, &rc_url).await?))
     }
 
-    async fn initialize_volume(&self) -> Result<(), String> {
+    async fn initialize_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
         let ep = self.resolve_endpoints().await?;
         if ep.rendering_control.is_none() {
-            return Ok(());
+            return Ok(Some(crate::state::FIXED_VOLUME));
         }
         default_initialize_volume(self).await
     }
 
-    async fn set_volume(&self, level: f64, muted: bool) -> Result<(), String> {
+    async fn set_volume(&self, level: f64, muted: bool) -> Result<(), SinkError> {
         let ep = self.resolve_endpoints().await?;
         let Some(rc_url) = ep.rendering_control else {
             tracing::debug!("DLNA device has no RenderingControl service; ignoring volume command");
             return Ok(());
         };
-        set_upnp_volume(&self.http, &rc_url, level, muted).await
+        Ok(set_upnp_volume(&self.http, &rc_url, level, muted).await?)
     }
 
     async fn load(
@@ -331,7 +331,7 @@ impl AudioBackend for DlnaSink {
         autoplay: bool,
         start_time: f64,
         metadata: SinkMetadata,
-    ) -> Result<(), String> {
+    ) -> Result<(), SinkError> {
         let valid_url = validate_sink_media_url(url, self.allow_loopback)?;
         let _guard = self.cmd_lock.lock().await;
         cancel_upnp_polling(&self.poll_task).await;
@@ -368,7 +368,7 @@ impl AudioBackend for DlnaSink {
         Ok(())
     }
 
-    async fn play(&self) -> Result<(), String> {
+    async fn play(&self) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
         let ep = self.resolve_endpoints().await?;
         upnp_play_common(
@@ -378,16 +378,17 @@ impl AudioBackend for DlnaSink {
             &self.poll_task,
             DLNA_PROFILE,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
-    async fn pause(&self) -> Result<(), String> {
+    async fn pause(&self) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
         let ep = self.resolve_endpoints().await?;
-        upnp_pause_common(&self.http, &ep.av_transport, &self.state).await
+        Ok(upnp_pause_common(&self.http, &ep.av_transport, &self.state).await?)
     }
 
-    async fn seek(&self, position: f64) -> Result<(), String> {
+    async fn seek(&self, position: f64) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
         let ep = self.resolve_endpoints().await?;
         upnp_seek_common(
@@ -397,16 +398,17 @@ impl AudioBackend for DlnaSink {
             position,
             &self.state,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
-    async fn stop(&self) -> Result<(), String> {
+    async fn stop(&self) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
         let ep_res = self.resolve_endpoints().await;
         let av_ref = ep_res.as_ref().ok().map(|e| e.av_transport.as_str());
         let stop_res = upnp_stop_common(&self.http, av_ref, &self.state, &self.poll_task).await;
         ep_res?;
-        stop_res
+        Ok(stop_res?)
     }
 
     async fn shutdown(&self) {
@@ -645,6 +647,8 @@ mod tests {
             DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
         sink.initialize_volume().await.unwrap();
         sink.set_volume(0.5, false).await.unwrap();
+        // Tells senders that the level they set was not applied.
+        assert_eq!(sink.read_volume().await.unwrap(), Some((1.0, false)));
     }
 
     #[tokio::test]

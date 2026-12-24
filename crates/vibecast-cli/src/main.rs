@@ -14,7 +14,7 @@ use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
-use vibecast_platform::{AuthProviderKind, Config, PlatformInputs};
+use vibecast_platform::{AuthProviderKind, Config, ConfigOverrides, PlatformInputs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum AuthProviderArg {
@@ -69,12 +69,12 @@ struct Args {
     /// PEM private key path when using `--auth-provider external` (relative
     /// paths resolve from the data dir).
     #[arg(long, global = true)]
-    auth_tls_key: Option<PathBuf>,
+    auth_tls_key: Option<String>,
 
     /// Bearer token file path when using `--auth-provider external` (relative
     /// paths resolve from the data dir).
     #[arg(long, global = true)]
-    auth_token_file: Option<PathBuf>,
+    auth_token_file: Option<String>,
 
     /// Allow signing even when local TLS peer cert differs from signer's cert.
     #[arg(long, global = true)]
@@ -106,7 +106,11 @@ fn block_on_bounded<T>(fut: impl Future<Output = anyhow::Result<T>>) -> anyhow::
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
-    let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+    let data_dir = args
+        .data_dir
+        .clone()
+        .or_else(vibecast_platform::default_data_dir)
+        .context("HOME is not set; pass --data-dir")?;
 
     let mut config = Config::load(&data_dir)?;
 
@@ -187,37 +191,23 @@ impl ShutdownSignals {
     }
 }
 
+impl Args {
+    fn overrides(&self) -> ConfigOverrides {
+        ConfigOverrides {
+            model: self.model.clone(),
+            bind_host: self.bind_host.clone(),
+            player_port: self.player_port,
+            auth_provider: self.auth_provider.map(Into::into),
+            auth_url: self.auth_url.clone(),
+            auth_tls_key: self.auth_tls_key.clone(),
+            auth_token_file: self.auth_token_file.clone(),
+            auth_allow_cert_mismatch: self.auth_allow_cert_mismatch,
+        }
+    }
+}
+
 fn apply_cli_overrides(args: &Args, config: &mut Config) -> anyhow::Result<()> {
-    if let Some(model) = args.model.clone() {
-        config.device.model = model;
-    }
-    if let Some(bind_host) = args.bind_host.clone() {
-        config.network.bind_host = bind_host;
-    }
-    if let Some(player_port) = args.player_port {
-        config.network.player_port = player_port;
-    }
-    if let Some(provider) = args.auth_provider {
-        config.auth.provider = provider.into();
-    }
-    if let Some(url) = args.auth_url.clone() {
-        config.auth.url = Some(url);
-    }
-    if let Some(tls_key) = args.auth_tls_key.as_ref() {
-        let utf8 = tls_key
-            .to_str()
-            .context("--auth-tls-key must be valid UTF-8")?;
-        config.auth.tls_key = Some(utf8.to_owned());
-    }
-    if let Some(token_file) = args.auth_token_file.as_ref() {
-        let utf8 = token_file
-            .to_str()
-            .context("--auth-token-file must be valid UTF-8")?;
-        config.auth.token_file = Some(utf8.to_owned());
-    }
-    if args.auth_allow_cert_mismatch {
-        config.auth.allow_cert_mismatch = true;
-    }
+    args.overrides().apply(config);
     let cli_auth = vibecast_platform::AuthConfig {
         provider: AuthProviderKind::Manifest,
         url: args.auth_url.clone(),
@@ -263,12 +253,6 @@ fn init_tracing(log_level: Option<tracing::Level>) {
     if let Some(error) = error {
         tracing::warn!(%error, "ignoring RUST_LOG");
     }
-}
-
-fn default_data_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".vibecast"))
-        .unwrap_or_else(|| PathBuf::from(".vibecast"))
 }
 
 #[cfg(test)]

@@ -1,5 +1,4 @@
-//! AirPlay output sink built on `cliairplay` + `ffmpeg` PCM pipe + `DacpServer`
-//! (parity with `cast_audio_lab/airplay.py`).
+//! AirPlay output sink built on `cliairplay` + `ffmpeg` PCM pipe + `DacpServer`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -23,7 +22,8 @@ use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKin
 
 use crate::dacp::{DacpAction, DacpServer};
 use crate::state::{
-    AudioBackend, PlaybackSnapshot, SinkMetadata, SinkProxySlot, StatusCallback, WallclockPosition,
+    AudioBackend, PlaybackSnapshot, SinkError, SinkMetadata, SinkProxySlot, StatusCallback,
+    WallclockPosition,
 };
 
 static LATENCY_RE: LazyLock<Regex> =
@@ -375,7 +375,7 @@ impl Default for SharedState {
             headers: HashMap::new(),
             track_start: 0.0,
             autoplay: true,
-            volume: 0.25,
+            volume: crate::state::DEFAULT_VOLUME,
             muted: false,
             route_protocol: AirPlayProtocol::Auto,
             start_lead_ms: 0,
@@ -1598,7 +1598,7 @@ impl AirPlaySink {
             self.reset_error_state(Some(my_gen));
             return Err(err);
         }
-        let (resolved_url, effective_headers) = match self
+        let resolved_url = match self
             .proxy
             .prepare_url(
                 url,
@@ -1666,7 +1666,7 @@ impl AirPlaySink {
         let ffmpeg_args = ffmpeg_pcm_argv_with_headers(
             &self.options.ffmpeg_bin,
             &resolved_url,
-            &effective_headers,
+            &HashMap::new(),
             clamped_start,
             44100,
             2,
@@ -1876,12 +1876,12 @@ impl AudioBackend for AirPlaySink {
 
     /// The speaker cannot be asked: this is the level last set here or by the
     /// speaker's own controls, or the one the stream will start at.
-    async fn read_volume(&self) -> Result<Option<(f64, bool)>, String> {
+    async fn read_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
         let st = self.state.lock().unwrap();
         Ok(Some((st.volume, st.muted)))
     }
 
-    async fn set_volume(&self, level: f64, muted: bool) -> Result<(), String> {
+    async fn set_volume(&self, level: f64, muted: bool) -> Result<(), SinkError> {
         let clamped = crate::state::clamp_volume(level);
         let pct = volume_pct(clamped, muted);
         if self.cmd_pipe.lock().await.is_some() {
@@ -1901,7 +1901,7 @@ impl AudioBackend for AirPlaySink {
         autoplay: bool,
         start_time: f64,
         metadata: SinkMetadata,
-    ) -> Result<(), String> {
+    ) -> Result<(), SinkError> {
         crate::state::validate_sink_media_url_with_origins(
             url,
             self.options.allow_loopback,
@@ -1917,18 +1917,19 @@ impl AudioBackend for AirPlaySink {
             start_time,
             metadata,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
-    async fn play(&self) -> Result<(), String> {
-        self.set_play_state(true).await
+    async fn play(&self) -> Result<(), SinkError> {
+        Ok(self.set_play_state(true).await?)
     }
 
-    async fn pause(&self) -> Result<(), String> {
-        self.set_play_state(false).await
+    async fn pause(&self) -> Result<(), SinkError> {
+        Ok(self.set_play_state(false).await?)
     }
 
-    async fn seek(&self, position: f64) -> Result<(), String> {
+    async fn seek(&self, position: f64) -> Result<(), SinkError> {
         let guard = self.op_lock.lock().await;
         let (url, ct, headers, meta, autoplay) = {
             let st = self.state.lock().unwrap();
@@ -1948,10 +1949,11 @@ impl AudioBackend for AirPlaySink {
         };
         let pos = crate::state::clamp_non_negative(position);
         self.load_with_lock(guard, &url, &ct, &headers, autoplay, pos, meta)
-            .await
+            .await?;
+        Ok(())
     }
 
-    async fn stop(&self) -> Result<(), String> {
+    async fn stop(&self) -> Result<(), SinkError> {
         {
             let mut st = self.state.lock().unwrap();
             if st.closed {
@@ -2113,9 +2115,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            blocked.contains("not permitted")
-                || blocked.contains("loopback")
-                || blocked.contains("restricted"),
+            blocked.to_string().contains("not permitted")
+                || blocked.to_string().contains("loopback")
+                || blocked.to_string().contains("restricted"),
             "unexpected error: {blocked}"
         );
         // Trusted origin (:8010) passes URL policy, reaches pipeline launch, and clears url/headers on error.
@@ -2138,7 +2140,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            allowed_err.contains("failed spawning cliairplay"),
+            allowed_err
+                .to_string()
+                .contains("failed spawning cliairplay"),
             "trusted origin should pass validation and reach cliairplay spawn: {allowed_err}"
         );
         let snap = sink.status();
@@ -2222,7 +2226,10 @@ mod tests {
             .expect("load_task did not exit promptly after stop()")
             .unwrap()
             .unwrap_err();
-        assert!(load_err.contains("stopped before readiness"), "{load_err}");
+        assert!(
+            load_err.to_string().contains("stopped before readiness"),
+            "{load_err}"
+        );
 
         sink.shutdown().await;
     }
@@ -2254,7 +2261,7 @@ mod tests {
         };
         let sink = AirPlaySink::new(AirPlayTarget::default(), opts);
 
-        let (resolved1, _) = sink
+        let resolved1 = sink
             .proxy
             .prepare_url(
                 &format!("http://127.0.0.1:{mock_port}/a.mp3"),
@@ -2272,7 +2279,7 @@ mod tests {
         sink.stop_pipeline().await;
         let stale_resp = reqwest::get(&resolved1).await.unwrap();
         assert_eq!(stale_resp.status(), reqwest::StatusCode::FORBIDDEN);
-        let (resolved2, _) = sink
+        let resolved2 = sink
             .proxy
             .prepare_url(
                 &format!("http://127.0.0.1:{mock_port}/b.mp3"),
@@ -2300,7 +2307,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(post_shutdown.contains("shut down"), "{post_shutdown}");
+        assert!(
+            post_shutdown.to_string().contains("shut down"),
+            "{post_shutdown}"
+        );
 
         server.abort();
     }
@@ -2395,7 +2405,7 @@ mod tests {
 
         let mut hdrs = HashMap::new();
         hdrs.insert("Authorization".into(), "Bearer secret".into());
-        let (proxy_url, _) = sink
+        let proxy_url = sink
             .proxy
             .prepare_url(
                 &format!("http://127.0.0.1:{port}/track.mp3"),
@@ -2788,7 +2798,7 @@ mod tests {
         }
 
         // Simulate a superseding load advancing load_gen and creating a new proxy grant.
-        let (new_proxy_url, _) = sink
+        let new_proxy_url = sink
             .proxy
             .prepare_url(
                 &format!("http://127.0.0.1:{port}/new.mp3"),

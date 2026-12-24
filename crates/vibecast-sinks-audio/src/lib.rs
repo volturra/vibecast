@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Audio output sinks (`Sonos`, `DLNA`, `AirPlay`, `mpv`, `command`) and LAN
-//! discovery for `vibecast` (parity with `cast-audio-receiver-lab`).
+//! discovery for `vibecast`.
 
 pub mod airplay;
 pub mod command;
@@ -8,6 +8,7 @@ pub mod dacp;
 pub mod discovery;
 pub mod dlna;
 pub mod mpv;
+mod process;
 pub mod sonos;
 pub mod state;
 pub mod upnp;
@@ -29,5 +30,5 @@ pub use sonos::SonosSink;
 pub use state::{
     is_trusted_loopback_origin, normalize_ip, sanitize_http_headers, validate_sink_media_url,
     validate_sink_media_url_with_origins, validate_target_host, AudioBackend, PlaybackSnapshot,
-    SinkDriver, SinkMetadata,
+    SinkDriver, SinkError, SinkMetadata,
 };

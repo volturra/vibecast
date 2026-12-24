@@ -4,11 +4,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::header::{
     ACCEPT_RANGES, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
@@ -32,7 +32,10 @@ const MAX_GRANTS: usize = 64;
 const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 const SNIFF_WINDOW_BYTES: usize = 4096;
 const MAX_PROXY_CONNS: usize = 32;
-const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long a connection may go without progress before the proxy closes it. A
+/// player that reads at playback speed looks idle until it has drained about a
+/// third of the socket's send buffer (up to 4 MiB): 3 minutes at 64 kbps.
+const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -41,30 +44,38 @@ const DISALLOWED_URI_SCHEMES: &[&str] = &[
     "file:", "tcp:", "tls:", "crypto:", "concat:", "data:", "subfile:",
 ];
 
-const MANIFEST_PREFIXES: &[&[u8]] = &[
+/// What marks a manifest, at the start of a body or anywhere in its first bytes.
+const MANIFEST_SIGS: &[&[u8]] = &[
     b"#extm3u",
-    b"#ext",
     b"# mpv edl",
+    b"ffconcat",
+    b"<mpd",
+    b"<asx",
+    b"<playlist",
+    b"<smil",
+];
+
+/// What marks a manifest only at the start of a body.
+const MANIFEST_PREFIXES: &[&[u8]] = &[
+    b"#ext",
     b"<?xml",
     b"<!--",
     b"<!doctype",
-    b"<mpd",
-    b"<asx",
-    b"<playlist",
-    b"<smil",
     b"[playlist]",
-    b"ffconcat",
+    b"[internetshortcut]",
+    b"[reference]",
 ];
 
-const EMBEDDED_MANIFEST_SIGS: &[&[u8]] = &[
-    b"#extm3u",
-    b"# mpv edl",
-    b"ffconcat",
-    b"<mpd",
-    b"<asx",
-    b"<playlist",
-    b"<smil",
-];
+/// FFmpeg finds an SDP session description by this line. It names the hosts and
+/// UDP ports to open.
+const SDP_SIG: &[u8] = b"c=in ip";
+
+/// Everything that a manifest, or a text that players read as one, starts with.
+fn manifest_prefixes() -> impl Iterator<Item = &'static [u8]> {
+    let schemes = HTTP_SCHEMES.iter().chain(DISALLOWED_URI_SCHEMES);
+    let sigs = MANIFEST_SIGS.iter().chain(MANIFEST_PREFIXES);
+    sigs.copied().chain(schemes.map(|s| s.as_bytes()))
+}
 
 #[derive(Debug, Clone)]
 struct StreamGrant {
@@ -75,6 +86,7 @@ struct StreamGrant {
     scoped_origins: Vec<(String, u16)>,
     via_trusted_manifest: bool,
     authorized_segment_origins: Arc<std::sync::RwLock<HashSet<OriginKey>>>,
+    answered: Arc<OnceLock<Instant>>,
 }
 
 struct GrantStore {
@@ -92,6 +104,16 @@ struct ProxyState {
 pub struct ProxyGrantGuard {
     proxy: Option<Arc<SsrfSafeProxy>>,
     stream_id: String,
+    answered: Arc<OnceLock<Instant>>,
+}
+
+impl ProxyGrantGuard {
+    /// Set to the time when an upstream server first answered a GET request of
+    /// this grant with a success status.
+    #[must_use]
+    pub fn answered(&self) -> Arc<OnceLock<Instant>> {
+        Arc::clone(&self.answered)
+    }
 }
 
 impl Drop for ProxyGrantGuard {
@@ -212,6 +234,7 @@ impl SsrfSafeProxy {
             scoped_origins,
             via_trusted_manifest: is_trusted,
             authorized_segment_origins: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            answered: Arc::default(),
         };
 
         {
@@ -241,10 +264,16 @@ impl SsrfSafeProxy {
         let (stream_id, proxy_url) = self
             .register_stream(url, headers, segment_query, allow_loopback, trusted_origins)
             .await;
+        let answered = {
+            let st = self.state.store.read().await;
+            let grant = st.grants.get(&stream_id);
+            grant.map(|g| Arc::clone(&g.answered)).unwrap_or_default()
+        };
         (
             ProxyGrantGuard {
                 proxy: Some(Arc::clone(self)),
                 stream_id,
+                answered,
             },
             proxy_url,
         )
@@ -287,8 +316,8 @@ fn format_proxy_url(port: u16, token: &str, stream_id: &str, target: &str) -> St
 }
 
 /// Percent-encode a target URL for query parameter `u`, leaving DASH template
-/// tokens (`$Number$`, `$Number%04d$`, `$RepresentationID$`, `$Time$`, `$Bandwidth$`)
-/// unescaped so `ffmpeg` substitutes them before requesting `127.0.0.1`.
+/// tokens (see [`is_dash_template_token`]) unescaped so `ffmpeg` substitutes them
+/// before requesting `127.0.0.1`.
 fn encode_preserving_dash_vars(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 24);
     let mut rest = raw;
@@ -313,18 +342,39 @@ fn encode_preserving_dash_vars(raw: &str) -> String {
     out
 }
 
+/// Undo [`encode_preserving_dash_vars`]. `ffmpeg` puts a representation id into the
+/// URL as it is, so `&` and `+` in the query belong to the target.
+fn target_from_query(query: &str) -> Option<String> {
+    let mut encoded = query.strip_prefix("u=")?;
+    // The suffix that `rewrite_sub_url` adds.
+    if let Some((target, ext)) = encoded.rsplit_once("&x=") {
+        if SEGMENT_EXTENSIONS.contains(&ext) {
+            encoded = target;
+        }
+    }
+    let pair = format!("u={}", encoded.replace('&', "%26").replace('+', "%2B"));
+    let (_, target) = url::form_urlencoded::parse(pair.as_bytes()).next()?;
+    Some(target.into_owned())
+}
+
+/// Whether `inner` is a DASH template token without its `$` signs. An empty one
+/// (`$$`) stands for a `$`.
 fn is_dash_template_token(inner: &str) -> bool {
+    let (name, format) = inner.split_once('%').unwrap_or((inner, "0d"));
+    // Only a real width (`%04d`) may follow the name: the rest of the token
+    // stays unescaped in a URL that players get on their command line.
+    let digits = format.strip_prefix('0').and_then(|f| f.strip_suffix('d'));
     inner.is_empty()
-        || matches!(
-            inner.split('%').next().unwrap_or(""),
+        || (matches!(
+            name,
             "RepresentationID" | "Number" | "Time" | "Bandwidth" | "SubNumber"
-        )
+        ) && digits.is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit())))
 }
 
 async fn handle_proxy(
     method: Method,
     Path((token, stream_id)): Path<(String, String)>,
-    Query(query): Query<HashMap<String, String>>,
+    RawQuery(query): RawQuery,
     req_headers: HeaderMap,
     State(state): State<Arc<ProxyState>>,
 ) -> Response {
@@ -334,7 +384,7 @@ async fn handle_proxy(
     if method != Method::GET && method != Method::HEAD {
         return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
     }
-    let Some(target) = query.get("u").cloned() else {
+    let Some(target) = query.as_deref().and_then(target_from_query) else {
         return (StatusCode::BAD_REQUEST, "missing target URL").into_response();
     };
 
@@ -370,23 +420,38 @@ async fn handle_proxy(
     let range_hdr = req_headers.get(RANGE).and_then(|v| v.to_str().ok());
     let head_only = method == Method::HEAD;
 
-    let validated = match send_validated_request(
-        &target,
-        &send_headers,
-        grant.allow_loopback,
-        &grant.scoped_origins,
-        PROXY_READ_TIMEOUT,
-        ProbeMode::StreamGet {
-            allow_non_2xx: true,
-        },
-        range_hdr,
-        head_only,
-    )
-    .await
-    {
+    let fetch = |range| {
+        send_validated_request(
+            &target,
+            &send_headers,
+            grant.allow_loopback,
+            &grant.scoped_origins,
+            PROXY_READ_TIMEOUT,
+            ProbeMode::StreamGet {
+                allow_non_2xx: true,
+            },
+            range,
+            head_only,
+        )
+    };
+    let mut validated = match fetch(range_hdr).await {
         Ok(v) => v,
         Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
     };
+    // Some servers cut the reply to an open range, or do not say how long the
+    // whole is. A short one could not be checked below, so ask without a range.
+    let asked_for_all = range_hdr.is_none_or(|range| range.trim() == "bytes=0-");
+    let refetched = asked_for_all
+        && range_hdr.is_some()
+        && !head_only
+        && validated.response.status().is_success()
+        && is_short_part(validated.response.headers());
+    if refetched {
+        validated = match fetch(None).await {
+            Ok(v) => v,
+            Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
+        };
+    }
 
     let status = validated.response.status();
     let content_type = validated
@@ -399,26 +464,23 @@ async fn handle_proxy(
     let content_range = validated.response.headers().get(CONTENT_RANGE).cloned();
     let content_length = validated.response.headers().get(CONTENT_LENGTH).cloned();
     let accept_ranges = validated.response.headers().get(ACCEPT_RANGES).cloned();
+    let accept_ranges =
+        accept_ranges.or_else(|| refetched.then(|| HeaderValue::from_static("bytes")));
 
     if head_only || !status.is_success() {
-        let mut resp = if head_only {
-            Response::new(Body::empty())
-        } else {
-            let err_bytes = vibecast_sdk::read_body_bounded(validated.response, 16 * 1024)
-                .await
-                .unwrap_or_default();
-            Response::new(Body::from(err_bytes))
-        };
+        // An error body is not checked, and players may read it as media.
+        let mut resp = Response::new(Body::empty());
         *resp.status_mut() = status;
         copy_safe_headers(
             &mut resp,
             &content_type,
-            content_length,
+            content_length.filter(|_| head_only),
             content_range,
             accept_ranges,
         );
         return resp;
     }
+    grant.answered.get_or_init(Instant::now);
 
     let final_url = validated.final_url.clone();
     let trusted_manifest_source = grant.via_trusted_manifest
@@ -426,8 +488,10 @@ async fn handle_proxy(
             || is_trusted_parsed_origin(&final_url, &grant.scoped_origins));
     let mut upstream = validated.response;
 
-    // Buffer a bounded sniff window while the prefix could match BOM/whitespace,
-    // an ID3v2 container tag, or a manifest/playlist header.
+    // Buffer the start of the body: the first `SNIFF_WINDOW_BYTES`, after any ID3v2
+    // tag, unless the body ends or shows itself to be a manifest before that. Text
+    // that only some players read as a playlist (CUE sheets, UTF-16, headerless
+    // lists) is recognised in the whole window.
     let mut sniff_buf: Vec<u8> = Vec::new();
     let mut hit_eof = false;
     let hint_manifest = manifest_header_or_ext(&content_type, &final_url);
@@ -472,7 +536,7 @@ async fn handle_proxy(
                         )
                             .into_response();
                     }
-                    if !should_continue_sniffing(tail) {
+                    if tail.len() >= SNIFF_WINDOW_BYTES {
                         break;
                     }
                     continue;
@@ -485,9 +549,6 @@ async fn handle_proxy(
                         )
                             .into_response();
                     }
-                    break;
-                }
-                if !should_continue_sniffing(&sniff_buf) && !could_be_id3v2_prefix(&sniff_buf) {
                     break;
                 }
             }
@@ -522,7 +583,24 @@ async fn handle_proxy(
         }
     }
 
-    let is_manifest = hint_manifest || starts_like_manifest(&sniff_buf);
+    // The rest would come with the player's next range request, where the start
+    // of a playlist is no longer recognised.
+    let whole = format!(
+        "bytes 0-{}/{1}",
+        sniff_buf.len().wrapping_sub(1),
+        sniff_buf.len()
+    );
+    if asked_for_all && hit_eof && content_range.as_ref().is_some_and(|range| range != &whole) {
+        return (
+            StatusCode::BAD_GATEWAY,
+            "upstream range is not the whole body",
+        )
+            .into_response();
+    }
+
+    let is_manifest = hint_manifest
+        || starts_like_manifest(&sniff_buf)
+        || is_headerless_m3u(&target, &content_type, &sniff_buf);
 
     if is_manifest {
         if sniff_buf.len() > MAX_PLAYLIST_BYTES {
@@ -632,7 +710,7 @@ async fn handle_proxy(
         st.post_id3_buf.extend_from_slice(&raw);
 
         while !is_disallowed_post_id3(&st.post_id3_buf)
-            && should_continue_sniffing(&st.post_id3_buf)
+            && st.post_id3_buf.len() < SNIFF_WINDOW_BYTES
         {
             let Some(mut up) = st.up.take() else {
                 break;
@@ -716,11 +794,21 @@ fn id3v2_tag_len(bytes: &[u8]) -> Option<usize> {
     10usize.checked_add(size)?.checked_add(footer)
 }
 
-fn could_be_id3v2_prefix(bytes: &[u8]) -> bool {
-    if bytes.len() < 3 {
-        return b"ID3".starts_with(bytes);
-    }
-    bytes.len() < 10 && bytes.starts_with(b"ID3")
+/// Whether the reply is a part of the resource, or may be, that is so short that
+/// it could end before the start of the media has been checked.
+fn is_short_part(headers: &HeaderMap) -> bool {
+    let range = headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok());
+    range.is_some_and(|range| {
+        let last_and_total = range
+            .strip_prefix("bytes 0-")
+            .and_then(|r| r.split_once('/'));
+        last_and_total.is_none_or(|(last, total)| {
+            let len = last
+                .parse::<usize>()
+                .map_or(0, |last| last.saturating_add(1));
+            len <= MAX_PLAYLIST_BYTES && total.parse() != Ok(len)
+        })
+    })
 }
 
 fn prefix_matches_ci(body: &[u8], pat: &[u8]) -> bool {
@@ -734,7 +822,7 @@ fn could_prefix_match_ci(body: &[u8], pat: &[u8]) -> bool {
 
 fn contains_embedded_manifest_sig(bytes: &[u8]) -> bool {
     let window = &bytes[..bytes.len().min(SNIFF_WINDOW_BYTES)];
-    EMBEDDED_MANIFEST_SIGS.iter().any(|sig| {
+    MANIFEST_SIGS.iter().chain([&SDP_SIG]).any(|sig| {
         window
             .windows(sig.len())
             .any(|w| w.eq_ignore_ascii_case(sig))
@@ -817,10 +905,6 @@ fn has_cue_file_directive_bytes(bytes: &[u8]) -> bool {
     })
 }
 
-fn has_cue_file_directive(text: &str) -> bool {
-    has_cue_file_directive_bytes(text.as_bytes())
-}
-
 const CUE_KEYWORDS: &[&[u8]] = &[
     b"rem",
     b"file",
@@ -851,42 +935,60 @@ fn starts_like_cue_header(bytes: &[u8]) -> bool {
     CUE_KEYWORDS.iter().any(|kw| tok.eq_ignore_ascii_case(kw))
 }
 
-fn could_be_cue_header_prefix(bytes: &[u8]) -> bool {
-    let body = strip_bom_and_ws(bytes);
-    if body.is_empty() {
-        return bytes.len() < SNIFF_WINDOW_BYTES;
-    }
-    let head = &body[..body.len().min(64)];
-    if head.iter().any(|&b| is_c_space(b) || b.is_ascii_control()) {
-        return starts_like_cue_header(bytes);
-    }
-    CUE_KEYWORDS
-        .iter()
-        .any(|kw| head.len() <= kw.len() && could_prefix_match_ci(head, kw))
+/// Audio can hold a cue sheet in its tags. mpv reads a body as a cue sheet only
+/// if it starts like one.
+fn looks_like_cue_sheet(bytes: &[u8]) -> bool {
+    starts_like_cue_header(bytes) && has_cue_file_directive_bytes(strip_bom_and_ws(bytes))
 }
 
-fn looks_like_cue_sheet(bytes: &[u8]) -> bool {
-    let body = strip_bom_and_ws(bytes);
-    let slice = &body[..body.len().min(SNIFF_WINDOW_BYTES)];
-    !slice.is_empty() && has_cue_file_directive_bytes(slice)
+/// mpv takes any text for an M3U playlist if the URL it opened ends like one,
+/// which is the requested URL, not the one after redirects. A `text/plain` body
+/// counts too, if it looks like text: servers use that type for playlists, but
+/// also for audio they do not recognise.
+fn is_headerless_m3u(requested_url: &str, content_type: &str, bytes: &[u8]) -> bool {
+    let url = requested_url.to_ascii_lowercase();
+    (url.ends_with(".m3u")
+        || url.ends_with(".m3u8")
+        // An HLS key is 16 bytes, and all of them may be printable.
+        || (bytes.len() != 16 && content_type.to_ascii_lowercase().contains("text/plain")))
+        && looks_text_like(&bytes[..bytes.len().min(SNIFF_WINDOW_BYTES)])
+}
+
+/// The start of a body's text (up to [`SNIFF_WINDOW_BYTES`]), if it begins with
+/// a UTF-16 byte order mark. mpv reads playlists in this encoding too.
+fn utf16_text(bytes: &[u8]) -> Option<Vec<u8>> {
+    let unit = match bytes.get(..2)? {
+        [0xFF, 0xFE] => u16::from_le_bytes,
+        [0xFE, 0xFF] => u16::from_be_bytes,
+        _ => return None,
+    };
+    let units: Vec<u16> = bytes[2..bytes.len().min(SNIFF_WINDOW_BYTES)]
+        .chunks_exact(2)
+        .map(|pair| unit([pair[0], pair[1]]))
+        .collect();
+    Some(String::from_utf16_lossy(&units).into_bytes())
+}
+
+fn is_utf16_manifest(bytes: &[u8]) -> bool {
+    utf16_text(bytes).is_some_and(|text| {
+        starts_like_manifest(&text)
+            || is_disguised_manifest(&text)
+            || (bytes.len() >= SNIFF_WINDOW_BYTES && could_be_manifest_prefix(&text))
+    })
 }
 
 fn is_disguised_manifest(bytes: &[u8]) -> bool {
-    contains_embedded_manifest_sig(bytes)
-        || looks_like_cue_sheet(bytes)
+    is_utf16_manifest(bytes)
+        || contains_embedded_manifest_sig(bytes)
+        || looks_like_cue_sheet(&bytes[..bytes.len().min(SNIFF_WINDOW_BYTES)])
         || (bytes.len() >= SNIFF_WINDOW_BYTES
-            && (strip_bom_and_ws(bytes).is_empty() || starts_like_cue_header(bytes)))
+            && (strip_bom_and_ws(bytes).is_empty()
+                || starts_like_cue_header(bytes)
+                || could_be_manifest_prefix(bytes)))
 }
 
 fn is_disallowed_post_id3(tail: &[u8]) -> bool {
     starts_like_manifest(tail) || is_disguised_manifest(tail)
-}
-
-fn should_continue_sniffing(bytes: &[u8]) -> bool {
-    bytes.len() < SNIFF_WINDOW_BYTES
-        && (could_be_manifest_prefix(bytes)
-            || could_be_cue_header_prefix(bytes)
-            || looks_text_like(bytes))
 }
 
 fn copy_safe_headers(
@@ -930,7 +1032,6 @@ fn manifest_header_or_ext(content_type: &str, final_url: &url::Url) -> bool {
         || ct.contains("x-ms-wax")
         || ct.contains("x-ms-wvx")
         || ct.contains("cue")
-        || ct.contains("text/plain")
         || ct.contains("text/xml")
         || ct.contains("application/xml")
     {
@@ -970,12 +1071,7 @@ fn could_be_manifest_prefix(bytes: &[u8]) -> bool {
         // Still only BOM (possibly split across chunks) / whitespace so far: could be padded manifest.
         return bytes.len() < SNIFF_WINDOW_BYTES;
     }
-    MANIFEST_PREFIXES
-        .iter()
-        .copied()
-        .chain(HTTP_SCHEMES.iter().map(|s| s.as_bytes()))
-        .chain(DISALLOWED_URI_SCHEMES.iter().map(|s| s.as_bytes()))
-        .any(|pat| could_prefix_match_ci(body, pat))
+    manifest_prefixes().any(|pat| could_prefix_match_ci(body, pat))
 }
 
 fn starts_like_manifest(bytes: &[u8]) -> bool {
@@ -983,13 +1079,18 @@ fn starts_like_manifest(bytes: &[u8]) -> bool {
     if body.is_empty() {
         return false;
     }
-    MANIFEST_PREFIXES
-        .iter()
-        .copied()
-        .chain(HTTP_SCHEMES.iter().map(|s| s.as_bytes()))
-        .chain(DISALLOWED_URI_SCHEMES.iter().map(|s| s.as_bytes()))
-        .any(|pat| prefix_matches_ci(body, pat))
+    manifest_prefixes().any(|pat| prefix_matches_ci(body, pat))
+        // Any other XML processing instruction. Binary audio can start with
+        // these two bytes too.
+        || (body.starts_with(b"<?")
+            && looks_text_like(&body[..body.len().min(SNIFF_WINDOW_BYTES)]))
 }
+
+/// Media extensions that FFmpeg accepts for HLS segments. No playlist ones: mpv
+/// reads any text as a playlist if the URL ends in `.m3u` or `.m3u8`.
+const SEGMENT_EXTENSIONS: &[&str] = &[
+    ".ts", ".m4s", ".mp4", ".m4a", ".m4v", ".cmfa", ".cmfv", ".aac", ".ac3", ".ec3", ".mp3", ".vtt",
+];
 
 fn rewrite_sub_url(
     raw_ref: &str,
@@ -1033,7 +1134,17 @@ fn rewrite_sub_url(
             set.insert(origin_key(&joined));
         }
     }
-    Ok(format_proxy_url(state.port, &state.token, stream_id, &abs))
+    let mut proxied = format_proxy_url(state.port, &state.token, stream_id, &abs);
+    // FFmpeg refuses an HLS segment unless its URL ends in a known extension,
+    // which a query (`seg.ts?token=x`) hides.
+    if joined.query().is_some() {
+        let path = joined.path().to_ascii_lowercase();
+        if let Some(ext) = SEGMENT_EXTENSIONS.iter().find(|ext| path.ends_with(**ext)) {
+            proxied.push_str("&x=");
+            proxied.push_str(ext);
+        }
+    }
+    Ok(proxied)
 }
 
 fn rewrite_manifest(
@@ -1055,24 +1166,17 @@ fn rewrite_manifest(
     let path_lower = base_url.path().to_ascii_lowercase();
     if lower_head.contains("ffconcat")
         || lower_head.contains("# mpv edl")
+        || lower_head.contains("[internetshortcut]")
+        || lower_head.contains("[reference]")
         || ct_lower.contains("cue")
         || path_lower.ends_with(".cue")
-        || has_cue_file_directive(trimmed)
+        || looks_like_cue_sheet(trimmed.as_bytes())
     {
-        return Err("ffconcat/EDL/CUE manifests are forbidden".into());
+        return Err("ffconcat/EDL/CUE/shortcut manifests are forbidden".into());
     }
-    if lower_head.starts_with("<?xml")
-        || lower_head.starts_with("<!--")
-        || lower_head.starts_with("<!doctype")
-        || lower_head.starts_with("<mpd")
-        || lower_head.starts_with("<asx")
-        || lower_head.starts_with("<playlist")
-        || lower_head.starts_with("<smil")
-        || ct_lower.contains("dash+xml")
-        || ct_lower.contains("xspf")
-        || ct_lower.contains("xml")
-    {
-        return rewrite_dash_xml(
+    // Before the XML types: servers label these `application/pls+xml`.
+    if lower_head.starts_with("[playlist]") {
+        return rewrite_pls(
             trimmed,
             base_url,
             state,
@@ -1081,8 +1185,12 @@ fn rewrite_manifest(
             trusted_manifest_source,
         );
     }
-    if lower_head.starts_with("[playlist]") || ct_lower.contains("scpls") {
-        return rewrite_pls(
+    if lower_head.starts_with('<')
+        || ct_lower.contains("dash+xml")
+        || ct_lower.contains("xspf")
+        || ct_lower.contains("xml")
+    {
+        return rewrite_dash_xml(
             trimmed,
             base_url,
             state,
@@ -1194,6 +1302,8 @@ fn rewrite_hls_uri_attrs(
     Ok(out)
 }
 
+/// Keeps only PLS keys: a player that takes the list for M3U would open any
+/// other line as a URL.
 fn rewrite_pls(
     text: &str,
     base_url: &url::Url,
@@ -1206,8 +1316,12 @@ fn rewrite_pls(
     let mut out = Vec::new();
     for line in normalized.lines() {
         let t = line.trim_start_matches('\u{FEFF}').trim();
-        if let Some((k, v)) = t.split_once('=') {
-            if k.trim().to_ascii_lowercase().starts_with("file") {
+        if t.eq_ignore_ascii_case("[playlist]") {
+            out.push(t.to_string());
+        } else if let Some((k, v)) = t.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let name = key.trim_end_matches(|c: char| c.is_ascii_digit());
+            if name == "file" {
                 let proxied = rewrite_sub_url(
                     v,
                     base_url,
@@ -1217,10 +1331,10 @@ fn rewrite_pls(
                     trusted_manifest_source,
                 )?;
                 out.push(format!("{k}={proxied}"));
-                continue;
+            } else if matches!(name, "title" | "length" | "numberofentries" | "version") {
+                out.push(t.to_string());
             }
         }
-        out.push(line.to_string());
     }
     Ok(out.join("\n"))
 }
@@ -1338,7 +1452,9 @@ fn rewrite_dash_xml(
         }
     }
 
+    // A player that takes the result for M3U would open a text line as a URL.
     xot.to_string(root)
+        .map(|xml| xml.replace(['\r', '\n'], " "))
         .map_err(|e| format!("serializing rewritten DASH XML: {e}"))
 }
 
@@ -1486,6 +1602,42 @@ mod tests {
                             body.len(),
                             body
                         )
+                    } else if path_line.contains("/headerless-m3u")
+                        || path_line.contains("/padded-shortcut")
+                        || path_line.contains("/fake-id3")
+                    {
+                        let body = if path_line.contains("/headerless-m3u") {
+                            "a.mp3\nhttp://169.254.169.254/secret\n".to_string()
+                        } else if path_line.contains("/fake-id3") {
+                            "ID3 aaaaaaaaaaa.mp3\nhttp://169.254.169.254/secret\n".to_string()
+                        } else {
+                            " ".repeat(SNIFF_WINDOW_BYTES - 6)
+                                + "[InternetShortcut]\nURL=http://169.254.169.254/secret\n"
+                        };
+                        // Two writes, so the first chunk ends inside the signature.
+                        let (first, rest) = body.split_at(body.len().min(SNIFF_WINDOW_BYTES));
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let _ = sock.write_all(rest.as_bytes()).await;
+                        return;
+                    } else if path_line.contains("/url-shortcut")
+                        || path_line.contains("/asf-reference")
+                    {
+                        let body = if path_line.contains("/url-shortcut") {
+                            "[InternetShortcut]\nURL=http://169.254.169.254/secret\n"
+                        } else {
+                            "[Reference]\nRef1=http://169.254.169.254/secret\n"
+                        };
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
                     } else if path_line.contains("/dash/manifest.mpd") {
                         let body = "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period><AdaptationSet><Representation><BaseURL>audio/</BaseURL><SegmentTemplate media=\"$Number$.m4s\" initialization=\"init.mp4\"/></Representation></AdaptationSet></Period></MPD>";
                         format!(
@@ -1614,6 +1766,12 @@ mod tests {
             "/ws-pad-mpd",
             "/comment-mpd",
             "/edl-evil",
+            "/url-shortcut",
+            "/asf-reference",
+            "/headerless-m3u?x=.m3u8",
+            "/headerless-m3u?x=.M3U",
+            "/padded-shortcut",
+            "/fake-id3?x=.m3u8",
             "/chunk-split-mpd",
         ] {
             let (_g_ev, ev_url) = proxy
@@ -1631,6 +1789,21 @@ mod tests {
                 "disguised payload at {evil_path} must be blocked"
             );
         }
+
+        // Other text is no playlist to mpv: an HLS key, or WebVTT subtitles.
+        let (_g_text, text_url) = proxy
+            .register_guarded(
+                &format!("http://127.0.0.1:{}/headerless-m3u", up_addr.port()),
+                &HashMap::new(),
+                None,
+                false,
+                &trusted,
+            )
+            .await;
+        assert_eq!(
+            client.get(&text_url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
 
         // Near-2MiB ID3v2 with split post-ID3 tail must abort stream before delivering `<mpd` bytes.
         let (_g_id3, near_id3_url) = proxy
@@ -1889,5 +2062,250 @@ mod tests {
 
         proxy.shutdown().await;
         server.abort();
+    }
+
+    #[test]
+    fn proxy_urls_escape_everything_but_real_dash_tokens() {
+        assert_eq!(
+            encode_preserving_dash_vars("$Number%05d$-$RepresentationID$"),
+            "$Number%05d$-$RepresentationID$"
+        );
+        let encoded = encode_preserving_dash_vars("http://h/a#$Number%';reboot;'$");
+        assert!(!encoded.contains(['\'', ';', '$']), "{encoded}");
+    }
+
+    #[test]
+    fn segment_urls_end_in_the_extension_that_a_query_hides() {
+        let state = ProxyState {
+            port: 1,
+            token: "t".into(),
+            store: RwLock::new(GrantStore {
+                grants: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        };
+        let grant = StreamGrant {
+            initial_origin: None,
+            headers: HashMap::new(),
+            segment_query: None,
+            allow_loopback: true,
+            scoped_origins: Vec::new(),
+            via_trusted_manifest: false,
+            authorized_segment_origins: Arc::default(),
+            answered: Arc::default(),
+        };
+        let base = url::Url::parse("http://127.0.0.1/a.b/l.m3u8").unwrap();
+        for (uri, end) in [
+            ("s1.ts?token=a.b", "%3Ftoken%3Da.b&x=.ts"),
+            ("$Number$.m4s?t=1", "$Number$.m4s%3Ft%3D1&x=.m4s"),
+            ("s1.ts", "s1.ts"),
+            ("list.m3u8?t=1", "%3Ft%3D1"),
+            ("s1?t=1", "%3Ft%3D1"),
+            ("get.php?f=s1.ts", "f%3Ds1.ts"),
+        ] {
+            let url = rewrite_sub_url(uri, &base, &state, "g", &grant, false).unwrap();
+            assert!(url.ends_with(end), "{uri}: {url}");
+            // Players replace a token by the value as it is written in the MPD.
+            let id = "a+b&c=1";
+            let query = url.split_once('?').unwrap().1.replace("$Number$", id);
+            let target = base.join(&uri.replace("$Number$", id)).unwrap();
+            assert_eq!(target_from_query(&query).as_deref(), Some(target.as_str()));
+        }
+    }
+
+    #[test]
+    fn utf16_playlists_are_disguised_manifests() {
+        let encode = |bom: [u8; 2], text: &str| {
+            let mut out = bom.to_vec();
+            for unit in text.encode_utf16() {
+                out.extend(match bom {
+                    [0xFF, 0xFE] => unit.to_le_bytes(),
+                    _ => unit.to_be_bytes(),
+                });
+            }
+            out
+        };
+        for bom in [[0xFF, 0xFE], [0xFE, 0xFF]] {
+            for text in [
+                "[InternetShortcut]\nURL=http://169.254.169.254/\n",
+                " \n#EXTM3U\nhttp://169.254.169.254/\n",
+            ] {
+                let body = encode(bom, text);
+                assert!(is_disguised_manifest(&body), "{text:?}");
+                assert!(is_disallowed_post_id3(&body), "{text:?}");
+            }
+            for padding in [SNIFF_WINDOW_BYTES, SNIFF_WINDOW_BYTES / 2 - 8] {
+                let padded = " ".repeat(padding) + "[InternetShortcut]\nURL=x\n";
+                assert!(is_disguised_manifest(&encode(bom, &padded)), "{padding}");
+            }
+        }
+        // The sync word of an MPEG Layer I frame looks like the mark.
+        let frame = [0xFF, 0xFE, 0x90, 0x04, 0x00, 0x12, 0x88, 0x01];
+        assert!(!is_disguised_manifest(&frame));
+    }
+
+    #[tokio::test]
+    async fn playlists_the_proxy_cannot_check_never_reach_the_player_unrewritten() {
+        const BAD: &str = "http://169.254.169.254/secret";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let m3u = format!("#EXTM3U\n{BAD}\n").into_bytes();
+                let audio = b"\xFF\xFB\x90\x00\x01\x02\x80\x81".to_vec();
+                let ranged = req.to_ascii_lowercase().contains("\r\nrange:");
+                let (head, body) = match req.split(['/', ' ']).nth(2).unwrap_or("") {
+                    "odd-status" => ("700 X\r\nContent-Type: audio/mpeg", m3u),
+                    "split" => (
+                        "206 P\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 0-1/5000",
+                        b"#E".to_vec(),
+                    ),
+                    "odd-split" => (
+                        "206 P\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 0-1/5000/2",
+                        b"#E".to_vec(),
+                    ),
+                    "whole-range" => (
+                        "206 P\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 0-3/4",
+                        b"text".to_vec(),
+                    ),
+                    "xml-as-m3u" => (
+                        "200 OK\r\nContent-Type: audio/mpegurl",
+                        format!("<MPD>\n<Title>\n{BAD}\n</Title>\n</MPD>").into_bytes(),
+                    ),
+                    "instruction" => (
+                        "200 OK\r\nContent-Type: audio/mpeg",
+                        format!(
+                            "<?a {}?><MPD><BaseURL>{BAD}</BaseURL></MPD>",
+                            "a".repeat(5000)
+                        )
+                        .into_bytes(),
+                    ),
+                    "m3u-as-pls" => ("200 OK\r\nContent-Type: audio/x-scpls", m3u),
+                    "pls-as-m3u" => (
+                        "200 OK\r\nContent-Type: audio/mpegurl",
+                        format!("[playlist]\n{BAD}\n{BAD}?a=b\nFile1=ok.mp3\nTitle1=t\n")
+                            .into_bytes(),
+                    ),
+                    "pls" => (
+                        "200 OK\r\nContent-Type: application/pls+xml",
+                        b"[playlist]\nFile1=ok.mp3\nTitle1=t\n".to_vec(),
+                    ),
+                    "plain-list" => (
+                        "200 OK\r\nContent-Type: text/plain",
+                        format!("a.mp3\n{BAD}\n").into_bytes(),
+                    ),
+                    "sdp" => (
+                        "200 OK\r\nContent-Type: audio/mpeg",
+                        b"v=0\r\nc=IN IP4 169.254.169.254\r\nm=audio 5004 RTP/AVP 0\r\n".to_vec(),
+                    ),
+                    "flac-with-cue" => (
+                        "200 OK\r\nContent-Type: audio/flac",
+                        b"fLaC\x00\x00CUESHEET=REM x\r\nFILE \"a.flac\" WAVE\r\n".to_vec(),
+                    ),
+                    "capped" if ranged => (
+                        "206 P\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 0-1/8",
+                        audio[..2].to_vec(),
+                    ),
+                    "unknown-total" if ranged => (
+                        "206 P\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 0-7/*",
+                        audio,
+                    ),
+                    "capped" | "unknown-total" => ("200 OK\r\nContent-Type: audio/mpeg", audio),
+                    "late-sdp" => (
+                        "200 OK\r\nContent-Type: audio/mpeg",
+                        b"\x00\x01\x02\x03\nc=IN IP4 169.254.169.254\r\n".to_vec(),
+                    ),
+                    "plain-key" => (
+                        "200 OK\r\nContent-Type: text/plain",
+                        b"0123456789abcdef".to_vec(),
+                    ),
+                    "plain-audio" => ("200 OK\r\nContent-Type: text/plain", audio),
+                    _ => (
+                        "206 P\r\nContent-Type: audio/mpeg\r\nContent-Range: bytes 0-7/5000",
+                        b"abcdefgh".to_vec(),
+                    ),
+                };
+                let head = format!(
+                    "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                // In two chunks: the first must not settle what the body is.
+                let (first, rest) = body.split_at(body.len().min(4));
+                let _ = sock.write_all(first).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = sock.write_all(rest).await;
+            }
+        });
+        let proxy = SsrfSafeProxy::start().await.unwrap();
+        let trusted = vec![("127.0.0.1".to_string(), addr.port())];
+        let client = reqwest::Client::new();
+        for (path, range, ok) in [
+            ("odd-status", None, false),
+            ("split", None, false),
+            ("split", Some("bytes=0-"), false),
+            ("odd-split", Some("bytes=0-"), false),
+            ("whole-range", Some("bytes=0-"), true),
+            ("xml-as-m3u", None, true),
+            ("instruction", None, false),
+            ("m3u-as-pls", None, false),
+            ("pls-as-m3u", None, true),
+            ("pls", None, true),
+            ("plain-list", None, false),
+            ("plain-audio", None, true),
+            ("sdp", None, false),
+            ("late-sdp", None, false),
+            ("capped", Some("bytes=0-"), true),
+            ("unknown-total", Some("bytes=0-"), true),
+            ("flac-with-cue", None, true),
+            ("plain-key", None, true),
+            ("short-range", Some("bytes=0-7"), true),
+        ] {
+            let url = format!("http://{addr}/{path}");
+            let (_grant, url) = proxy
+                .register_guarded(&url, &HashMap::new(), None, false, &trusted)
+                .await;
+            let mut request = client.get(&url);
+            if let Some(range) = range {
+                request = request.header(RANGE, range);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status().is_success(), ok, "{path} {range:?}");
+            let body = response.bytes().await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            // As part of a line it is no playlist entry.
+            assert!(
+                !body.lines().any(|line| line.trim().starts_with(BAD)),
+                "{path} {range:?}: {body}"
+            );
+            if path == "plain-key" {
+                assert_eq!(body, "0123456789abcdef");
+            }
+            if path.starts_with("pls") {
+                assert!(
+                    body.contains("ok.mp3") && body.contains("Title1=t"),
+                    "{body}"
+                );
+            }
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn a_signature_cut_off_by_the_sniff_window_is_refused() {
+        assert!(starts_like_manifest(b"<?a b?><MPD/>"));
+        assert!(!starts_like_manifest(b"<?\x00\x01"));
+
+        let mut body = vec![b' '; SNIFF_WINDOW_BYTES - 6];
+        body.extend(b"[Inter");
+        assert!(is_disguised_manifest(&body));
+        assert!(is_disallowed_post_id3(&body));
+        body.truncate(SNIFF_WINDOW_BYTES - 6);
+        body.extend(b"\xFF\xFB\x90\x00\x01\x02");
+        assert!(!is_disguised_manifest(&body));
     }
 }

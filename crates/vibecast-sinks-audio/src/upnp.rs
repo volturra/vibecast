@@ -838,6 +838,7 @@ mod tests {
                 album: "Album".into(),
                 artwork_url: "".into(),
                 duration: Some(120.0),
+                live: false,
             },
             "*",
         );
