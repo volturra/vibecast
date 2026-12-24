@@ -943,7 +943,10 @@ async fn run_commands(
                     _ if resolving => {}
                     LoungeCommand::Play => playback.play().await,
                     LoungeCommand::Pause => playback.pause().await,
-                    LoungeCommand::Seek(position) => playback.seek(position).await,
+                    LoungeCommand::Seek(position) => {
+                        playback_tx.expect_seek(position);
+                        playback.seek(position).await;
+                    }
                     _ => {}
                 }
                 None
@@ -2509,6 +2512,60 @@ mod tests {
             (Buffering, 0.0),
         ] {
             assert!(send(state, position), "{state:?} at {position}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_seek_while_the_player_loads_a_paused_start_is_reported() {
+        use PlayerState::{Buffering, Paused, Playing};
+        let (playback_tx, _rx) = playback_channel(16);
+        let playback_tx = Arc::new(playback_tx);
+        let playback = Arc::new(RecordingPlayback::default());
+        let (tx, rx) = mpsc::channel(8);
+        let (_cancel, cancel_rx) = watch::channel(false);
+        tokio::spawn(run_commands(
+            rx,
+            watch::channel(None).1,
+            playback_tx.clone(),
+            Resolver::new(reqwest::Client::new(), Arc::default()),
+            playback.clone(),
+            audio_capabilities(),
+            sender_context(Arc::new(vibecast_sdk::NoopSenderChannel)).settings,
+            SponsorBlock::new(reqwest::Client::new()),
+            SenderLoads::default(),
+            cancel_rx,
+        ));
+        let reported = |state, position| {
+            let mut report = report_at(state, position);
+            playback_tx.send(&mut report);
+            report.current_time
+        };
+        // 100 is where the replaced video was.
+        for (seeks, target) in [(1, 0.0), (2, 100.0)] {
+            reported(Playing, 99.9);
+            reported(Playing, 100.0);
+            playback_tx.expect_start(60.0);
+            assert_eq!(reported(Buffering, 60.0), 60.0);
+            tx.send(LoungeCommand::Seek(target)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while playback.operations.lock().unwrap().len() < seeks {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for state in [Buffering, Paused, Buffering, Paused] {
+                assert_eq!(reported(state, target), target, "{state:?}");
+            }
+            // What the player had before is still not its own.
+            let other = 100.0 - target;
+            reported(Playing, 100.0);
+            playback_tx.expect_start(60.0);
+            reported(Buffering, 60.0);
+            playback_tx.expect_seek(target);
+            assert_eq!(reported(Buffering, other), target);
+            assert_eq!(reported(Playing, other), target);
+            assert_eq!(reported(Paused, target), target);
         }
     }
 

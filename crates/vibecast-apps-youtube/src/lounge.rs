@@ -151,6 +151,8 @@ struct NextVideo {
     duration: Option<f64>,
     /// The position that the player reported for it, but that is not its own.
     misplaced: Option<f64>,
+    /// Where the remote moved it, and when.
+    moved: Option<(f64, Instant)>,
     /// Whether the player has reported a position of its own after that, or
     /// the video was moved while paused.
     placed: bool,
@@ -159,7 +161,7 @@ struct NextVideo {
 impl Handover {
     /// Whether `report` is about the replaced video. If not, corrects what the
     /// player has not updated yet: a position that is the replaced video's, or
-    /// 0, becomes the next video's start, and the replaced video's duration
+    /// 0, becomes where the next video is, and the replaced video's duration
     /// becomes the one the hub first gave for the next video. Once the next
     /// video has started, `Idle` is always about it: the hub drops reports that
     /// name an earlier load.
@@ -172,9 +174,11 @@ impl Handover {
         if let Some(next) = &mut self.next {
             let position = report.current_time;
             let buffering = report.player_state == PlayerState::Buffering;
+            let (from, since) = next
+                .moved
+                .unwrap_or((next.start, next.started_at.unwrap_or(next.expected_at)));
             if let Some(started_at) = next.started_at {
-                let own =
-                    plausible_progress(position - next.start, started_at.elapsed().as_secs_f64());
+                let own = plausible_progress(position - from, since.elapsed().as_secs_f64());
                 let misplaced = if buffering {
                     // The hub is silent while it prepares a video, but the
                     // replaced one can play on until the next one starts.
@@ -190,7 +194,7 @@ impl Handover {
                 };
                 if misplaced && !own && !next.placed && report.player_state != PlayerState::Idle {
                     next.misplaced = Some(position);
-                    report.current_time = next.start;
+                    report.current_time = from;
                 } else {
                     // A seek while paused shows as `Paused` away from the start.
                     next.placed |= next.misplaced.is_some()
@@ -212,7 +216,9 @@ impl Handover {
             }
             // `Paused` does not prove that it plays: the browser player reports
             // it while loading.
-            if report.player_state == PlayerState::Playing && report.current_time != next.start {
+            if report.player_state == PlayerState::Playing
+                && ![from, next.start].contains(&report.current_time)
+            {
                 self.next = None;
             } else if next
                 .replaced
@@ -238,8 +244,17 @@ impl PlaybackSender {
             started_at: None,
             duration: None,
             misplaced: None,
+            moved: None,
             placed: false,
         });
+    }
+
+    /// Expects the next video at `position`, if it has yet to play. Call this
+    /// before the hub gets the seek.
+    pub(crate) fn expect_seek(&self, position: f64) {
+        if let Some(next) = &mut self.inner.state.lock().unwrap().handover.next {
+            next.moved = Some((position, Instant::now()));
+        }
     }
 
     /// Corrects and queues a report, unless it is about a video that is being
@@ -6176,6 +6191,17 @@ mod tests {
         let waiting = form(&connection.outbox[1].body());
         assert_eq!(waiting["req1_currentIndex"], "0");
         assert_eq!(waiting["req3__sc"], "onHasPreviousNextChanged");
+
+        // A `nowPlaying` without a list also replaces the one before it.
+        connection.handle_internal(&Incoming::Command(set_playlist(&["d"], 0)));
+        for _ in 0..2 {
+            connection.enqueue(&[Outbound::NowPlaying]);
+            let body = connection.outbox[1].body();
+            assert!(!body.contains(QUEUE_LIST_FIELD), "{body}");
+        }
+        let waiting = form(&connection.outbox[1].body());
+        assert_eq!(waiting["req2_currentIndex"], "0");
+        assert_eq!(waiting["req5_videoId"], "d");
     }
 
     #[test]
