@@ -13,12 +13,14 @@ case "$(uname -s)" in
 esac
 
 cd "$repo"
-cargo build -p vibecast-primitives-ffi --release
+target="${CARGO_TARGET_DIR:-target}"
+# Not --release: release builds are stripped, which removes the UniFFI metadata.
+cargo build -p vibecast-primitives-ffi
 cargo run -p uniffi-bindgen -- generate \
-  --library "target/release/$lib" \
+  --library "$target/debug/$lib" \
   --language python \
   --out-dir "$here/generated"
 
 # The generated module loads the native library from its own directory.
-cp "target/release/$lib" "$here/generated/"
+cp "$target/debug/$lib" "$here/generated/"
 echo "Wrote bindings + $lib to $here/generated/"

@@ -10,8 +10,8 @@
 //! ```
 //!
 //! [`CastCodec`] implements [`tokio_util::codec`] `Encoder`/`Decoder` for
-//! streaming use over a TLS connection; [`encode_frame`]/[`decode_frame`] are
-//! convenience helpers for single, fully-buffered frames (tests, golden files).
+//! streaming use over a TLS connection; [`encode_frame`] and [`parse_frame`] work
+//! on plain byte buffers, for callers without a tokio stream.
 
 use bytes::{Buf, BufMut, BytesMut};
 use prost::Message;
@@ -64,35 +64,42 @@ impl Decoder for CastCodec {
     type Error = FramingError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < PREFIX_LEN {
-            return Ok(None);
+        if let Some((message, consumed)) = parse_frame(src)? {
+            src.advance(consumed);
+            return Ok(Some(message));
         }
-
-        let mut prefix = [0u8; PREFIX_LEN];
-        prefix.copy_from_slice(&src[..PREFIX_LEN]);
-        let length = u32::from_be_bytes(prefix) as usize;
-
-        if length == 0 {
-            return Err(FramingError::ZeroLength);
-        }
-        if length > MAX_MESSAGE_SIZE {
-            return Err(FramingError::TooLarge { size: length });
-        }
-        if src.len() < PREFIX_LEN + length {
+        if let Some(length) = payload_len(src)? {
             // Reserve so the transport can fill the rest of the frame in one go.
             src.reserve(PREFIX_LEN + length - src.len());
-            return Ok(None);
         }
-
-        src.advance(PREFIX_LEN);
-        let payload = src.split_to(length);
-        let message =
-            CastMessage::decode(&payload[..]).map_err(|source| FramingError::Malformed {
-                size: length,
-                source,
-            })?;
-        Ok(Some(message))
+        Ok(None)
     }
+}
+
+/// The payload length that a frame declares, or `None` before its prefix is complete.
+fn payload_len(src: &[u8]) -> Result<Option<usize>, FramingError> {
+    let Some(prefix) = src.first_chunk::<PREFIX_LEN>() else {
+        return Ok(None);
+    };
+    match u32::from_be_bytes(*prefix) as usize {
+        0 => Err(FramingError::ZeroLength),
+        size if size > MAX_MESSAGE_SIZE => Err(FramingError::TooLarge { size }),
+        size => Ok(Some(size)),
+    }
+}
+
+/// Decode the frame at the front of `src`. Returns the message and how many bytes
+/// the frame takes, or `None` if `src` does not hold a whole frame yet.
+pub fn parse_frame(src: &[u8]) -> Result<Option<(CastMessage, usize)>, FramingError> {
+    let Some(size) = payload_len(src)? else {
+        return Ok(None);
+    };
+    let Some(payload) = src.get(PREFIX_LEN..PREFIX_LEN + size) else {
+        return Ok(None);
+    };
+    let message =
+        CastMessage::decode(payload).map_err(|source| FramingError::Malformed { size, source })?;
+    Ok(Some((message, PREFIX_LEN + size)))
 }
 
 impl Encoder<CastMessage> for CastCodec {
@@ -100,14 +107,6 @@ impl Encoder<CastMessage> for CastCodec {
 
     fn encode(&mut self, item: CastMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
         put_frame(&item, dst)
-    }
-}
-
-impl Encoder<&CastMessage> for CastCodec {
-    type Error = FramingError;
-
-    fn encode(&mut self, item: &CastMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        put_frame(item, dst)
     }
 }
 
@@ -135,9 +134,8 @@ pub fn encode_frame(msg: &CastMessage) -> Result<Vec<u8>, FramingError> {
 ///
 /// Trailing bytes after the first frame are ignored.
 pub fn decode_frame(frame: &[u8]) -> Result<CastMessage, FramingError> {
-    let mut buf = BytesMut::from(frame);
-    match CastCodec.decode(&mut buf)? {
-        Some(msg) => Ok(msg),
+    match parse_frame(frame)? {
+        Some((msg, _)) => Ok(msg),
         None => Err(FramingError::Truncated),
     }
 }

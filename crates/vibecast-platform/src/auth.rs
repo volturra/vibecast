@@ -429,7 +429,7 @@ async fn read_token_file(path: &Path) -> Result<String, PlatformError> {
         &raw,
         format_args!("external auth token file {}", path.display()),
     )
-    .map_err(PlatformError::AuthProvider)
+    .map_err(|error| PlatformError::AuthProvider(error.to_string()))
 }
 
 async fn resolve_bearer_token(
@@ -441,7 +441,7 @@ async fn resolve_bearer_token(
         None => static_token
             .map(|token| {
                 vibecast_security::normalize_bearer_token(token, "external auth bearer_token")
-                    .map_err(PlatformError::AuthProvider)
+                    .map_err(|error| PlatformError::AuthProvider(error.to_string()))
             })
             .transpose(),
     }

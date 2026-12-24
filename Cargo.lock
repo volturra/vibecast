@@ -1500,9 +1500,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "libc"
-version = "0.2.186"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -1652,9 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "mdns-sd"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb75febbe5fa1837a52fdbd1c735e168286c5c645fc2ddd31526f65c49941c2e"
+version = "0.21.7"
 dependencies = [
  "fastrand",
  "flume",
@@ -2391,9 +2389,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags",
  "errno",
@@ -2827,7 +2825,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.3",
  "once_cell",
- "rustix 1.1.4",
+ "rustix 1.1.7",
  "windows-sys 0.61.2",
 ]
 
@@ -3686,6 +3684,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "vibecast-net",
  "vibecast-proto",
  "vibecast-security",
 ]
@@ -3736,6 +3735,7 @@ dependencies = [
  "axum-server",
  "base64 0.22.1",
  "hex",
+ "hyper-util",
  "md-5",
  "mdns-sd",
  "rcgen",
@@ -3743,10 +3743,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tower",
  "tracing",
+ "vibecast-net",
  "vibecast-security",
 ]
 
@@ -3785,6 +3787,7 @@ dependencies = [
  "base64 0.22.1",
  "rcgen",
  "reqwest",
+ "rustix 1.1.7",
  "rustls",
  "serde",
  "serde_json",
@@ -3967,7 +3970,7 @@ dependencies = [
  "prost",
  "rcgen",
  "reqwest",
- "rustix 1.1.4",
+ "rustix 1.1.7",
  "rustls",
  "rustls-pki-types",
  "serde",

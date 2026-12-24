@@ -106,13 +106,14 @@ Cargo workspace of focused crates under `crates/`. Layering is strict:
 
 ```
 vibecast-proto        CastV2 protobuf + length-prefixed framing          (leaf)
-vibecast-security     Device-auth material + TLS cert rotation           (leaf)
-vibecast-cast         CastV2 TLS transport: connection actor             (proto, security)
-vibecast-discovery    Cast identity/TXT + eureka HTTP/HTTPS; mDNS (feat) (security)
+vibecast-net          IP classification, URL hosts, connection eviction  (leaf)
+vibecast-security     Device-auth material + TLS cert rotation           (proto)
+vibecast-cast         CastV2 TLS transport: connection actor             (proto, security, net)
+vibecast-discovery    Cast identity/TXT + eureka HTTP/HTTPS; mDNS (feat) (security, net)
 vibecast-messages     Cast JSON message models (serde)                   (leaf)
 vibecast-settings     Typed app schemas + persisted live settings         (leaf)
 vibecast-player-api   Player/proxy seams + wire protocol + manifest utils (messages, settings)
-vibecast-sdk          Stable app-author SDK (+ capabilities/settings)     (messages, settings)
+vibecast-sdk          Stable app-author SDK (+ capabilities/settings)     (messages, net, settings)
 vibecast-apps-*       Bundled apps (SVT Play, TV4 Play, Viaplay, Prime, DAZN) (sdk ONLY)
 vibecast-bridge       Player bridge: registration + routing + proxy      (player-api, sdk, settings)
 vibecast-core         Receiver runtime: device hub + coordinator         (proto, cast, messages, player-api, sdk, settings)
@@ -129,7 +130,7 @@ Two UniFFI facades sit over the workspace, each a thin, purpose-shaped view —
 Android/iOS frontends; `vibecast-primitives-ffi` exposes the reusable *Google
 Cast building blocks* (`CertBundle`/device-auth reply, frame parse/serialize,
 payload decode, `CastAdvertiser`) to foreign languages. The primitives facade
-depends **only on the extractable Cast layer** (`proto`/`security`/`discovery`,
+depends **only on the extractable Cast layer** (`proto`/`net`/`security`/`discovery`,
 never platform/receiver/apps/bridge) so it can move with that layer if the Cast
 implementation is ever split into a standalone crate. Its first consumer is the
 `tools/capture/` dev tool (see below).
@@ -142,10 +143,10 @@ be reused independently of vibecast's apps/bridge/branding.
 
 `vibecast-discovery` always exposes the portable `CastAdvertisement`
 identity/TXT + eureka endpoints; the `mdns-sd` responder (`MdnsResponder`) is
-behind an `mdns` cargo feature that only `vibecast-cli` enables, so the
-`vibecast-ffi` cdylib never links `mdns-sd` (it advertises via `PlayerObserver`
-facts). The reported LAN IP is injected via `PlatformInputs.local_ip`
-(`None` = derive from the routed interface).
+behind an `mdns` cargo feature that `vibecast-cli`, `vibecast-audio-daemon` and
+`vibecast-primitives-ffi` enable but `vibecast-ffi` does not, so its cdylib never links `mdns-sd` (it advertises via `PlayerObserver`
+facts). Senders are told the address they connected to; the fallback for that is
+injected via `PlatformInputs.local_ip` (`None` = derive from the routed interface).
 
 **App crates depend ONLY on `vibecast-sdk`.** No transport, TLS, or bridge
 types leak into app code. To add an app, model it on `vibecast-apps-svtplay`
@@ -213,8 +214,9 @@ Third-party actions are SHA-pinned; don't unpin. Linux binaries need glibc ≥
 ## Invariants
 
 - **`#![forbid(unsafe_code)]`** in every library crate. Do not relax this. The
-  sole exception is `vibecast-ffi`: `uniffi::setup_scaffolding!()` emits
-  `unsafe extern "C"` scaffolding, so it uses `#![deny(unsafe_code)]` instead
+  only exceptions are `vibecast-ffi` and `vibecast-primitives-ffi`:
+  `uniffi::setup_scaffolding!()` emits `unsafe extern "C"` scaffolding, so they
+  use `#![deny(unsafe_code)]` instead
   (still forbids hand-written unsafe; the generated code carries its own
   `#[allow]`). No hand-written `unsafe` is permitted anywhere.
 - **No secrets in logs/tracing.** Never log tokens, license challenges/responses,
@@ -236,6 +238,8 @@ Third-party actions are SHA-pinned; don't unpin. Linux binaries need glibc ≥
 - Edition 2021, `rust-version = "1.87"` (UniFFI 0.32 floor), `max_width = 100` (rustfmt).
 - Workspace deps declared once in the root `[workspace.dependencies]`; crates
   inherit via `xxx.workspace = true`. Add new deps there, not per-crate.
+- `vendor/mdns-sd/` is a patched copy of a crates.io crate, used through
+  `[patch.crates-io]`. Read its `VIBECAST.md` before you change or update it.
 - `publish = false` workspace-wide (unpublished internal crates).
 - Deny `rsa` crate (`deny.toml`) — device auth uses pre-harvested static signatures,
   not runtime RSA signing (avoids RUSTSEC-2023-0071 Marvin attack).

@@ -1,8 +1,7 @@
 //! TLS server configuration with in-memory, hot-swappable certificates.
 //!
 //! A [`CertResolver`] holds the current [`CertifiedKey`] behind an [`ArcSwap`],
-//! so certificate rotation is a lock-free atomic store with zero downtime and
-//! no temp files.
+//! so certificate rotation is a lock-free atomic store.
 
 use std::sync::Arc;
 
@@ -48,33 +47,14 @@ impl ResolvesServerCert for CertResolver {
     }
 }
 
-struct StaticCertResolver(Arc<CertifiedKey>);
-
-impl std::fmt::Debug for StaticCertResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StaticCertResolver").finish_non_exhaustive()
-    }
-}
-
-impl ResolvesServerCert for StaticCertResolver {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(&self.0))
-    }
-}
-
-fn server_config_builder(
-) -> Result<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>, SecurityError> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| SecurityError::Tls(e.to_string()))
-}
-
 /// Build a `ServerConfig` that resolves its certificate via `resolver`.
 ///
 /// No client authentication is required (matching a real Cast receiver).
 pub fn server_config(resolver: Arc<dyn ResolvesServerCert>) -> Result<ServerConfig, SecurityError> {
-    let config = server_config_builder()?
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| SecurityError::Tls(e.to_string()))?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     Ok(config)
@@ -83,13 +63,9 @@ pub fn server_config(resolver: Arc<dyn ResolvesServerCert>) -> Result<ServerConf
 /// Build a fixed single-certificate `ServerConfig` for one bundle.
 ///
 /// Pairing this config with the bundle's `AuthMaterial` lets TLS accept and
-/// DeviceAuth swap certificates atomically with zero cross-rotation skew.
+/// DeviceAuth swap certificates atomically.
 pub fn server_config_for_bundle(bundle: &CertificateBundle) -> Result<ServerConfig, SecurityError> {
-    let key = Arc::new(certified_key(bundle)?);
-    let config = server_config_builder()?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(StaticCertResolver(key)));
-    Ok(config)
+    server_config(CertResolver::new(bundle)?)
 }
 
 pub(crate) fn certified_key(bundle: &CertificateBundle) -> Result<CertifiedKey, SecurityError> {
@@ -103,9 +79,9 @@ pub(crate) fn certified_key(bundle: &CertificateBundle) -> Result<CertifiedKey, 
     Ok(ck)
 }
 
-fn load_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SecurityError> {
-    // Parses the first PKCS#8/PKCS#1/SEC1 private-key block (rustls-pki-types'
-    // PemObject replaces the now-unmaintained rustls-pemfile crate).
+pub(crate) fn load_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SecurityError> {
+    // Parses the first PKCS#8/PKCS#1/SEC1 private-key block. The parser's error
+    // can quote the input, which is the key itself, so its text is dropped.
     PrivateKeyDer::from_pem_slice(pem)
-        .map_err(|e| SecurityError::Tls(format!("private key read: {e}")))
+        .map_err(|_| SecurityError::Tls("private key is not a valid PEM private key".into()))
 }

@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -81,9 +82,10 @@ pub struct ReceiverParams {
     pub player_settings: PlayerSettings,
     /// Shared TLS cert resolver (rotation updates this once for all receivers).
     pub resolver: Arc<CertResolver>,
-    /// Active certificate bundle (device-auth material + digest source).
+    /// Active certificate bundle: the CastV2 TLS certificate, the device-auth
+    /// material and the eureka `public_key`.
     pub bundle: CertificateBundle,
-    /// Device-auth CRL, if any.
+    /// Device-auth CRL. Without one, the CRL in `bundle` is used, if any.
     pub crl: Option<Vec<u8>>,
     /// Optional dynamic device-auth signer overriding static bundle signatures.
     pub signer: Option<Arc<dyn DeviceAuthSigner>>,
@@ -135,7 +137,8 @@ struct Advertiser {
 }
 
 impl Advertiser {
-    /// Stop advertising asynchronously so mDNS goodbye timeout never blocks a Tokio worker.
+    /// Stop advertising on a blocking thread, since stopping waits for the mDNS
+    /// daemons.
     async fn stop(&mut self) {
         #[cfg(feature = "mdns")]
         if let Some(mut responder) = self.responder.take() {
@@ -147,7 +150,7 @@ impl Advertiser {
     }
 }
 
-/// A cheaply-cloneable handle for pushing certificate-rotation updates into a
+/// A cloneable handle for pushing certificate-rotation updates into a
 /// running receiver from an external rotation loop.
 #[derive(Clone)]
 pub struct RotationHandle {
@@ -170,8 +173,7 @@ impl RotationHandle {
         if let Err(error) = self.eureka.update_certificate(&auth.bundle) {
             tracing::warn!(%error, "failed to update eureka public key on rotation");
         }
-        self.cast_server
-            .try_update_auth_with_config(tls_config, auth);
+        self.cast_server.update_auth(tls_config, auth);
     }
 }
 
@@ -196,6 +198,9 @@ pub struct RunningReceiver {
     pub instance_name: String,
     /// Cast TXT record key/value pairs, for frontend-owned registration.
     pub txt: Vec<(String, String)>,
+    /// App-ID labels to register as DNS-SD subtypes (`_<label>._sub`), for
+    /// frontend-owned registration.
+    pub mdns_subtypes: Vec<String>,
 }
 
 impl RunningReceiver {
@@ -274,8 +279,15 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
     };
     let adv_subtypes = registry.mdns_subtypes();
 
-    // TLS configs backed by the shared resolver, so a single rotation updates all.
-    let cast_tls = server_config(resolver.clone())?;
+    // The CastV2 server builds its TLS config from the same bundle as device auth.
+    let (events_tx, events_rx) = mpsc::channel(64);
+    let auth = AuthMaterial {
+        bundle: bundle.clone(),
+        crl,
+        signer,
+    };
+    let cast_server = Arc::new(CastServer::new(auth, events_tx)?);
+    // Backed by the shared resolver, so a rotation reaches it too.
     let eureka_tls = server_config(resolver)?;
 
     // Bind all listeners up front (before spawning tasks). A `0` port binds an
@@ -287,7 +299,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
             port: cast_port,
             source,
         })?;
-    let cast_port = local_port(&cast_listener, cast_port);
+    let cast_port = local_port(cast_listener.local_addr(), cast_port);
 
     let eureka = Arc::new(EurekaServer::new(&bundle, eureka_identity)?);
     let eureka_http_listener = TcpListener::bind((bind_host.as_str(), eureka_http_port))
@@ -297,7 +309,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
             port: eureka_http_port,
             source,
         })?;
-    let eureka_http_port = local_port(&eureka_http_listener, eureka_http_port);
+    let eureka_http_port = local_port(eureka_http_listener.local_addr(), eureka_http_port);
     let eureka_https_listener =
         std::net::TcpListener::bind((bind_host.as_str(), eureka_https_port)).map_err(|source| {
             ReceiverError::Bind {
@@ -306,26 +318,22 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
                 source,
             }
         })?;
-    eureka_https_listener
-        .set_nonblocking(true)
-        .map_err(|source| ReceiverError::Bind {
-            what: "eureka https",
-            port: eureka_https_port,
-            source,
-        })?;
-    let eureka_https_port = eureka_https_listener
-        .local_addr()
-        .map(|addr| addr.port())
-        .unwrap_or(eureka_https_port);
+    let eureka_https_port = local_port(eureka_https_listener.local_addr(), eureka_https_port);
 
     // Start mDNS advertising (offloading synchronous registration to a blocking
     // thread) before spawning background server/hub tasks so an mDNS failure
-    // cleanly drops the bound listeners with zero orphaned tasks.
-    let advertisement = CastAdvertisement::new(&adv_name, &adv_model, &adv_id, cast_port)
+    // drops the bound listeners and leaves no task running.
+    #[cfg_attr(not(feature = "mdns"), allow(unused_mut))]
+    let mut advertisement = CastAdvertisement::new(&adv_name, &adv_model, &adv_id, cast_port)
         .with_capabilities(adv_caps)
         .with_subtypes(adv_subtypes);
+    #[cfg(feature = "mdns")]
+    if let Some(ip) = cast_listener.local_addr().ok().map(|addr| addr.ip()) {
+        advertisement = advertisement.with_bind_ip(ip);
+    }
     let instance_name = advertisement.instance().to_string();
     let txt = txt_pairs(&advertisement);
+    let mdns_subtypes = advertisement.subtypes().to_vec();
     #[cfg(feature = "mdns")]
     let responder = if advertise_mdns {
         Some(
@@ -340,8 +348,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
     };
     #[cfg(not(feature = "mdns"))]
     if advertise_mdns {
-        let _ = advertisement;
-        tracing::debug!(
+        tracing::warn!(
             "advertise_mdns is set but the `mdns` feature is not compiled in; \
              relying on frontend-owned discovery"
         );
@@ -378,14 +385,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         }));
     }
 
-    // CastV2 TLS server.
-    let (events_tx, events_rx) = mpsc::channel(64);
-    let auth = AuthMaterial {
-        bundle: bundle.clone(),
-        crl,
-        signer,
-    };
-    let cast_server = Arc::new(CastServer::new(cast_tls, auth, events_tx));
+    // CastV2 connection events -> hub.
     {
         let hub_handle = hub_handle.clone();
         tasks.spawn(forward(shutdown.clone(), events_rx, move |event| {
@@ -393,19 +393,31 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
             async move { hub_handle.send_server_event(event).await }
         }));
     }
-    tasks.spawn(hub.run());
+
+    // The hub itself.
+    {
+        // `RunningReceiver::shutdown` stops the hub through its mailbox first;
+        // this ends one that did not get to that in time.
+        let shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            tokio::select! {
+                () = hub.run() => {}
+                () = shutdown.cancelled() => {}
+            }
+        });
+    }
+
+    // CastV2 TLS server.
     {
         let cast_server = cast_server.clone();
         let shutdown = shutdown.clone();
         tasks.spawn(async move {
             tokio::select! {
                 () = shutdown.cancelled() => {}
-                result = cast_server.serve(cast_listener) => {
-                    if let Err(error) = result {
-                        tracing::error!(%error, "cast server stopped");
-                    }
-                }
+                () = cast_server.serve(cast_listener) => {}
             }
+            // The connections write what is queued, such as the CLOSE messages.
+            cast_server.closed().await;
         });
     }
 
@@ -456,14 +468,13 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         eureka_https_port,
         instance_name,
         txt,
+        mdns_subtypes,
     })
 }
 
-fn local_port(listener: &TcpListener, fallback: u16) -> u16 {
-    listener
-        .local_addr()
-        .map(|addr| addr.port())
-        .unwrap_or(fallback)
+/// The port of a bound listener, given its `local_addr`.
+fn local_port(addr: std::io::Result<SocketAddr>, fallback: u16) -> u16 {
+    addr.map_or(fallback, |addr| addr.port())
 }
 
 /// Pass every item of `from` to the hub until shutdown or until the hub is gone.
@@ -641,5 +652,66 @@ mod tests {
             Ok(_) => panic!("started on a taken port"),
         }
         TcpListener::bind(("127.0.0.1", cast_port)).await.unwrap();
+    }
+
+    /// The certificate that a TLS server on `port` presents.
+    async fn tls_certificate(port: u16) -> Vec<u8> {
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .tls_info(true)
+            .build()
+            .unwrap();
+        let url = format!("https://127.0.0.1:{port}/setup/eureka_info");
+        let response = client.get(url).send().await.unwrap();
+        let info = response
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .unwrap();
+        info.peer_certificate().unwrap().to_vec()
+    }
+
+    #[tokio::test]
+    async fn a_rotation_reaches_eureka() {
+        let (first, _reports) = params().await;
+        let (second, _) = params().await;
+        let resolver = Arc::clone(&first.resolver);
+        let (old, new) = (first.bundle.clone(), second.bundle);
+        let receiver = spawn(first).await.unwrap();
+        let (http, https) = (receiver.eureka_http_port, receiver.eureka_https_port);
+        let before = eureka_info(http).await;
+        assert_eq!(tls_certificate(https).await, old.peer_cert_der);
+
+        resolver.update(&new).unwrap();
+        let tls_config = vibecast_security::server_config_for_bundle(&new).unwrap();
+        let auth = AuthMaterial {
+            bundle: new.clone(),
+            crl: None,
+            signer: None,
+        };
+        receiver
+            .rotation_handle()
+            .update_auth_prevalidated(Arc::new(tls_config), auth);
+
+        let public_key = |info: &str| {
+            let (_, rest) = info.split_once(r#""public_key":""#).unwrap();
+            rest.split_once('"').unwrap().0.to_string()
+        };
+        assert_ne!(public_key(&eureka_info(http).await), public_key(&before));
+        assert_eq!(tls_certificate(https).await, new.peer_cert_der);
+        receiver.shutdown().await;
+    }
+
+    #[test]
+    fn device_info_and_mdns_agree_on_the_capabilities() {
+        use vibecast_discovery::{CAP_VIDEO_OUT, DEFAULT_AUDIO_CAPS, DEFAULT_VIDEO_CAPS};
+        use vibecast_messages::DeviceInfoResponse;
+
+        for (video, mdns) in [(true, DEFAULT_VIDEO_CAPS), (false, DEFAULT_AUDIO_CAPS)] {
+            let empty = String::new;
+            let info = DeviceInfoResponse::with_video_support(1, empty(), empty(), empty(), video);
+            let bits = u32::try_from(info.device_capabilities).unwrap();
+            assert_eq!(bits & !mdns, 0, "every bit is in the mDNS value too");
+            assert_eq!(bits & CAP_VIDEO_OUT, mdns & CAP_VIDEO_OUT);
+        }
     }
 }

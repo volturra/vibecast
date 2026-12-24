@@ -107,13 +107,16 @@ by default, or set a different path with `--certs`):
 
 Each peer certificate is only valid for a limited time. You can list several
 entries under `certs`, and vibecast uses whichever one is currently valid,
-switching automatically when it expires. When no entry is valid, senders will
+switching automatically up to an hour before it expires. When no entry is valid, senders will
 reject the device.
 
 On Android, copy the same file into the app's private storage with adb. See
 [`android/README.md`](android/README.md#install-and-provision-certificates).
 
 ## Configuration
+
+Run each host with its own data directory. Two that use copies of one have the same
+device ids, so senders mix up their receivers.
 
 Everything is optional. vibecast reads `~/.vibecast/config.toml`:
 

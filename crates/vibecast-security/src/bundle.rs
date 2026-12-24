@@ -27,7 +27,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// All cryptographic material needed for Cast device authentication and TLS.
 ///
 /// Device-auth signatures are *pre-computed* (harvested from a real device) and
-/// stored verbatim; the receiver never signs a challenge at runtime.
+/// stored verbatim. A bundle from [`from_tls_pem`](Self::from_tls_pem) has none: a
+/// `DeviceAuthSigner` answers the challenges then.
 #[derive(Clone)]
 pub struct CertificateBundle {
     /// TLS server certificate (PEM).
@@ -36,7 +37,8 @@ pub struct CertificateBundle {
     pub peer_key_pem: Vec<u8>,
     /// Peer certificate in DER (derived from `peer_cert_pem` at load time).
     pub peer_cert_der: Vec<u8>,
-    /// Manufacturing device certificate (DER).
+    /// Manufacturing device certificate (DER), or the peer certificate itself in a
+    /// bundle without signatures.
     pub device_cert_der: Vec<u8>,
     /// Intermediate CA chain, each certificate in DER.
     pub intermediate_certs_der: Vec<Vec<u8>>,
@@ -100,16 +102,11 @@ impl CertificateBundle {
         self.is_valid_at(now_unix())
     }
 
-    /// MD5 hex digest of the peer certificate DER, used for the mDNS `cd` field.
+    /// MD5 hex digest of the peer certificate DER, to identify it in logs. This is
+    /// not the mDNS `cd` value, which is the per-receiver cloud device id.
     #[must_use]
     pub fn cert_digest_md5(&self) -> String {
         hex::encode(Md5::digest(&self.peer_cert_der))
-    }
-
-    /// Lowercase SHA-256 hex digest of the peer certificate DER.
-    #[must_use]
-    pub fn peer_cert_sha256_hex(&self) -> String {
-        sha256_hex(&self.peer_cert_der)
     }
 
     /// The device certificate's SubjectPublicKeyInfo in DER, for the eureka

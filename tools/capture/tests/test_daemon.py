@@ -882,6 +882,10 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
                 {"cmd": "add", "shadow": {"name": "onn", "upstream": "10.0.30.40"}}
             )
             rt = daemon._runtimes["onn"]
+            # Name, model, id, bind address and port, as CastAdvertiser.start takes them.
+            advertised = rt._advertiser.args
+            self.assertEqual(len(advertised), 5)
+            self.assertEqual(advertised[3:], ("0.0.0.0", rt.listen_port))
             rt.tracker.on_connect(1, "10.0.10.50:12345")
             rt.tracker.cast_record(
                 1,
@@ -2448,20 +2452,34 @@ class TestCastPayloadDecodingAndConnectDowngrade(unittest.TestCase):
                 )
             )
 
+            # A device auth challenge that the bundle cannot decode gets no reply.
+            auth_frame = vc.serialize_frame(
+                vc.CastMessage(
+                    protocol_version=0,
+                    source_id="sender-1",
+                    destination_id="receiver-0",
+                    namespace="urn:x-cast:com.google.cast.tp.deviceauth",
+                    payload_type=vc.PayloadType.BINARY,
+                    payload_utf8=None,
+                    payload_binary=b"\xff",
+                )
+            )
+
             proxy = cap.CastProxy(
-                mock.Mock(),
+                SimpleNamespace(device_auth_reply=lambda _challenge: None),
                 "10.0.30.40",
                 8009,
                 device_info={"friendlyName": "onn [capture]"},
             )
 
             s_reader = asyncio.StreamReader()
-            s_reader.feed_data(raw_ext + connect_frame)
+            s_reader.feed_data(auth_frame + raw_ext + connect_frame)
             s_reader.feed_eof()
             s_writer = _FakeWriter()
             up_writer = _FakeWriter()
             await proxy._sender_to_upstream(1, s_reader, s_writer, up_writer)
 
+            self.assertEqual(s_writer.writes, [])
             self.assertEqual(len(up_writer.writes), 2)
             self.assertEqual(up_writer.writes[0], raw_ext)
             rewritten_connect = vc.try_parse_frame(up_writer.writes[1])

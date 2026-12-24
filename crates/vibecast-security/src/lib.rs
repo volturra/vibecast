@@ -3,7 +3,8 @@
 //! - [`CertificateStore`] loads the manifest JSON and selects the active
 //!   [`CertificateBundle`], rotating as certificates expire.
 //! - [`build_auth_response`] / [`build_auth_error`] build the binary
-//!   `DeviceAuthMessage` for the deviceauth namespace (static signatures).
+//!   `DeviceAuthMessage` for the deviceauth namespace (static signatures);
+//!   [`answer_challenge`] picks one for a sender's challenge.
 //! - [`CertResolver`] / [`server_config`] provide a rustls TLS server config
 //!   with lock-free, hot-swappable certificates.
 
@@ -14,15 +15,17 @@ mod bundle;
 mod error;
 mod store;
 mod tls;
+mod token;
 
 #[cfg(test)]
 mod tests;
 
-pub use auth::{build_auth_error, build_auth_response, normalize_bearer_token};
+pub use auth::{answer_challenge, build_auth_error, build_auth_response, parse_challenge};
 pub use bundle::{now_unix, sha256_hex, CertificateBundle};
 pub use error::SecurityError;
-pub use store::CertificateStore;
+pub use store::{CertificateStore, ROTATE_BEFORE_EXPIRY_SECS};
 pub use tls::{server_config, server_config_for_bundle, CertResolver};
+pub use token::{normalize_bearer_token, TokenError};
 
 // Re-export the deviceauth enums so callers configure auth without depending on
 // vibecast-proto directly.

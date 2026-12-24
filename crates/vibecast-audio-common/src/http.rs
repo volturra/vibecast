@@ -93,7 +93,7 @@ pub struct ValidatedHttpResponse {
     pub response: reqwest::Response,
 }
 
-/// Execute an HTTP request across up to [`MAX_REDIRECT_HOPS`] redirects using
+/// Execute an HTTP request across up to `MAX_REDIRECT_HOPS` redirects using
 /// `build_hardened_http_client(..., 0, timeout)` (`SsrfSafeResolver`), validating
 /// every hop with `validate_outbound_url` + `validate_outbound_dns` and stripping
 /// custom headers on cross-origin redirects.

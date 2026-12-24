@@ -1,6 +1,6 @@
 [package]
 name = "vibecast-net"
-description = "Zero-dependency IP classification, loopback checks, and URL host formatting helpers"
+description = "Zero-dependency IP classification, loopback checks, URL host formatting, and connection eviction helpers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
