@@ -18,8 +18,8 @@ use thiserror::Error;
 use tokio::sync::{mpsc, watch, Notify};
 use url::Url;
 use vibecast_sdk::{
-    try_read_body_bounded, BodyError, IdleReason, PlaybackState, PlayerState, ReceiverContext,
-    VolumeState,
+    try_read_body_bounded, BodyError, IdleReason, PlaybackController, PlaybackState, PlayerState,
+    ReceiverContext, VolumeState,
 };
 
 use crate::{cancelled, plausible_progress, QueueAction, QueueState};
@@ -42,7 +42,8 @@ pub(crate) enum PlaybackEvent {
     },
     /// The first `count` commands from the Lounge have been carried out, or
     /// were superseded by a later one. If `failed`, the video the last of them
-    /// picked could not be resolved, and playback is being stopped.
+    /// picked could not be resolved, and playback is being stopped, unless a
+    /// newer Cast LOAD arrived.
     CommandsDone { count: u64, failed: bool },
 }
 
@@ -52,6 +53,8 @@ struct PlaybackQueueState {
     queue: VecDeque<PlaybackEvent>,
     /// Number of `Loaded` events sent; the latest is numbered with it.
     loads: u64,
+    /// The controller the latest of those LOADs came with.
+    controller: Option<Arc<dyn PlaybackController>>,
     closed: bool,
 }
 
@@ -281,11 +284,18 @@ impl PlaybackSender {
 
     /// Announces a video a Cast sender is loading directly, and returns the
     /// number to pass to [`Self::send_load_ended`]. Events queued before it are
-    /// about media it replaced, so they are dropped.
-    pub(crate) fn send_loaded(&self, video_id: String, start_time: f64) -> u64 {
+    /// about media it replaced, so they are dropped. `controller` is the one that
+    /// came with the LOAD.
+    pub(crate) fn send_loaded(
+        &self,
+        video_id: String,
+        start_time: f64,
+        controller: Arc<dyn PlaybackController>,
+    ) -> u64 {
         let load = {
             let mut state = self.inner.state.lock().unwrap();
             state.loads += 1;
+            state.controller = Some(controller);
             let load = state.loads;
             if state.closed {
                 return load;
@@ -302,9 +312,11 @@ impl PlaybackSender {
         load
     }
 
-    /// The number of the last Cast LOAD announced, or 0.
-    pub(crate) fn loads(&self) -> u64 {
-        self.inner.state.lock().unwrap().loads
+    /// The number of the last Cast LOAD announced and the controller it came
+    /// with, or 0 and `None`.
+    pub(crate) fn latest_load(&self) -> (u64, Option<Arc<dyn PlaybackController>>) {
+        let state = self.inner.state.lock().unwrap();
+        (state.loads, state.controller.clone())
     }
 
     pub(crate) fn send_load_ended(&self, load: u64, failure: Option<IdleReason>) {
@@ -669,8 +681,8 @@ pub(crate) struct LoungeConnection {
     commands_sent: u64,
     /// `CurrentMedia::cpn` of the last selection sent to the player.
     sent_cpn: String,
-    /// True from the moment this app stops playback until the hub reports that
-    /// stop or a Cast sender loads a video.
+    /// True from the moment this app stops playback until the hub reports that it
+    /// has no media or a Cast sender loads a video.
     stopping: bool,
     /// Whether the hub has media a sender can stop: its last report named a
     /// video, or a Cast LOAD was announced since.
@@ -1425,7 +1437,8 @@ impl LoungeConnection {
                 ControlFlow::Continue(())
             }
             PlaybackEvent::CommandsDone { count, failed } => {
-                self.stopping |= failed;
+                // The hub drops a stop that is older than a Cast LOAD.
+                self.stopping |= failed && !matches!(self.current.loading, Some(Loading::Cast(_)));
                 if matches!(self.current.loading, Some(Loading::Command(sent)) if sent <= count) {
                     self.finish_loading(failed.then_some(IdleReason::Error));
                 }
@@ -1461,11 +1474,12 @@ impl LoungeConnection {
     fn command_for_stop(&mut self, state: &PlaybackState) -> Option<LoungeCommand> {
         let hub_stop = state.content_id.is_none();
         let had_media = std::mem::replace(&mut self.hub_has_media, !hub_stop);
+        let own = self.stopping;
+        // Also if a LOAD failed: the hub dropped a stop that was older than it.
+        self.stopping &= !hub_stop;
         if state.idle_reason != Some(IdleReason::Cancelled) {
             return None;
         }
-        let own = self.stopping;
-        self.stopping &= !hub_stop;
         if own || !had_media {
             return None;
         }
@@ -5362,7 +5376,11 @@ mod tests {
     fn a_direct_load_replaces_queued_reports_and_is_never_evicted() {
         let (tx, mut rx) = playback_channel(2);
         tx.send(&mut report(Some("a"), PlayerState::Playing, None));
-        tx.send_loaded("b".into(), 4.0);
+        tx.send_loaded(
+            "b".into(),
+            4.0,
+            Arc::new(crate::tests::RecordingPlayback::default()),
+        );
         for _ in 0..3 {
             tx.send(&mut report(
                 Some("b"),
@@ -5450,6 +5468,27 @@ mod tests {
             )),
             PlaybackAction::Advance { .. }
         ));
+    }
+
+    /// The hub drops a stop that is older than a Cast LOAD, so it reports none.
+    #[tokio::test]
+    async fn a_stop_the_hub_dropped_is_not_awaited() {
+        // The video the remote picked failed just after that LOAD arrived.
+        let (mut connection, command_tx) = loading_b_over_a().await;
+        let failed = PlaybackEvent::CommandsDone {
+            count: 1,
+            failed: true,
+        };
+        let _ = connection.process_event(failed, &command_tx).await;
+        assert!(!connection.stopping);
+
+        // The remote stopped, and the LOAD failed before it was announced.
+        let mut connection = after_commands(&[set_playlist(&["a"], 0), LoungeCommand::Stop]);
+        assert!(connection.stopping);
+        let error = report(None, PlayerState::Idle, Some(IdleReason::Error));
+        let event = PlaybackEvent::Report(error);
+        let _ = connection.process_event(event, &command_tx).await;
+        assert!(!connection.stopping);
     }
 
     /// The remote selects `video_ids[0]` while "a" plays; its resolve runs.

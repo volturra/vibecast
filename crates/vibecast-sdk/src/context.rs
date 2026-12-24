@@ -51,6 +51,14 @@ pub trait PlaybackController: Send + Sync {
     /// [`pause`](Self::pause) and [`seek`](Self::seek) set how it will start
     /// (see `seek` for the exception).
     async fn load(&self, media: PlaybackMedia);
+    /// [`Self::load`], unless a sender's `LOAD` is newer than this controller;
+    /// [`Self::stop_current`] has the rule. The default always loads.
+    ///
+    /// Whether or not this loads the media, a [`seek`](Self::seek) that the same
+    /// callback makes afterwards applies to the current media.
+    async fn replace_current(&self, media: PlaybackMedia) {
+        self.load(media).await;
+    }
     /// Resume playback.
     async fn play(&self);
     /// Pause playback.
@@ -59,15 +67,25 @@ pub trait PlaybackController: Send + Sync {
     ///
     /// Awaited inside [`AppSession::on_playback_update`](crate::AppSession::on_playback_update),
     /// this is about the media of that update and does nothing if other media was
-    /// loaded since, except by that callback itself. From anywhere else, such as a
-    /// task the callback spawned, it applies to the current media.
+    /// loaded since, unless that callback itself called [`load`](Self::load) or
+    /// [`replace_current`](Self::replace_current) first. From anywhere else, such as
+    /// a task the callback spawned, it applies to the current media.
     async fn seek(&self, position: f64);
     /// Stop playback and clear the current media.
     async fn stop(&self);
-    /// [`Self::stop`], unless media was loaded after the hub made the callback
-    /// this controller came from. A controller from
-    /// [`AppSession::resolve_media`](crate::AppSession::resolve_media) is about
-    /// the load being resolved. The default stops whatever is current.
+    /// [`Self::stop`], unless a sender's `LOAD` reached the hub after it made the
+    /// callback this controller came from. A `LOAD` that failed or was given up
+    /// before its media was ready for the player does not count. Media the app
+    /// loaded itself is stopped.
+    ///
+    /// A controller from
+    /// [`AppSession::resolve_media`](crate::AppSession::resolve_media) knows of
+    /// the `LOAD` being resolved. For a command sent outside a callback, use the
+    /// controller of the newest `LOAD` that the app took into account when it
+    /// decided on the command. With a controller from a later `LOAD`, the command
+    /// would end that `LOAD`.
+    ///
+    /// The default stops whatever is current.
     async fn stop_current(&self) {
         self.stop().await;
     }

@@ -88,7 +88,7 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 tokio::task_local! {
     /// The load whose state the running `on_playback_update` was given, until
-    /// that callback loads something else. A seek it makes is about that media.
+    /// that callback asks for another load. A seek it makes is about that media.
     static UPDATED_LOAD: Cell<Option<u64>>;
 }
 
@@ -144,8 +144,11 @@ struct HubPlaybackController {
 #[async_trait]
 impl PlaybackController for HubPlaybackController {
     async fn load(&self, media: PlaybackMedia) {
-        let _ = UPDATED_LOAD.try_with(|load| load.set(None));
-        self.send(AppPlaybackCommand::Load(Box::new(media))).await;
+        self.send_load(media, None).await;
+    }
+
+    async fn replace_current(&self, media: PlaybackMedia) {
+        self.send_load(media, Some(self.load_id)).await;
     }
 
     async fn play(&self) {
@@ -161,12 +164,13 @@ impl PlaybackController for HubPlaybackController {
     }
 
     async fn stop(&self) {
-        self.send(AppPlaybackCommand::Stop { about: None }).await;
+        self.send(AppPlaybackCommand::Stop { newest_known: None })
+            .await;
     }
 
     async fn stop_current(&self) {
-        let about = Some(self.load_id);
-        self.send(AppPlaybackCommand::Stop { about }).await;
+        let newest_known = Some(self.load_id);
+        self.send(AppPlaybackCommand::Stop { newest_known }).await;
     }
 
     async fn set_volume(&self, level: f64, muted: bool) {
@@ -176,6 +180,16 @@ impl PlaybackController for HubPlaybackController {
 }
 
 impl HubPlaybackController {
+    async fn send_load(&self, media: PlaybackMedia, newest_known: Option<u64>) {
+        let _ = UPDATED_LOAD.try_with(|load| load.set(None));
+        let media = Box::new(media);
+        self.send(AppPlaybackCommand::Load {
+            media,
+            newest_known,
+        })
+        .await;
+    }
+
     async fn control(&self, control: AppControl) {
         let about = UPDATED_LOAD.try_with(Cell::get).ok().flatten();
         self.send(AppPlaybackCommand::Control { control, about })
@@ -222,15 +236,19 @@ struct AppPlaybackEvent {
 }
 
 enum AppPlaybackCommand {
-    Load(Box<PlaybackMedia>),
+    Load {
+        media: Box<PlaybackMedia>,
+        /// See [`DeviceHub::has_newer_sender_load`].
+        newest_known: Option<u64>,
+    },
     Control {
         control: AppControl,
         /// The load this answers a playback update about, if it does.
         about: Option<u64>,
     },
     Stop {
-        /// The only load this may stop, if it is about one.
-        about: Option<u64>,
+        /// See [`DeviceHub::has_newer_sender_load`].
+        newest_known: Option<u64>,
     },
     SetVolume {
         level: f64,
@@ -407,6 +425,11 @@ struct Session {
     load_id: u64,
     /// The load being resolved or processed; its id is `load_id`.
     pending_load: Option<PendingLoad>,
+    /// The id of the latest sender LOAD whose media was ready for the player.
+    played_sender_load: Option<u64>,
+    /// Held while a LOAD's `resolve_media` runs. An aborted one can go on up to
+    /// its next `.await`; its successor waits, so the app sees LOADs in order.
+    resolving: Arc<tokio::sync::Mutex<()>>,
     /// Play and pause commands, and an app's seeks, that arrived since
     /// `pending_load` started.
     held_controls: HeldControls,
@@ -963,6 +986,8 @@ impl DeviceHub {
             coordinator: Coordinator::new(self.volume.clone()),
             load_id: 0,
             pending_load: None,
+            played_sender_load: None,
+            resolving: Arc::default(),
             held_controls: HeldControls::default(),
             loaded_run: None,
             proxy_key: None,
@@ -1663,6 +1688,7 @@ impl DeviceHub {
             return;
         };
         let app = session.app.clone();
+        let resolving = session.resolving.clone();
         let ctx = self
             .callback_context(session, None)
             .with_playback_controller(self.playback_controller(transport, session.next_load_id()));
@@ -1673,6 +1699,7 @@ impl DeviceHub {
             media_category: load.media.media_category,
         };
         self.start_load(transport, Some(sender), async move {
+            let _resolving = resolving.lock().await;
             let mut media = app.resolve_media(&ctx, &load).await?;
             if media.streams.is_empty() {
                 return Err(MediaResolveError::internal("INVALID_APP_MEDIA"));
@@ -1706,6 +1733,8 @@ impl DeviceHub {
             Ok(media) => {
                 if sender.is_none() {
                     session.coordinator.media_session_id += 1;
+                } else {
+                    session.played_sender_load = Some(load_id);
                 }
                 self.start_resolved_media(&session_id, load_id, run, sender, media)
                     .await;
@@ -1715,6 +1744,24 @@ impl DeviceHub {
                 self.fail_load(&session_id, sender, &failure).await;
             }
         }
+    }
+
+    /// Whether a sender LOAD newer than `newest_known`, the newest load the app
+    /// knew of when it decided on a command, is pending or got to the player. The
+    /// command is then older than that LOAD, though it arrived later. A LOAD that
+    /// ended while pending does not count: the app may never hear of it. Commands
+    /// without `newest_known` apply to whatever is current.
+    fn has_newer_sender_load(&self, session_id: &str, newest_known: Option<u64>) -> bool {
+        let (Some(session), Some(known)) = (self.sessions.get(session_id), newest_known) else {
+            return false;
+        };
+        let pending = session.pending_load.as_ref();
+        let newest = if pending.is_some_and(|load| load.sender.is_some()) {
+            Some(session.load_id)
+        } else {
+            session.played_sender_load
+        };
+        newest.is_some_and(|newest| newest > known)
     }
 
     async fn on_app_playback(&mut self, event: AppPlaybackEvent) {
@@ -1728,25 +1775,23 @@ impl DeviceHub {
         }
 
         match command {
-            AppPlaybackCommand::Load(media) if media.streams.is_empty() => {
+            AppPlaybackCommand::Load { newest_known, .. }
+            | AppPlaybackCommand::Stop { newest_known }
+                if self.has_newer_sender_load(&session_id, newest_known) =>
+            {
+                tracing::debug!(%session_id, "dropping an app command older than a sender's LOAD");
+            }
+            AppPlaybackCommand::Load { media, .. } if media.streams.is_empty() => {
                 tracing::warn!(%session_id, "app tried to load media without streams");
             }
-            AppPlaybackCommand::Load(media) => {
+            AppPlaybackCommand::Load { media, .. } => {
                 self.start_load(&session_id, None, async move { Ok(*media) })
                     .await;
             }
             AppPlaybackCommand::Control { control, about } => {
                 self.app_control(&session_id, control, about).await;
             }
-            AppPlaybackCommand::Stop { about } => {
-                let load_id = self
-                    .sessions
-                    .get(&session_id)
-                    .map(|session| session.load_id);
-                if about.is_some() && about != load_id {
-                    tracing::debug!(%session_id, "dropping an app stop of media that was replaced");
-                    return;
-                }
+            AppPlaybackCommand::Stop { .. } => {
                 tracing::debug!(session_id = %session_id, "app requested STOP");
                 self.stop_playback(&session_id, None, 0).await;
             }

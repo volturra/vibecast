@@ -306,9 +306,11 @@ impl AppSession for YouTubeSession {
         let mut announced = AnnouncedLoad {
             playback_tx: &self.playback_tx,
             sender_load: &self.sender_load,
-            load: self
-                .playback_tx
-                .send_loaded(video_id.clone(), request.current_time),
+            load: self.playback_tx.send_loaded(
+                video_id.clone(),
+                request.current_time,
+                ctx.playback_controller(),
+            ),
             failure: Some(IdleReason::Cancelled),
         };
         let load = announced.load;
@@ -887,6 +889,14 @@ async fn run_commands(
     let mut selected_load = None;
     // The number of the last Cast LOAD the Lounge passed on.
     let mut last_load = 0;
+    // The controller to load or stop with, or `None` if the Lounge has yet to
+    // pass on the latest Cast LOAD: the command is older and would end it. If the
+    // hub has a LOAD that is not announced here yet, it drops what this controller
+    // sends.
+    let current = |last_load| {
+        let (load, controller) = playback_tx.latest_load();
+        (load <= last_load).then(|| controller.unwrap_or_else(|| playback.clone()))
+    };
     let mut queue = QueueState::default();
     let mut remote_volume = RemoteVolume::new(playback.clone(), volume_rx);
     // Commands that arrived while a video was resolving, in order.
@@ -944,17 +954,15 @@ async fn run_commands(
                 QueueAction::None | QueueAction::Edited => None,
                 QueueAction::Load(video_id, start_time) => Some((video_id, start_time)),
                 QueueAction::Stop => {
-                    // A Cast LOAD that the Lounge has not passed on yet is newer
-                    // than this stop, which would end it.
-                    if playback_tx.loads() <= last_load {
-                        playback.stop().await;
+                    if let Some(controller) = current(last_load) {
+                        controller.stop_current().await;
                     }
                     None
                 }
             },
         };
 
-        let mut failed = false;
+        let mut failed = None;
         if let Some((video_id, time)) = load {
             // This selection supersedes a Cast LOAD that still resolves.
             if let Some(replaced) = selected_load.take() {
@@ -1015,17 +1023,15 @@ async fn run_commands(
             let Some(media) = resolved else {
                 continue;
             };
-            if playback_tx.loads() > last_load {
-                // A newer Cast LOAD supersedes this video, but the Lounge has
-                // not passed it on yet. Loading or stopping now would end it.
+            let Some(controller) = current(last_load) else {
                 continue;
-            }
+            };
             match media {
                 Ok(mut media) => {
                     start
                         .apply(&mut media, prepared, &sponsorblock, &playback_tx)
                         .await;
-                    playback.load(media).await;
+                    controller.replace_current(media).await;
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -1033,13 +1039,13 @@ async fn run_commands(
                         %error,
                         "failed to resolve YouTube video"
                     );
-                    failed = true;
+                    failed = Some(controller);
                 }
             }
         }
-        playback_tx.send_commands_done(number, failed);
-        if failed {
-            playback.stop().await;
+        playback_tx.send_commands_done(number, failed.is_some());
+        if let Some(controller) = failed {
+            controller.stop_current().await;
         }
     }
 }
@@ -1091,7 +1097,7 @@ mod tests {
     use vibecast_sdk::{ChoiceOption, PlayerState};
 
     #[derive(Default)]
-    struct RecordingPlayback {
+    pub(crate) struct RecordingPlayback {
         operations: Mutex<Vec<String>>,
         loaded: Mutex<Vec<PlaybackMedia>>,
         load_notify: tokio::sync::Notify,
@@ -1099,7 +1105,10 @@ mod tests {
 
     #[async_trait]
     impl PlaybackController for RecordingPlayback {
-        async fn load(&self, media: PlaybackMedia) {
+        async fn load(&self, _media: PlaybackMedia) {
+            panic!("could replace a newer Cast LOAD");
+        }
+        async fn replace_current(&self, media: PlaybackMedia) {
             self.loaded.lock().unwrap().push(media.clone());
             self.operations
                 .lock()
@@ -1120,6 +1129,9 @@ mod tests {
                 .push(format!("seek:{position}"));
         }
         async fn stop(&self) {
+            panic!("could end a newer Cast LOAD");
+        }
+        async fn stop_current(&self) {
             self.operations.lock().unwrap().push("stop".into());
         }
         async fn set_volume(&self, level: f64, muted: bool) {
@@ -2151,7 +2163,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_remote_selection_supersedes_a_cast_load_that_still_resolves() {
-        let (_server, session, ctx, commands, playback) = slow_cast_load().await;
+        let (_server, session, ctx, commands, _) = slow_cast_load().await;
+        // The selection goes through the LOAD's own controller, so that the hub
+        // knows it is newer.
+        let playback = Arc::new(RecordingPlayback::default());
+        let ctx = ctx.with_playback_controller(playback.clone());
         let request = cast_load();
         let remote = async {
             let selection = LoungeCommand::SetVideo {
@@ -2183,14 +2199,20 @@ mod tests {
     #[tokio::test]
     async fn a_remote_selection_that_resolves_after_a_newer_cast_load_does_not_start() {
         let (server, session, _ctx, commands, playback) = slow_cast_load().await;
-        session.playback_tx.send_loaded("dQw4w9WgXcQ".into(), 5.0);
+        let announce = || {
+            let video_id = "dQw4w9WgXcQ".into();
+            session
+                .playback_tx
+                .send_loaded(video_id, 5.0, playback.clone());
+        };
+        announce();
         // The second selection fails to resolve.
         for (load, video_id) in [(2, "aqz-KE-bpKQ"), (3, "dQw4w9WgXcQ")] {
             commands.send(play_video(video_id)).await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
             // The Lounge has not passed this LOAD on by the time the
             // selection resolves.
-            session.playback_tx.send_loaded("dQw4w9WgXcQ".into(), 5.0);
+            announce();
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert!(playback.operations.lock().unwrap().is_empty());
 
@@ -2575,7 +2597,8 @@ mod tests {
         let (_cancel, cancelled) = watch::channel(false);
         let ctx = sender_context(Arc::new(vibecast_sdk::NoopSenderChannel));
         // The Lounge sent the stop before it heard of this LOAD.
-        let load = playback_tx.send_loaded("dQw4w9WgXcQ".into(), 5.0);
+        let cast = Arc::new(RecordingPlayback::default());
+        let load = playback_tx.send_loaded("dQw4w9WgXcQ".into(), 5.0, cast.clone());
         let loaded = LoungeCommand::LoadedBySender {
             load,
             video_id: "dQw4w9WgXcQ".into(),
@@ -2603,7 +2626,9 @@ mod tests {
             cancelled,
         )
         .await;
-        assert_eq!(*playback.operations.lock().unwrap(), ["play", "stop"]);
+        assert_eq!(*playback.operations.lock().unwrap(), ["play"]);
+        // The hub knows from its controller that this stop is about the LOAD.
+        assert_eq!(*cast.operations.lock().unwrap(), ["stop"]);
     }
 
     #[tokio::test]
