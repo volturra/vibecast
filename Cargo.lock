@@ -3622,10 +3622,12 @@ dependencies = [
  "futures-util",
  "reqwest",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
  "uuid",
+ "vibecast-player-api",
  "vibecast-sdk",
  "xot",
 ]
@@ -3863,6 +3865,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
+ "futures-util",
  "reqwest",
  "tempfile",
  "tokio",
@@ -3871,7 +3874,6 @@ dependencies = [
  "url",
  "uuid",
  "vibecast-audio-common",
- "vibecast-player-api",
  "vibecast-sdk",
  "xot",
 ]

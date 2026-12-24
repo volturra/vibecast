@@ -9,13 +9,15 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+vibecast-player-api = { path = "../vibecast-player-api" }
 vibecast-sdk = { path = "../vibecast-sdk" }
 
 axum = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
-tempfile = "3"
+tempfile = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process", "fs", "sync", "time", "net", "io-util"] }
 tracing = { workspace = true }
 url = { workspace = true }
