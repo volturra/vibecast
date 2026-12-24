@@ -28,8 +28,8 @@ use vibecast_core::{
     AppRegistry, DeviceHub, DeviceHubHandle, DeviceIdentity, HubClosed, HubConfig, MediaPipeline,
 };
 use vibecast_discovery::{
-    CastAdvertisement, DiscoveryError, EurekaIdentity, EurekaServer, DEFAULT_AUDIO_CAPS,
-    DEFAULT_VIDEO_CAPS,
+    cloud_device_id, CastAdvertisement, DiscoveryError, EurekaIdentity, EurekaServer,
+    DEFAULT_AUDIO_CAPS, DEFAULT_VIDEO_CAPS,
 };
 use vibecast_messages::Volume;
 use vibecast_player_api::{Player, PlayerReport, ProxyRegistrar};
@@ -235,7 +235,7 @@ impl RunningReceiver {
 /// advertising has started.
 pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverError> {
     let ReceiverParams {
-        identity,
+        mut identity,
         eureka_identity,
         registry,
         player,
@@ -262,6 +262,7 @@ pub async fn spawn(params: ReceiverParams) -> Result<RunningReceiver, ReceiverEr
         advertise_mdns,
     } = params;
 
+    identity.cloud_device_id = cloud_device_id(&identity.device_id);
     // Advertisement identity strings, captured before `identity` moves into the hub.
     let adv_name = identity.friendly_name.clone();
     let adv_model = identity.device_model.clone();

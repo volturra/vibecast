@@ -1049,6 +1049,8 @@ fn build_http_client(config: &Config, timeout: Duration) -> Result<reqwest::Clie
     reqwest::Client::builder()
         .user_agent(&config.cast.user_agent)
         .cookie_store(true)
+        // Request URLs can carry tokens, which a redirect must not pass on.
+        .referer(false)
         .timeout(timeout)
         .build()
         .map_err(PlatformError::HttpClient)
@@ -1167,6 +1169,28 @@ mod tests {
         assert_eq!(json["version"], SETTINGS_VERSION);
 
         std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_redirect_does_not_pass_on_the_url_before_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/first?token=secret", server.local_addr().unwrap());
+        let client = build_http_client(&Config::default(), Duration::from_secs(5)).unwrap();
+        let request = tokio::spawn(client.get(url).send());
+        let mut received = String::new();
+        for reply in ["302 Found\r\nLocation: /second", "200 OK"] {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let length = stream.read(&mut buffer).await.unwrap();
+            received = String::from_utf8_lossy(&buffer[..length]).into_owned();
+            let reply =
+                format!("HTTP/1.1 {reply}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+        assert!(request.await.unwrap().unwrap().status().is_success());
+        assert!(received.starts_with("GET /second "), "{received}");
+        assert!(!received.contains("secret"), "{received}");
     }
 
     fn temp_data_dir(label: &str) -> PathBuf {

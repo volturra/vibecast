@@ -22,6 +22,10 @@ pub trait SenderChannel: Send + Sync {
     async fn send_custom(&self, namespace: &str, data: Value);
     /// Broadcast to all senders subscribed to this transport.
     async fn broadcast_custom(&self, namespace: &str, data: Value);
+    /// The connection and id of the sender this is bound to, if any.
+    fn sender(&self) -> Option<(u64, &str)> {
+        None
+    }
 }
 
 /// A no-op channel for contexts without a live transport (tests, teardown).
@@ -32,6 +36,10 @@ impl SenderChannel for NoopSenderChannel {
     async fn send_custom(&self, _namespace: &str, _data: Value) {}
     async fn broadcast_custom(&self, _namespace: &str, _data: Value) {}
 }
+
+/// How long the receiver waits for the player to confirm a volume command. Until
+/// then it holds back reports of other levels.
+pub const VOLUME_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Drives playback when an app receives commands outside the Cast media
 /// namespace, as YouTube does through its Lounge connection.
@@ -89,6 +97,8 @@ pub struct ReceiverContext {
     pub device_model: String,
     /// Stable device id.
     pub device_id: String,
+    /// The Cast cloud form of `device_id`, as advertised to senders.
+    pub cloud_device_id: String,
     /// Data directory of this app, shared by its sessions on every player.
     pub data_dir: PathBuf,
     /// User-agent header apps should send.
@@ -100,7 +110,8 @@ pub struct ReceiverContext {
 }
 
 impl ReceiverContext {
-    /// Build a receiver context with default capabilities and empty header hints.
+    /// Build a receiver context with default capabilities and empty header
+    /// hints. `cloud_device_id` defaults to `device_id`.
     #[must_use]
     pub fn new(
         friendly_name: impl Into<String>,
@@ -108,10 +119,12 @@ impl ReceiverContext {
         device_id: impl Into<String>,
         data_dir: PathBuf,
     ) -> Self {
+        let device_id = device_id.into();
         Self {
             friendly_name: friendly_name.into(),
             device_model: device_model.into(),
-            device_id: device_id.into(),
+            cloud_device_id: device_id.clone(),
+            device_id,
             data_dir,
             user_agent: String::new(),
             cast_device_capabilities: String::new(),
@@ -204,6 +217,13 @@ impl AppContext {
     pub fn with_sender(mut self, sender: Arc<dyn SenderChannel>) -> Self {
         self.sender = sender;
         self
+    }
+
+    /// Whether both contexts are bound to the same sender.
+    #[must_use]
+    pub fn same_sender(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.sender, &other.sender)
+            || (self.sender.sender().is_some() && self.sender.sender() == other.sender.sender())
     }
 
     /// Bind this context to the app's live effective settings.
