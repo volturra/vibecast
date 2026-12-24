@@ -354,9 +354,18 @@ fn spawn_signer_http(
 }
 
 /// A loopback port that was free a moment ago.
+/// A free port for a process that cannot be told to pick one itself. It lies below
+/// the ports the system assigns, or another socket could get it before that process.
 fn free_port() -> u16 {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    probe.local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let offset = std::process::id().wrapping_mul(97).wrapping_add(next) % 12_000;
+        let port = 20_000 + u16::try_from(offset).unwrap();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 #[tokio::test]
@@ -1917,7 +1926,10 @@ async fn cli_serve_survives_clients_that_hold_connections_open() {
         .unwrap();
     let mut held = vec![slow_body];
     for _ in 0..80 {
-        held.push(connect().await.unwrap());
+        match connect().await {
+            Ok(conn) => held.push(conn),
+            Err(err) => panic!("{err}; signer exit status: {:?}", child.try_wait()),
+        }
     }
 
     // The signer refuses connections above its cap at once.
