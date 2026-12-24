@@ -4458,6 +4458,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_post_does_not_drop_the_batch_commands() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut connection = bound_connection(&server);
+        let commands = [
+            LoungeCommand::SetPlaylist {
+                video_ids: vec!["vid-1".into(), "vid-2".into(), "vid-3".into()],
+                current_index: 0,
+                current_time: 0.0,
+                list_id: None,
+                ctt: None,
+                player_params: None,
+            },
+            LoungeCommand::Next,
+        ];
+
+        let (command_tx, mut command_rx) = mpsc::channel(4);
+        for command in commands.clone() {
+            let flow = connection
+                .dispatch(Incoming::Command(command), &command_tx)
+                .await;
+            assert!(flow.is_continue());
+        }
+        assert!(connection.flush().await.is_err());
+
+        // The player got both commands, so it agrees with the Lounge state.
+        for command in commands {
+            assert_eq!(command_rx.try_recv().unwrap(), command);
+        }
+        assert_eq!(connection.current.video_id.as_deref(), Some("vid-2"));
+        // The next bind announces it.
+        assert!(connection.pending_has_previous_next);
+        // Replies after the failed one wait for the rebind.
+        assert_eq!(posted_forms(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn rebind_opening_batch_resends_has_previous_next_after_failed_advance() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))

@@ -1501,7 +1501,8 @@ impl AirPlaySink {
                     let empty_at_start = st.decoded_bytes == 0 && st.track_start <= 0.0;
                     if failed_status || empty_at_start {
                         if !stderr_tail.is_empty() {
-                            tracing::warn!(stderr = %stderr_tail, "ffmpeg AirPlay PCM decoder failed");
+                            let stderr = without_urls(&stderr_tail);
+                            tracing::warn!(%stderr, "ffmpeg AirPlay PCM decoder failed");
                         }
                         st.decode_failed = true;
                         let snap = mark_error_state(&mut st).then(|| st.playback.clone());
@@ -1985,9 +1986,26 @@ impl AudioBackend for AirPlaySink {
     }
 }
 
+/// ffmpeg names its input in errors, and that URL can hold a proxy token or a
+/// signature.
+fn without_urls(text: &str) -> std::borrow::Cow<'_, str> {
+    static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)https?://\S+").unwrap());
+    URL.replace_all(text, "<url>")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_errors_are_logged_without_urls() {
+        let stderr = "Error opening input file http://127.0.0.1:9/p/t/s?u=http%3A%2F%2F\
+                      127.0.0.1%3A8010%2Fmedia%2F0a0b%2Fb0%3Fv%3D1.\nConnection refused";
+        assert_eq!(
+            without_urls(stderr),
+            "Error opening input file <url>\nConnection refused"
+        );
+    }
 
     #[test]
     fn dacp_identity_matches_python_rules_and_utf8_safe() {

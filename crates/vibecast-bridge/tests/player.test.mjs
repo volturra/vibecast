@@ -336,6 +336,14 @@ test("bridge proxy URLs are rebased onto the page origin, other URLs are not", a
           },
         },
         { url: "https://cdn.example/media/other/b0", contentType: "video/mp4" },
+        {
+          url: "https://cdn.example/media/0123456789abcdef0123456789abcdef/v.mp4",
+          contentType: "video/mp4",
+        },
+        {
+          url: "http://127.0.0.1:8010/media/0123456789abcdef0123456789abcdef/b0?v=1",
+          contentType: "audio/ogg",
+        },
       ],
     },
   });
@@ -347,6 +355,13 @@ test("bridge proxy URLs are rebased onto the page origin, other URLs are not", a
   page.loads[0].reject({ severity: CRITICAL, category: 4, code: 4000, data: [] });
   await settle();
   assert.equal(page.loads[1].url, "https://cdn.example/media/other/b0");
+  page.loads[1].reject({ severity: CRITICAL, category: 4, code: 4000, data: [] });
+  await settle();
+  const token = "0123456789abcdef0123456789abcdef";
+  assert.equal(page.loads[2].url, `https://cdn.example/media/${token}/v.mp4`);
+  page.loads[2].reject({ severity: CRITICAL, category: 4, code: 4000, data: [] });
+  await settle();
+  assert.equal(page.loads[3].url, `http://192.168.1.10:8010/media/${token}/b0?v=1`);
 });
 
 test("a stream does not keep the license servers of earlier streams", async () => {

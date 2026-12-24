@@ -63,7 +63,7 @@ pub enum MediaByteError {
 /// Apps whose audio/video bytes come from an encrypted or non-HTTP backend
 /// (for example a Connect session rather than a direct CDN URL) wrap it in a
 /// [`StreamSource::ByteSource`]. The receiver exposes it over the local player
-/// bridge (`/media/{session}/{route}`) with HTTP byte-range support, or feeds
+/// bridge (`/media/{token}/{route}`) with HTTP byte-range support, or feeds
 /// it through a media processor for remote-pull sinks.
 #[async_trait]
 pub trait MediaByteSource: fmt::Debug + Send + Sync {
@@ -112,7 +112,7 @@ pub trait MediaByteSource: fmt::Debug + Send + Sync {
 ///
 /// Apps that produce raw media bytes in-process return a
 /// [`ByteSource`](StreamSource::ByteSource), which the receiver mounts on the
-/// bridge's HTTP range relay (`/media/{session}/{route}`).
+/// bridge's HTTP range relay (`/media/{token}/{route}`).
 #[derive(Debug, Clone)]
 pub enum StreamSource {
     /// Fetch (and normalize, for DASH/HLS) the manifest/media from this URL.

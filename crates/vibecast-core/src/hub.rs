@@ -44,7 +44,7 @@ use vibecast_proto::CastMessage;
 use vibecast_sdk::{
     AppContext, AppSession, LaunchCredentials, MediaResolveCode, MediaResolveError,
     MessageDisposition, NoopSenderChannel, PlaybackController, PlaybackMedia, PlaybackState,
-    PlayerCapabilities, ReceiverContext, SenderChannel, VolumeState,
+    PlayerCapabilities, ReceiverContext, SenderChannel, StreamSource, VolumeState,
 };
 use vibecast_settings::PlayerSettings;
 
@@ -1873,6 +1873,10 @@ impl DeviceHub {
         if let Some(position) = session.held_controls.position {
             media.start_time = position;
         }
+        let byte_sourced = media
+            .streams
+            .first()
+            .is_some_and(|stream| matches!(stream.source, StreamSource::ByteSource(_)));
         let media = self.attach_proxies(session_id, load_id, media_session_id, media);
         let audio_sink = self.capabilities.is_audio_only();
         let requester = sender
@@ -1893,7 +1897,13 @@ impl DeviceHub {
         let (loading, buffering) = match self.sessions.get_mut(session_id) {
             Some(session) => {
                 let coordinator = &mut session.coordinator;
-                let info = media_info(&media, media_category, audio_sink);
+                let mut info = media_info(&media, media_category, audio_sink);
+                if byte_sourced {
+                    // The proxy URL is the only credential for the raw bytes;
+                    // status goes to every sender, so keep it player-only.
+                    info.content_url = None;
+                    info.content_id = media.content_id.clone().unwrap_or_default();
+                }
                 coordinator.player_load = Some(load_id);
                 coordinator.current_media = Some(info.clone());
                 coordinator.current_time = media.start_time;

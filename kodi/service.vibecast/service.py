@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import threading
 import time
 import uuid
@@ -53,7 +54,8 @@ IDLE_REASON_FINISHED = "FINISHED"
 IDLE_REASON_ERROR = "ERROR"
 
 # Paths of the bridge's proxy routes; the session id comes next.
-BRIDGE_PROXY_PATHS = ("/license/", "/manifest/", "/media/")
+BRIDGE_PROXY_PATHS = ("/license/", "/manifest/")
+BRIDGE_MEDIA_PATH = re.compile(r"/media/[0-9a-f]{32}/b[0-9]+")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 COMMAND_TICK_SECONDS = 0.1
@@ -1129,8 +1131,10 @@ class VibecastService:
                 return False, reason
 
         if self._config.debug_logging:
+            # The path can hold a proxy token and the query a signature.
             log(
-                f"starting playback url={stream_url} protocol={protocol} session={session_id}",
+                f"starting playback host={urlparse(stream_url).netloc.rpartition('@')[2]} "
+                f"protocol={protocol} session={session_id}",
                 xbmc.LOGDEBUG,
             )
 
@@ -1469,10 +1473,11 @@ class VibecastService:
             return url
 
         parsed = urlparse(url)
-        # The receiver's proxy key starts with the session id.
+        # The receiver's proxy key starts with the session id, but media has a
+        # random token.
         is_proxied = parsed.path.startswith(
             tuple(path + session_id for path in BRIDGE_PROXY_PATHS)
-        )
+        ) or bool(BRIDGE_MEDIA_PATH.fullmatch(parsed.path))
         if not is_proxied and parsed.hostname not in LOOPBACK_HOSTS:
             return url
 

@@ -4746,17 +4746,21 @@ async fn hub_registers_rewrites_and_unregisters_byte_source_media_proxy() {
             let n = self
                 .load_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if n == 0 {
+            if n != 1 {
                 let source: Arc<dyn vibecast_sdk::MediaByteSource> =
                     Arc::new(TestBytes(bytes::Bytes::from_static(b"hello-audio")));
-                Ok(PlaybackMedia::new(
+                // `MediaInfo` names the URL of a manifest.
+                let content_type = ["audio/ogg", "application/dash+xml"][n / 2];
+                let mut media = PlaybackMedia::new(
                     &ctx.session_id,
                     vec![vibecast_sdk::PlaybackStream::byte_source(
                         source,
-                        "audio/ogg",
+                        content_type,
                     )],
                     StreamType::Buffered,
-                ))
+                );
+                media.content_id = (n == 2).then(|| "own-id".to_string());
+                Ok(media)
             } else {
                 Ok(PlaybackMedia::new(
                     &ctx.session_id,
@@ -4877,6 +4881,18 @@ async fn hub_registers_rewrites_and_unregisters_byte_source_media_proxy() {
     let first_url = first_url.expect("expected player Load for ByteSource");
     assert!(first_url.contains("/media/"), "got {first_url}");
     assert!(first_url.contains("/b0?v="), "got {first_url}");
+
+    // Senders are told about the media, but never its proxy URL.
+    loop {
+        let message = next_json(&mut client).await;
+        assert!(
+            !message.to_string().contains("/media/"),
+            "proxy URL sent to a sender: {message}"
+        );
+        if message["status"][0]["playerState"] == "BUFFERING" {
+            break;
+        }
+    }
     assert!(proxy
         .events
         .lock()
@@ -4911,6 +4927,27 @@ async fn hub_registers_rewrites_and_unregisters_byte_source_media_proxy() {
         new_events.iter().any(|e| e.starts_with("-media:")),
         "superseding load should unregister media proxy, got {new_events:?}"
     );
+
+    send(
+        &mut client,
+        ns::MEDIA,
+        &transport_id,
+        r#"{"type":"LOAD","requestId":4,"media":{"contentId":"track-3","streamType":"BUFFERED"}}"#,
+    )
+    .await;
+    loop {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(3), next_json(&mut client));
+        let message = next.await.expect("a status with the app's own content id");
+        assert!(
+            !message.to_string().contains("/media/"),
+            "proxy URL sent to a sender: {message}"
+        );
+        let status = &message["status"][0];
+        if status["playerState"] == "BUFFERING" && status["media"]["contentId"] == "own-id" {
+            assert!(status["media"].get("contentUrl").is_none(), "{message}");
+            break;
+        }
+    }
 
     handle.shutdown().await;
     let _ = hub_task.await;

@@ -864,7 +864,7 @@
 
   // The bridge builds its proxy URLs from its bind address, which may not be the
   // origin this page was opened at. Rebase them; other URLs pass through. The
-  // receiver's proxy key starts with the session id.
+  // receiver's proxy key starts with the session id, but media has a random token.
   function bridgeUrl(raw, sessionId) {
     let url;
     try {
@@ -872,9 +872,9 @@
     } catch {
       return raw;
     }
-    const isProxied = ["/license/", "/manifest/", "/media/"].some((route) =>
-      url.pathname.startsWith(route + sessionId),
-    );
+    const isProxied =
+      ["/license/", "/manifest/"].some((route) => url.pathname.startsWith(route + sessionId)) ||
+      /^\/media\/[0-9a-f]{32}\/b\d+$/.test(url.pathname);
     return isProxied ? window.location.origin + url.pathname + url.search : raw;
   }
 

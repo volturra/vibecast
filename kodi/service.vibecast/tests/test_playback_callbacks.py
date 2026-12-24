@@ -196,7 +196,15 @@ class PlaybackCallbackTests(unittest.TestCase):
                 "https://tv.local:443/license/s1-2?route=r0",
             ),
             ("http://127.0.0.1:9000/a.mp4", "http://tv.local:9000/a.mp4"),
+            (
+                f"http://192.168.1.10:8010/media/{'0a' * 16}/b0?v=1",
+                f"https://tv.local:443/media/{'0a' * 16}/b0?v=1",
+            ),
             ("https://cdn.example/media/other/b0", "https://cdn.example/media/other/b0"),
+            (
+                f"https://cdn.example/media/{'0a' * 16}/v.mp4",
+                f"https://cdn.example/media/{'0a' * 16}/v.mp4",
+            ),
         ):
             self.assertEqual(svc._rebase_bridge_url(url, "s1"), expected)
 

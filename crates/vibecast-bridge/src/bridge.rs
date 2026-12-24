@@ -57,7 +57,7 @@ use vibecast_settings::{
     SettingValue, SettingsService, SettingsServiceError, SettingsSnapshot,
 };
 
-use crate::listener::{counted_as, BoundedListener, Peer, PeerUsage, Slot};
+use crate::listener::{counted_as, BoundedListener, ConnectionLimits, Peer, PeerUsage, Slot};
 use crate::web::{PLAYER_HTML, PLAYER_HTML_CONTENT_TYPE, PLAYER_JS, PLAYER_JS_CONTENT_TYPE};
 
 /// Lifecycle events emitted by the bridge as players connect and disconnect.
@@ -185,6 +185,14 @@ struct ManifestEntry {
     registered: watch::Sender<()>,
 }
 
+/// A media handler, keyed in [`BridgeState::media`] by its URL token.
+#[derive(Clone)]
+struct MediaRegistration {
+    /// The key that the hub registered it under.
+    session_id: String,
+    handler: Arc<dyn MediaHandler>,
+}
+
 /// Shared, cheaply-cloneable bridge state (axum handler state).
 #[derive(Clone)]
 struct BridgeState {
@@ -194,7 +202,7 @@ struct BridgeState {
     manifests: Arc<Mutex<HashMap<String, ManifestEntry>>>,
     /// Bytes counted against [`MAX_LARGE_MANIFEST_BYTES`].
     large_manifests: PeerUsage,
-    media: Arc<Mutex<HashMap<String, Arc<dyn MediaHandler>>>>,
+    media: Arc<Mutex<HashMap<String, MediaRegistration>>>,
     resolved_host: Arc<str>,
     configured_port: u16,
     port: Arc<AtomicU16>,
@@ -209,6 +217,7 @@ struct BridgeState {
     /// address, to [`MAX_WS_CONNECTIONS_PER_PEER`].
     players: PeerUsage,
     ping_interval: Duration,
+    limits: ConnectionLimits,
 }
 
 impl BridgeState {
@@ -226,8 +235,8 @@ impl BridgeState {
         Some((entry.session.clone(), entry.registered.subscribe()))
     }
 
-    fn media_handler(&self, session_id: &str) -> Option<Arc<dyn MediaHandler>> {
-        self.media.lock().unwrap().get(session_id).cloned()
+    fn media_registration(&self, token: &str) -> Option<MediaRegistration> {
+        self.media.lock().unwrap().get(token).cloned()
     }
 
     fn serving_port(&self) -> Option<u16> {
@@ -240,9 +249,9 @@ impl BridgeState {
     }
 
     /// The base URL of a session's proxy route.
-    fn proxy_url(&self, path: &str, session_id: &str) -> String {
+    fn proxy_url(&self, path: &str, key: &str) -> String {
         let host = format_url_host(&self.resolved_host);
-        format!("http://{host}:{}{path}/{session_id}", self.effective_port())
+        format!("http://{host}:{}{path}/{key}", self.effective_port())
     }
 }
 
@@ -292,6 +301,7 @@ impl PlayerBridge {
             inproc_players: Arc::new(Mutex::new(HashMap::new())),
             players: PeerUsage::default(),
             ping_interval: PING_INTERVAL,
+            limits: ConnectionLimits::default(),
         };
 
         Self {
@@ -350,11 +360,12 @@ impl PlayerBridge {
         let port = listener.local_addr()?.port();
         self.state.port.store(port, Ordering::SeqCst);
 
+        let listener = BoundedListener::new(listener, self.state.limits);
         let app = router(self.state.clone());
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server_handle = tokio::spawn(async move {
             let app = app.into_make_service_with_connect_info::<Peer>();
-            let served = axum::serve(BoundedListener::new(listener), app)
+            let served = axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
                 })
@@ -448,13 +459,23 @@ impl ProxyRegistrar for PlayerBridge {
     }
 
     fn register_media(&self, session_id: &str, handler: Arc<dyn MediaHandler>) -> String {
+        // The route serves raw bytes to whoever knows its URL, and every sender
+        // sees the session id, so the URL gets a token that nobody can guess.
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let url = self.state.proxy_url(MEDIA_PATH, &token);
+        let registration = MediaRegistration {
+            session_id: session_id.to_string(),
+            handler,
+        };
         let mut media = self.state.media.lock().unwrap();
-        media.insert(session_id.to_string(), handler);
-        self.state.proxy_url(MEDIA_PATH, session_id)
+        media.retain(|_, registered| registered.session_id != session_id);
+        media.insert(token, registration);
+        url
     }
 
     fn unregister_media(&self, session_id: &str) {
-        self.state.media.lock().unwrap().remove(session_id);
+        let mut media = self.state.media.lock().unwrap();
+        media.retain(|_, registered| registered.session_id != session_id);
     }
 }
 
@@ -473,7 +494,7 @@ fn router(state: BridgeState) -> Router {
             get(manifest_handler).head(manifest_handler),
         )
         .route(
-            &format!("{MEDIA_PATH}/{{session_id}}/{{route_path}}"),
+            &format!("{MEDIA_PATH}/{{token}}/{{route_path}}"),
             get(media_handler).head(media_handler),
         )
         .layer(middleware::from_fn(refuse_http2))
@@ -1361,11 +1382,15 @@ fn media_error_response(
 
 async fn media_handler(
     method: Method,
-    Path((session_id, route_path)): Path<(String, String)>,
+    Path((token, route_path)): Path<(String, String)>,
     State(state): State<BridgeState>,
     request_headers: HeaderMap,
 ) -> Response {
-    let Some(handler) = state.media_handler(&session_id) else {
+    let Some(MediaRegistration {
+        session_id,
+        handler,
+    }) = state.media_registration(&token)
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
@@ -1773,13 +1798,15 @@ mod tests {
 
     #[test]
     fn clients_know_the_paths_and_the_close_code() {
-        for path in [LICENSE_PATH, MANIFEST_PATH, MEDIA_PATH] {
+        for path in [LICENSE_PATH, MANIFEST_PATH] {
             assert!(PLAYER_JS.contains(&format!("\"{path}/\"")), "{path}");
         }
+        assert!(PLAYER_JS.contains(&format!("^\\{MEDIA_PATH}\\/[0-9a-f]{{32}}\\/b")));
         let code = format!("CLOSE_CODE_SUPERSEDED = {CLOSE_CODE_SUPERSEDED}");
         assert!(PLAYER_JS.contains(&code));
         let kodi = include_str!("../../../kodi/service.vibecast/service.py");
         assert!(kodi.contains(&code));
+        assert!(kodi.contains(&format!("\"{MEDIA_PATH}/[0-9a-f]{{32}}/b")));
     }
 
     #[tokio::test]
@@ -3373,14 +3400,16 @@ mod tests {
         let (b, _rx) = bridge().await;
         let payload = Bytes::from_static(b"0123456789abcdef");
         let url_base = b.register_media(
-            "sess1",
+            "sess1-1",
             Arc::new(MemMediaHandler {
                 data: payload.clone(),
                 content_type: "audio/ogg".into(),
                 expose_len: true,
             }),
         );
-        assert_eq!(url_base, "http://127.0.0.1:0/media/sess1");
+        let path = |url: &str| Url::parse(url).unwrap().path().to_string();
+        let base = path(&url_base);
+        assert!(!url_base.contains("sess1"), "guessable: {url_base}");
         let send = |method: Method, uri: &str, range: Option<&str>| {
             let state = b.state.clone();
             let uri = uri.to_string();
@@ -3398,7 +3427,7 @@ mod tests {
         };
 
         // 200 full GET.
-        let full = send(Method::GET, "/media/sess1/b0?v=1", None).await;
+        let full = send(Method::GET, &format!("{base}/b0?v=1"), None).await;
         assert_eq!(full.status(), StatusCode::OK);
         assert_eq!(full.headers().get(ACCEPT_RANGES).unwrap(), "bytes");
         assert_eq!(full.headers().get(CONTENT_TYPE).unwrap(), "audio/ogg");
@@ -3408,8 +3437,26 @@ mod tests {
             payload
         );
 
+        // The key starts with the session id, which every Cast sender sees, so
+        // neither opens the route.
+        for guess in ["sess1", "sess1-1"] {
+            let guessed = send(Method::GET, &format!("/media/{guess}/b0?v=1"), None).await;
+            assert_eq!(guessed.status(), StatusCode::NOT_FOUND, "{guess}");
+        }
+
+        // The next load of the session has its own URL.
+        let next_url = b.register_media(
+            "sess1-2",
+            Arc::new(MemMediaHandler {
+                data: payload.clone(),
+                content_type: "audio/ogg".into(),
+                expose_len: true,
+            }),
+        );
+        assert_ne!(next_url, url_base);
+
         // HEAD without Range.
-        let head = send(Method::HEAD, "/media/sess1/b0?v=1", None).await;
+        let head = send(Method::HEAD, &format!("{base}/b0?v=1"), None).await;
         assert_eq!(head.status(), StatusCode::OK);
         assert_eq!(head.headers().get(ACCEPT_RANGES).unwrap(), "bytes");
         assert_eq!(head.headers().get(CONTENT_LENGTH).unwrap(), "16");
@@ -3419,7 +3466,7 @@ mod tests {
             .is_empty());
 
         // 206 partial GET.
-        let partial = send(Method::GET, "/media/sess1/b0?v=1", Some("bytes=2-5")).await;
+        let partial = send(Method::GET, &format!("{base}/b0?v=1"), Some("bytes=2-5")).await;
         assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             partial.headers().get(CONTENT_RANGE).unwrap(),
@@ -3432,7 +3479,7 @@ mod tests {
         );
 
         // 206 suffix range.
-        let suffix = send(Method::GET, "/media/sess1/b0?v=1", Some("bytes=-4")).await;
+        let suffix = send(Method::GET, &format!("{base}/b0?v=1"), Some("bytes=-4")).await;
         assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             suffix.headers().get(CONTENT_RANGE).unwrap(),
@@ -3445,7 +3492,7 @@ mod tests {
 
         // 416 out-of-range and malformed ranges.
         for bad in ["bytes=99-120", "bytes=5-2", "bytes=0-1,3-4", "items=0-1"] {
-            let resp = send(Method::GET, "/media/sess1/b0?v=1", Some(bad)).await;
+            let resp = send(Method::GET, &format!("{base}/b0?v=1"), Some(bad)).await;
             assert_eq!(
                 resp.status(),
                 StatusCode::RANGE_NOT_SATISFIABLE,
@@ -3455,16 +3502,16 @@ mod tests {
         }
 
         // 400 on wrong route kind.
-        let bad_route = send(Method::GET, "/media/sess1/m0?v=1", None).await;
+        let bad_route = send(Method::GET, &format!("{base}/m0?v=1"), None).await;
         assert_eq!(bad_route.status(), StatusCode::BAD_REQUEST);
 
         // 404 on unknown route index.
-        let missing_route = send(Method::GET, "/media/sess1/b9?v=1", None).await;
+        let missing_route = send(Method::GET, &format!("{base}/b9?v=1"), None).await;
         assert_eq!(missing_route.status(), StatusCode::NOT_FOUND);
 
         // Bounded hostile range on a resource larger than MAX_MEDIA_CHUNK_BYTES.
         let large_len = MAX_MEDIA_CHUNK_BYTES + 128;
-        b.register_media(
+        let large_url = b.register_media(
             "sess-large",
             Arc::new(MemMediaHandler {
                 data: Bytes::from(vec![b'x'; large_len]),
@@ -3473,7 +3520,12 @@ mod tests {
             }),
         );
         let hostile_range = format!("bytes=0-{}", u64::MAX / 2);
-        let hostile = send(Method::GET, "/media/sess-large/b0", Some(&hostile_range)).await;
+        let hostile = send(
+            Method::GET,
+            &format!("{}/b0", path(&large_url)),
+            Some(&hostile_range),
+        )
+        .await;
         assert_eq!(hostile.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             hostile.headers().get(CONTENT_RANGE).unwrap(),
@@ -3488,7 +3540,7 @@ mod tests {
         );
 
         // Large resource GET without Range streams all bytes cleanly.
-        let streamed = send(Method::GET, "/media/sess-large/b0", None).await;
+        let streamed = send(Method::GET, &format!("{}/b0", path(&large_url)), None).await;
         assert_eq!(streamed.status(), StatusCode::OK);
         assert_eq!(
             streamed.headers().get(CONTENT_LENGTH).unwrap(),
@@ -3502,10 +3554,12 @@ mod tests {
             large_len
         );
 
-        // Unregister removes route -> 404.
-        b.unregister_media("sess1");
-        let after = send(Method::GET, "/media/sess1/b0?v=1", None).await;
+        // Unregister removes route -> 404, but not that of another load.
+        b.unregister_media("sess1-1");
+        let after = send(Method::GET, &format!("{base}/b0?v=1"), None).await;
         assert_eq!(after.status(), StatusCode::NOT_FOUND);
+        let next = send(Method::GET, &format!("{}/b0", path(&next_url)), None).await;
+        assert_eq!(next.status(), StatusCode::OK);
 
         // Short-read source (<= MAX_MEDIA_CHUNK_BYTES) still returns full body without truncation.
         struct ShortReadHandler {
@@ -3543,7 +3597,7 @@ mod tests {
                 })
             }
         }
-        b.register_media(
+        let short_url = b.register_media(
             "sess-short",
             Arc::new(ShortReadHandler {
                 data: payload.clone(),
@@ -3551,7 +3605,7 @@ mod tests {
                 total_len: Some(payload.len() as u64),
             }),
         );
-        let short_full = send(Method::GET, "/media/sess-short/b0", None).await;
+        let short_full = send(Method::GET, &format!("{}/b0", path(&short_url)), None).await;
         assert_eq!(short_full.status(), StatusCode::OK);
         assert_eq!(
             to_bytes(short_full.into_body(), usize::MAX).await.unwrap(),
@@ -3559,7 +3613,7 @@ mod tests {
         );
 
         // Unknown-length source: bytes=0-u64::MAX succeeds, HEAD with Range includes Content-Range.
-        b.register_media(
+        let unknown_url = b.register_media(
             "sess-unknown",
             Arc::new(MemMediaHandler {
                 data: payload.clone(),
@@ -3568,10 +3622,20 @@ mod tests {
             }),
         );
         let max_range = format!("bytes=0-{}", u64::MAX);
-        let unk = send(Method::GET, "/media/sess-unknown/b0", Some(&max_range)).await;
+        let unk = send(
+            Method::GET,
+            &format!("{}/b0", path(&unknown_url)),
+            Some(&max_range),
+        )
+        .await;
         assert_eq!(unk.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(unk.headers().get(CONTENT_RANGE).unwrap(), "bytes 0-15/*");
-        let unk_head = send(Method::HEAD, "/media/sess-unknown/b0", Some("bytes=0-3")).await;
+        let unk_head = send(
+            Method::HEAD,
+            &format!("{}/b0", path(&unknown_url)),
+            Some("bytes=0-3"),
+        )
+        .await;
         assert_eq!(unk_head.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             unk_head.headers().get(CONTENT_RANGE).unwrap(),
@@ -3579,17 +3643,22 @@ mod tests {
         );
         assert_eq!(unk_head.headers().get(CONTENT_LENGTH).unwrap(), "4");
         // Nothing to state in Content-Range, so the range is ignored.
-        let open_head = send(Method::HEAD, "/media/sess-unknown/b0", Some("bytes=4-")).await;
+        let open_head = send(
+            Method::HEAD,
+            &format!("{}/b0", path(&unknown_url)),
+            Some("bytes=4-"),
+        )
+        .await;
         assert_eq!(open_head.status(), StatusCode::OK);
         assert!(!open_head.headers().contains_key(CONTENT_RANGE));
-        let whole = send(Method::GET, "/media/sess-unknown/b0", None).await;
+        let whole = send(Method::GET, &format!("{}/b0", path(&unknown_url)), None).await;
         assert_eq!(
             to_bytes(whole.into_body(), usize::MAX).await.unwrap(),
             payload
         );
 
         // Premature EOF on a short resource fails the stream instead of truncating as 200 OK.
-        b.register_media(
+        let trunc_url = b.register_media(
             "sess-trunc",
             Arc::new(ShortReadHandler {
                 data: Bytes::from_static(b"short"),
@@ -3597,12 +3666,84 @@ mod tests {
                 total_len: Some(16),
             }),
         );
-        let trunc = send(Method::GET, "/media/sess-trunc/b0", None).await;
+        let trunc = send(Method::GET, &format!("{}/b0", path(&trunc_url)), None).await;
         assert!(to_bytes(trunc.into_body(), usize::MAX).await.is_err());
 
         // stop() clears all remaining media handlers.
         b.stop().await;
-        let after_stop = send(Method::GET, "/media/sess-large/b0", None).await;
+        let after_stop = send(Method::GET, &format!("{}/b0", path(&large_url)), None).await;
         assert_eq!(after_stop.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn stalled_connection_is_closed_and_frees_its_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut b, _rx) = bridge().await;
+        b.state.limits.max_connections = 1;
+        b.state.limits.first_response_timeout = Duration::from_secs(1);
+        b.start().await.expect("start");
+        let addr = ("127.0.0.1", b.serving_port().unwrap());
+
+        let mut stalled = TcpStream::connect(addr).await.unwrap();
+        stalled.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        let answer = || async {
+            let mut next = TcpStream::connect(addr).await.unwrap();
+            let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            let mut response = Vec::new();
+            // A refused connection may fail the write or the read.
+            let _ = next.write_all(request).await;
+            let _ = next.read_to_end(&mut response).await;
+            response
+        };
+        assert!(answer().await.is_empty(), "the only slot is taken");
+        let served = async {
+            while !answer().await.starts_with(b"HTTP/1.1 200") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the stalled connection must release its slot");
+        b.stop().await;
+    }
+
+    // Needs a second loopback address: connections of the same host have no idle
+    // timeout.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn quiet_player_outlives_the_idle_timeout() {
+        let (mut b, mut events) = bridge().await;
+        b.state.limits.idle_timeout = Duration::from_millis(500);
+        b.state.ping_interval = Duration::from_millis(100);
+        b.start().await.expect("start");
+        let connect_from_other_host = || async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+            let bridge = ([127, 0, 0, 1], b.serving_port().unwrap()).into();
+            socket.connect(bridge).await.unwrap()
+        };
+        let mut silent = connect_from_other_host().await;
+        let url = format!("ws://127.0.0.1:{}/player", b.serving_port().unwrap());
+        let (mut ws, _) = tokio_tungstenite::client_async(url, connect_from_other_host().await)
+            .await
+            .unwrap();
+        ws.send(WsMessage::Text(register_frame().into()))
+            .await
+            .unwrap();
+        let _registered = recv_event(&mut events).await;
+        // Answers the pings, as every WebSocket client does.
+        tokio::spawn(async move { while ws.next().await.is_some() {} });
+
+        let mut byte = [0];
+        let closed = tokio::io::AsyncReadExt::read(&mut silent, &mut byte);
+        let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+        assert!(
+            !matches!(closed, Err(_) | Ok(Ok(1..))),
+            "the idle timeout ends a silent connection"
+        );
+        let event = tokio::time::timeout(Duration::from_millis(1500), events.recv()).await;
+        assert!(event.is_err(), "quiet player was disconnected");
+        b.stop().await;
     }
 }
