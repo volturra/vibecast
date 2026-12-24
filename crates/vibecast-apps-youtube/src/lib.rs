@@ -2575,6 +2575,7 @@ mod tests {
             playback_tx.expect_seek(target);
             assert_eq!(reported(Buffering, other), target);
             assert_eq!(reported(Playing, other), target);
+            assert_eq!(reported(Buffering, other), target);
             assert_eq!(reported(Paused, target), target);
         }
     }
