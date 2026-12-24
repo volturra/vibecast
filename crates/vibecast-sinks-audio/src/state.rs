@@ -105,8 +105,7 @@ pub fn validate_sink_media_url(url: &str, allow_loopback: bool) -> Result<String
 /// entry the proxy could not rewrite (one in an archive, say) then still goes
 /// to the proxy, which refuses it, instead of straight to its host.
 pub(crate) fn player_http_proxy(proxied_url: &str) -> Result<String, String> {
-    let url = url::Url::parse(proxied_url).map_err(|err| format!("invalid proxy URL: {err}"))?;
-    Ok(url[..url::Position::BeforePath].to_string())
+    vibecast_audio_common::http_proxy_for(proxied_url).ok_or_else(|| "invalid proxy URL".into())
 }
 
 /// Shared lazy [`SsrfSafeProxy`] + single active grant holder for local
@@ -121,6 +120,13 @@ impl SinkProxySlot {
     /// Drop the currently active proxy grant (invoked on stop/failed load).
     pub fn clear_grant(&self) {
         let _ = self.active_grant.lock().unwrap().take();
+    }
+
+    /// See [`ProxyGrantGuard::single_audio_stream`].
+    pub(crate) fn first_audio_only(&self) {
+        if let Some(grant) = self.active_grant.lock().unwrap().as_ref() {
+            grant.single_audio_stream(vibecast_audio_common::AudioStream::Played);
+        }
     }
 
     /// Drop any active grant, then shut down the proxy server.

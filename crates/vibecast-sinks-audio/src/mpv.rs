@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use vibecast_messages::{IdleReason, PlayerState};
 use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload};
 
-use vibecast_audio_common::strip_proxy_env;
+use vibecast_audio_common::{strip_proxy_env, PROXIED_PROTOCOLS};
 
 use crate::process::PlayerProcess;
 use crate::state::{
@@ -314,8 +314,9 @@ impl MpvSink {
             "--autoload-files=no".to_string(),
             // Without this, `rtsp://` playlist entries connect directly over the
             // allowed `tcp`. RTSP over HTTPS needs `tls`, which is not allowed.
-            r#"--demuxer-lavf-o=protocol_whitelist="http,tcp,crypto",rtsp_transport=https"#
-                .to_string(),
+            format!(
+                r#"--demuxer-lavf-o=protocol_whitelist="{PROXIED_PROTOCOLS}",rtsp_transport=https"#
+            ),
             r#"--stream-lavf-o=protocol_whitelist="http,tcp""#.to_string(),
             "--no-terminal".to_string(),
             format!("--volume={}", clamped_vol * 100.0),

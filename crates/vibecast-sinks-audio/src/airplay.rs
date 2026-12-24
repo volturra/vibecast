@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use vibecast_audio_common::{
     collect_stderr, confine_http, drain_tail_capped, format_ffmpeg_headers,
     prepare_square_artwork_with_policy, strip_host_brackets, strip_proxy_env,
-    AUDIO_STREAM_DEMUXERS,
+    AUDIO_STREAM_DEMUXERS, PROXIED_PROTOCOLS,
 };
 use vibecast_messages::{IdleReason, PlayerState};
 use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload};
@@ -290,8 +290,7 @@ pub fn ffmpeg_pcm_argv_with_headers(
         "warning".into(),
         "-nostdin".into(),
         "-protocol_whitelist".into(),
-        // `crypto` decrypts HLS segments that it reads over the other two.
-        "http,tcp,crypto".into(),
+        PROXIED_PROTOCOLS.into(),
         // Without this, `rtsp://` entries open directly over allowed `tcp`.
         "-format_whitelist".into(),
         AUDIO_STREAM_DEMUXERS.into(),
@@ -608,7 +607,8 @@ impl AirPlaySink {
 
     async fn start_pipeline(&self) -> Result<(), SinkError> {
         self.stop_pipeline().await;
-        let clean_host = vibecast_audio_common::validate_target_host(&self.target.host)?;
+        let clean_host = vibecast_audio_common::validate_target_host(&self.target.host)
+            .map_err(|e| e.to_string())?;
 
         let temp_dir = tokio::task::spawn_blocking(|| {
             tempfile::Builder::new()
@@ -749,6 +749,20 @@ impl AirPlaySink {
         rt.dacp_task = Some(tokio::spawn(run_dacp_actions(dacp_rx, self.ctx.clone())));
         rt.reader_tasks = readers;
         Ok(())
+    }
+
+    async fn prepare_url(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<String, SinkError> {
+        let origins = &self.options.allowed_loopback_origins;
+        let proxy = &self.ctx.proxy;
+        let url = proxy
+            .prepare_url(url, headers, self.options.allow_loopback, origins)
+            .await?;
+        proxy.first_audio_only();
+        Ok(url)
     }
 
     /// Returns whether the cliairplay of an earlier track goes on.
@@ -1744,17 +1758,7 @@ impl AirPlaySink {
             true => err,
             false => SinkError::OutputUnavailable(err.to_string()),
         };
-        let resolved_url = match self
-            .ctx
-            .proxy
-            .prepare_url(
-                url,
-                headers,
-                self.options.allow_loopback,
-                &self.options.allowed_loopback_origins,
-            )
-            .await
-        {
+        let resolved_url = match self.prepare_url(url, headers).await {
             Ok(res) => res,
             Err(err) => {
                 self.ctx.proxy.clear_grant();
@@ -1762,7 +1766,7 @@ impl AirPlaySink {
                     self.stop_pipeline().await;
                 }
                 self.reset_error_state(Some(my_gen));
-                return Err(err.into());
+                return Err(err);
             }
         };
 
@@ -1983,16 +1987,13 @@ impl AirPlaySink {
                 let known = self.ctx.state.lock().unwrap().cover_url.is_some();
                 let art_handle = tokio::spawn(async move {
                     let ready = known
-                        || matches!(
-                            prepare_square_artwork_with_policy(
-                                &art_url,
-                                &cover_path,
-                                &ffmpeg,
-                                allow_loopback,
-                            )
-                            .await,
-                            Ok(true)
-                        );
+                        || prepare_square_artwork_with_policy(
+                            &art_url,
+                            &cover_path,
+                            &ffmpeg,
+                            allow_loopback,
+                        )
+                        .await;
                     if ready {
                         let active = {
                             let mut st = art_st.lock().unwrap();
@@ -2693,7 +2694,12 @@ mod tests {
             cmd_log = cmd_log.display(),
         );
         std::fs::write(&mock_cli, cli_script).unwrap();
-        std::fs::write(&mock_ff, "#!/bin/sh\nhead -c 65536 /dev/zero\nsleep 30\n").unwrap();
+        let ff_log = dir.path().join("ff.log");
+        let ff_script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$http_proxy\" \"$@\" > '{}'\nhead -c 65536 /dev/zero\nsleep 30\n",
+            ff_log.display()
+        );
+        std::fs::write(&mock_ff, ff_script).unwrap();
         std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&mock_ff, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -2741,6 +2747,21 @@ mod tests {
             assert!(Instant::now() < deadline, "expected VOLUME=80 in {cmds:?}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+
+        // `ffmpeg` is given the server of its input as its HTTP proxy.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let log = loop {
+            let log = std::fs::read_to_string(&ff_log).unwrap_or_default();
+            // Its last argument.
+            if log.ends_with("pipe:1\n") {
+                break log;
+            }
+            assert!(Instant::now() < deadline, "unexpected arguments: {log:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let (proxy, args) = log.split_once('\n').unwrap();
+        assert!(proxy.starts_with("http://127.0.0.1:"), "{log}");
+        assert!(args.contains(&format!("{proxy}/")), "{log}");
 
         load_task.abort();
         sink.shutdown().await;
@@ -3699,6 +3720,37 @@ exec sleep 30"#;
         load_dummy(&sink).await.unwrap();
         wait_for_end(&sink).await;
         assert_eq!(sink.status().idle_reason, Some(IdleReason::Error));
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_manifest_with_several_periods_is_refused_unless_live() {
+        let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            let period = "<Period><AdaptationSet mimeType=\"audio/mp4\"><Representation id=\"a\">\
+                <BaseURL>a.mp4</BaseURL></Representation></AdaptationSet></Period>";
+            let periods = if uri.path() == "/one.mpd" { 1 } else { 2 };
+            let kind = if uri.path() == "/live.mpd" {
+                "dynamic"
+            } else {
+                "static"
+            };
+            let mpd = format!("<MPD type=\"{kind}\">{}</MPD>", period.repeat(periods));
+            ([("content-type", "application/dash+xml")], mpd)
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let opts = AirPlayOptions {
+            allow_loopback: true,
+            ..AirPlayOptions::default()
+        };
+        let sink = AirPlaySink::new(AirPlayTarget::default(), opts);
+        for (path, ok) in [("one.mpd", true), ("two.mpd", false), ("live.mpd", true)] {
+            let url = format!("http://127.0.0.1:{port}/{path}");
+            let url = sink.prepare_url(&url, &HashMap::new()).await.unwrap();
+            let status = reqwest::get(&url).await.unwrap().status();
+            assert_eq!(status.is_success(), ok, "{path}");
+        }
         sink.shutdown().await;
     }
 }

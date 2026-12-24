@@ -1,6 +1,6 @@
 [package]
 name = "vibecast-processor-ffmpeg"
-description = "FFmpeg media processor, inline DASH audio selector, LAN HTTP byte-range relay, and artwork normalizer"
+description = "FFmpeg media processor, inline DASH audio selector, and LAN HTTP byte-range relay"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,11 @@ publish.workspace = true
 
 [dependencies]
 vibecast-audio-common = { path = "../vibecast-audio-common" }
-vibecast-player-api = { path = "../vibecast-player-api" }
 vibecast-sdk = { path = "../vibecast-sdk" }
 
 async-trait = { workspace = true }
 axum = { workspace = true }
-tempfile = "3"
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["process", "fs", "sync", "time", "net", "io-util"] }
 tokio-util = { workspace = true, features = ["io"] }
 tracing = { workspace = true }
@@ -25,5 +24,6 @@ xot = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+futures-util = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

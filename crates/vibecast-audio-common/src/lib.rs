@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Shared SSRF-safe reverse proxy, HTTP/host validation, networking,
-//! subprocess hygiene, and artwork helpers used across `vibecast` audio crates.
+//! Helpers shared by the `vibecast` audio crates: SSRF-safe reverse proxy, HTTP and host
+//! validation, networking, child-process environment and `stderr`, and artwork.
 
 pub mod artwork;
 pub mod http;
@@ -9,13 +9,12 @@ pub mod process;
 pub mod proxy;
 
 pub use artwork::{
-    build_artwork_http_client, embedded_bar_inset, prepare_square_artwork,
-    prepare_square_artwork_checked, prepare_square_artwork_checked_with_client,
-    prepare_square_artwork_with_policy, ArtworkHttpClient, ArtworkPrepOutcome,
+    prepare_square_artwork_with_policy, write_square_artwork, ArtworkError, ArtworkHttpClient,
 };
 pub use http::{
     apply_headers, format_ffmpeg_headers, origin_key, sanitize_http_headers,
-    send_validated_request, validate_target_host, ProbeMode, ValidatedHttpResponse,
+    send_validated_request, validate_target_host, with_query, FetchError, OriginKey,
+    TargetHostError, ValidatedHttpClient, ValidatedHttpResponse,
 };
 pub use net::{
     constant_time_eq, hosts_match_normalized, is_trusted_origin, is_trusted_parsed_origin,
@@ -23,7 +22,10 @@ pub use net::{
     GuardedListener, GuardedStream,
 };
 pub use process::{
-    collect_stderr, confine_http, drain_capped, drain_tail_capped, strip_proxy_env,
-    AUDIO_STREAM_DEMUXERS,
+    collect_stderr, confine_http, drain_capped, drain_tail_capped, http_proxy_for, strip_proxy_env,
+    AUDIO_STREAM_DEMUXERS, PROXIED_PROTOCOLS,
 };
-pub use proxy::{ProxyGrantGuard, SsrfSafeProxy};
+pub use proxy::{
+    dash_xml_within_limits, manifest_header_or_ext, AudioStream, ManifestError, ProxyGrantGuard,
+    SsrfSafeProxy, PROXY_READ_TIMEOUT,
+};
