@@ -185,6 +185,7 @@ mod tests {
                 friendly_name: "Speaker".into(),
                 device_model: "Cast Audio".into(),
                 device_id: "dev-1".into(),
+                cloud_device_id: "dev-1".into(),
                 data_dir: std::env::temp_dir(),
                 user_agent: String::new(),
                 cast_device_capabilities: String::new(),

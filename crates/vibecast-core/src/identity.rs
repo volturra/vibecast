@@ -9,16 +9,20 @@ pub struct DeviceIdentity {
     pub device_model: String,
     /// Stable device id.
     pub device_id: String,
+    /// The Cast cloud form of `device_id`, for apps (defaults to `device_id`).
+    pub cloud_device_id: String,
     /// SSDP UDN (defaults to `device_id`).
     pub ssdp_udn: String,
 }
 
 impl DeviceIdentity {
-    /// Build an identity, defaulting `ssdp_udn` to `device_id`.
+    /// Build an identity, defaulting `ssdp_udn` and `cloud_device_id` to
+    /// `device_id`.
     #[must_use]
     pub fn new(friendly_name: String, device_model: String, device_id: String) -> Self {
         Self {
             ssdp_udn: device_id.clone(),
+            cloud_device_id: device_id.clone(),
             friendly_name,
             device_model,
             device_id,
