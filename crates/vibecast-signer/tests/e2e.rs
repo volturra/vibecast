@@ -353,7 +353,17 @@ fn spawn_signer_http(
     })
 }
 
-/// A loopback port that was free a moment ago.
+/// Bind a loopback port without listening on it. Another test that starts a process at
+/// this moment gives that process a copy of the socket until it runs its program. A
+/// copy of a listener would accept connections meant for the signer and then vanish;
+/// this one accepts none, and on Linux the signer can bind the port next to it.
+fn bind_probe(port: u16) -> std::io::Result<tokio::net::TcpSocket> {
+    let probe = tokio::net::TcpSocket::new_v4()?;
+    probe.set_reuseaddr(true)?;
+    probe.bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
+    Ok(probe)
+}
+
 /// A free port for a process that cannot be told to pick one itself. It lies below
 /// the ports the system assigns, or another socket could get it before that process.
 fn free_port() -> u16 {
@@ -362,10 +372,23 @@ fn free_port() -> u16 {
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let offset = std::process::id().wrapping_mul(97).wrapping_add(next) % 12_000;
         let port = 20_000 + u16::try_from(offset).unwrap();
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if bind_probe(port).is_ok() {
             return port;
         }
     }
+}
+
+#[tokio::test]
+async fn a_leftover_port_probe_cannot_pass_for_the_signer() {
+    let port = free_port();
+    // Stands in for the copy in a process that another test is starting.
+    let _copy = bind_probe(port).unwrap();
+    let connected = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+    assert!(connected.is_err(), "the probe accepted a connection");
+    #[cfg(target_os = "linux")]
+    TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("the signer can bind while the copy exists");
 }
 
 #[tokio::test]
@@ -1893,6 +1916,9 @@ async fn cli_serve_survives_clients_that_hold_connections_open() {
     let dir = tempfile::tempdir().unwrap();
     let empty_cfg = dir.path().join("empty.toml");
     std::fs::write(&empty_cfg, "").unwrap();
+    let stderr_path = dir.path().join("signer.stderr.log");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let read_stderr = || std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let mut child = isolated_signer_cmd(&empty_cfg)
         .args([
             "--serve",
@@ -1904,16 +1930,21 @@ async fn cli_serve_survives_clients_that_hold_connections_open() {
             &listen_port.to_string(),
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
         .unwrap();
     let connect = || tokio::net::TcpStream::connect(("127.0.0.1", listen_port));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while connect().await.is_err() {
-        assert!(child.try_wait().unwrap().is_none(), "signer exited");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "signer exited\nstderr:\n{}",
+            read_stderr()
+        );
         assert!(
             tokio::time::Instant::now() < deadline,
-            "signer never listened"
+            "signer never listened\nstderr:\n{}",
+            read_stderr()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1928,7 +1959,11 @@ async fn cli_serve_survives_clients_that_hold_connections_open() {
     for _ in 0..80 {
         match connect().await {
             Ok(conn) => held.push(conn),
-            Err(err) => panic!("{err}; signer exit status: {:?}", child.try_wait()),
+            Err(err) => panic!(
+                "{err}; signer exit status: {:?}\nstderr:\n{}",
+                child.try_wait(),
+                read_stderr()
+            ),
         }
     }
 
