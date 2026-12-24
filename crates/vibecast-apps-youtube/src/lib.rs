@@ -2560,17 +2560,27 @@ mod tests {
         ] {
             assert_eq!(send(state, position), own, "{state:?} at {position}");
         }
-        // So it is when the hub reports a seek of a video that started paused.
+        // So it is in a video that started paused, whether the hub reports a seek
+        // or the user moves it in the player.
+        for first in [Paused, Buffering] {
+            tx.expect_start(60.0);
+            for (state, position) in [
+                (Buffering, 60.0),
+                (Paused, 60.0),
+                (first, 0.0),
+                (Buffering, 0.0),
+                (Paused, 0.0),
+            ] {
+                assert!(send(state, position), "{state:?} at {position}");
+            }
+        }
+        // The remote can seek to where the replaced video was before the hub
+        // starts the next one.
+        assert!(send(Playing, 100.0));
         tx.expect_start(60.0);
-        for (state, position) in [
-            (Buffering, 60.0),
-            (Paused, 60.0),
-            (Paused, 0.0),
-            (Buffering, 0.0),
-            (Paused, 0.0),
-            (Buffering, 0.0),
-        ] {
-            assert!(send(state, position), "{state:?} at {position}");
+        tx.expect_seek(100.0);
+        for state in [Buffering, Paused] {
+            assert!(send(state, 100.0), "{state:?}");
         }
     }
 
