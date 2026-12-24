@@ -174,6 +174,8 @@ impl ReceiverStatusResponse {
 pub struct AppAvailabilityResponse {
     #[serde(rename = "type")]
     kind: &'static str,
+    /// Unlike other replies, senders may identify this one by `responseType`.
+    response_type: &'static str,
     /// Request id.
     pub request_id: i64,
     /// Map of app id -> availability string.
@@ -198,6 +200,7 @@ impl AppAvailabilityResponse {
             .collect();
         Self {
             kind: "GET_APP_AVAILABILITY",
+            response_type: "GET_APP_AVAILABILITY",
             request_id,
             availability,
         }

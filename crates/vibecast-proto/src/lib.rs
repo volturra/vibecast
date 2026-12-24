@@ -19,4 +19,6 @@ pub use cast_channel::{
     AuthChallenge, AuthError, AuthResponse, CastMessage, DeviceAuthMessage, HashAlgorithm,
     SignatureAlgorithm,
 };
-pub use framing::{decode_frame, encode_frame, CastCodec, FramingError, MAX_MESSAGE_SIZE};
+pub use framing::{
+    decode_frame, encode_frame, parse_frame, CastCodec, FramingError, MAX_MESSAGE_SIZE,
+};

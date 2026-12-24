@@ -52,6 +52,7 @@ from common import (
     DEFAULT_WG_DNS,
     DEVICE_AUTH_NAMESPACE as DEVICE_AUTH,
     DISCOVERY_NAMESPACE as DISCOVERY,
+    LISTEN_HOST,
     RECEIVER_NAMESPACE as RECEIVER,
     close_file_safely,
     ensure_private_dir,
@@ -575,6 +576,8 @@ class CastProxy:
                     reply = await self._bundle.device_auth_reply_async(msg, vc)
                 else:
                     reply = self._bundle.device_auth_reply(msg)
+                if reply is None:
+                    continue
                 self._record_cast(conn_id, "proxy_to_sender", reply)
                 writer.write(vc.serialize_frame(reply))
                 await writer.drain()
@@ -1600,7 +1603,7 @@ async def amain(args: argparse.Namespace) -> None:
     )
 
     advertiser = vc.CastAdvertiser.start(
-        friendly_name, args.model, device_id, args.listen_port
+        friendly_name, args.model, device_id, LISTEN_HOST, args.listen_port
     )
     print(f'mDNS: advertising "{friendly_name}" (model {args.model})')
 
@@ -1639,11 +1642,11 @@ async def amain(args: argparse.Namespace) -> None:
             await proxy.handle_sender(reader, writer)
 
         server = await asyncio.start_server(
-            _dispatch_tls, host="0.0.0.0", port=args.listen_port, ssl=None
+            _dispatch_tls, host=LISTEN_HOST, port=args.listen_port, ssl=None
         )
     else:
         server = await asyncio.start_server(
-            proxy.handle_sender, host="0.0.0.0", port=args.listen_port, ssl=ssl_ctx
+            proxy.handle_sender, host=LISTEN_HOST, port=args.listen_port, ssl=ssl_ctx
         )
 
     master: Any = None

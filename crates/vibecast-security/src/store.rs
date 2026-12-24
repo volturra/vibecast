@@ -8,6 +8,9 @@ use serde::Deserialize;
 use crate::bundle::{now_unix, CertificateBundle};
 use crate::error::SecurityError;
 
+/// How long before the active certificate expires a later one replaces it.
+pub const ROTATE_BEFORE_EXPIRY_SECS: i64 = 60 * 60;
+
 /// A collection of peer certificates with automatic active-cert selection.
 ///
 /// The manifest holds one device/intermediate chain shared by many peer
@@ -52,20 +55,18 @@ impl CertificateStore {
         &self.bundles[self.active]
     }
 
-    /// All loaded bundles, sorted by validity start.
-    #[must_use]
-    pub fn bundles(&self) -> &[CertificateBundle] {
-        &self.bundles
-    }
-
-    /// Rotate to a newly valid certificate if the active one has expired.
+    /// Rotate to another valid certificate if the active one is not valid, or to
+    /// one that expires later if it expires within the hour. Call this more than once
+    /// an hour: then no connection gets an expired certificate, unless the next one
+    /// only starts when the active one ends. The switch then waits for the next call.
     ///
     /// Returns the new active bundle when a rotation occurred, else `None`.
     pub fn rotate_if_needed(
         &mut self,
         now: i64,
     ) -> Result<Option<&CertificateBundle>, SecurityError> {
-        if self.bundles[self.active].is_valid_at(now) {
+        let active = &self.bundles[self.active];
+        if active.is_valid_at(now) && expires_after_margin(active, now) {
             return Ok(None);
         }
         let next = find_valid(&self.bundles, now).ok_or(SecurityError::NoValidCert)?;
@@ -78,8 +79,17 @@ impl CertificateStore {
     }
 }
 
+/// The first certificate valid at `now` that is not about to expire, else the
+/// valid one that expires last.
 fn find_valid(bundles: &[CertificateBundle], now: i64) -> Option<usize> {
-    bundles.iter().position(|b| b.is_valid_at(now))
+    let valid = || (0..bundles.len()).filter(|&i| bundles[i].is_valid_at(now));
+    valid()
+        .find(|&i| expires_after_margin(&bundles[i], now))
+        .or_else(|| valid().max_by_key(|&i| bundles[i].not_valid_after))
+}
+
+fn expires_after_margin(bundle: &CertificateBundle, now: i64) -> bool {
+    bundle.not_valid_after > now.saturating_add(ROTATE_BEFORE_EXPIRY_SECS)
 }
 
 // --- Manifest wire format --------------------------------------------------

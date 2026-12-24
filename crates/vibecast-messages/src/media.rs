@@ -1,6 +1,7 @@
 //! Media namespace messages (`urn:x-cast:com.google.cast.media`).
 //!
-//! Inbound: GET_STATUS, LOAD, PLAY, PAUSE, SEEK, STOP, SET_VOLUME, QUEUE_*.
+//! Inbound: GET_STATUS, LOAD, PLAY, PAUSE, SEEK, STOP, SET_VOLUME, QUEUE_LOAD, QUEUE_GET_ITEM_IDS,
+//! QUEUE_GET_ITEMS, QUEUE_UPDATE.
 //! Outbound: MEDIA_STATUS, LOAD_FAILED, INVALID_REQUEST, INVALID_PLAYER_STATE, QUEUE_ITEM_IDS, QUEUE_ITEMS.
 
 use serde::{Deserialize, Serialize};
@@ -46,12 +47,18 @@ pub enum RepeatMode {
     RepeatAllAndShuffle,
 }
 
+/// A flag that only a JSON `false` clears. VLC 3 sends `"autoplay":"false"` as a
+/// string, expects playback to start and sends no PLAY after the load.
+fn is_set(flag: Value) -> bool {
+    flag != Value::Bool(false)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawLoadQueueItem {
     media: MediaInfo,
     #[serde(default)]
-    autoplay: Option<bool>,
+    autoplay: Option<Value>,
     #[serde(default)]
     start_time: Option<f64>,
     #[serde(default)]
@@ -67,7 +74,7 @@ struct RawLoadRequest {
     #[serde(default)]
     queue_data: Option<Value>,
     #[serde(default)]
-    autoplay: Option<bool>,
+    autoplay: Option<Value>,
     #[serde(default)]
     current_time: Option<f64>,
     #[serde(default)]
@@ -84,7 +91,7 @@ struct RawLoadRequest {
 pub struct MediaGetStatusRequest {
     /// Request id.
     pub request_id: i64,
-    /// Optional media session filter.
+    /// Media session id. Not applied: the reply always covers the current session.
     #[serde(default)]
     pub media_session_id: Option<i64>,
 }
@@ -123,7 +130,7 @@ impl TryFrom<RawLoadRequest> for LoadRequest {
             .and_then(Value::as_f64);
         let (media, current_time, autoplay, custom_data) = if let Some(media) = raw.media {
             let current_time = raw.current_time.or(queue_start_time).unwrap_or(0.0);
-            let autoplay = raw.autoplay.unwrap_or(true);
+            let autoplay = raw.autoplay.is_none_or(is_set);
             (media, current_time, autoplay, raw.custom_data)
         } else {
             let queue = raw
@@ -153,7 +160,7 @@ impl TryFrom<RawLoadRequest> for LoadRequest {
                 .or(item.start_time)
                 .or(queue_start_time)
                 .unwrap_or(0.0);
-            let autoplay = raw.autoplay.or(item.autoplay).unwrap_or(true);
+            let autoplay = raw.autoplay.or(item.autoplay).is_none_or(is_set);
             let custom_data = raw.custom_data.or(item.custom_data);
             (item.media, current_time, autoplay, custom_data)
         };
@@ -188,7 +195,7 @@ pub struct PauseRequest {
     pub media_session_id: i64,
 }
 
-/// SEEK request.
+/// SEEK request. One with neither `current_time` nor `resume_state` is refused.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeekRequest {
@@ -196,8 +203,9 @@ pub struct SeekRequest {
     pub request_id: i64,
     /// Media session id.
     pub media_session_id: i64,
-    /// Target position in seconds.
-    pub current_time: f64,
+    /// Target position in seconds. Without it, only `resume_state` applies.
+    #[serde(default)]
+    pub current_time: Option<f64>,
     /// Optional resume state.
     #[serde(default)]
     pub resume_state: Option<String>,
@@ -242,7 +250,7 @@ pub struct SetPlaybackRateRequest {
     pub custom_data: Option<Value>,
 }
 
-/// QUEUE_LOAD request (accepted but not queued — single-item playback only).
+/// QUEUE_LOAD request. Nothing is loaded: the reply is an empty MEDIA_STATUS.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueLoadRequest {
@@ -278,11 +286,11 @@ pub struct QueueGetItemsRequest {
 ///
 /// Under single-item playback, the receiver seeks to `current_time.max(0.0)`
 /// when `current_time` is finite, `jump.unwrap_or(0)` is `0`, and the session
-/// has non-idle media (`player_state != Idle`), broadcasting `MEDIA_STATUS`
-/// with `request_id`. Otherwise, it replies to the requesting sender with the
-/// session's current `MEDIA_STATUS` carrying `request_id` (empty `status` when
-/// idle with no media and no idle reason). The receiver ignores unknown
-/// sessions.
+/// has non-idle media (`player_state != Idle`). `MEDIA_STATUS` then goes to
+/// every subscriber, with `request_id` only for the requesting sender. Otherwise,
+/// that sender gets the session's current `MEDIA_STATUS` carrying `request_id`
+/// (empty `status` when idle with no media and no idle reason). A seek for another
+/// `media_session_id` gets INVALID_REQUEST.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueUpdateRequest {
@@ -290,24 +298,12 @@ pub struct QueueUpdateRequest {
     pub request_id: i64,
     /// Media session id.
     pub media_session_id: i64,
-    /// Target queue item id, if specified.
-    #[serde(default)]
-    pub current_item_id: Option<i64>,
     /// Target position in seconds, if specified.
     #[serde(default)]
     pub current_time: Option<f64>,
     /// Relative item jump offset (e.g. `1` next, `-1` previous).
     #[serde(default)]
     pub jump: Option<i64>,
-    /// Queue repeat mode update, if specified.
-    #[serde(default)]
-    pub repeat_mode: Option<RepeatMode>,
-    /// Queue sequence number (accepted on the wire, not checked under single-item playback).
-    #[serde(default)]
-    pub sequence_number: Option<i64>,
-    /// App-specific custom data.
-    #[serde(default)]
-    pub custom_data: Option<Value>,
 }
 
 /// Discriminated union of inbound media namespace requests.
@@ -340,27 +336,6 @@ pub enum MediaRequest {
     QueueUpdate(QueueUpdateRequest),
 }
 
-impl MediaRequest {
-    /// The request id carried by any variant.
-    #[must_use]
-    pub fn request_id(&self) -> i64 {
-        match self {
-            MediaRequest::GetStatus(r) => r.request_id,
-            MediaRequest::Load(r) => r.request_id,
-            MediaRequest::Play(r) => r.request_id,
-            MediaRequest::Pause(r) => r.request_id,
-            MediaRequest::Seek(r) => r.request_id,
-            MediaRequest::Stop(r) => r.request_id,
-            MediaRequest::SetVolume(r) => r.request_id,
-            MediaRequest::SetPlaybackRate(r) => r.request_id,
-            MediaRequest::QueueLoad(r) => r.request_id,
-            MediaRequest::QueueGetItemIds(r) => r.request_id,
-            MediaRequest::QueueGetItems(r) => r.request_id,
-            MediaRequest::QueueUpdate(r) => r.request_id,
-        }
-    }
-}
-
 // --- Sub-models -----------------------------------------------------------
 
 /// Extended status shown during loading (player_state = "LOADING").
@@ -383,7 +358,7 @@ pub struct ExtendedStatus {
 pub struct MediaStatus {
     /// Media session id.
     pub media_session_id: i64,
-    /// Current media (omitted while IDLE).
+    /// Current media (omitted while IDLE, except in the loading status).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaInfo>,
     /// Playback state.
@@ -498,31 +473,6 @@ impl LoadCancelledResponse {
         Self {
             kind: "LOAD_CANCELLED",
             request_id,
-        }
-    }
-}
-
-/// INVALID_REQUEST response for the media namespace.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaInvalidRequestResponse {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    /// Request id.
-    pub request_id: i64,
-    /// Failure reason.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-impl MediaInvalidRequestResponse {
-    /// Build an INVALID_REQUEST response.
-    #[must_use]
-    pub fn new(request_id: i64, reason: impl Into<String>) -> Self {
-        Self {
-            kind: "INVALID_REQUEST",
-            request_id,
-            reason: Some(reason.into()),
         }
     }
 }
@@ -645,13 +595,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_seek_and_reports_request_id() {
+    fn parses_seek_with_its_request_id() {
         let request: MediaRequest = serde_json::from_value(json!({
             "type": "SEEK", "requestId": 3, "mediaSessionId": 1, "currentTime": 42.0
         }))
         .unwrap();
-        assert_eq!(request.request_id(), 3);
-        assert!(matches!(request, MediaRequest::Seek(_)));
+        assert!(matches!(request, MediaRequest::Seek(r) if r.request_id == 3));
     }
 
     #[test]
@@ -884,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_queue_update_variants_and_reports_request_id() {
+    fn parses_queue_update_variants() {
         let next: MediaRequest = serde_json::from_value(json!({
             "type": "QUEUE_UPDATE",
             "requestId": 11,
@@ -893,16 +842,12 @@ mod tests {
             "sequenceNumber": 42
         }))
         .unwrap();
-        assert_eq!(next.request_id(), 11);
         match next {
             MediaRequest::QueueUpdate(r) => {
                 assert_eq!(r.media_session_id, 2);
                 assert_eq!(r.jump, Some(1));
-                assert_eq!(r.sequence_number, Some(42));
+                assert_eq!(r.request_id, 11);
                 assert_eq!(r.current_time, None);
-                assert_eq!(r.current_item_id, None);
-                assert_eq!(r.repeat_mode, None);
-                assert_eq!(r.custom_data, None);
             }
             _ => panic!("expected QUEUE_UPDATE"),
         }
@@ -914,11 +859,10 @@ mod tests {
             "jump": -1
         }))
         .unwrap();
-        assert_eq!(prev.request_id(), 12);
         match prev {
             MediaRequest::QueueUpdate(r) => {
+                assert_eq!(r.request_id, 12);
                 assert_eq!(r.jump, Some(-1));
-                assert_eq!(r.sequence_number, None);
             }
             _ => panic!("expected QUEUE_UPDATE"),
         }
@@ -929,20 +873,16 @@ mod tests {
             "mediaSessionId": 2,
             "currentTime": 27.5,
             "currentItemId": 1,
-            "repeatMode": "REPEAT_OFF",
+            "repeatMode": "REPEAT_SOMETHING_NEW",
             "sequenceNumber": 7,
             "customData": {"source": "remote"}
         }))
         .unwrap();
-        assert_eq!(seek.request_id(), 13);
         match seek {
             MediaRequest::QueueUpdate(r) => {
                 assert_eq!(r.current_time, Some(27.5));
-                assert_eq!(r.current_item_id, Some(1));
+                assert_eq!(r.request_id, 13);
                 assert_eq!(r.jump, None);
-                assert_eq!(r.repeat_mode, Some(RepeatMode::RepeatOff));
-                assert_eq!(r.sequence_number, Some(7));
-                assert_eq!(r.custom_data, Some(json!({"source": "remote"})));
             }
             _ => panic!("expected QUEUE_UPDATE"),
         }
@@ -975,9 +915,9 @@ mod tests {
             "itemIds": [1, 4]
         }))
         .unwrap();
-        assert_eq!(request.request_id(), 12);
         match request {
             MediaRequest::QueueGetItems(r) => {
+                assert_eq!(r.request_id, 12);
                 assert_eq!(r.media_session_id, Some(3));
                 assert_eq!(r.item_ids, vec![1, 4]);
             }

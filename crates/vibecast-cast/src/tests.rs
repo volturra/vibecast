@@ -1,6 +1,7 @@
 //! Connection-logic tests over in-memory duplex streams, plus a real TLS roundtrip.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
@@ -141,6 +142,28 @@ async fn heartbeat_ping_gets_pong() {
     let reply = client.next().await.unwrap().unwrap();
     assert_eq!(reply.namespace, ns::HEARTBEAT);
     assert_eq!(reply.payload_utf8.as_deref(), Some(r#"{"type":"PONG"}"#));
+    assert_eq!(reply.source_id, "receiver-0");
+    assert_eq!(reply.destination_id, "sender-0");
+}
+
+#[tokio::test]
+async fn only_the_type_field_makes_a_ping() {
+    let (mut client, _events, handle) = connect(dummy_auth()).await;
+    let other = r#"{"type":"PONG","reply":"PING"}"#;
+    let other = message::build_string("sender-0", "receiver-0", ns::HEARTBEAT, other.into());
+    client.send(other).await.unwrap();
+    client
+        .send(message::build_string(
+            "s",
+            "r",
+            ns::HEARTBEAT,
+            r#"{ "type" : "PING" }"#.into(),
+        ))
+        .await
+        .unwrap();
+    let reply = client.next().await.unwrap().unwrap();
+    assert_eq!(reply.destination_id, "s", "the first message got no reply");
+    drop(handle);
 }
 
 #[tokio::test]
@@ -195,32 +218,30 @@ async fn disconnect_interrupts_dispatch_blocked_on_full_outbound_queue() {
     };
     let mut client = Framed::new(client_end, CastCodec);
 
-    // Fill both the tiny duplex return buffer and the 64-slot mpsc channel
-    // without reading from `client`.
-    let pad = serde_json::json!({"type": "PAD", "data": "x".repeat(512)});
-    let mut saw_full = false;
-    for _ in 0..100 {
-        if handle.try_send_json("receiver-0", "sender-0", ns::RECEIVER, &pad)
-            == crate::SendStatus::Full
-        {
-            saw_full = true;
-            break;
-        }
-    }
-    assert!(saw_full, "expected outbound queue to fill");
+    // The client does not read, so the queue stays full once the writer stalls.
+    let send = || handle.try_send_json("receiver-0", "sender-0", ns::RECEIVER, "{}");
+    let fill = || async {
+        while send() == crate::SendStatus::Sent || {
+            tokio::task::yield_now().await;
+            send() == crate::SendStatus::Sent
+        } {}
+    };
+    fill().await;
 
-    // Send a HEARTBEAT PING so dispatch blocks trying to enqueue PONG.
-    client
-        .send(message::build_string(
-            "sender-0",
-            "receiver-0",
-            ns::HEARTBEAT,
-            r#"{"type":"PING"}"#.into(),
-        ))
-        .await
-        .unwrap();
-    // Give the reader task a chance to enter dispatch() and block on PONG.
-    tokio::task::yield_now().await;
+    // Dispatch blocks on the PONG, so it never forwards the message after it.
+    let messages = [
+        (ns::HEARTBEAT, r#"{"type":"PING"}"#),
+        (ns::RECEIVER, r#"{"type":"GET_STATUS"}"#),
+    ];
+    for (namespace, json) in messages {
+        let message = message::build_string("sender-0", "receiver-0", namespace, json.into());
+        client.send(message).await.unwrap();
+    }
+    let forwarded = tokio::time::timeout(Duration::from_millis(100), events_rx.recv()).await;
+    assert!(
+        forwarded.is_err(),
+        "dispatch must be blocked: {forwarded:?}"
+    );
 
     handle.disconnect();
     let event = tokio::time::timeout(std::time::Duration::from_secs(2), events_rx.recv())
@@ -231,6 +252,211 @@ async fn disconnect_interrupts_dispatch_blocked_on_full_outbound_queue() {
         matches!(event, ServerEvent::Disconnected { id: 7, .. }),
         "expected Disconnected, got {event:?}"
     );
+}
+
+async fn next_event(events: &mut mpsc::Receiver<ServerEvent>) -> ServerEvent {
+    tokio::time::timeout(Duration::from_secs(120), events.recv())
+        .await
+        .expect("event before the deadline")
+        .expect("events channel open")
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_peer_is_pinged_then_disconnected() {
+    let (mut client, mut events, _handle) = connect(dummy_auth()).await;
+    let start = tokio::time::Instant::now();
+
+    let ping = client.next().await.unwrap().unwrap();
+    assert_eq!(ping.namespace, ns::HEARTBEAT);
+    assert_eq!(ping.payload_utf8.as_deref(), Some(r#"{"type":"PING"}"#));
+    assert_eq!(start.elapsed().as_secs(), 10);
+
+    assert!(matches!(
+        next_event(&mut events).await,
+        ServerEvent::Disconnected { id: 1, .. }
+    ));
+    assert_eq!(start.elapsed().as_secs(), 30);
+    assert!(client.next().await.is_none(), "socket closed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_that_only_answers_pings_stays_connected() {
+    let (mut client, mut events, _handle) = connect(dummy_auth()).await;
+
+    for _ in 0..10 {
+        let ping = client.next().await.unwrap().unwrap();
+        assert_eq!(ping.payload_utf8.as_deref(), Some(r#"{"type":"PING"}"#));
+        client
+            .send(message::build_string(
+                &ping.destination_id,
+                &ping.source_id,
+                ns::HEARTBEAT,
+                r#"{"type":"PONG"}"#.into(),
+            ))
+            .await
+            .unwrap();
+    }
+    assert!(events.try_recv().is_err(), "still connected");
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_that_stops_reading_is_disconnected_while_it_keeps_sending() {
+    let (server_end, client_end) = tokio::io::duplex(256);
+    let (events_tx, mut events) = mpsc::channel(16);
+    tokio::spawn(crate::run_connection(
+        server_end,
+        3,
+        Arc::from("stalled-peer"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+    let ServerEvent::Connected(handle) = next_event(&mut events).await else {
+        panic!("expected Connected");
+    };
+    let (mut sink, _unread) = Framed::new(client_end, CastCodec).split();
+    let sender = tokio::spawn(async move {
+        let pong = r#"{"type":"PONG"}"#;
+        let pong = message::build_string("sender-0", "receiver-0", ns::HEARTBEAT, pong.into());
+        while sink.send(pong.clone()).await.is_ok() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+
+    let big = serde_json::json!({ "data": "x".repeat(512) });
+    let _ = handle.try_send_json("receiver-0", "sender-0", ns::RECEIVER, &big.to_string());
+    assert!(matches!(
+        next_event(&mut events).await,
+        ServerEvent::Disconnected { id: 3, .. }
+    ));
+    sender.abort();
+}
+
+#[tokio::test]
+async fn oversized_outbound_message_is_dropped_without_closing() {
+    let (mut client, _events, handle) = connect(dummy_auth()).await;
+
+    let oversized = serde_json::json!({ "data": "x".repeat(vibecast_proto::MAX_MESSAGE_SIZE) });
+    let small = serde_json::json!({ "type": "SMALL" });
+    for (value, expected) in [
+        (&oversized, crate::SendStatus::TooLarge),
+        (&small, crate::SendStatus::Sent),
+    ] {
+        let json = value.to_string();
+        let status = handle.try_send_json("receiver-0", "sender-0", ns::RECEIVER, &json);
+        assert_eq!(status, expected);
+    }
+
+    let received = client.next().await.unwrap().unwrap();
+    assert_eq!(
+        received.payload_utf8.as_deref(),
+        Some(r#"{"type":"SMALL"}"#)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn replies_waiting_for_a_peer_are_limited_in_bytes() {
+    let (_client, _events, handle) = connect(dummy_auth()).await;
+    let send = |len: usize| {
+        let reply = serde_json::json!({ "data": "x".repeat(len) });
+        handle.try_send_json("receiver-0", "sender-0", ns::RECEIVER, &reply.to_string())
+    };
+
+    // Messages that no frame can hold take no room in the queue.
+    for _ in 0..100 {
+        assert_eq!(
+            send(vibecast_proto::MAX_MESSAGE_SIZE),
+            crate::SendStatus::TooLarge
+        );
+    }
+    // The client does not read, so what is sent stays queued.
+    let large = (0..64)
+        .take_while(|_| send(60 * 1024) == crate::SendStatus::Sent)
+        .count();
+    assert_eq!(large, 8, "about 512 KiB may wait");
+    assert_eq!(send(10), crate::SendStatus::Sent, "small ones still fit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn bytes_of_written_replies_can_be_used_again() {
+    let (mut client, _events, handle) = connect(dummy_auth()).await;
+    let reply = serde_json::json!({ "data": "x".repeat(60 * 1024) });
+    let reply = message::build_string("r", "s", ns::RECEIVER, reply.to_string());
+    for _ in 0..32 {
+        let sent = handle.send(reply.clone());
+        let (sent, received) = tokio::join!(sent, client.next());
+        sent.unwrap();
+        received.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_that_waits_for_room_ends_with_the_connection() {
+    let (client, _events, handle) = connect(dummy_auth()).await;
+    let large = message::build_string("r", "s", ns::RECEIVER, "x".repeat(60 * 1024));
+    let filled = async { while handle.send(large.clone()).await.is_ok() {} };
+    // The client does not read, so this waits until the connection closes.
+    let close = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(client);
+    };
+    let both = async { tokio::join!(filled, close) };
+    tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("the waiting send ends");
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_messages_are_written_when_the_consumer_is_gone() {
+    let (mut client, events, handle) = connect(dummy_auth()).await;
+    let queued = message::build_string("r", "s", ns::RECEIVER, "x".repeat(60 * 1024));
+    for _ in 0..8 {
+        handle.send(queued.clone()).await.unwrap();
+    }
+    drop(events);
+    let status = r#"{"type":"GET_STATUS"}"#;
+    let message = message::build_string("s", "r", ns::RECEIVER, status.into());
+    client.send(message).await.unwrap();
+
+    let mut received = 0;
+    while let Some(Ok(_)) = client.next().await {
+        received += 1;
+    }
+    assert_eq!(received, 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_connection_ends_when_the_consumer_is_gone() {
+    let (mut client, events, _handle) = connect(dummy_auth()).await;
+    let start = tokio::time::Instant::now();
+    drop(events);
+    assert!(client.next().await.is_none());
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn an_auth_reply_that_is_too_large_becomes_an_error() {
+    let mut auth = dummy_auth();
+    auth.crl = Some(vec![0; vibecast_proto::MAX_MESSAGE_SIZE]);
+    let (mut client, _events, _handle) = connect(auth).await;
+    let payload = challenge(HashAlgorithm::Sha256, SignatureAlgorithm::RsassaPkcs1v15);
+    assert_eq!(
+        auth_error(&mut client, payload.encode_to_vec()).await,
+        INTERNAL_ERROR
+    );
+}
+
+const INTERNAL_ERROR: Option<i32> = Some(AuthErrorType::InternalError as i32);
+
+/// Send a challenge payload and return the error of the reply, if it has one.
+async fn auth_error(
+    client: &mut Framed<tokio::io::DuplexStream, CastCodec>,
+    payload: Vec<u8>,
+) -> Option<i32> {
+    let challenge = message::build_binary("sender-0", "receiver-0", ns::DEVICE_AUTH, payload);
+    client.send(challenge).await.unwrap();
+    let reply = client.next().await.unwrap().unwrap();
+    let reply = DeviceAuthMessage::decode(reply.payload_binary.as_deref().unwrap()).unwrap();
+    reply.error.map(|error| error.error_type)
 }
 
 // --- TLS roundtrip --------------------------------------------------------
@@ -326,17 +552,14 @@ fn client_config() -> rustls::ClientConfig {
 #[tokio::test]
 async fn tls_handshake_then_device_auth_roundtrip() {
     let (auth, expected_sig) = real_auth_material();
-    let resolver = vibecast_security::CertResolver::new(&auth.bundle).unwrap();
-    let config = vibecast_security::server_config(resolver).unwrap();
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (events_tx, mut events_rx) = mpsc::channel(16);
-    let server = Arc::new(CastServer::new(config, auth, events_tx));
+    let server = Arc::new(CastServer::new(auth, events_tx).unwrap());
     let serve = {
         let server = server.clone();
         tokio::spawn(async move {
-            let _ = server.serve(listener).await;
+            server.serve(listener).await;
         })
     };
 
@@ -376,12 +599,10 @@ async fn tls_handshake_then_device_auth_roundtrip() {
 #[tokio::test]
 async fn cancelling_serve_closes_its_connections() {
     let (auth, _) = real_auth_material();
-    let resolver = vibecast_security::CertResolver::new(&auth.bundle).unwrap();
-    let config = vibecast_security::server_config(resolver).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (events_tx, mut events_rx) = mpsc::channel(16);
-    let server = CastServer::new(config, auth, events_tx);
+    let server = CastServer::new(auth, events_tx).unwrap();
     let serve = tokio::spawn(async move { server.serve(listener).await });
 
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -481,50 +702,62 @@ async fn custom_signer_overrides_static_bundle_and_maps_errors() {
         err_msg.error.unwrap().error_type,
         AuthErrorType::InternalError as i32
     );
+}
 
-    // Empty/missing challenge payload on external signer must fail closed without invoking signer.
-    let mut reject_auth = dummy_auth();
-    reject_auth.signer = Some(Arc::new(FakeSigner {
+#[tokio::test]
+async fn an_external_signer_is_not_asked_without_a_challenge() {
+    let mut auth = dummy_auth();
+    auth.signer = Some(Arc::new(FakeSigner {
         expected_cert: vec![1, 2, 3],
-        reply: Ok(vec![]),
+        // Not an internal error, so that the replies tell who made them.
+        reply: Err(AuthErrorType::SignatureAlgorithmUnavailable),
     }));
-    let (mut reject_client, _events3, _handle3) = connect(reject_auth).await;
-    reject_client
-        .send(message::build_binary(
-            "sender-0",
-            "receiver-0",
-            ns::DEVICE_AUTH,
-            Vec::new(),
-        ))
-        .await
-        .unwrap();
-    let reject_reply = reject_client.next().await.unwrap().unwrap();
-    let reject_msg =
-        DeviceAuthMessage::decode(reject_reply.payload_binary.as_deref().unwrap()).unwrap();
-    assert_eq!(
-        reject_msg.error.unwrap().error_type,
-        AuthErrorType::InternalError as i32
-    );
+    let (mut client, _events, _handle) = connect(auth).await;
+    let no_challenge = DeviceAuthMessage {
+        challenge: None,
+        response: None,
+        error: Some(vibecast_proto::AuthError { error_type: 0 }),
+    };
+    for payload in [Vec::new(), no_challenge.encode_to_vec()] {
+        assert_eq!(auth_error(&mut client, payload).await, INTERNAL_ERROR);
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_signer_reply_becomes_an_error() {
+    // A bare signature, which is not a `DeviceAuthMessage`, and one without content.
+    for reply in [vec![0xDE; 256], Vec::new()] {
+        let mut auth = dummy_auth();
+        auth.signer = Some(Arc::new(FakeSigner {
+            expected_cert: vec![1, 2, 3],
+            reply: Ok(reply),
+        }));
+        let (mut client, _events, _handle) = connect(auth).await;
+        let payload = challenge(HashAlgorithm::Sha256, SignatureAlgorithm::RsassaPkcs1v15);
+        assert_eq!(
+            auth_error(&mut client, payload.encode_to_vec()).await,
+            INTERNAL_ERROR
+        );
+    }
 }
 
 #[tokio::test]
 async fn cast_server_update_auth_swaps_tls_and_device_auth_atomically() {
     let (auth_a, sig_a) = real_auth_material();
-    let (auth_b, sig_b) = real_auth_material();
+    let (mut auth_b, _) = real_auth_material();
+    let sig_b = vec![0xD2; 6];
+    auth_b.bundle.signature_sha256 = sig_b.clone();
     let cert_a_der = auth_a.bundle.peer_cert_der.clone();
     let cert_b_der = auth_b.bundle.peer_cert_der.clone();
-
-    let resolver = vibecast_security::CertResolver::new(&auth_a.bundle).unwrap();
-    let config = vibecast_security::server_config(resolver).unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (events_tx, mut events_rx) = mpsc::channel(16);
-    let server = Arc::new(CastServer::new(config, auth_a, events_tx));
+    let server = Arc::new(CastServer::new(auth_a, events_tx).unwrap());
     let serve = {
         let server = server.clone();
         tokio::spawn(async move {
-            let _ = server.serve(listener).await;
+            server.serve(listener).await;
         })
     };
 
@@ -543,7 +776,8 @@ async fn cast_server_update_auth_swaps_tls_and_device_auth_atomically() {
     assert_eq!(peer_a, cert_a_der);
     let _ = events_rx.recv().await.unwrap();
 
-    server.update_auth(auth_b);
+    let tls_config = vibecast_security::server_config_for_bundle(&auth_b.bundle).unwrap();
+    server.update_auth(Arc::new(tls_config), auth_b);
 
     let stream_b = tokio::net::TcpStream::connect(addr).await.unwrap();
     let tls_b = connector.connect(server_name, stream_b).await.unwrap();
@@ -590,4 +824,219 @@ async fn cast_server_update_auth_swaps_tls_and_device_auth_atomically() {
     assert_eq!(resp_b.signature, sig_b);
 
     serve.abort();
+}
+
+/// Serve on `listener` in a task whose abort drops the `serve` future.
+fn spawn_server(
+    listener: tokio::net::TcpListener,
+    events: mpsc::Sender<ServerEvent>,
+) -> tokio::task::JoinHandle<()> {
+    let (auth, _) = real_auth_material();
+    let server = CastServer::new(auth, events).unwrap();
+    tokio::spawn(async move { server.serve(listener).await })
+}
+
+type TlsClient = Framed<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, CastCodec>;
+
+async fn try_tls_connect(stream: tokio::net::TcpStream) -> std::io::Result<TlsClient> {
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config()));
+    let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+    let tls = connector.connect(server_name, stream).await?;
+    Ok(Framed::new(tls, CastCodec))
+}
+
+async fn tls_connect(stream: tokio::net::TcpStream) -> TlsClient {
+    try_tls_connect(stream).await.unwrap()
+}
+
+#[tokio::test]
+async fn dropping_serve_closes_accepted_connections() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events_tx, mut events) = mpsc::channel(16);
+    let serve = spawn_server(listener, events_tx);
+    let mut client = tls_connect(tokio::net::TcpStream::connect(addr).await.unwrap()).await;
+    let ServerEvent::Connected(handle) = next_event(&mut events).await else {
+        panic!("expected Connected");
+    };
+
+    // A message queued at shutdown still reaches the peer before the close.
+    let close = r#"{"type":"CLOSE"}"#;
+    let _ = handle.try_send_json("receiver-0", "sender-0", ns::CONNECTION, close);
+    serve.abort();
+
+    let last = client.next().await.unwrap().unwrap();
+    assert_eq!(last.namespace, ns::CONNECTION);
+    let end = tokio::time::timeout(Duration::from_secs(5), client.next())
+        .await
+        .expect("connection must close with its server");
+    assert!(!matches!(end, Some(Ok(_))));
+}
+
+/// Set in the child process that [`serve_accepts_again_after_running_out_of_descriptors`]
+/// runs itself in.
+#[cfg(target_os = "linux")]
+const FD_LIMITED: &str = "VIBECAST_TEST_FD_LIMITED";
+
+/// Runs in a child process with a low descriptor limit, so exhausting it cannot
+/// disturb other tests.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn serve_accepts_again_after_running_out_of_descriptors() {
+    if std::env::var_os(FD_LIMITED).is_none() {
+        // Its own name, so that a rename cannot leave the child with nothing to run.
+        let name = std::thread::current().name().unwrap().to_string();
+        let output = std::process::Command::new("sh")
+            .args(["-c", r#"ulimit -n 64 && exec "$0" "$@""#])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(FD_LIMITED, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events_tx, mut events) = mpsc::channel(16);
+    let _serve = spawn_server(listener, events_tx);
+    let client = tokio::net::TcpSocket::new_v4().unwrap();
+    let mut hogs = Vec::new();
+    let error = loop {
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => hogs.push(file),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.raw_os_error(), Some(24), "EMFILE");
+
+    // The kernel completes the connection; `accept` has no descriptor for it.
+    let stream = client.connect(addr).await.unwrap();
+    let handshake = tokio::spawn(tls_connect(stream));
+    let starved = tokio::time::timeout(Duration::from_millis(300), events.recv()).await;
+    assert!(starved.is_err(), "accept must be failing");
+
+    drop(hogs);
+    let _client = tokio::time::timeout(Duration::from_secs(5), handshake)
+        .await
+        .expect("serve accepts again once descriptors are free")
+        .unwrap();
+    assert!(matches!(
+        next_event(&mut events).await,
+        ServerEvent::Connected(_)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+async fn connect_from(ip: &str, addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(format!("{ip}:0").parse().unwrap()).unwrap();
+    socket.connect(addr).await.unwrap()
+}
+
+/// Uses further loopback addresses, which only Linux answers for by default.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn several_addresses_cannot_lock_other_senders_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events_tx, mut events) = mpsc::channel(256);
+    let _serve = spawn_server(listener, events_tx);
+
+    let mut oldest = tls_connect(connect_from("127.0.0.2", addr).await).await;
+    let ServerEvent::Connected(oldest_handle) = next_event(&mut events).await else {
+        panic!("expected Connected");
+    };
+    let mut hoard = Vec::new();
+    for ip in ["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"] {
+        for _ in 0..16 {
+            hoard.push(connect_from(ip, addr).await);
+        }
+    }
+
+    let sender = tls_connect(connect_from("127.0.0.1", addr).await);
+    let _sender = tokio::time::timeout(Duration::from_secs(5), sender)
+        .await
+        .expect("a new sender still gets a slot");
+
+    // The hub learns that the replaced connection is gone.
+    let ServerEvent::Disconnected { id, .. } = next_event(&mut events).await else {
+        panic!("expected Disconnected");
+    };
+    assert_ne!(id, oldest_handle.id(), "one without a handshake goes first");
+    let ping = r#"{"type":"PING"}"#;
+    let ping = message::build_string("s", "r", ns::HEARTBEAT, ping.into());
+    oldest.send(ping).await.unwrap();
+    assert!(oldest.next().await.unwrap().is_ok());
+    assert!(matches!(
+        next_event(&mut events).await,
+        ServerEvent::Connected(_)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn connections_without_a_handshake_are_limited_per_address_and_in_time() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events_tx, _events) = mpsc::channel(16);
+    let _serve = spawn_server(listener, events_tx);
+
+    let start = tokio::time::Instant::now();
+    let mut silent = Vec::new();
+    for _ in 0..17 {
+        silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    let mut end = [0; 1];
+    let refused = silent.pop().unwrap().read(&mut end).await;
+    assert!(!matches!(refused, Ok(1..)), "{refused:?}");
+    assert_eq!(start.elapsed().as_secs(), 0, "the 17th is refused at once");
+    for mut stream in silent {
+        let timed_out = stream.read(&mut end).await;
+        assert!(!matches!(timed_out, Ok(1..)), "{timed_out:?}");
+        assert_eq!(start.elapsed().as_secs(), 10);
+    }
+}
+
+/// Uses 127.0.0.2 as the second host, which only Linux answers for by default.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_address_cannot_hold_every_connection_slot() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events_tx, mut events) = mpsc::channel(256);
+    let _serve = spawn_server(listener, events_tx);
+
+    let mut hoard = Vec::new();
+    for _ in 0..64 {
+        hoard.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    let stream = connect_from("127.0.0.2", addr).await;
+    let _other = tokio::time::timeout(Duration::from_secs(5), tls_connect(stream))
+        .await
+        .expect("another host still gets a slot");
+    assert!(matches!(
+        next_event(&mut events).await,
+        ServerEvent::Connected(_)
+    ));
+
+    // The first host is served again once its connections end.
+    drop(hoard);
+    let freed = async {
+        while try_tls_connect(tokio::net::TcpStream::connect(addr).await.unwrap())
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), freed)
+        .await
+        .expect("ended connections free their slots");
 }

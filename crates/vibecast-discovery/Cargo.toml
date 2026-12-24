@@ -15,10 +15,12 @@ publish.workspace = true
 mdns = ["dep:mdns-sd"]
 
 [dependencies]
+vibecast-net = { path = "../vibecast-net" }
 vibecast-security = { path = "../vibecast-security" }
 tokio.workspace = true
 axum.workspace = true
 axum-server.workspace = true
+hyper-util.workspace = true
 rustls.workspace = true
 mdns-sd = { workspace = true, optional = true }
 serde.workspace = true
@@ -31,5 +33,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+socket2.workspace = true
 tower.workspace = true
 rcgen.workspace = true

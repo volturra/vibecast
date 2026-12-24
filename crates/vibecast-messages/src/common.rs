@@ -1,9 +1,9 @@
 //! Shared enums and reusable sub-models for Cast protocol messages.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::patch::Patch;
+use crate::util::{descriptive_number, known_or_none, null_as_default};
 
 /// Media stream type used in LOAD requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -15,8 +15,8 @@ pub enum StreamType {
     /// Live content.
     #[serde(rename = "LIVE")]
     Live,
-    /// Unspecified.
-    #[serde(rename = "NONE")]
+    /// Unspecified, including Chrome's `OTHER` and any type not listed above.
+    #[serde(rename = "NONE", other)]
     None,
 }
 
@@ -98,44 +98,29 @@ impl Default for Volume {
 
 impl Volume {
     /// Apply only the explicitly-provided fields from a SET_VOLUME update,
-    /// leaving omitted fields unchanged. [`Patch`] presence tracking means an
-    /// omitted field is never confused with an explicit value.
+    /// leaving omitted fields unchanged.
     pub fn apply_update(&mut self, update: &VolumeUpdate) {
-        if let Some(&level) = update.level.set() {
+        if let Some(level) = update.level {
             self.level = level;
         }
-        if let Some(&muted) = update.muted.set() {
+        if let Some(muted) = update.muted {
             self.muted = muted;
-        }
-        if let Some(control_type) = update.control_type.set() {
-            self.control_type = Some(control_type.clone());
-        }
-        if let Some(&step) = update.step_interval.set() {
-            self.step_interval = Some(step);
         }
     }
 }
 
 /// Partial volume from a SET_VOLUME request; only present fields are applied.
+/// An explicit JSON `null` counts as omitted.
 ///
-/// Fields use [`Patch`] so an omitted key leaves the target unchanged, while a
-/// present key is applied. A present non-nullable field rejects an explicit
-/// JSON `null` at deserialization time.
+/// `controlType` and `stepInterval` describe the receiver's output, so a sender
+/// cannot set them.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeUpdate {
     /// Requested level, if provided.
-    #[serde(default)]
-    pub level: Patch<f64>,
+    pub level: Option<f64>,
     /// Requested mute state, if provided.
-    #[serde(default)]
-    pub muted: Patch<bool>,
-    /// Requested control type, if provided.
-    #[serde(default)]
-    pub control_type: Patch<String>,
-    /// Requested step interval, if provided.
-    #[serde(default)]
-    pub step_interval: Patch<f64>,
+    pub muted: Option<bool>,
 }
 
 /// A namespace entry in an application status block.
@@ -207,11 +192,23 @@ pub struct MediaImage {
     /// Image URL.
     pub url: String,
     /// Optional height in pixels.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "descriptive_number",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub height: Option<u32>,
     /// Optional width in pixels.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "descriptive_number",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub width: Option<u32>,
+}
+
+fn metadata_type<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    descriptive_number(deserializer).map(Option::unwrap_or_default)
 }
 
 /// Metadata for a media item.
@@ -219,7 +216,8 @@ pub struct MediaImage {
 #[serde(rename_all = "camelCase")]
 pub struct MediaMetadata {
     /// Metadata schema selector (0 = generic, 1 = movie, 2 = TV show, 3 = music track, ...).
-    #[serde(default)]
+    /// A value that does not fit is read as generic.
+    #[serde(default, deserialize_with = "metadata_type")]
     pub metadata_type: u8,
     /// Title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,10 +232,18 @@ pub struct MediaMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series_title: Option<String>,
     /// Season number (TV).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "descriptive_number",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub season: Option<u32>,
     /// Episode number (TV).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "descriptive_number",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub episode: Option<u32>,
     /// Track artist (music).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,16 +258,28 @@ pub struct MediaMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composer: Option<String>,
     /// Track number (music).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "descriptive_number",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub track_number: Option<u32>,
     /// Disc number (music).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "descriptive_number",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub disc_number: Option<u32>,
     /// ISO-8601 release date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_date: Option<String>,
     /// Associated images.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub images: Vec<MediaImage>,
 }
 
@@ -269,13 +287,15 @@ pub struct MediaMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaInfo {
-    /// Logical content identifier (e.g. a content page URL).
+    /// Logical content identifier (e.g. a content page URL). Empty when the
+    /// sender identified the media only by `content_url`.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub content_id: String,
     /// MIME type.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub content_type: String,
     /// Stream type.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub stream_type: StreamType,
     /// Optional metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,8 +309,12 @@ pub struct MediaInfo {
     /// Resolved playback manifest URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_url: Option<String>,
-    /// Media category.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Media category. One not listed in [`MediaCategory`] counts as absent.
+    #[serde(
+        default,
+        deserialize_with = "known_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub media_category: Option<MediaCategory>,
     /// Absolute start time for live content.
     #[serde(default, skip_serializing_if = "Option::is_none")]

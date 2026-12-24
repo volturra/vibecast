@@ -18,7 +18,10 @@ mod eureka;
 mod mdns;
 
 pub use error::DiscoveryError;
-pub use eureka::{cloud_device_id, DeviceCapabilities, EurekaIdentity, EurekaServer};
+pub use eureka::{
+    cloud_device_id, DeviceCapabilities, EurekaIdentity, EurekaServer, DEFAULT_BUILD_REVISION,
+    DEFAULT_BUILD_VERSION,
+};
 pub use mdns::{
     CastAdvertisement, CastServiceTxt, CAP_CAST_CONNECT, CAP_VIDEO_OUT, DEFAULT_AUDIO_CAPS,
     DEFAULT_VIDEO_CAPS,

@@ -5,22 +5,45 @@
 //! a sender concurrently with the read loop. Device-auth and heartbeat are
 //! answered locally; every other message is forwarded as a [`ServerEvent`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tokio_util::codec::Framed;
 
-use vibecast_proto::cast_channel::cast_message::{PayloadType, ProtocolVersion};
-use vibecast_proto::{
-    CastCodec, CastMessage, DeviceAuthMessage, FramingError, HashAlgorithm, SignatureAlgorithm,
+use vibecast_proto::cast_channel::cast_message::ProtocolVersion;
+use vibecast_proto::{CastCodec, CastMessage, DeviceAuthMessage, FramingError, MAX_MESSAGE_SIZE};
+use vibecast_security::{
+    answer_challenge, build_auth_error, parse_challenge, AuthErrorType, CertificateBundle,
 };
-use vibecast_security::{build_auth_error, build_auth_response, AuthErrorType, CertificateBundle};
 
 use crate::error::CastError;
 use crate::{message, namespace as ns};
+
+/// Silence after which the receiver sends its own PING. Many senders PING more
+/// often than this; the others must answer, as they do to a real device.
+const IDLE_PING_AFTER: Duration = Duration::from_secs(10);
+/// Silence after which the connection closes. Without it, peers that vanished
+/// without a FIN would hold their connection slots forever.
+const IDLE_CLOSE_AFTER: Duration = Duration::from_secs(30);
+/// Longest one outbound message may take to reach the socket before the peer
+/// counts as stalled and is disconnected.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bytes that may wait for one peer. A peer chooses the size of many replies, so
+/// the number of messages alone would not limit the memory it can take.
+pub const MAX_QUEUED_BYTES: usize = 8 * MAX_MESSAGE_SIZE;
+
+/// An outbound message with its share of [`MAX_QUEUED_BYTES`].
+type Queued = (CastMessage, OwnedSemaphorePermit);
+
+/// The endpoint id of the receiver itself, as opposed to one of its app sessions.
+pub const PLATFORM_RECEIVER_ID: &str = "receiver-0";
+const PLATFORM_SENDER_ID: &str = "sender-0";
 
 /// Boxed future returned by [`DeviceAuthSigner::sign`].
 pub type DeviceAuthFuture<'a> = std::pin::Pin<
@@ -29,7 +52,14 @@ pub type DeviceAuthFuture<'a> = std::pin::Pin<
 
 /// Optional dynamic device-authentication challenge signer.
 pub trait DeviceAuthSigner: Send + Sync + std::fmt::Debug {
-    /// Sign an encoded `DeviceAuthMessage` challenge for `peer_cert_der`.
+    /// Answer an encoded `DeviceAuthMessage` challenge for `peer_cert_der`.
+    ///
+    /// Returns the complete reply: an encoded `DeviceAuthMessage` with `response`
+    /// (or `error`) set, sent to the peer verbatim. A bare signature is rejected
+    /// and the peer gets an `INTERNAL_ERROR` reply instead.
+    ///
+    /// The peer's other messages wait for this, so it must end within a few seconds:
+    /// nothing here limits its time.
     fn sign(&self, challenge_payload: Vec<u8>, peer_cert_der: Vec<u8>) -> DeviceAuthFuture<'_>;
 }
 
@@ -49,12 +79,12 @@ pub struct AuthMaterial {
 pub enum SendStatus {
     /// Message was queued for the writer task.
     Sent,
-    /// The outbound queue is full (peer stalled or lagged).
+    /// The message exceeds the frame size limit and was dropped.
+    TooLarge,
+    /// The outbound queue is full, by messages or bytes (peer stalled or lagged).
     Full,
     /// The connection is already closed.
     Closed,
-    /// JSON serialization failed.
-    SerializeFailed,
 }
 
 /// A cloneable handle for sending messages to one connected sender.
@@ -62,7 +92,10 @@ pub enum SendStatus {
 pub struct ConnectionHandle {
     id: u64,
     peer: Arc<str>,
-    tx: mpsc::Sender<CastMessage>,
+    tx: mpsc::Sender<Queued>,
+    queue_bytes: Arc<Semaphore>,
+    warned_oversized: Arc<AtomicBool>,
+    warned_signer: Arc<AtomicBool>,
     close_tx: watch::Sender<bool>,
 }
 
@@ -79,56 +112,67 @@ impl ConnectionHandle {
         &self.peer
     }
 
-    /// Send a pre-built message to this sender.
+    /// Send a pre-built message to this sender, waiting for room in its queue.
     pub async fn send(&self, message: CastMessage) -> Result<(), CastError> {
-        self.tx.send(message).await.map_err(|_| CastError::Closed)
+        let size = self.sendable_size(&message).ok_or(CastError::TooLarge)?;
+        let bytes = Arc::clone(&self.queue_bytes)
+            .acquire_many_owned(size)
+            .await
+            .map_err(|_| CastError::Closed)?;
+        self.tx
+            .send((message, bytes))
+            .await
+            .map_err(|_| CastError::Closed)
     }
 
-    /// Send a JSON (STRING) message (compact, no whitespace).
-    pub async fn send_json(
-        &self,
-        source_id: &str,
-        dest_id: &str,
-        namespace: &str,
-        data: &serde_json::Value,
-    ) -> Result<(), CastError> {
-        let payload = serde_json::to_string(data)?;
-        self.send(message::build_string(
-            source_id, dest_id, namespace, payload,
-        ))
-        .await
+    /// The size of `message`, or `None` if it is too large for a frame.
+    fn sendable_size(&self, message: &CastMessage) -> Option<u32> {
+        let size = message.encoded_len();
+        if size <= MAX_MESSAGE_SIZE {
+            return u32::try_from(size).ok();
+        }
+        // A peer can cause any number of these, so only the first one warns.
+        if !self.warned_oversized.swap(true, Ordering::Relaxed) {
+            tracing::warn!(peer = %self.peer, size, "dropping oversized outbound message");
+        }
+        None
     }
 
-    /// Enqueue a JSON (STRING) message (compact, no whitespace) without waiting
-    /// if the outbound queue is full.
-    ///
-    /// Reserves channel capacity before serializing so a full or closed queue
-    /// avoids allocation.
+    /// Enqueue a JSON (STRING) message, given as its text, without waiting if the
+    /// outbound queue is full.
     #[must_use]
     pub fn try_send_json(
         &self,
         source_id: &str,
         dest_id: &str,
         namespace: &str,
-        data: &serde_json::Value,
+        json: &str,
     ) -> SendStatus {
         let permit = match self.tx.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(_)) => return SendStatus::Full,
             Err(mpsc::error::TrySendError::Closed(_)) => return SendStatus::Closed,
         };
-        let Ok(payload) = serde_json::to_string(data) else {
-            return SendStatus::SerializeFailed;
+        let message = message::build_string(source_id, dest_id, namespace, json.to_owned());
+        let Some(size) = self.sendable_size(&message) else {
+            return SendStatus::TooLarge;
         };
-        permit.send(message::build_string(
-            source_id, dest_id, namespace, payload,
-        ));
+        let Ok(bytes) = Arc::clone(&self.queue_bytes).try_acquire_many_owned(size) else {
+            return SendStatus::Full;
+        };
+        permit.send((message, bytes));
         SendStatus::Sent
     }
 
-    /// Request that this connection's read and write tasks close cleanly.
+    /// Close this connection now. Messages still queued for the peer are dropped.
     pub fn disconnect(&self) {
         self.close_tx.send_replace(true);
+    }
+
+    /// Wait until the writer has written every queued message, or has ended.
+    async fn flushed(&self) {
+        let all = MAX_QUEUED_BYTES as u32;
+        let _ = self.queue_bytes.acquire_many(all).await;
     }
 
     /// Send a BINARY message.
@@ -176,8 +220,13 @@ impl Drop for AbortGuard {
 
 /// Run one connection to completion over `stream`.
 ///
-/// Returns when the peer disconnects or a fatal framing error occurs. Emits
-/// [`ServerEvent::Connected`] on entry and [`ServerEvent::Disconnected`] on exit.
+/// Returns when the peer disconnects, stays silent for 30 seconds, takes more than
+/// 10 seconds to accept a message or sends an invalid frame, and after
+/// [`ConnectionHandle::disconnect`]. Once nobody receives `events` any more, it
+/// writes what is queued and returns.
+///
+/// Emits [`ServerEvent::Connected`] on entry and [`ServerEvent::Disconnected`] on
+/// return. A caller that drops this future instead must report the end itself.
 pub async fn run_connection<S>(
     stream: S,
     id: u64,
@@ -188,20 +237,34 @@ pub async fn run_connection<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut reader) = Framed::new(stream, CastCodec).split();
-    let (tx, mut rx) = mpsc::channel::<CastMessage>(64);
+    let (tx, mut rx) = mpsc::channel::<Queued>(64);
     let (close_tx, mut close_rx) = watch::channel(false);
     let handle = ConnectionHandle {
         id,
         peer: Arc::clone(&peer),
         tx,
-        close_tx,
+        queue_bytes: Arc::new(Semaphore::new(MAX_QUEUED_BYTES)),
+        warned_oversized: Arc::default(),
+        warned_signer: Arc::default(),
+        close_tx: close_tx.clone(),
     };
 
     // Writer task: drains outbound messages onto the wire. Aborted on drop.
+    let writer_peer = Arc::clone(&peer);
     let _writer = AbortGuard(tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
-            if sink.send(message).await.is_err() {
-                break;
+        while let Some((message, _bytes)) = rx.recv().await {
+            match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
+                Ok(Ok(())) => {}
+                // The read loop sees the dead transport itself.
+                Ok(Err(error)) => {
+                    tracing::debug!(peer = %writer_peer, %error, "write failed");
+                    break;
+                }
+                Err(_) => {
+                    tracing::warn!(peer = %writer_peer, "peer stopped reading, closing");
+                    close_tx.send_replace(true);
+                    break;
+                }
             }
         }
     }));
@@ -215,14 +278,41 @@ pub async fn run_connection<S>(
         return;
     }
 
+    let mut last_received = Instant::now();
+    let mut pinged = false;
+    let mut flush = false;
     loop {
+        let idle_limit = if pinged {
+            IDLE_CLOSE_AFTER
+        } else {
+            IDLE_PING_AFTER
+        };
         let next = tokio::select! {
             biased;
             _ = close_rx.wait_for(|closed| *closed) => {
                 tracing::debug!(peer = %peer, "connection closed by receiver");
                 break;
             }
+            () = events.closed() => {
+                flush = true;
+                break;
+            }
             next = reader.next() => next,
+            () = tokio::time::sleep_until(last_received + idle_limit) => {
+                if pinged {
+                    tracing::info!(peer = %peer, "peer went silent, closing");
+                    break;
+                }
+                pinged = true;
+                // A full queue means a write is in progress, under its own deadline.
+                let _ = handle.try_send_json(
+                    PLATFORM_RECEIVER_ID,
+                    PLATFORM_SENDER_ID,
+                    ns::HEARTBEAT,
+                    r#"{"type":"PING"}"#,
+                );
+                continue;
+            }
         };
         match next {
             Some(Ok(message)) => {
@@ -230,13 +320,16 @@ pub async fn run_connection<S>(
                     biased;
                     _ = close_rx.wait_for(|closed| *closed) => {
                         tracing::debug!(peer = %peer, "connection closed by receiver");
-                        false
+                        break;
                     }
                     keep_going = dispatch(message, &auth, &handle, &events) => keep_going,
                 };
                 if !keep_going {
+                    flush = true;
                     break;
                 }
+                last_received = Instant::now();
+                pinged = false;
             }
             Some(Err(FramingError::Io(_))) => break, // transport disconnect
             Some(Err(err)) => {
@@ -247,11 +340,18 @@ pub async fn run_connection<S>(
         }
     }
 
+    if flush {
+        handle.flushed().await;
+    }
     tracing::info!(peer = %peer, "connection closed");
     let _ = events.send(ServerEvent::Disconnected { id, peer }).await;
 }
 
-/// Route one message. Returns `false` if the connection should shut down.
+/// Route one message. Returns `false` if the connection should shut down, because
+/// its writer or the consumer of `events` is gone.
+///
+/// A peer can repeat any message without limit, so what it causes here is logged
+/// at debug level only.
 async fn dispatch(
     message: CastMessage,
     auth: &AuthMaterial,
@@ -259,7 +359,7 @@ async fn dispatch(
     events: &mpsc::Sender<ServerEvent>,
 ) -> bool {
     if message.protocol_version != ProtocolVersion::Castv210 as i32 {
-        tracing::warn!(
+        tracing::debug!(
             peer = %handle.peer,
             version = message.protocol_version,
             "unexpected protocol version"
@@ -269,60 +369,59 @@ async fn dispatch(
     match message.namespace.as_str() {
         ns::DEVICE_AUTH => {
             tracing::debug!(peer = %handle.peer, "device auth challenge");
+            let raw = message.payload_binary.unwrap_or_default();
             let payload = if let Some(signer) = &auth.signer {
-                match parse_challenge(&message, true) {
-                    Ok(_) => {
-                        let raw = message.payload_binary.unwrap_or_default();
+                match parse_challenge(&raw, true) {
+                    Ok(_) => Some(
                         match signer.sign(raw, auth.bundle.peer_cert_der.clone()).await {
                             Ok(reply) if is_valid_auth_reply(&reply) => reply,
                             Ok(_) => {
-                                tracing::warn!(peer = %handle.peer, "external signer returned invalid DeviceAuthMessage");
+                                // A peer can ask any number of times.
+                                if !handle.warned_signer.swap(true, Ordering::Relaxed) {
+                                    tracing::warn!(peer = %handle.peer, "external signer returned invalid DeviceAuthMessage");
+                                }
                                 build_auth_error(AuthErrorType::InternalError)
                             }
                             Err(err_type) => build_auth_error(err_type),
-                        }
-                    }
-                    Err(Some(err_type)) => build_auth_error(err_type),
-                    Err(None) => return true,
+                        },
+                    ),
+                    Err(error) => error.map(build_auth_error),
                 }
             } else {
-                let Some(payload) = device_auth_response(&message, auth) else {
-                    return true;
-                };
-                payload
+                answer_challenge(&auth.bundle, &raw, auth.crl.as_deref())
             };
-            handle
-                .send_binary(
-                    &message.destination_id,
-                    &message.source_id,
-                    ns::DEVICE_AUTH,
-                    payload,
-                )
-                .await
-                .is_ok()
+            let Some(payload) = payload else {
+                tracing::debug!(peer = %handle.peer, "undecodable device auth challenge");
+                return true;
+            };
+            let (source, dest) = (&message.destination_id, &message.source_id);
+            let reply = |payload| handle.send_binary(source, dest, ns::DEVICE_AUTH, payload);
+            let mut sent = reply(payload).await;
+            if matches!(sent, Err(CastError::TooLarge)) {
+                // An error tells the peer at once; without a reply it would wait.
+                sent = reply(build_auth_error(AuthErrorType::InternalError)).await;
+            }
+            !matches!(sent, Err(CastError::Closed))
         }
         ns::HEARTBEAT => {
             if is_ping(&message) {
-                let pong = serde_json::json!({ "type": "PONG" });
-                return handle
-                    .send_json(
-                        &message.destination_id,
-                        &message.source_id,
-                        ns::HEARTBEAT,
-                        &pong,
-                    )
-                    .await
-                    .is_ok();
+                let pong = message::build_string(
+                    &message.destination_id,
+                    &message.source_id,
+                    ns::HEARTBEAT,
+                    r#"{"type":"PONG"}"#.into(),
+                );
+                return !matches!(handle.send(pong).await, Err(CastError::Closed));
             }
             true
         }
         _ => {
             tracing::debug!(
                 peer = %handle.peer,
-                ns = %message.namespace,
-                src = %message.source_id,
-                dst = %message.destination_id,
-                r#type = %message_type(&message),
+                ns = %loggable(&message.namespace),
+                src = %loggable(&message.source_id),
+                dst = %loggable(&message.destination_id),
+                r#type = %loggable(message_type(&message)),
                 "message"
             );
             events
@@ -336,53 +435,6 @@ async fn dispatch(
     }
 }
 
-/// Parse and validate a `DEVICE_AUTH` challenge payload.
-///
-/// Returns `Err(None)` if the payload cannot be decoded as protobuf or fails
-/// `require_challenge`, or `Err(Some(err_type))` for unsupported algorithms.
-fn parse_challenge(
-    message: &CastMessage,
-    require_challenge: bool,
-) -> Result<HashAlgorithm, Option<AuthErrorType>> {
-    let payload = message.payload_binary.as_deref().unwrap_or(&[]);
-    if require_challenge && payload.is_empty() {
-        tracing::warn!("rejecting empty device auth challenge");
-        return Err(Some(AuthErrorType::InternalError));
-    }
-    let decoded = match DeviceAuthMessage::decode(payload) {
-        Ok(decoded) => decoded,
-        Err(_) => {
-            tracing::warn!("failed to parse device auth challenge");
-            return Err(None);
-        }
-    };
-
-    // proto2 defaults: hash=SHA1, signature=RSASSA_PKCS1v15 when unset.
-    let (requested_hash, requested_sig) = match &decoded.challenge {
-        Some(inner) => (
-            inner.hash_algorithm.unwrap_or(HashAlgorithm::Sha1 as i32),
-            inner
-                .signature_algorithm
-                .unwrap_or(SignatureAlgorithm::RsassaPkcs1v15 as i32),
-        ),
-        None if require_challenge => {
-            tracing::warn!("rejecting device auth message without challenge field");
-            return Err(Some(AuthErrorType::InternalError));
-        }
-        None => (
-            HashAlgorithm::Sha1 as i32,
-            SignatureAlgorithm::RsassaPkcs1v15 as i32,
-        ),
-    };
-
-    if requested_sig != SignatureAlgorithm::RsassaPkcs1v15 as i32 {
-        return Err(Some(AuthErrorType::SignatureAlgorithmUnavailable));
-    }
-
-    HashAlgorithm::try_from(requested_hash)
-        .map_err(|_| Some(AuthErrorType::SignatureAlgorithmUnavailable))
-}
-
 fn is_valid_auth_reply(reply: &[u8]) -> bool {
     if reply.is_empty() {
         return false;
@@ -393,33 +445,20 @@ fn is_valid_auth_reply(reply: &[u8]) -> bool {
     )
 }
 
-/// Build the deviceauth reply for a challenge, or `None` if it can't be parsed.
-fn device_auth_response(message: &CastMessage, auth: &AuthMaterial) -> Option<Vec<u8>> {
-    match parse_challenge(message, false) {
-        Ok(hash) => Some(build_auth_response(&auth.bundle, hash, auth.crl.as_deref())),
-        Err(Some(err_type)) => Some(build_auth_error(err_type)),
-        Err(None) => None,
-    }
-}
-
 fn is_ping(message: &CastMessage) -> bool {
-    message.payload_type == PayloadType::String as i32
-        && message
-            .payload_utf8
-            .as_deref()
-            .is_some_and(|payload| payload.contains("\"PING\""))
+    let payload = message.payload_utf8.as_deref().unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(payload).is_ok_and(|json| json["type"] == "PING")
 }
 
-/// Extract the JSON `"type"` field from a STRING payload, for concise logging.
-/// Falls back to `"?"` for binary payloads or non-objects.
-fn message_type(message: &CastMessage) -> String {
+/// The first `"type":"..."` in a STRING payload, for logging only: the JSON is not
+/// parsed. Payloads without one give a placeholder in angle brackets.
+fn message_type(message: &CastMessage) -> &str {
     let Some(text) = message.payload_utf8.as_deref() else {
-        return "<binary>".to_string();
+        return "<binary>";
     };
-    // Fast path: regex-free scan for `"type":"..."` / `"type": "..."`.
     let key = r#""type""#;
     let Some(start) = text.find(key) else {
-        return "<no-type>".to_string();
+        return "<no-type>";
     };
     let rest = &text[start + key.len()..];
     // Skip whitespace and a colon.
@@ -427,7 +466,15 @@ fn message_type(message: &CastMessage) -> String {
     let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
     let rest = rest.strip_prefix('"').unwrap_or(rest);
     match rest.find('"') {
-        Some(end) => rest[..end].to_string(),
-        None => "<malformed>".to_string(),
+        Some(end) => &rest[..end],
+        None => "<malformed>",
     }
+}
+
+/// A string from a peer in a form fit for the log: short, and on one line.
+fn loggable(text: &str) -> String {
+    text.chars()
+        .take(100)
+        .flat_map(char::escape_debug)
+        .collect()
 }
