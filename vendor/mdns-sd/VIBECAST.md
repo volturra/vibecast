@@ -70,6 +70,6 @@ changed". The values may differ from ours. To check:
    another way for `MdnsResponder::start` to see a missing socket.
 2. Remove the `[patch.crates-io]` entry, put the release's values into the other tests
    in `flood_tests.rs`, which expect ours, and run them.
-3. If they pass, delete this directory, the workspace `exclude`, the two `vendor/**`
+3. If they pass, delete this directory, the workspace `exclude`, the `vendor/**`
    filters in `.github/workflows/ci.yml` and in `docs/ci-cd.md`, and the mentions in
-   `AGENTS.md` and `flood_tests.rs`.
+   `AGENTS.md`, `deny.toml`, `docs/ci-cd.md` and `flood_tests.rs`.

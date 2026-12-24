@@ -1,6 +1,6 @@
 //! Build script: force 16 KB max page alignment for Android shared objects.
 //!
-//! Android 15+ devices ship 16 KB pages, and Play requires 16 KB-aligned
+//! Devices with Android 15+ may use 16 KB pages, and Play requires 16 KB-aligned
 //! native libraries (enforced since Nov 2025). NDK r28+ defaults to this, so
 //! these link args matter only for older or other linkers.
 //!

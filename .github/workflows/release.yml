@@ -7,17 +7,14 @@ name: Release
 # made visible (undrafted, marked latest) + :latest / Homebrew updated once every
 # artifact succeeds — so a failed build never leaves a visible, partial release.
 #
-# To retry a failed release while the release PR is still open: delete the
-# draft release + tag (`gh release delete <tag> --yes --cleanup-tag`), then
-# re-run release-please (it re-opens the release PR); merging it rebuilds
-# with the current workflow.
+# To retry a failed release, run this workflow by hand, on the tag of the draft and
+# with `tag` set to it (see docs/ci-cd.md). Do not enter a published or older tag:
+# it would take over :latest and the "latest" mark.
 #
-# If the release PR was already MERGED when a build failed, do NOT delete the
-# tag: release-please anchors its next scan on it, and without the tag it
-# rescans from bootstrap — resurrecting ancient breaking changes and cutting
-# a wrong-version ghost release PR. Instead reset main to the pre-merge SHA
-# (dropping the release commit), close the ghost release PR, and push;
-# release-please re-opens a clean release PR from the real last tag.
+# Do NOT delete the tag: release-please starts its next scan from it. Without
+# the tag it scans the whole history again and opens a release PR with a wrong
+# version. If the tagged code itself is broken, fix it on main and release the next
+# version.
 
 on:
   push:
@@ -96,6 +93,9 @@ jobs:
             echo "android_enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "android_enabled=false" >> "$GITHUB_OUTPUT"
+            if [[ "$HAS_ANDROID_KEYSTORE$HAS_ANDROID_STORE_PW$HAS_ANDROID_KEY_ALIAS$HAS_ANDROID_KEY_PW" == *true* ]]; then
+              echo "::warning::Only some ANDROID_* secrets are set, so this release gets no APK"
+            fi
           fi
           if [ "$HAS_HOMEBREW_KEY" = "true" ]; then
             echo "homebrew_enabled=true" >> "$GITHUB_OUTPUT"
@@ -135,10 +135,9 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        # aws-lc-rs requires glibc >= 2.38 to link (its objects reference
-        # __isoc23_* symbols), so we build on 24.04 and run on the matching
-        # distroless/cc-debian13 image (glibc 2.41). The binaries therefore need
-        # a glibc >= 2.38 host (Ubuntu 24.04+/Debian 13+).
+        # Built on Ubuntu 24.04, aws-lc-rs references __isoc23_* symbols, so the
+        # binaries need a host with glibc >= 2.38 (Ubuntu 24.04+/Debian 13+). The
+        # image runs them on distroless/cc-debian13 (glibc 2.41).
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
@@ -175,23 +174,20 @@ jobs:
             cp "target/$target/release/$bin" "dist/$name/$bin"
             cp LICENSE README.md "dist/$name/"
             tar -C dist -czf "dist/$name.tar.gz" "$name"
-            (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: linux-${{ matrix.arch }}
-          path: |
-            dist/*.tar.gz
-            dist/*.sha256
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   # --- Standalone macOS binary (disabled on this fork: hosted runner stalls) -
   build-macos:
     needs: release-please
     if: false
-    # Follow `macos-latest` like the CI test matrix: pinned minor images get
-    # retired from the runner fleet without notice (macos-14 died mid-release
-    # as "configuration not supported"), stalling every future release.
+    # Use `macos-latest`: pinned minor images get retired from the runner fleet
+    # without notice (macos-14 died mid-release as "configuration not supported"),
+    # stalling every future release.
     runs-on: macos-latest
     permissions:
       contents: read
@@ -219,14 +215,11 @@ jobs:
             cp "target/$target/release/$bin" "dist/$name/$bin"
             cp LICENSE README.md "dist/$name/"
             tar -C dist -czf "dist/$name.tar.gz" "$name"
-            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: macos-arm64
-          path: |
-            dist/*.tar.gz
-            dist/*.sha256
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   # --- Signed Android APK ---------------------------------------------------
@@ -245,6 +238,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      # ci.yml installs the same versions.
       - name: Install SDK packages (NDK r28 + platform 37/build-tools 36)
         run: |
           sdkmanager "ndk;28.2.13676358" "platforms;android-37.0" "build-tools;36.0.0"
@@ -258,7 +252,7 @@ jobs:
           key: release-android
       - uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5 # v2.87.19
         with:
-          tool: cargo-ndk
+          tool: cargo-ndk@4.1.2 # as in ci.yml
       - uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
       - name: Decode signing keystore
         env:
@@ -280,13 +274,10 @@ jobs:
           mkdir -p dist
           out="dist/vibecast-${{ needs.release-please.outputs.tag }}.apk"
           cp "$apk" "$out"
-          (cd dist && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: android
-          path: |
-            dist/*.apk
-            dist/*.sha256
+          path: dist/*.apk
           if-no-files-found: error
 
   # --- Multi-arch container image (assembled from prebuilt binaries) --------
@@ -414,7 +405,8 @@ jobs:
           gh release edit "$tag" --draft=false --latest
 
   # --- Update the public Homebrew tap ---------------------------------------
-  # Requires re-enabling build-macos if HOMEBREW_TAP_DEPLOY_KEY is ever configured.
+  # The formula needs the macOS tarball. Before HOMEBREW_TAP_DEPLOY_KEY is configured,
+  # re-enable build-macos and add it to `needs` and `if` of publish.
   homebrew:
     needs: [release-please, publish]
     if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.homebrew_enabled == 'true'
@@ -457,7 +449,8 @@ jobs:
           mkdir -p ~/.ssh
           echo "${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          # GitHub's published host key (https://api.github.com/meta).
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" >> ~/.ssh/known_hosts
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes"
           git clone git@github.com:${{ github.repository_owner }}/homebrew-vibecast.git tap
           mkdir -p tap/Formula

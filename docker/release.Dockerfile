@@ -14,7 +14,7 @@ LABEL org.opencontainers.image.source="https://github.com/emilsvennesson/vibecas
 LABEL org.opencontainers.image.description="Native Google Cast receiver"
 LABEL org.opencontainers.image.licenses="MIT"
 COPY linux/${TARGETARCH}/vibecast /usr/local/bin/vibecast
-# CastV2 TLS (8009), eureka HTTP (8008), player bridge (8010). mDNS discovery
-# needs host networking at run time: `docker run --network host ...`.
-EXPOSE 8008 8009 8010
+# Only the player bridge (8010) has a fixed port: the OS assigns those of each
+# receiver. mDNS discovery needs host networking: `docker run --network host ...`.
+EXPOSE 8010
 ENTRYPOINT ["/usr/local/bin/vibecast"]

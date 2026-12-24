@@ -1,11 +1,19 @@
 # Keep the build context small + reproducible. The builder only needs the Cargo
 # workspace sources; everything below is irrelevant or must never enter an image.
-target/
+**/target/
+.claude/
+scripts/
 dist/
 android/
 kodi/
-tests/
-vibecast/
+tools/
+docs/
+docker/
+packaging/
+*.md
+captures/
+device-bundle/
+wg_mitm.conf
 .git/
 .github/
 .venv/
@@ -14,7 +22,10 @@ vibecast/
 *.log
 capture_*.jsonl
 # Certificates / secrets — never copy into a build context.
-*.pem
-*.key
-certs/
-certs.json
+**/*.pem
+**/*.key
+**/*.jks
+**/*.keystore
+**/*.token
+**/certs/
+**/certs.json

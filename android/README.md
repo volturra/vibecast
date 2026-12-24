@@ -35,38 +35,46 @@ cd android
 ## Install and provision certificates
 
 `certs.json` is never bundled in the APK. Copy it into the app's private
-storage over adb (requires a debug build):
+storage over adb. This works only with a debug build: `run-as` refuses the release
+APK.
 
 ```sh
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 
-PKG=com.vibecast.receiver
-adb shell run-as "$PKG" mkdir -p files
-adb push ~/.vibecast/certs.json /data/local/tmp/certs.json
-adb shell run-as "$PKG" cp /data/local/tmp/certs.json files/certs.json
-adb shell rm /data/local/tmp/certs.json
+adb shell "run-as com.vibecast.receiver sh -c 'mkdir -p files && cat > files/certs.json'" \
+  < ~/.vibecast/certs.json
 ```
+
+The file holds a private key, so do not stage it in `/data/local/tmp`, where other
+apps on the device may read it.
 
 ## Run
 
-vibecast is always on. The receiver service starts when the TV boots, after
-app updates, and whenever the app is opened — there is nothing to press. If
-startup fails (e.g. certificates are not provisioned yet), the service stays
-up, shows the error, and retries with backoff; pushing `certs.json` via adb
-heals it within ~30s without reopening the app.
+vibecast is always on. The receiver service starts when the TV boots, after app
+updates, and whenever the app is opened. If startup fails (e.g. certificates are
+not provisioned yet), the service stays up, shows the error, and retries with
+backoff; pushing `certs.json` via adb heals it without reopening the app: within
+~30s if the file was missing, else within a minute.
+
+On Android 17 and later, open the app once and allow access to nearby devices.
+Without it the system blocks the LAN, and no player or sender can connect. Over adb:
+
+```sh
+adb shell pm grant com.vibecast.receiver android.permission.ACCESS_LOCAL_NETWORK
+```
 
 Open the app for the receiver dashboard: where players connect, and a tail
 of the receiver log. "Off" is force-stopping the app (Settings → Apps, or
-`adb shell am force-stop com.vibecast.receiver`) or uninstalling it — Android
-intentionally keeps a force-stopped app down until it is opened again.
+`adb shell am force-stop com.vibecast.receiver`) or uninstalling it. Android
+keeps a force-stopped app down until it is opened again.
 
 ```sh
 adb shell am start -n com.vibecast.receiver/.MainActivity   # opens the dashboard
 adb logcat -s vibecast                                      # Rust + Kotlin receiver logs
 ```
 
-The dashboard mirrors the same Rust log stream (plus a few Kotlin-side
-service events such as NSD registrations and retry notices).
+The dashboard mirrors the same Rust log stream, with long lines cut (plus a few
+Kotlin-side service events such as NSD registrations and retry notices).
 
 Then point a player at `<tv-ip>:8010`. Once it connects, it appears as a Cast
 device on the network.

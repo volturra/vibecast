@@ -1,23 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Serve the receiver over the LAN. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Never used directly: a connectedDevice foreground service needs one permission
+         of a fixed list, and this one is granted without asking. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
-    <!-- Keep the process + radio alive while serving. -->
+    <!-- Needed for the Wi-Fi lock that keeps the radio on while serving. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <!-- Always-on: start the receiver service at boot and after app updates. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!--
-      When targeting API 37+ (Android 17), add and request at runtime:
-      <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
-      Not required at targetSdk 34.
-    -->
-
+    <!-- Android 17+ blocks LAN traffic without it; MainActivity requests it. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
     <!-- Run on Android TV and on phones/emulators (leanback + touch optional). -->
     <uses-feature
@@ -34,10 +32,12 @@
     <application
         android:allowBackup="false"
         android:banner="@drawable/app_banner"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Vibecast">
+        android:theme="@style/Theme.Vibecast"
+        tools:targetApi="31">
 
         <activity
             android:name=".MainActivity"

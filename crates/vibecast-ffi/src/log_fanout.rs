@@ -2,8 +2,8 @@
 //!
 //! The platform subscriber writes each formatted event both to the platform
 //! sink (logcat on Android, stderr elsewhere) and into a bounded queue drained
-//! by a dispatcher thread, which forwards complete lines to the registered
-//! [`LogSink`]. Queueing — instead of invoking the callback inline from the
+//! by a dispatcher thread, which forwards each event, cut after 8 KiB, to the
+//! registered [`LogSink`]. Queueing — instead of invoking the callback inline from the
 //! writer — keeps foreign code out of whatever lock context emitted the event
 //! and bounds the cost of a slow consumer: when the queue is full the **oldest**
 //! lines are dropped, so a tail-following viewer keeps making progress.
@@ -48,8 +48,9 @@ impl From<TracingLevel> for LogLevel {
 
 /// Receives mirrored log lines: the same formatted text the platform sink
 /// writes (logcat on Android), one call per event; an event's text may span
-/// lines. The native frontend implements this to feed a log viewer; calls arrive
-/// on the fan-out dispatcher thread and must not call back into the receiver.
+/// lines, and is cut after 8 KiB. The native frontend implements this to feed a
+/// log viewer; calls arrive on the fan-out dispatcher thread and must not call back
+/// into the receiver.
 #[uniffi::export(with_foreign)]
 pub trait LogSink: Send + Sync {
     fn on_log(&self, level: LogLevel, message: String) -> Result<(), CallbackError>;
@@ -57,6 +58,10 @@ pub trait LogSink: Send + Sync {
 
 /// Queued lines; the oldest are dropped first (see the module docs).
 const QUEUE_CAPACITY: usize = 1024;
+
+/// How much of an event the sink gets. With [`QUEUE_CAPACITY`] this bounds the queue to
+/// about 8 MiB.
+const MAX_MIRRORED_BYTES: usize = 8 * 1024;
 
 /// Consecutive callback failures before the sink is considered broken and
 /// unregistered. The streak is per-sink: replacing the sink starts a fresh
@@ -203,8 +208,8 @@ impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for FanoutMakeWriter<W> {
 }
 
 /// Per-event writer: forwards to the inner writer while accumulating the
-/// formatted bytes; on drop — one event is exactly one writer — queues the
-/// complete line for the sink.
+/// formatted bytes; on drop — one event is exactly one writer — queues them
+/// for the sink, at most [`MAX_MIRRORED_BYTES`].
 pub struct TeeWriter<W> {
     inner: W,
     level: LogLevel,
@@ -223,7 +228,8 @@ impl<W: io::Write> io::Write for TeeWriter<W> {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
                 Err(_) => buf.len(),
             };
-            self.buffer.extend_from_slice(&buf[..done]);
+            let room = MAX_MIRRORED_BYTES - self.buffer.len();
+            self.buffer.extend_from_slice(&buf[..done.min(room)]);
         }
         result
     }
@@ -302,11 +308,32 @@ pub(crate) mod tests {
         }
     }
 
+    /// Closed until `open` is called.
+    #[derive(Default)]
+    struct Gate {
+        is_open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gate {
+        fn wait(&self) {
+            let is_open = self.is_open.lock().expect("test gate lock poisoned");
+            let _open = self
+                .opened
+                .wait_while(is_open, |is_open| !*is_open)
+                .expect("test gate lock poisoned");
+        }
+
+        fn open(&self) {
+            *self.is_open.lock().expect("test gate lock poisoned") = true;
+            self.opened.notify_all();
+        }
+    }
+
     /// Sink that blocks inside every callback until released, recording what
     /// it received; used to hold the dispatcher still while filling the queue.
     struct GatedSink {
-        resume: Mutex<bool>,
-        resume_cv: Condvar,
+        gate: Gate,
         received: Mutex<Vec<String>>,
     }
 
@@ -316,13 +343,7 @@ pub(crate) mod tests {
                 .lock()
                 .expect("test received lock poisoned")
                 .push(message);
-            let mut resume = self.resume.lock().expect("test gate lock poisoned");
-            while !*resume {
-                resume = self
-                    .resume_cv
-                    .wait(resume)
-                    .expect("test gate lock poisoned");
-            }
+            self.gate.wait();
             Ok(())
         }
     }
@@ -431,8 +452,7 @@ pub(crate) mod tests {
     struct GatedFailingSink {
         calls: AtomicU32,
         gate_at: u32,
-        resume: Mutex<bool>,
-        resume_cv: Condvar,
+        gate: Gate,
     }
 
     impl GatedFailingSink {
@@ -440,14 +460,12 @@ pub(crate) mod tests {
             Self {
                 calls: AtomicU32::new(0),
                 gate_at,
-                resume: Mutex::new(false),
-                resume_cv: Condvar::new(),
+                gate: Gate::default(),
             }
         }
 
         fn release(&self) {
-            *self.resume.lock().expect("test gate lock poisoned") = true;
-            self.resume_cv.notify_all();
+            self.gate.open();
         }
     }
 
@@ -455,13 +473,7 @@ pub(crate) mod tests {
         fn on_log(&self, _level: LogLevel, _message: String) -> Result<(), CallbackError> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if call == self.gate_at {
-                let mut resume = self.resume.lock().expect("test gate lock poisoned");
-                while !*resume {
-                    resume = self
-                        .resume_cv
-                        .wait(resume)
-                        .expect("test gate lock poisoned");
-                }
+                self.gate.wait();
             }
             Err(CallbackError::Failed {
                 reason: "test sink always fails".to_owned(),
@@ -610,7 +622,8 @@ pub(crate) mod tests {
         new.set_log_sink(sink());
         old.set_log_sink(None);
         assert!(has_sink());
-        new.set_log_sink(None);
+        // Releasing a handle unregisters its sink too.
+        drop(new);
         assert!(!has_sink());
     }
 
@@ -657,12 +670,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_huge_event_is_cut_for_the_sink_only() {
+        let _guard = TEST_LOCK.lock().expect("test lock poisoned");
+        let inner = SharedBufMakeWriter::default();
+        let rx = channel_sink();
+        let dispatch = teed_subscriber(inner.clone());
+        emit(&dispatch, &"x".repeat(3 * MAX_MIRRORED_BYTES));
+        let (_, line) = rx.recv_timeout(Duration::from_secs(10)).expect("a line");
+        assert!((MAX_MIRRORED_BYTES / 2..=MAX_MIRRORED_BYTES).contains(&line.len()));
+        assert!(inner_bytes(&inner).len() > 3 * MAX_MIRRORED_BYTES);
+        set_sink(None);
+    }
+
+    #[test]
     fn backpressure_drops_oldest_not_newest() {
         let _guard = TEST_LOCK.lock().expect("test lock poisoned");
         let inner = SharedBufMakeWriter::default();
         let gated = Arc::new(GatedSink {
-            resume: Mutex::new(false),
-            resume_cv: Condvar::new(),
+            gate: Gate::default(),
             received: Mutex::new(Vec::new()),
         });
         set_sink(Some(gated.clone()));
@@ -681,8 +706,7 @@ pub(crate) mod tests {
             emit(&dispatch, &format!("burst-{i}"));
         }
 
-        *gated.resume.lock().expect("test gate lock poisoned") = true;
-        gated.resume_cv.notify_all();
+        gated.gate.open();
 
         let newest = format!("burst-{}", QUEUE_CAPACITY + 19);
         // The newest burst line arrives; the oldest burst lines were dropped

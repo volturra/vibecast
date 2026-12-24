@@ -7,13 +7,8 @@ import java.io.File
  * Certificate provisioning.
  *
  * The harvested device-auth manifest (`certs.json`) is **never** bundled in the
- * APK — it is provisioned out-of-band into the app's private files dir. During
- * development, push it in with:
- *
- * ```sh
- * adb exec-out run-as com.vibecast.receiver \
- *     tee files/certs.json < ~/.vibecast/certs.json > /dev/null
- * ```
+ * APK. `android/README.md` has the adb commands that copy it into the app's
+ * private files dir.
  */
 object Provisioning {
     private const val CERTS_FILE = "certs.json"
