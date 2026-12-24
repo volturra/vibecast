@@ -248,7 +248,8 @@ impl AppSession for Tv4Session {
             };
             let names_other = state.content_id.is_some() && state.content_id != media.content_id;
             if names_other && !state.media_dropped {
-                // A late report about the asset before this one.
+                // A late report about the asset before this one. A stop or a failed
+                // load counts whatever it names, as this asset may never have played.
                 return;
             }
             let progress = progress(media, Some(&state));

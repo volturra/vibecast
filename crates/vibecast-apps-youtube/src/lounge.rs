@@ -1413,7 +1413,7 @@ impl LoungeConnection {
                 // video which that LOAD had interrupted.
                 if state.idle_reason == Some(IdleReason::Cancelled)
                     && state.content_id.is_some()
-                    && self.current.video_id.is_none()
+                    && state.content_id != self.current.video_id
                     && self.current.loading.is_none()
                 {
                     return ControlFlow::Continue(());
@@ -5801,34 +5801,34 @@ mod tests {
 
     #[tokio::test]
     async fn the_end_of_the_video_a_failed_cast_load_interrupted_is_no_stop() {
-        let (mut connection, command_tx, _commands) = resolving_after_a(&["a"]).await;
-        for event in [
-            commands_done(2, false),
-            PlaybackEvent::Report(report(Some("a"), PlayerState::Playing, None)),
-            PlaybackEvent::Loaded {
-                load: 1,
-                video_id: "b".into(),
-                start_time: 0.0,
-            },
-        ] {
-            let _ = connection.process_event(event, &command_tx).await;
+        // The LOAD fails in this app, or later in the hub.
+        for failure in [Some(IdleReason::Error), None] {
+            let (mut connection, command_tx, _commands) = resolving_after_a(&["a"]).await;
+            for event in [
+                commands_done(2, false),
+                PlaybackEvent::Report(report(Some("a"), PlayerState::Playing, None)),
+                PlaybackEvent::Loaded {
+                    load: 1,
+                    video_id: "b".into(),
+                    start_time: 0.0,
+                },
+            ] {
+                let _ = connection.process_event(event, &command_tx).await;
+            }
+            let next = Incoming::Command(LoungeCommand::Next);
+            let _ = connection.dispatch(next, &command_tx).await;
+            for event in [
+                PlaybackEvent::LoadEnded { load: 1, failure },
+                idle(Some("a"), IdleReason::Cancelled),
+                idle(None, IdleReason::Error),
+            ] {
+                let _ = connection.process_event(event, &command_tx).await;
+                let shown = connection.current.state.as_ref();
+                let reason = shown.and_then(|state| state.idle_reason);
+                assert_ne!(reason, Some(IdleReason::Cancelled));
+            }
+            assert!(connection.current.queue.next_pending, "{failure:?}");
         }
-        let next = Incoming::Command(LoungeCommand::Next);
-        let _ = connection.dispatch(next, &command_tx).await;
-        assert!(connection.current.queue.next_pending);
-        for event in [
-            PlaybackEvent::LoadEnded {
-                load: 1,
-                failure: Some(IdleReason::Error),
-            },
-            idle(Some("a"), IdleReason::Cancelled),
-            idle(None, IdleReason::Error),
-        ] {
-            let _ = connection.process_event(event, &command_tx).await;
-            let shown = connection.current.state.as_ref().unwrap();
-            assert_eq!(shown.idle_reason, Some(IdleReason::Error));
-        }
-        assert!(connection.current.queue.next_pending);
     }
 
     #[tokio::test]

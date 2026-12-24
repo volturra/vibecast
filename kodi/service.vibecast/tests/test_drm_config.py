@@ -23,17 +23,21 @@ class DrmConfigTests(unittest.TestCase):
         return service
 
     def test_uses_drm_legacy_without_server_certificate(self):
-        service = self._make_service()
-        item = FakeListItem()
-        ok, err = service._configure_drm(
-            item,
-            {
-                "system": "com.widevine.alpha",
-                "licenseUrl": "https://lic.example/wv",
-                "headers": {"X-Test": "1"},
-            },
-            "s1",
-        )
+        original_addon = self._with_isa_version("22.1.5")
+        try:
+            service = self._make_service()
+            item = FakeListItem()
+            ok, err = service._configure_drm(
+                item,
+                {
+                    "system": "com.widevine.alpha",
+                    "licenseUrl": "https://lic.example/wv",
+                    "headers": {"X-Test": "1"},
+                },
+                "s1",
+            )
+        finally:
+            xbmcaddon.Addon = original_addon
         self.assertTrue(ok)
         self.assertEqual(err, "")
         self.assertEqual(
@@ -93,8 +97,34 @@ class DrmConfigTests(unittest.TestCase):
             },
         )
 
+    def test_the_drm_json_license_url_is_one_this_device_can_reach(self):
+        original_addon = self._with_isa_version("22.1.5")
+        try:
+            service = self._make_service()
+            service._config = types.SimpleNamespace(
+                rewrite_loopback_urls=True, host="tv.local", port=8010, use_tls=False
+            )
+            item = FakeListItem()
+            ok, _ = service._configure_drm(
+                item,
+                {
+                    "system": "com.widevine.alpha",
+                    "licenseUrl": "http://127.0.0.1:8010/license/s1-2?a=1|b",
+                    "serverCertificate": "Y2VydA==",
+                },
+                "s1",
+            )
+        finally:
+            xbmcaddon.Addon = original_addon
+        self.assertTrue(ok)
+        parsed = json.loads(item.properties["inputstream.adaptive.drm"])
+        self.assertEqual(
+            parsed["com.widevine.alpha"]["license"]["server_url"],
+            "http://tv.local:8010/license/s1-2?a=1%7Cb",
+        )
+
     def test_uses_drm_legacy_and_server_certificate_on_kodi_21(self):
-        for version in ("21.5.9", RuntimeError("addon missing")):
+        for version in ("21.5.9", "22.1.4", RuntimeError("addon missing")):
             original_addon = self._with_isa_version(version)
             try:
                 service = self._make_service()
