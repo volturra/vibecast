@@ -24,8 +24,9 @@ pub mod media_command {
 
     /// Commands offered while IDLE (no PAUSE — nothing to pause).
     pub const IDLE: i64 = SEEK | STREAM_VOLUME;
-    /// Commands offered during active playback.
-    pub const ACTIVE: i64 = PAUSE | SEEK | STREAM_VOLUME | STREAM_MUTE | PLAYBACK_RATE;
+    /// Base commands offered during active playback. Receivers OR in
+    /// capability-gated bits such as [`PLAYBACK_RATE`].
+    pub const ACTIVE: i64 = PAUSE | SEEK | STREAM_VOLUME | STREAM_MUTE;
 }
 
 /// Queue repeat mode in MEDIA_STATUS.
@@ -59,23 +60,12 @@ struct RawLoadQueueItem {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawLoadQueueData {
-    #[serde(default)]
-    items: Vec<RawLoadQueueItem>,
-    #[serde(default)]
-    start_index: Option<usize>,
-    #[serde(default)]
-    start_time: Option<f64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RawLoadRequest {
     request_id: i64,
     #[serde(default)]
     media: Option<MediaInfo>,
     #[serde(default)]
-    queue_data: Option<RawLoadQueueData>,
+    queue_data: Option<Value>,
     #[serde(default)]
     autoplay: Option<bool>,
     #[serde(default)]
@@ -111,9 +101,14 @@ pub struct LoadRequest {
     pub autoplay: bool,
     /// Resume position in seconds.
     pub current_time: f64,
-    /// Initial playback speed multiplier, if provided by the sender.
+    /// Initial playback speed multiplier, if provided by the sender (forwarded
+    /// unvalidated when the player supports variable playback rate, or cleared
+    /// to `None` by the hub otherwise; callers must enforce
+    /// `(0.0, MAX_PLAYBACK_RATE]`).
     pub playback_rate: Option<f64>,
-    /// Top-level custom data (distinct from `media.custom_data`).
+    /// Top-level `LOAD.customData` (distinct from `media.customData`); on
+    /// `queueData`-only loads without top-level `customData`, falls back to
+    /// `queueData.items[startIndex].customData`.
     pub custom_data: Option<Value>,
 }
 
@@ -121,27 +116,42 @@ impl TryFrom<RawLoadRequest> for LoadRequest {
     type Error = &'static str;
 
     fn try_from(raw: RawLoadRequest) -> Result<Self, Self::Error> {
+        let queue_start_time = raw
+            .queue_data
+            .as_ref()
+            .and_then(|q| q.get("startTime"))
+            .and_then(Value::as_f64);
         let (media, current_time, autoplay, custom_data) = if let Some(media) = raw.media {
-            let current_time = raw
-                .current_time
-                .or_else(|| raw.queue_data.as_ref().and_then(|q| q.start_time))
-                .unwrap_or(0.0);
+            let current_time = raw.current_time.or(queue_start_time).unwrap_or(0.0);
             let autoplay = raw.autoplay.unwrap_or(true);
             (media, current_time, autoplay, raw.custom_data)
         } else {
             let queue = raw
                 .queue_data
+                .as_ref()
+                .and_then(Value::as_object)
                 .ok_or("LOAD request missing both media and queueData")?;
-            let idx = queue.start_index.unwrap_or(0);
-            let item = queue
-                .items
-                .into_iter()
-                .nth(idx)
+            let idx = match queue.get("startIndex") {
+                None | Some(Value::Null) => 0usize,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("LOAD queueData has invalid startIndex")?,
+            };
+            let items = queue
+                .get("items")
+                .and_then(Value::as_array)
                 .ok_or("LOAD queueData missing item at startIndex")?;
+            let item_val = items
+                .get(idx)
+                .cloned()
+                .ok_or("LOAD queueData missing item at startIndex")?;
+            let item: RawLoadQueueItem =
+                serde_json::from_value(item_val).map_err(|_| "LOAD queueData item is invalid")?;
             let current_time = raw
                 .current_time
                 .or(item.start_time)
-                .or(queue.start_time)
+                .or(queue_start_time)
                 .unwrap_or(0.0);
             let autoplay = raw.autoplay.or(item.autoplay).unwrap_or(true);
             let custom_data = raw.custom_data.or(item.custom_data);
@@ -394,7 +404,8 @@ pub struct MediaStatus {
     /// App-specific data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_data: Option<Value>,
-    /// Playback rate (1.0 playing, 0.0 otherwise).
+    /// Playback rate (active speed while `PLAYING` or during `LOADING`
+    /// extended status; `0.0` otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playback_rate: Option<f64>,
     /// Current queue item id.
@@ -653,7 +664,8 @@ mod tests {
             value["status"][0]["supportedMediaCommands"],
             media_command::ACTIVE
         );
-        assert_eq!(media_command::ACTIVE, 8207);
+        assert_eq!(media_command::ACTIVE, 15);
+        assert_eq!(media_command::PLAYBACK_RATE, 8192);
         assert_eq!(value["status"][0]["repeatMode"], "REPEAT_OFF");
         assert!(value["status"][0].get("media").is_none());
     }
@@ -779,9 +791,74 @@ mod tests {
                     "items": [{"media": {"contentId": "a", "contentType": "audio/mpeg"}}]
                 }
             }),
+            json!({
+                "type": "LOAD",
+                "requestId": 5,
+                "queueData": {
+                    "startIndex": "bad",
+                    "items": [{"media": {"contentId": "a", "contentType": "audio/mpeg"}}]
+                }
+            }),
+            json!({
+                "type": "LOAD",
+                "requestId": 6,
+                "queueData": {"items": null}
+            }),
         ] {
             let result: Result<MediaRequest, _> = serde_json::from_value(payload);
             assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn tolerates_malformed_unused_queue_data() {
+        let null_items: MediaRequest = serde_json::from_value(json!({
+            "type": "LOAD",
+            "requestId": 20,
+            "media": {"contentId": "top", "contentType": "audio/mpeg"},
+            "queueData": {"items": null, "startTime": 12.0}
+        }))
+        .unwrap();
+        match null_items {
+            MediaRequest::Load(load) => {
+                assert_eq!(load.media.content_id, "top");
+                assert_eq!(load.current_time, 12.0);
+            }
+            _ => panic!("expected LOAD"),
+        }
+
+        let neg_index: MediaRequest = serde_json::from_value(json!({
+            "type": "LOAD",
+            "requestId": 21,
+            "media": {"contentId": "top2", "contentType": "audio/mpeg"},
+            "queueData": {"startIndex": -1, "items": [{"itemId": 1}]}
+        }))
+        .unwrap();
+        match neg_index {
+            MediaRequest::Load(load) => {
+                assert_eq!(load.media.content_id, "top2");
+                assert_eq!(load.current_time, 0.0);
+            }
+            _ => panic!("expected LOAD"),
+        }
+
+        let sparse_queue: MediaRequest = serde_json::from_value(json!({
+            "type": "LOAD",
+            "requestId": 22,
+            "queueData": {
+                "startIndex": 1,
+                "items": [
+                    {"itemId": 99},
+                    {"media": {"contentId": "selected", "contentType": "audio/mpeg"}}
+                ]
+            }
+        }))
+        .unwrap();
+        match sparse_queue {
+            MediaRequest::Load(load) => {
+                assert_eq!(load.media.content_id, "selected");
+            }
+            _ => panic!("expected LOAD"),
         }
     }
 

@@ -430,6 +430,7 @@ pub struct PlayerCapabilitiesPayload {
     pub frame_rates: Vec<u32>,
     pub subtitle_formats: Vec<String>,
     pub hdcp_level: Option<String>,
+    pub playback_rate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -870,5 +871,15 @@ mod tests {
                 "title": "Chapter 2",
             })
         );
+    }
+
+    #[test]
+    fn capabilities_payload_parses_playback_rate_and_defaults_false() {
+        let omitted: PlayerCapabilitiesPayload = serde_json::from_value(json!({})).unwrap();
+        assert!(!omitted.playback_rate);
+
+        let enabled: PlayerCapabilitiesPayload =
+            serde_json::from_value(json!({"playbackRate": true})).unwrap();
+        assert!(enabled.playback_rate);
     }
 }

@@ -246,6 +246,7 @@
           hdrFormats: [],
           frameRates: [24, 25, 30, 50, 60],
           subtitleFormats: ["vtt", "ttml"],
+          playbackRate: true,
         },
       },
     };

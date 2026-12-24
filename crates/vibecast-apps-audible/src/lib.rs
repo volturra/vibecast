@@ -629,20 +629,24 @@ impl AppSession for AudibleSession {
         let (stream, active_license) =
             build_stream(api_base, &asin, access_token, &license, supports_widevine)?;
 
-        let license_rate = license
-            .playback_info
-            .as_ref()
-            .and_then(|p| p.narration_speed.as_ref())
-            .and_then(|s| s.value)
-            .filter(|v| is_valid_playback_rate(*v));
-        let custom_rate = custom
-            .narration_speed
-            .filter(|v| is_valid_playback_rate(*v));
-        let request_rate = request.playback_rate.filter(|v| is_valid_playback_rate(*v));
-        let effective_rate = custom_rate
-            .or(request_rate)
-            .or(pending_rate)
-            .or(license_rate);
+        let effective_rate = if ctx.receiver.capabilities.playback_rate {
+            let license_rate = license
+                .playback_info
+                .as_ref()
+                .and_then(|p| p.narration_speed.as_ref())
+                .and_then(|s| s.value)
+                .filter(|v| is_valid_playback_rate(*v));
+            let custom_rate = custom
+                .narration_speed
+                .filter(|v| is_valid_playback_rate(*v));
+            let request_rate = request.playback_rate.filter(|v| is_valid_playback_rate(*v));
+            custom_rate
+                .or(request_rate)
+                .or(pending_rate)
+                .or(license_rate)
+        } else {
+            None
+        };
 
         let version = license.version_hint();
         let chapters = license
@@ -729,7 +733,7 @@ impl AppSession for AudibleSession {
             album_name,
             track_number: metadata.and_then(|m| m.track_number),
             disc_number: metadata.and_then(|m| m.disc_number),
-            images: non_empty_images(metadata),
+            images: validated_images(metadata),
             duration,
             autoplay: request.autoplay,
             start_time,
@@ -1093,14 +1097,21 @@ fn build_direct_media(
         album_name: non_empty(metadata.and_then(|m| m.album_name.as_deref())),
         track_number: metadata.and_then(|m| m.track_number),
         disc_number: metadata.and_then(|m| m.disc_number),
-        images: non_empty_images(metadata),
+        images: validated_images(metadata),
         duration: request.media.duration.filter(|d| d.is_finite() && *d > 0.0),
         autoplay: request.autoplay,
         start_time,
-        playback_rate: request
+        playback_rate: ctx
+            .receiver
+            .capabilities
             .playback_rate
-            .filter(|v| is_valid_playback_rate(*v))
-            .or(pending_rate),
+            .then(|| {
+                request
+                    .playback_rate
+                    .filter(|v| is_valid_playback_rate(*v))
+                    .or(pending_rate)
+            })
+            .flatten(),
         custom_data: None,
     })
 }
@@ -1260,15 +1271,23 @@ fn non_empty(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn non_empty_images(
+fn validated_images(
     metadata: Option<&vibecast_sdk::MediaMetadata>,
 ) -> Vec<vibecast_sdk::MediaImage> {
     metadata
         .map(|m| {
             m.images
                 .iter()
-                .filter(|img| !img.url.trim().is_empty())
-                .cloned()
+                .filter_map(|img| {
+                    let trimmed = img.url.trim();
+                    let parsed = Url::parse(trimmed).ok()?;
+                    validate_outbound_parsed_url(&parsed, false).ok()?;
+                    Some(vibecast_sdk::MediaImage {
+                        url: parsed.to_string(),
+                        height: img.height,
+                        width: img.width,
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -1332,10 +1351,14 @@ mod tests {
                     DrmSystem::Widevine,
                     Some(DrmSecurityLevel::L3),
                 )],
+                playback_rate: true,
                 ..PlayerCapabilities::default()
             }
         } else {
-            PlayerCapabilities::default()
+            PlayerCapabilities {
+                playback_rate: true,
+                ..PlayerCapabilities::default()
+            }
         };
         AppContext::new(
             "sess-1",
@@ -4596,7 +4619,27 @@ mod tests {
                     width: Some(0),
                 },
                 MediaImage {
-                    url: "https://cdn.example/cover.jpg".into(),
+                    url: "http://127.0.0.1:8080/internal.png".into(),
+                    height: Some(100),
+                    width: Some(100),
+                },
+                MediaImage {
+                    url: "http://169.254.169.254/latest/meta-data".into(),
+                    height: Some(100),
+                    width: Some(100),
+                },
+                MediaImage {
+                    url: "file:///etc/passwd".into(),
+                    height: Some(100),
+                    width: Some(100),
+                },
+                MediaImage {
+                    url: "smb://host/share/cover.jpg".into(),
+                    height: Some(100),
+                    width: Some(100),
+                },
+                MediaImage {
+                    url: "  https://cdn.example/cover.jpg  ".into(),
                     height: Some(500),
                     width: Some(500),
                 },
@@ -4620,11 +4663,37 @@ mod tests {
         let mut request_wins = load_request(
             "B09PRERATE",
             Some(json!({"asin": "B09PRERATE"})),
-            images_meta,
+            images_meta.clone(),
         );
         request_wins.playback_rate = Some(1.5);
         let media = session.resolve_media(&ctx, &request_wins).await.unwrap();
         assert_eq!(media.playback_rate, Some(1.5));
+
+        // When player capability playback_rate is false, LoadRequest.playback_rate is ignored.
+        let mut no_rate_ctx = ctx.clone();
+        no_rate_ctx.receiver.capabilities.playback_rate = false;
+        let media = session
+            .resolve_media(&no_rate_ctx, &request_wins)
+            .await
+            .unwrap();
+        assert_eq!(media.playback_rate, None);
+        assert_eq!(media.images.len(), 1);
+        assert_eq!(media.images[0].url, "https://cdn.example/cover.jpg");
+
+        // Hostile image URLs are also rejected on direct/sample playback.
+        let mut direct_req = load_request(
+            "https://cdn.example/sample.mp3",
+            Some(json!({"loading_type": "CATALOG_SAMPLE"})),
+            images_meta,
+        );
+        direct_req.playback_rate = Some(1.5);
+        let direct = session
+            .resolve_media(&no_rate_ctx, &direct_req)
+            .await
+            .unwrap();
+        assert_eq!(direct.playback_rate, None);
+        assert_eq!(direct.images.len(), 1);
+        assert_eq!(direct.images[0].url, "https://cdn.example/cover.jpg");
 
         session.on_stop(&ctx).await;
     }

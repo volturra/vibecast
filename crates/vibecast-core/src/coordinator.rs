@@ -27,10 +27,11 @@ pub(crate) struct Coordinator {
     pub current_media: Option<MediaInfo>,
     pub playback_media: Option<PlaybackMedia>,
     pub volume: Volume,
+    pub supports_playback_rate: bool,
 }
 
 impl Coordinator {
-    pub(crate) fn new(volume: Volume) -> Self {
+    pub(crate) fn new(volume: Volume, supports_playback_rate: bool) -> Self {
         Self {
             media_session_id: 1,
             player_state: PlayerState::Idle,
@@ -40,6 +41,7 @@ impl Coordinator {
             current_media: None,
             playback_media: None,
             volume,
+            supports_playback_rate,
         }
     }
 
@@ -157,11 +159,14 @@ impl Coordinator {
             self.player_state,
             PlayerState::Playing | PlayerState::Paused | PlayerState::Buffering
         );
-        let commands = if is_active {
+        let mut commands = if is_active {
             media_command::ACTIVE
         } else {
             media_command::IDLE
         };
+        if is_active && self.supports_playback_rate {
+            commands |= media_command::PLAYBACK_RATE;
+        }
         let playback_rate = self.effective_playback_rate();
         Some(MediaStatus {
             media_session_id: self.media_session_id,
@@ -370,7 +375,7 @@ mod tests {
         assert_eq!(meta.track_number, Some(4));
         assert_eq!(meta.disc_number, Some(1));
 
-        let mut coordinator = Coordinator::new(Volume::default());
+        let mut coordinator = Coordinator::new(Volume::default(), false);
         coordinator.player_state = PlayerState::Playing;
         coordinator.current_media = Some(info);
         let status = serde_json::to_value(coordinator.status_response(7)).unwrap();
@@ -453,7 +458,7 @@ mod tests {
 
     #[test]
     fn coordinator_tracks_playback_rate_and_title_updates() {
-        let mut coord = Coordinator::new(Volume::default());
+        let mut coord = Coordinator::new(Volume::default(), true);
         assert!(!coord.update_title("Ch 1".into()));
 
         let media = PlaybackMedia::new(

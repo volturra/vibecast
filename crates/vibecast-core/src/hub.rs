@@ -910,7 +910,7 @@ impl DeviceHub {
             namespaces,
             app,
             ctx,
-            coordinator: Coordinator::new(self.volume.clone()),
+            coordinator: Coordinator::new(self.volume.clone(), self.capabilities.playback_rate),
             media_generation: 0,
             pipeline_lock: Arc::new(AsyncMutex::new(())),
             pipeline_task: None,
@@ -1267,6 +1267,12 @@ impl DeviceHub {
                 self.notify_app(transport).await;
             }
             MediaRequest::SetPlaybackRate(r) => {
+                if !self.capabilities.playback_rate {
+                    let response = MediaInvalidRequestResponse::new(r.request_id, "NOT_SUPPORTED");
+                    self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                        .await;
+                    return;
+                }
                 if !is_valid_playback_rate(r.playback_rate) {
                     let response =
                         MediaInvalidRequestResponse::new(r.request_id, "Invalid playback rate");
@@ -1679,7 +1685,7 @@ impl DeviceHub {
         conn_id: u64,
         transport: &str,
         source: &str,
-        load: Box<LoadRequest>,
+        mut load: Box<LoadRequest>,
     ) {
         tracing::info!(
             session_id = %transport,
@@ -1689,6 +1695,9 @@ impl DeviceHub {
             "LOAD"
         );
         // Phase 1: broadcast IDLE + LOADING with the request's media info.
+        if !self.capabilities.playback_rate {
+            load.playback_rate = None;
+        }
         let load_playback_rate = load.playback_rate.filter(|r| is_valid_playback_rate(*r));
         let loading = loading_media_info(&load, self.capabilities.is_audio_only());
         let response = match self.sessions.get_mut(transport) {
@@ -1872,6 +1881,7 @@ impl DeviceHub {
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.pipeline_task = Some(handle);
                     session.media_load_in_flight = false;
+                    session.pending_load_rate = None;
                 } else {
                     handle.abort();
                 }
@@ -1990,11 +2000,15 @@ impl DeviceHub {
             .sessions
             .get_mut(session_id)
             .and_then(|session| session.pending_load_rate.take());
-        let effective_rate = pending_load_rate
-            .or(media.playback_rate)
-            .or(load_playback_rate)
-            .filter(|r| is_valid_playback_rate(*r))
-            .unwrap_or(1.0);
+        let effective_rate = if self.capabilities.playback_rate {
+            pending_load_rate
+                .filter(|r| is_valid_playback_rate(*r))
+                .or_else(|| media.playback_rate.filter(|r| is_valid_playback_rate(*r)))
+                .or(load_playback_rate)
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
         media.playback_rate = Some(effective_rate);
 
         // Phase 3 + 4: broadcast resolved LOADING, then BUFFERING, then load.

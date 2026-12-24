@@ -1069,6 +1069,7 @@ fn player_capabilities(
         frame_rates,
         subtitle_formats: payload.subtitle_formats,
         hdcp_level: payload.hdcp_level,
+        playback_rate: payload.playback_rate,
     }
 }
 
@@ -1186,12 +1187,14 @@ mod tests {
                     width: 3840,
                     height: 2160,
                 }),
+                playback_rate: true,
                 ..PlayerCapabilitiesPayload::default()
             },
         );
 
         assert_eq!(capabilities.sink_kind, SinkKind::Video);
         assert!(capabilities.supports_video());
+        assert!(capabilities.playback_rate);
         assert_eq!(capabilities.platform, Platform::Android);
         assert_eq!(capabilities.drm.len(), 1);
         assert_eq!(

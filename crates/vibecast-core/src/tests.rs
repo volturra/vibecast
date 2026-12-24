@@ -4565,6 +4565,23 @@ impl TestHubHarness {
         data_dir_suffix: &str,
         num_clients: usize,
     ) -> (Self, Vec<Framed<DuplexStream, CastCodec>>) {
+        Self::spawn_with_capabilities(
+            provider,
+            device_id,
+            data_dir_suffix,
+            num_clients,
+            PlayerCapabilities::default(),
+        )
+        .await
+    }
+
+    async fn spawn_with_capabilities(
+        provider: Arc<dyn AppProvider>,
+        device_id: &str,
+        data_dir_suffix: &str,
+        num_clients: usize,
+        capabilities: PlayerCapabilities,
+    ) -> (Self, Vec<Framed<DuplexStream, CastCodec>>) {
         let player = Arc::new(FakePlayer::default());
         let settings = SettingsService::new(
             SettingsCatalog::new(vec![provider.manifest().settings]).expect("catalog"),
@@ -4605,7 +4622,7 @@ impl TestHubHarness {
             volume: attenuation_volume(),
             user_agent: String::new(),
             cast_device_capabilities: String::new(),
-            capabilities: PlayerCapabilities::default(),
+            capabilities,
             pipeline: MediaPipeline::default(),
             player_settings,
         });
@@ -4741,7 +4758,17 @@ async fn set_playback_rate_validates_session_orders_preload_and_defaults_invalid
         observed_preload: Arc::new(Mutex::new(std::collections::HashMap::new())),
     });
     let provider: Arc<dyn AppProvider> = Arc::new(RateProvider(app.clone()));
-    let (harness, mut clients) = TestHubHarness::spawn(provider, "dev-r", "rate", 1).await;
+    let (harness, mut clients) = TestHubHarness::spawn_with_capabilities(
+        provider,
+        "dev-r",
+        "rate",
+        1,
+        PlayerCapabilities {
+            playback_rate: true,
+            ..PlayerCapabilities::default()
+        },
+    )
+    .await;
     let transport = connect_and_launch(&mut clients, "RATE_APP").await;
     let client = &mut clients[0];
 
@@ -4933,7 +4960,17 @@ async fn set_playback_rate_in_flight_load_finished_stale_ticks_title_and_multi_s
         book_a_ctx: Arc::new(Mutex::new(None)),
     });
     let provider: Arc<dyn AppProvider> = Arc::new(LifecycleProvider(app.clone()));
-    let (harness, mut clients) = TestHubHarness::spawn(provider, "dev-lc", "lc", 2).await;
+    let (harness, mut clients) = TestHubHarness::spawn_with_capabilities(
+        provider,
+        "dev-lc",
+        "lc",
+        2,
+        PlayerCapabilities {
+            playback_rate: true,
+            ..PlayerCapabilities::default()
+        },
+    )
+    .await;
     let transport = connect_and_launch(&mut clients, "LC_APP").await;
     let [client1, client2] = clients.as_mut_slice() else {
         unreachable!()
@@ -5211,8 +5248,17 @@ async fn failed_load_delivers_pending_load_rate_and_idle_error_content_id() {
         seen_errors: Arc::new(Mutex::new(Vec::new())),
     });
     let provider: Arc<dyn AppProvider> = Arc::new(FailProvider(app.clone()));
-    let (harness, mut clients) =
-        TestHubHarness::spawn(provider, "dev-f", "fail-load-rate", 1).await;
+    let (harness, mut clients) = TestHubHarness::spawn_with_capabilities(
+        provider,
+        "dev-f",
+        "fail-load-rate",
+        1,
+        PlayerCapabilities {
+            playback_rate: true,
+            ..PlayerCapabilities::default()
+        },
+    )
+    .await;
     let transport = connect_and_launch(&mut clients, "FAIL_APP").await;
     let client = &mut clients[0];
 
@@ -5426,7 +5472,17 @@ async fn active_playback_rate_update_title_stop_interrupted_and_eof_disconnect()
         fail_next: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
     let provider: Arc<dyn AppProvider> = Arc::new(ActiveProvider(app.clone()));
-    let (harness, mut clients) = TestHubHarness::spawn(provider, "dev-act", "active-rate", 1).await;
+    let (harness, mut clients) = TestHubHarness::spawn_with_capabilities(
+        provider,
+        "dev-act",
+        "active-rate",
+        1,
+        PlayerCapabilities {
+            playback_rate: true,
+            ..PlayerCapabilities::default()
+        },
+    )
+    .await;
     let transport = connect_and_launch(&mut clients, "ACTIVE_APP").await;
     let client = &mut clients[0];
 
@@ -5691,13 +5747,23 @@ async fn queue_data_only_load_applies_playback_rate_and_serves_queue_queries_whi
         }
     }
 
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
     let provider: Arc<dyn AppProvider> = Arc::new(GatedProvider(Arc::new(GatedApp {
         entered: entered.clone(),
         release: release.clone(),
     })));
-    let (harness, mut clients) = TestHubHarness::spawn(provider, "dev-q", "queue-load", 1).await;
+    let (harness, mut clients) = TestHubHarness::spawn_with_capabilities(
+        provider,
+        "dev-q",
+        "queue-load",
+        1,
+        PlayerCapabilities {
+            playback_rate: true,
+            ..PlayerCapabilities::default()
+        },
+    )
+    .await;
     let transport = connect_and_launch(&mut clients, "GATED_APP").await;
     let client = &mut clients[0];
 
@@ -5799,7 +5865,10 @@ async fn queue_data_only_load_applies_playback_rate_and_serves_queue_queries_whi
         }
     }
     let buffering = buffering.expect("BUFFERING status");
-    assert_eq!(buffering["status"][0]["supportedMediaCommands"], 8207);
+    assert_eq!(
+        buffering["status"][0]["supportedMediaCommands"],
+        vibecast_messages::media_command::ACTIVE | vibecast_messages::media_command::PLAYBACK_RATE
+    );
     assert_eq!(buffering["status"][0]["playbackRate"], 0.0);
 
     harness
@@ -5828,5 +5897,321 @@ async fn queue_data_only_load_applies_playback_rate_and_serves_queue_queries_whi
         .expect("PlayerCommand::Load");
     assert_eq!(load_cmd.playback_rate, Some(1.5));
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_playback_rate_ignored_when_capability_false() {
+    struct NoRateApp;
+
+    #[async_trait]
+    impl AppSession for NoRateApp {
+        async fn resolve_media(
+            &self,
+            ctx: &AppContext,
+            request: &LoadRequest,
+        ) -> Result<PlaybackMedia, MediaResolveError> {
+            assert_eq!(request.playback_rate, None);
+            Ok(PlaybackMedia {
+                session_id: ctx.session_id.clone(),
+                streams: vec![PlaybackStream::url(
+                    format!("https://cdn.example/{}.mp3", request.media.content_id),
+                    "audio/mpeg".to_string(),
+                )],
+                stream_type: StreamType::Buffered,
+                content_id: Some(request.media.content_id.clone()),
+                title: Some("Track".to_string()),
+                subtitle: None,
+                artist: None,
+                album_artist: None,
+                album_name: None,
+                track_number: None,
+                disc_number: None,
+                images: vec![],
+                duration: Some(120.0),
+                autoplay: true,
+                start_time: 0.0,
+                playback_rate: Some(1.75),
+                custom_data: None,
+            })
+        }
+    }
+
+    struct NoRateProvider;
+    #[async_trait]
+    impl AppProvider for NoRateProvider {
+        fn manifest(&self) -> AppManifest {
+            AppManifest::without_settings("no-rate-app", &["NO_RATE_APP"], "No Rate App")
+        }
+
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            Ok(Arc::new(NoRateApp))
+        }
+    }
+
+    let (harness, mut clients) =
+        TestHubHarness::spawn(Arc::new(NoRateProvider), "dev-nr", "no-rate", 1).await;
+    let transport = connect_and_launch(&mut clients, "NO_RATE_APP").await;
+    let client = &mut clients[0];
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"SET_PLAYBACK_RATE","requestId":199,"playbackRate":1.5}"#,
+    )
+    .await;
+    let preload_err = next_json(client).await;
+    assert_eq!(preload_err["type"], "INVALID_REQUEST");
+    assert_eq!(preload_err["reason"], "NOT_SUPPORTED");
+    assert_eq!(preload_err["requestId"], 199);
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{
+            "type": "LOAD",
+            "requestId": 200,
+            "playbackRate": 1.5,
+            "media": {"contentId": "t1", "contentType": "audio/mpeg", "streamType": "BUFFERED"}
+        }"#,
+    )
+    .await;
+
+    let loading = next_json(client).await;
+    assert_eq!(
+        loading["status"][0]["extendedStatus"]["playerState"],
+        "LOADING"
+    );
+    assert_eq!(loading["status"][0]["playbackRate"], 1.0);
+    assert_eq!(
+        loading["status"][0]["supportedMediaCommands"],
+        vibecast_messages::media_command::IDLE
+    );
+
+    let mut buffering = None;
+    for _ in 0..4 {
+        let msg = next_json(client).await;
+        if msg["type"] == "MEDIA_STATUS" && msg["status"][0]["playerState"] == "BUFFERING" {
+            buffering = Some(msg);
+            break;
+        }
+    }
+    let buffering = buffering.expect("BUFFERING status");
+    let media_session_id = buffering["status"][0]["mediaSessionId"]
+        .as_i64()
+        .expect("mediaSessionId");
+    assert_eq!(
+        buffering["status"][0]["supportedMediaCommands"],
+        vibecast_messages::media_command::ACTIVE
+    );
+
+    harness
+        .handle
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Playing,
+            current_time: 1.0,
+            duration: Some(120.0),
+            idle_reason: None,
+        })
+        .await
+        .unwrap();
+    let playing = next_json(client).await;
+    assert_eq!(playing["status"][0]["playbackRate"], 1.0);
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"SET_PLAYBACK_RATE","requestId":201,"mediaSessionId":{media_session_id},"playbackRate":1.5}}"#
+        ),
+    )
+    .await;
+    let active_err = next_json(client).await;
+    assert_eq!(active_err["type"], "INVALID_REQUEST");
+    assert_eq!(active_err["reason"], "NOT_SUPPORTED");
+    assert_eq!(active_err["requestId"], 201);
+
+    let commands = harness.player.commands();
+    let load_cmd = commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            PlayerCommand::Load { media, .. } => Some(media),
+            _ => None,
+        })
+        .expect("PlayerCommand::Load");
+    assert_eq!(load_cmd.playback_rate, Some(1.0));
+    assert!(commands
+        .iter()
+        .all(|cmd| !matches!(cmd, PlayerCommand::PlaybackRate { .. })));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn app_playback_load_clears_stale_pending_load_rate() {
+    struct SupersedeApp {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        controller: Arc<Mutex<Option<Arc<dyn vibecast_sdk::PlaybackController>>>>,
+    }
+
+    #[async_trait]
+    impl AppSession for SupersedeApp {
+        async fn resolve_media(
+            &self,
+            ctx: &AppContext,
+            request: &LoadRequest,
+        ) -> Result<PlaybackMedia, MediaResolveError> {
+            *self.controller.lock().unwrap() = Some(ctx.playback_controller());
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(PlaybackMedia {
+                session_id: ctx.session_id.clone(),
+                streams: vec![PlaybackStream::url(
+                    format!("https://cdn.example/{}.mp3", request.media.content_id),
+                    "audio/mpeg".to_string(),
+                )],
+                stream_type: StreamType::Buffered,
+                content_id: Some(request.media.content_id.clone()),
+                title: Some("Load 1".to_string()),
+                subtitle: None,
+                artist: None,
+                album_artist: None,
+                album_name: None,
+                track_number: None,
+                disc_number: None,
+                images: vec![],
+                duration: Some(120.0),
+                autoplay: true,
+                start_time: 0.0,
+                playback_rate: None,
+                custom_data: None,
+            })
+        }
+    }
+
+    struct SupersedeProvider(Arc<SupersedeApp>);
+    #[async_trait]
+    impl AppProvider for SupersedeProvider {
+        fn manifest(&self) -> AppManifest {
+            AppManifest::without_settings("supersede-app", &["SUPERSEDE_APP"], "Supersede App")
+        }
+
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let controller = Arc::new(Mutex::new(None));
+    let provider: Arc<dyn AppProvider> = Arc::new(SupersedeProvider(Arc::new(SupersedeApp {
+        entered: entered.clone(),
+        release: release.clone(),
+        controller: controller.clone(),
+    })));
+    let (harness, mut clients) = TestHubHarness::spawn_with_capabilities(
+        provider,
+        "dev-sup",
+        "supersede-rate",
+        1,
+        PlayerCapabilities {
+            playback_rate: true,
+            ..PlayerCapabilities::default()
+        },
+    )
+    .await;
+    let transport = connect_and_launch(&mut clients, "SUPERSEDE_APP").await;
+    let client = &mut clients[0];
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{
+            "type": "LOAD",
+            "requestId": 300,
+            "playbackRate": 1.0,
+            "media": {"contentId": "load-1", "contentType": "audio/mpeg", "streamType": "BUFFERED"}
+        }"#,
+    )
+    .await;
+    entered.notified().await;
+    let loading = next_json(client).await;
+    assert_eq!(
+        loading["status"][0]["extendedStatus"]["playerState"],
+        "LOADING"
+    );
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"SET_PLAYBACK_RATE","requestId":301,"playbackRate":2.0}"#,
+    )
+    .await;
+    let rate_ack = next_json(client).await;
+    assert_eq!(rate_ack["requestId"], 301);
+
+    let media2 = PlaybackMedia {
+        session_id: transport.clone(),
+        streams: vec![PlaybackStream::url(
+            "https://cdn.example/load-2.mp3".to_string(),
+            "audio/mpeg".to_string(),
+        )],
+        stream_type: StreamType::Buffered,
+        content_id: Some("load-2".to_string()),
+        title: Some("Load 2".to_string()),
+        subtitle: None,
+        artist: None,
+        album_artist: None,
+        album_name: None,
+        track_number: None,
+        disc_number: None,
+        images: vec![],
+        duration: Some(120.0),
+        autoplay: true,
+        start_time: 0.0,
+        playback_rate: Some(1.25),
+        custom_data: None,
+    };
+    let playback = controller.lock().unwrap().clone().expect("playback handle");
+    playback.load(media2).await;
+
+    let mut buffering = None;
+    for _ in 0..4 {
+        let msg = next_json(client).await;
+        if msg["type"] == "MEDIA_STATUS" && msg["status"][0]["playerState"] == "BUFFERING" {
+            buffering = Some(msg);
+            break;
+        }
+    }
+    assert!(buffering.is_some(), "expected BUFFERING for load-2");
+
+    let load_cmd = harness
+        .player
+        .commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            PlayerCommand::Load { media, .. } => Some(media),
+            _ => None,
+        })
+        .expect("PlayerCommand::Load");
+    assert_eq!(load_cmd.title.as_deref(), Some("Load 2"));
+    assert_eq!(load_cmd.playback_rate, Some(1.25));
+
+    release.notify_one();
     harness.shutdown().await;
 }

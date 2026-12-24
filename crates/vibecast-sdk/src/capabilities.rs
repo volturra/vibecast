@@ -145,6 +145,9 @@ pub struct PlayerCapabilities {
     /// Maximum HDCP level the output link can enforce (e.g. `"1.4"`, `"2.2"`),
     /// or `None` if unknown / not applicable.
     pub hdcp_level: Option<String>,
+    /// Whether the player honors variable playback rates (`playbackRate` on
+    /// load and `SET_PLAYBACK_RATE`).
+    pub playback_rate: bool,
 }
 
 impl PlayerCapabilities {
@@ -242,6 +245,7 @@ impl Default for PlayerCapabilities {
             frame_rates: vec![24, 25, 30, 50, 60],
             subtitle_formats: Vec::new(),
             hdcp_level: None,
+            playback_rate: false,
         }
     }
 }
