@@ -52,7 +52,8 @@ flowchart LR
 
 **Players**
 
-- **Browser**: the receiver serves a Shaka Player page at `http://<host>:8010/`.
+- **Browser**: the receiver serves a Shaka Player page at `http://<ip>:8010/`.
+  Open it by IP address, as `localhost` or by a `.local` name.
   It's intended for development and testing.
 - **Kodi** (21.3+): the add-on in [`kodi/service.vibecast/`](kodi/service.vibecast/README.md)
   plays streams with Kodi's own player and Widevine through inputstream.adaptive.

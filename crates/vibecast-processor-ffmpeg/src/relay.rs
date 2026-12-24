@@ -94,7 +94,7 @@ impl MediaRelayServer {
         let bound_port = listener.local_addr()?.port();
         let (auto_detected_host, resolved_host) = match public_host {
             Some(host) if !host.trim().is_empty() => (false, host.trim().to_string()),
-            _ if bind_host == "0.0.0.0" || bind_host == "::" || bind_host.is_empty() => {
+            _ if vibecast_sdk::is_wildcard_host_str(&bind_host) => {
                 let detected = local_address_for("8.8.8.8")
                     .or_else(|_| local_address_for("192.0.2.1"))
                     .or_else(|_| local_address_for("2001:db8::1"))

@@ -1,10 +1,10 @@
-//! Player bridge: the HTTP/WebSocket seam between the coordinator and external
+//! Player bridge: the HTTP/WebSocket seam between the receivers and external
 //! players (browser / Kodi).
 //!
 //! The bridge serves the embedded Shaka Player page, relays [`PlayerCommand`]s
-//! to players over a WebSocket, forwards [`PlayerReport`]s from the primary
-//! player back to the coordinator, and proxies DRM license and DASH/HLS
-//! manifest requests (with normalization) on behalf of the active session.
+//! to each player over its WebSocket, forwards each player's [`PlayerReport`]s to
+//! that player's receiver, and passes DRM license, manifest and media byte requests
+//! to the proxy handlers that the receivers register.
 //!
 //! The wire protocol, player/proxy seams, and manifest/header helpers live in
 //! [`vibecast_player_api`]; settings schemas and player-scoped persistence live
@@ -18,8 +18,8 @@
 #![forbid(unsafe_code)]
 
 mod bridge;
+mod listener;
 mod web;
 
 pub use bridge::{PlayerBridge, PlayerEvent};
 pub use vibecast_player_api::PlayerRegistration;
-pub use web::{PLAYER_HTML, PLAYER_JS};

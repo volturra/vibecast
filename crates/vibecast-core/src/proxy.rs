@@ -10,19 +10,20 @@
 //! Prime Video override it for custom DRM handling.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use http::{HeaderMap, HeaderName, HeaderValue};
-use vibecast_player_api::headers::{filter_upstream_headers, filter_upstream_response_headers};
+use tokio::sync::Semaphore;
 use vibecast_player_api::{
     append_segment_query, default_manifest_content_type, infer_manifest_kind,
     manifest_route_suffix, normalize_dash_with_query, normalize_manifest_bytes, proxy_hls_children,
-    DrmPayload, DrmSystem as WireDrmSystem, LicenseHandler, LicenseRequest as WireLicenseRequest,
-    LicenseResponse as WireLicenseResponse, ManifestHandler, ManifestKind, ManifestProxyRequest,
-    ManifestProxyResponse, MediaHandler, MediaProxyMeta, MediaProxyRequest, MediaProxyResponse,
-    PlaybackMediaPayload, PlaybackStreamPayload, ProxyResult, RouteId,
+    with_missing_query, DrmPayload, DrmSystem as WireDrmSystem, LicenseHandler,
+    LicenseRequest as WireLicenseRequest, LicenseResponse as WireLicenseResponse, ManifestHandler,
+    ManifestKind, ManifestProxyRequest, ManifestProxyResponse, MediaHandler, MediaProxyMeta,
+    MediaProxyRequest, MediaProxyResponse, PlaybackMediaPayload, PlaybackStreamPayload,
+    ProxyResult, RouteId,
 };
 use vibecast_sdk::{
     base_mime, build_hardened_http_client, build_same_host_http_client, read_body_bounded,
@@ -36,6 +37,18 @@ const MAX_LICENSE_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_PROXY_REDIRECTS: usize = 5;
 const MAX_HLS_CHILDREN: usize = 4096;
 const PROXY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How many manifests the proxy rewrites at once, over all receivers. Each load
+/// rewrites one at a time, so that a session cannot take every place. A sender can
+/// choose the manifest, and rewriting one of [`MAX_MANIFEST_BYTES`] can take more
+/// than 100 MB, so waiting is better than running out of memory.
+static MANIFEST_REWRITES: Semaphore = Semaphore::const_new(2);
+
+/// The proxy refuses a request that carries this header, and sends it with its own
+/// manifest and default license requests. A sender can make a route's upstream URL
+/// name a route of this bridge, which would otherwise call itself without end. A
+/// license request that an app sends itself does not carry it.
+const PROXY_MARKER: HeaderName = HeaderName::from_static("x-vibecast-proxy");
 
 /// A resolved DRM license target.
 pub(crate) struct LicenseRoute {
@@ -64,52 +77,92 @@ pub(crate) struct ManifestRoute {
     pub kind: ManifestKind,
     pub content_type: String,
     pub source: ManifestSource,
-    /// Query appended to every segment URL in the manifest (CDN auth tokens).
+    /// Parameters (CDN auth tokens) that the proxy adds to the segment, HLS child
+    /// playlist and refresh URLs of the manifest, unless a URL already has them.
     pub segment_query: Option<String>,
     /// App-required headers for the upstream fetch; they override the player's.
     pub request_headers: HeaderMap,
     /// Upstream URLs of the HLS child playlists this route has rewritten to
-    /// `?child={index}` (only when `segment_query` is set).
+    /// `?child={index}` (only when `segment_query` or `request_headers` is set).
     pub children: Mutex<ChildRegistry>,
+    /// Where the last DASH manifest with a `<Location>` said to refresh from. A
+    /// manifest without one keeps it; a 4xx answer other than 408 and 429, or
+    /// [`MAX_REFRESH_FAILURES`], clears it.
+    pub refresh_url: Mutex<RefreshUrl>,
 }
 
+#[derive(Default)]
+pub(crate) struct RefreshUrl {
+    /// `None` refreshes from the route's own source.
+    url: Option<String>,
+    /// `GET`s of the route's own manifest started since the last one that
+    /// succeeded. A player that gives up waiting cancels its fetch, so failures
+    /// cannot be counted as they end.
+    unanswered: u32,
+}
+
+/// How many fetches of a refresh URL may fail in a row before the route starts
+/// over from its own source, which may open a different session. After a 4xx answer
+/// other than 408 and 429 it starts over at once.
+const MAX_REFRESH_FAILURES: u32 = 3;
+
 impl ManifestRoute {
-    /// Apply `segment_query` to a normalized manifest body: HLS master
-    /// playlists get their children routed back through `route_file`, media
-    /// manifests get the query on every segment URL.
-    fn tokenize(&self, body: Vec<u8>, route_file: &str) -> Vec<u8> {
-        let Some(query) = &self.segment_query else {
-            return body;
-        };
-        if self.kind == ManifestKind::Hls {
+    /// Rewrite the URLs of a normalized manifest body as `segment_query` and
+    /// `request_headers` require. With either, an HLS master playlist gets its
+    /// children routed back through `route_file`. With `segment_query`, any other
+    /// manifest gets it on every segment URL.
+    fn rewrite_urls(&self, body: Vec<u8>, route_file: &str) -> Vec<u8> {
+        let query = self.segment_query.as_deref();
+        let fetches_children = query.is_some() || !self.request_headers.is_empty();
+        if self.kind == ManifestKind::Hls && fetches_children {
             if let Some(master) =
                 proxy_hls_children(&body, route_file, query, |uri| self.child(uri))
             {
                 return master;
             }
         }
-        append_segment_query(&body, self.kind, query)
+        match query {
+            Some(query) => append_segment_query(&body, self.kind, query),
+            None => body,
+        }
+    }
+
+    fn refresh_url(&self) -> MutexGuard<'_, RefreshUrl> {
+        self.refresh_url
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The URL for the next fetch, or `None` for the route's own source. A `HEAD`
+    /// does not count: its success proves nothing about the manifest.
+    fn next_refresh_url(&self, is_head: bool) -> Option<String> {
+        let mut refresh = self.refresh_url();
+        if refresh.unanswered >= MAX_REFRESH_FAILURES {
+            *refresh = RefreshUrl::default();
+        }
+        refresh.unanswered += u32::from(!is_head);
+        refresh.url.clone()
     }
 
     /// The index of child playlist `uri`, registering it on first sight.
-    /// Returns `usize::MAX`, which no route serves, if the registry is full.
-    fn child(&self, uri: &str) -> usize {
+    /// Returns `None` if the registry is full.
+    fn child(&self, uri: &str) -> Option<usize> {
         let mut children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(&idx) = children.index_by_uri.get(uri) {
-            return idx;
+            return Some(idx);
         }
         if children.list.len() >= MAX_HLS_CHILDREN {
             tracing::debug!(
                 limit = MAX_HLS_CHILDREN,
-                "too many HLS child playlists; dropping one"
+                "too many HLS child playlists; leaving one unproxied"
             );
-            return usize::MAX;
+            return None;
         }
         let idx = children.list.len();
         let owned = uri.to_string();
         children.list.push(owned.clone());
         children.index_by_uri.insert(owned, idx);
-        idx
+        Some(idx)
     }
 }
 
@@ -161,16 +214,6 @@ pub(crate) fn redact_urls(text: &str) -> String {
     out
 }
 
-/// The player's request headers to pass on to an upstream host. Drops
-/// hop-by-hop headers, cookies (they belong to the bridge's own origin) and
-/// `Accept-Encoding` (the proxy client offers the encodings it can decode).
-fn forwarded_request_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut headers = filter_upstream_headers(headers);
-    headers.remove(http::header::COOKIE);
-    headers.remove(http::header::ACCEPT_ENCODING);
-    headers
-}
-
 /// The hub's SSRF-hardened HTTP clients.
 #[derive(Clone)]
 pub(crate) struct HardenedClients {
@@ -215,6 +258,9 @@ fn resolve_manifest_content_type(raw: Option<&str>, route: &ManifestRoute) -> St
     }
 }
 
+/// `raw` without its parameters if it is an allowed MIME type, else
+/// `application/octet-stream`. A browser reads
+/// `text/plain;, text/html` as HTML, so nothing after the type may pass.
 fn sanitize_manifest_content_type(raw: &str) -> String {
     let base = base_mime(raw).to_ascii_lowercase();
     match base.as_str() {
@@ -226,7 +272,7 @@ fn sanitize_manifest_content_type(raw: &str) -> String {
         | "audio/x-mpegurl"
         | "video/mp2t"
         | "application/octet-stream"
-        | "text/plain" => raw.to_string(),
+        | "text/plain" => base,
         _ => "application/octet-stream".to_string(),
     }
 }
@@ -258,8 +304,10 @@ pub(crate) struct SessionProxy {
     ctx: AppContext,
     http: Option<HardenedClients>,
     allow_loopback: bool,
+    /// The one place this load has among [`MANIFEST_REWRITES`].
+    rewrites: Arc<Semaphore>,
     license_routes: HashMap<RouteId, LicenseRoute>,
-    manifest_routes: HashMap<RouteId, ManifestRoute>,
+    manifest_routes: HashMap<RouteId, Arc<ManifestRoute>>,
     media_routes: HashMap<RouteId, MediaRoute>,
 }
 
@@ -297,10 +345,35 @@ impl SessionProxy {
             ctx,
             http,
             allow_loopback,
+            rewrites: Arc::new(Semaphore::new(1)),
             license_routes,
-            manifest_routes,
+            manifest_routes: manifest_routes
+                .into_iter()
+                .map(|(id, route)| (id, Arc::new(route)))
+                .collect(),
             media_routes,
         }
+    }
+
+    /// Run `rewrite` off the async workers, once the load and the process have a
+    /// place for it. The sender can choose the manifest, and parsing a large one
+    /// would hold up everything else on a worker. `None` if it panicked.
+    async fn rewrite_manifest<T: Send + 'static>(
+        &self,
+        route: &Arc<ManifestRoute>,
+        rewrite: impl FnOnce(&ManifestRoute) -> T + Send + 'static,
+    ) -> Option<T> {
+        let route = Arc::clone(route);
+        let place = Arc::clone(&self.rewrites).acquire_owned().await;
+        let permit = MANIFEST_REWRITES.acquire().await;
+        tokio::task::spawn_blocking(move || {
+            // A request that ends early leaves its rewrite running.
+            let _places = (place, permit);
+            rewrite(&route)
+        })
+        .await
+        .inspect_err(|_| tracing::error!("manifest rewrite panicked"))
+        .ok()
     }
 
     #[cfg(test)]
@@ -336,6 +409,11 @@ impl LicenseHandler for SessionProxy {
             return Ok(error_license(404, "unknown license route"));
         };
 
+        if request.headers.contains_key(PROXY_MARKER) {
+            tracing::warn!(route = %route_id, "license route refers to a license route");
+            return Ok(error_license(508, "license proxy loop"));
+        }
+
         let req_bytes = request.body.len();
         let upstream_url = route.upstream_url.clone();
         if let Err(reason) = validate_outbound_url(&upstream_url, self.allow_loopback) {
@@ -352,7 +430,7 @@ impl LicenseHandler for SessionProxy {
             body: request.body,
             content_type: request.content_type,
             route_id: Some(route_id.to_string()),
-            headers: forwarded_request_headers(&request.headers),
+            headers: request.headers,
         };
         let sdk_route = SdkLicenseRoute {
             route_id: route_id.to_string(),
@@ -414,6 +492,11 @@ impl ManifestHandler for SessionProxy {
             return Ok(error_manifest(404, "unknown manifest route"));
         };
 
+        if request.headers.contains_key(PROXY_MARKER) {
+            tracing::warn!(route = %request.route_id, "manifest route refers to a manifest route");
+            return Ok(error_manifest(508, "manifest proxy loop"));
+        }
+
         let is_head = request.method == http::Method::HEAD;
         let route_file = format!("{}{}", request.route_id, manifest_route_suffix(route.kind));
 
@@ -434,29 +517,40 @@ impl ManifestHandler for SessionProxy {
         // An app-generated manifest needs no upstream fetch or normalization: its
         // URLs are already absolute.
         let upstream_url = match (&child_url, &route.source) {
-            (Some(url), _) => url,
+            (Some(url), _) => url.clone(),
             (None, ManifestSource::Inline(body)) => {
                 let content_type = resolve_manifest_content_type(None, route);
+                let body = if is_head {
+                    Vec::new()
+                } else {
+                    let body = body.clone();
+                    let rewritten = self
+                        .rewrite_manifest(route, move |route| route.rewrite_urls(body, &route_file))
+                        .await;
+                    let Some(body) = rewritten else {
+                        return Ok(error_manifest(502, "manifest request failed"));
+                    };
+                    body
+                };
                 return Ok(ManifestProxyResponse {
-                    body: if is_head {
-                        Vec::new()
-                    } else {
-                        route.tokenize(body.clone(), &route_file)
-                    },
+                    body,
                     content_type,
                     status: 200,
                     headers: HeaderMap::new(),
                 });
             }
-            (None, ManifestSource::Upstream(url)) => url,
+            (None, ManifestSource::Upstream(url)) => route
+                .next_refresh_url(is_head)
+                .unwrap_or_else(|| url.clone()),
         };
 
-        let mut headers = forwarded_request_headers(&request.headers);
+        let mut headers = request.headers;
         for (name, value) in &route.request_headers {
             headers.insert(name.clone(), value.clone());
         }
-        if let Err(reason) = validate_outbound_url(upstream_url, self.allow_loopback) {
-            tracing::warn!(reason, route = %redact_url(upstream_url), "blocked restricted manifest target");
+        headers.insert(PROXY_MARKER, HeaderValue::from_static("1"));
+        if let Err(reason) = validate_outbound_url(&upstream_url, self.allow_loopback) {
+            tracing::warn!(reason, route = %redact_url(&upstream_url), "blocked restricted manifest target");
             return Ok(error_manifest(502, "manifest target is not permitted"));
         }
         let Some(http) = self.http.as_ref().map(|http| &http.outbound) else {
@@ -468,13 +562,13 @@ impl ManifestHandler for SessionProxy {
             reqwest::Method::GET
         };
 
-        let builder = http.request(method, upstream_url).headers(headers);
+        let builder = http.request(method, &upstream_url).headers(headers);
         let response = match builder.send().await {
             Ok(response) => response,
             Err(error) => {
                 tracing::warn!(
                     error = %error.without_url(),
-                    route = %redact_url(upstream_url),
+                    route = %redact_url(&upstream_url),
                     "manifest fetch failed"
                 );
                 return Ok(error_manifest(502, "manifest request failed"));
@@ -482,15 +576,14 @@ impl ManifestHandler for SessionProxy {
         };
 
         let status = response.status().as_u16();
-        // Relative URLs in the manifest are relative to where it was served
-        // from, which a redirect may have changed.
-        let manifest_url = response.url().to_string();
+        // Relative references resolve against the URL after any redirects.
+        let final_url = response.url().to_string();
         let upstream_ct = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
         let content_type = resolve_manifest_content_type(upstream_ct, route);
-        let response_headers = filter_upstream_response_headers(response.headers());
+        let response_headers = response.headers().clone();
 
         if is_head {
             return Ok(ManifestProxyResponse {
@@ -505,7 +598,7 @@ impl ManifestHandler for SessionProxy {
             Ok(bytes) => bytes,
             Err(reason) => {
                 tracing::warn!(
-                    route = %redact_url(upstream_url),
+                    route = %redact_url(&upstream_url),
                     reason = %redact_urls(&reason),
                     "manifest response read rejected"
                 );
@@ -513,19 +606,43 @@ impl ManifestHandler for SessionProxy {
             }
         };
         if status < 400 {
-            // The route's kind is known from the app; servers often label
-            // manifests with a generic type.
-            body = match &route.segment_query {
-                Some(query) if route.kind == ManifestKind::Dash => {
-                    normalize_dash_with_query(&body, &manifest_url, query)
-                }
-                _ => {
-                    let kind_type = default_manifest_content_type(route.kind);
-                    let (normalized, _) =
-                        normalize_manifest_bytes(&body, &manifest_url, Some(kind_type));
-                    route.tokenize(normalized, &route_file)
-                }
+            let rewritten = self
+                .rewrite_manifest(route, move |route| match &route.segment_query {
+                    Some(query) if route.kind == ManifestKind::Dash => {
+                        normalize_dash_with_query(&body, &final_url, query)
+                    }
+                    _ => {
+                        let mut normalized =
+                            normalize_manifest_bytes(&body, &final_url, route.kind);
+                        normalized.body = route.rewrite_urls(normalized.body, &route_file);
+                        normalized
+                    }
+                })
+                .await;
+            let Some(normalized) = rewritten else {
+                return Ok(error_manifest(502, "manifest request failed"));
             };
+            body = normalized.body;
+            let mut refresh = route.refresh_url();
+            refresh.unanswered = 0;
+            if let Some(url) = normalized.refresh_url {
+                // The CDN authorizes refreshes by the same token as segments.
+                let url = match &route.segment_query {
+                    Some(query) => with_missing_query(&url, query),
+                    None => url,
+                };
+                refresh.url = match validate_outbound_url(&url, self.allow_loopback) {
+                    Ok(_) => Some(url),
+                    Err(reason) => {
+                        tracing::warn!(reason, route = %redact_url(&url), "ignoring restricted manifest location");
+                        None
+                    }
+                };
+            }
+        } else if (400..500).contains(&status) && !matches!(status, 408 | 429) {
+            // The refresh URL is gone (e.g. an expired session), so the next
+            // refresh starts over from the original URL.
+            *route.refresh_url() = RefreshUrl::default();
         }
 
         Ok(ManifestProxyResponse {
@@ -562,15 +679,6 @@ impl MediaHandler for SessionProxy {
         };
         let content_type = media_content_type(&route.content_type);
         let total_len = route.source.len();
-        if request.method == http::Method::HEAD {
-            return Ok(MediaProxyResponse {
-                body: bytes::Bytes::new(),
-                content_type,
-                total_len,
-                status: 200,
-                headers: HeaderMap::new(),
-            });
-        }
         match route
             .source
             .read_range(request.start, request.end_exclusive)
@@ -581,14 +689,12 @@ impl MediaHandler for SessionProxy {
                 content_type,
                 total_len,
                 status: 200,
-                headers: HeaderMap::new(),
             }),
             Err(MediaByteError::InvalidRange) => Ok(MediaProxyResponse {
                 body: bytes::Bytes::new(),
                 content_type: "text/plain".to_string(),
                 total_len,
                 status: 416,
-                headers: HeaderMap::new(),
             }),
             Err(error) => {
                 tracing::warn!(
@@ -628,6 +734,7 @@ impl DefaultLicenseForwarder {
                 headers.insert(http::header::CONTENT_TYPE, content_type);
             }
         }
+        headers.insert(PROXY_MARKER, HeaderValue::from_static("1"));
 
         let response = self
             .http
@@ -697,7 +804,6 @@ fn error_media(status: u16, message: &str) -> MediaProxyResponse {
         content_type: "text/plain".to_string(),
         total_len: None,
         status,
-        headers: HeaderMap::new(),
     }
 }
 
@@ -779,6 +885,7 @@ pub(crate) fn collect_routes(
                     segment_query: stream.segment_query.clone(),
                     request_headers: header_map(&stream.request_headers),
                     children: Mutex::default(),
+                    refresh_url: Mutex::default(),
                 },
             );
         }
@@ -831,22 +938,36 @@ pub(crate) fn rewrite_streams(
     }
 }
 
+/// The content type for the player, which chooses its parser by it. A manifest
+/// gets its kind's default: `url` can name a manifest whose content type does
+/// not, and Shaka knows only some of the aliases.
+fn player_content_type(stream: &PlaybackStream, url: &str) -> String {
+    match infer_manifest_kind(None, url) {
+        ManifestKind::Unknown => stream.content_type.clone(),
+        kind => default_manifest_content_type(kind).to_string(),
+    }
+}
+
 /// Convert SDK media into the bridge's player wire payload.
 pub(crate) fn to_payload(media: &PlaybackMedia) -> PlaybackMediaPayload {
     PlaybackMediaPayload {
         streams: media
             .streams
             .iter()
-            .map(|stream| PlaybackStreamPayload {
+            .map(|stream| {
                 // Proxied streams are rewritten to `Url` before this point; an
                 // inline manifest or byte source that reached here unrewritten
                 // (no proxy base) has no player-facing URL, so it is dropped to
                 // an empty string.
-                url: match &stream.source {
+                let url = match &stream.source {
                     StreamSource::Url(url) => url.clone(),
                     StreamSource::InlineManifest(_) | StreamSource::ByteSource(_) => String::new(),
-                },
-                content_type: stream.content_type.clone(),
+                };
+                (stream, url)
+            })
+            .map(|(stream, url)| PlaybackStreamPayload {
+                content_type: player_content_type(stream, &url),
+                url,
                 drm: stream.drm.as_ref().map(|drm| DrmPayload {
                     system: match drm.system {
                         DrmSystem::Widevine => WireDrmSystem::Widevine,
@@ -881,6 +1002,7 @@ pub(crate) fn to_payload(media: &PlaybackMedia) -> PlaybackMediaPayload {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use vibecast_player_api::headers::filter_upstream_headers;
     use vibecast_player_api::ManifestHandler;
     use vibecast_sdk::{
         LoadRequest, MediaResolveError, NoopSenderChannel, ReceiverContext, StreamType,
@@ -1166,6 +1288,8 @@ mod tests {
             http::header::ACCEPT_ENCODING,
             HeaderValue::from_static("br, zstd"),
         );
+        // The bridge filters every request before it reaches the proxy.
+        let headers = filter_upstream_headers(&headers);
         proxy
             .handle_manifest(ManifestProxyRequest {
                 session_id: "sess".into(),
@@ -1264,6 +1388,521 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_manifest_route_that_fetches_a_manifest_route_is_refused() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Stands in for the bridge's own manifest route.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<MPD/>"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/manifest/sess/m0.mpd", server.uri()),
+                "application/dash+xml",
+            )],
+            StreamType::Live,
+        );
+        let (manifest_routes, _, _) = collect_routes(&media);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            manifest_routes,
+            HashMap::new(),
+        );
+        let request = |headers| ManifestProxyRequest {
+            session_id: "sess".into(),
+            route_id: RouteId::manifest(0),
+            method: http::Method::GET,
+            headers,
+            child: None,
+        };
+
+        let from_player = proxy.handle_manifest(request(HeaderMap::new())).await;
+        assert_eq!(from_player.unwrap().status, 200);
+
+        let own_request = server.received_requests().await.unwrap().remove(0);
+        // The bridge filters every request before it reaches the proxy.
+        let bridged = filter_upstream_headers(&own_request.headers);
+        let looped = proxy.handle_manifest(request(bridged)).await;
+        assert_eq!(looped.unwrap().status, 508);
+    }
+
+    #[tokio::test]
+    async fn a_license_route_that_calls_a_license_route_is_refused() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Stands in for the bridge's own license route.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("license"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            HashMap::new(),
+            HashMap::from([(
+                RouteId::license(0),
+                LicenseRoute {
+                    system: DrmSystem::Widevine,
+                    upstream_url: format!("{}/license/sess?route=r0", server.uri()),
+                    headers: HeaderMap::new(),
+                },
+            )]),
+        );
+        let request = |headers| WireLicenseRequest {
+            session_id: "sess".into(),
+            body: b"challenge".to_vec(),
+            content_type: "application/octet-stream".into(),
+            route_id: Some(RouteId::license(0)),
+            headers,
+        };
+
+        let from_player = proxy.handle_license(request(HeaderMap::new())).await;
+        assert_eq!(from_player.unwrap().status, 200);
+
+        let own_request = server.received_requests().await.unwrap().remove(0);
+        // The bridge filters every request before it reaches the proxy.
+        let bridged = filter_upstream_headers(&own_request.headers);
+        let looped = proxy.handle_license(request(bridged)).await;
+        assert_eq!(looped.unwrap().status, 508);
+    }
+
+    #[tokio::test]
+    async fn manifest_rewrites_wait_for_their_turn() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<MPD/>"))
+            .mount(&server)
+            .await;
+        let media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/a.mpd", server.uri()),
+                "application/dash+xml",
+            )],
+            StreamType::Live,
+        );
+        let (manifest_routes, _, _) = collect_routes(&media);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            manifest_routes,
+            HashMap::new(),
+        );
+        let request = proxy.handle_manifest(ManifestProxyRequest {
+            session_id: "sess".into(),
+            route_id: RouteId::manifest(0),
+            method: http::Method::GET,
+            headers: HeaderMap::new(),
+            child: None,
+        });
+        tokio::pin!(request);
+
+        let others = MANIFEST_REWRITES.acquire_many(2).await.unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut request).await;
+        assert!(early.is_err(), "two rewrites already run");
+        drop(others);
+        assert_eq!(request.await.unwrap().status, 200);
+    }
+
+    #[test]
+    fn a_manifest_named_by_its_url_reaches_the_player_with_a_manifest_type() {
+        let mut media = PlaybackMedia::new(
+            "sess",
+            vec![
+                PlaybackStream::url("https://cdn.example/a.m3u8", "application/octet-stream"),
+                PlaybackStream::url("https://cdn.example/a.mpd", "video/mp4"),
+                PlaybackStream::url("https://cdn.example/a.m3u8", "audio/mpegurl"),
+                PlaybackStream::url(
+                    "https://cdn.example/a",
+                    "application/dash+xml; charset=utf-8",
+                ),
+                PlaybackStream::url("https://cdn.example/a.mp4", "video/mp4"),
+            ],
+            StreamType::Buffered,
+        );
+        rewrite_streams(&mut media, Some("http://b/manifest/sess"), None, None, 1);
+        let types: Vec<_> = to_payload(&media)
+            .streams
+            .into_iter()
+            .map(|stream| stream.content_type)
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "application/vnd.apple.mpegurl",
+                "application/dash+xml",
+                "application/vnd.apple.mpegurl",
+                "application/dash+xml",
+                "video/mp4"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn redirected_manifest_of_unrecognized_type_resolves_against_the_final_url() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/entry/master"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/edge/b/master"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/edge/b/master"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("#EXTM3U\n#EXTINF:4,\ns1.ts\n", "text/plain"),
+            )
+            .mount(&server)
+            .await;
+
+        let media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/entry/master", server.uri()),
+                "application/vnd.apple.mpegurl",
+            )],
+            StreamType::Live,
+        );
+        let (manifest_routes, _, _) = collect_routes(&media);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            manifest_routes,
+            HashMap::new(),
+        );
+        let response = proxy
+            .handle_manifest(ManifestProxyRequest {
+                session_id: "sess".into(),
+                route_id: RouteId::manifest(0),
+                method: http::Method::GET,
+                headers: HeaderMap::new(),
+                child: None,
+            })
+            .await
+            .unwrap();
+        let text = String::from_utf8(response.body).unwrap();
+        assert!(
+            text.contains(&format!("{}/edge/b/s1.ts", server.uri())),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dash_refreshes_follow_location_until_it_is_gone() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let entry = r#"<MPD id="entry"><Location>/session.mpd</Location></MPD>"#;
+        let session = r#"<MPD id="session"/>"#;
+        // Each mock answers in turn until its count is used up; then wiremock 404s.
+        for (from, status, body, times) in [
+            ("/entry.mpd", 200, entry, 5),
+            ("/session.mpd", 200, session, 1),
+            ("/session.mpd", 503, "", 1),
+            ("/session.mpd", 429, "", 1),
+            ("/session.mpd", 200, session, 1),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(from))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_raw(body, "application/dash+xml"),
+                )
+                .up_to_n_times(times)
+                .mount(&server)
+                .await;
+        }
+        let media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/entry.mpd", server.uri()),
+                "application/dash+xml",
+            )],
+            StreamType::Live,
+        );
+        let (manifest_routes, _, _) = collect_routes(&media);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            manifest_routes,
+            HashMap::new(),
+        );
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            let response = proxy
+                .handle_manifest(ManifestProxyRequest {
+                    session_id: "sess".into(),
+                    route_id: RouteId::manifest(0),
+                    method: http::Method::GET,
+                    headers: HeaderMap::new(),
+                    child: None,
+                })
+                .await
+                .unwrap();
+            let text = String::from_utf8(response.body).unwrap();
+            assert!(!text.contains("Location"), "{text}");
+            seen.push(match response.status {
+                200 if text.contains("entry") => "entry",
+                200 => "session",
+                429 | 503 => "transient",
+                _ => "gone",
+            });
+        }
+        assert_eq!(
+            seen,
+            [
+                "entry",
+                "session",
+                "transient",
+                "transient",
+                "session",
+                "gone",
+                "entry"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_host_that_stays_down_is_abandoned() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Closes every connection. The port stays taken, so that no other test's
+        // server can answer on it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down = format!("http://{}/s.mpd", listener.local_addr().unwrap());
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/entry.mpd"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("<MPD><Location>{down}</Location></MPD>"),
+                "application/dash+xml",
+            ))
+            .mount(&server)
+            .await;
+        let media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/entry.mpd", server.uri()),
+                "application/dash+xml",
+            )],
+            StreamType::Live,
+        );
+        let (manifest_routes, _, _) = collect_routes(&media);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            manifest_routes,
+            HashMap::new(),
+        );
+        let mut statuses = Vec::new();
+        for _ in 0..5 {
+            // A HEAD does not bring the return to the source forward.
+            for method in [http::Method::GET, http::Method::HEAD] {
+                let counted = method == http::Method::GET;
+                let response = proxy
+                    .handle_manifest(ManifestProxyRequest {
+                        session_id: "sess".into(),
+                        route_id: RouteId::manifest(0),
+                        method,
+                        headers: HeaderMap::new(),
+                        child: None,
+                    })
+                    .await
+                    .unwrap();
+                if counted {
+                    statuses.push(response.status);
+                }
+            }
+        }
+        assert_eq!(statuses, [200, 502, 502, 502, 200]);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_host_that_hangs_is_abandoned_when_the_player_gives_up() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Connections succeed, but nothing ever answers them.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hangs = format!("http://{}/s.mpd", silent.local_addr().unwrap());
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/entry.mpd"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("<MPD><Location>{hangs}</Location></MPD>"),
+                "application/dash+xml",
+            ))
+            .mount(&server)
+            .await;
+        let media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/entry.mpd", server.uri()),
+                "application/dash+xml",
+            )],
+            StreamType::Live,
+        );
+        let (manifest_routes, _, _) = collect_routes(&media);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            manifest_routes,
+            HashMap::new(),
+        );
+        for answered in [true, false, false, false, true] {
+            let fetch = proxy.handle_manifest(ManifestProxyRequest {
+                session_id: "sess".into(),
+                route_id: RouteId::manifest(0),
+                method: http::Method::GET,
+                headers: HeaderMap::new(),
+                child: None,
+            });
+            // The player's own timeout, shorter than the proxy's.
+            let limit = if answered { 30 } else { 1 };
+            let result = tokio::time::timeout(Duration::from_secs(limit), fetch).await;
+            assert_eq!(result.is_ok(), answered);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_url_at_a_restricted_address_is_ignored() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let mpd = "<MPD><Location>http://169.254.169.254/s.mpd</Location></MPD>";
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(mpd, "application/dash+xml"))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/entry.mpd", server.uri()),
+                "application/dash+xml",
+            )],
+            StreamType::Live,
+        );
+        let (manifest_routes, _, _) = collect_routes(&media);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            manifest_routes,
+            HashMap::new(),
+        );
+        for _ in 0..3 {
+            let response = proxy
+                .handle_manifest(ManifestProxyRequest {
+                    session_id: "sess".into(),
+                    route_id: RouteId::manifest(0),
+                    method: http::Method::GET,
+                    headers: HeaderMap::new(),
+                    child: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_load_rewrites_one_manifest_at_a_time() {
+        let proxy = || {
+            let stream = PlaybackStream::inline_manifest("<MPD/>", "application/dash+xml");
+            let media = PlaybackMedia::new("sess", vec![stream], StreamType::Live);
+            SessionProxy::for_test(
+                Arc::new(UnreachableSession),
+                test_context(),
+                collect_routes(&media).0,
+                HashMap::new(),
+            )
+        };
+        let request = || ManifestProxyRequest {
+            session_id: "sess".into(),
+            route_id: RouteId::manifest(0),
+            method: http::Method::GET,
+            headers: HeaderMap::new(),
+            child: None,
+        };
+        let (busy, other) = (proxy(), proxy());
+        let _running = busy.rewrites.acquire().await.unwrap();
+        // Another test can hold the shared places, so the wait below proves less.
+        assert_eq!(busy.rewrites.available_permits(), 0);
+        let waits = busy.handle_manifest(request());
+        let early = tokio::time::timeout(Duration::from_millis(300), waits).await;
+        assert!(early.is_err());
+        assert_eq!(other.handle_manifest(request()).await.unwrap().status, 200);
+    }
+
+    #[tokio::test]
+    async fn dash_location_refreshes_carry_the_segment_query() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (from, body) in [
+            ("/entry.mpd", "<MPD><Location>/session.mpd</Location></MPD>"),
+            ("/session.mpd", r#"<MPD id="session"/>"#),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(from))
+                .and(query_param("tok", "1"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/dash+xml"))
+                .mount(&server)
+                .await;
+        }
+        let media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/entry.mpd?tok=1", server.uri()),
+                "application/dash+xml",
+            )
+            .with_segment_query("tok=1")],
+            StreamType::Live,
+        );
+        let (manifest_routes, _, _) = collect_routes(&media);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            manifest_routes,
+            HashMap::new(),
+        );
+        for expected in ["<MPD", "session"] {
+            let response = proxy
+                .handle_manifest(ManifestProxyRequest {
+                    session_id: "sess".into(),
+                    route_id: RouteId::manifest(0),
+                    method: http::Method::GET,
+                    headers: HeaderMap::new(),
+                    child: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200);
+            let text = String::from_utf8(response.body).unwrap();
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[tokio::test]
     async fn hls_segment_query_reaches_child_playlist_segments() {
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1329,6 +1968,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hls_child_playlists_are_fetched_with_the_stream_headers() {
+        use wiremock::matchers::{header, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (file, body) in [
+            (
+                "/master.m3u8",
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhi.m3u8\n",
+            ),
+            ("/hi.m3u8", "#EXTM3U\n#EXTINF:4.0,\ns1.m4s\n"),
+        ] {
+            Mock::given(path(file))
+                .and(header("x-auth", "a"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let media = PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/master.m3u8", server.uri()),
+                "application/vnd.apple.mpegurl",
+            )
+            .with_request_header("X-Auth", "a")],
+            StreamType::Live,
+        );
+        let (manifest_routes, _, _) = collect_routes(&media);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            manifest_routes,
+            HashMap::new(),
+        );
+        let request = |child| ManifestProxyRequest {
+            session_id: "sess".into(),
+            route_id: RouteId::manifest(0),
+            method: http::Method::GET,
+            headers: HeaderMap::new(),
+            child,
+        };
+
+        let master = proxy.handle_manifest(request(None)).await.unwrap();
+        let master = String::from_utf8(master.body).unwrap();
+        assert!(master.contains("\nm0.m3u8?child=0\n"), "{master}");
+        let child = proxy.handle_manifest(request(Some(0))).await.unwrap();
+        let child = String::from_utf8(child.body).unwrap();
+        assert!(
+            child.contains(&format!("\n{}/s1.m4s\n", server.uri())),
+            "{child}"
+        );
+    }
+
+    #[tokio::test]
     async fn inline_manifest_segments_get_the_segment_query() {
         let media = PlaybackMedia::new(
             "sess",
@@ -1373,6 +2067,7 @@ mod tests {
                 segment_query: None,
                 request_headers: HeaderMap::new(),
                 children: Mutex::default(),
+                refresh_url: Mutex::default(),
             },
         );
         let proxy = SessionProxy::for_test_without_loopback(
@@ -1615,6 +2310,11 @@ mod tests {
         assert_eq!(html_resp.status, 200);
         assert_eq!(html_resp.content_type, "application/octet-stream");
 
+        assert_eq!(
+            sanitize_manifest_content_type("text/plain;, text/html"),
+            "text/plain"
+        );
+
         // Inline manifests also sanitize Content-Type, and ChildRegistry bounds growth.
         let inline_media = PlaybackMedia::new(
             "sess",
@@ -1651,14 +2351,13 @@ mod tests {
             segment_query: None,
             request_headers: HeaderMap::new(),
             children: Mutex::default(),
+            refresh_url: Mutex::default(),
         };
         for i in 0..MAX_HLS_CHILDREN {
-            assert_eq!(cap_route.child(&format!("https://cdn.example/{i}.m3u8")), i);
+            let child = cap_route.child(&format!("https://cdn.example/{i}.m3u8"));
+            assert_eq!(child, Some(i));
         }
-        assert_eq!(
-            cap_route.child("https://cdn.example/overflow.m3u8"),
-            usize::MAX
-        );
+        assert_eq!(cap_route.child("https://cdn.example/overflow.m3u8"), None);
     }
 
     #[derive(Debug)]
@@ -1734,7 +2433,6 @@ mod tests {
             .handle_media(MediaProxyRequest {
                 session_id: "sess".into(),
                 route_id: RouteId::media(0),
-                method: http::Method::GET,
                 headers: HeaderMap::new(),
                 start: 2,
                 end_exclusive: Some(6),

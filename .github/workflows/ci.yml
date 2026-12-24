@@ -4,7 +4,7 @@ name: CI
 # validation and release are never entangled.
 #
 # Every job is gated on a `changes` filter so unrelated edits skip irrelevant
-# work: a docs-only or Kodi-only change runs nothing heavy; a change confined to
+# work: a docs-only change runs nothing heavy; a change confined to
 # the desktop-only `vibecast-cli` crate skips Android (the CLI binary is not part
 # of the FFI cdylib / APK). A single always-run `ci-success` gate aggregates the
 # result so branch protection has one stable required check even when jobs skip.
@@ -34,6 +34,7 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       android: ${{ steps.filter.outputs.android }}
       docker: ${{ steps.filter.outputs.docker }}
+      kodi: ${{ steps.filter.outputs.kodi }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -45,6 +46,8 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
+              # A bridge test compares it with the wire protocol.
+              - 'kodi/service.vibecast/service.py'
               - 'rustfmt.toml'
               - 'rust-toolchain.toml'
               - '.config/nextest.toml'
@@ -58,6 +61,9 @@ jobs:
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+            kodi:
+              - 'kodi/**'
               - '.github/workflows/ci.yml'
             docker:
               - 'Dockerfile'
@@ -182,6 +188,16 @@ jobs:
         working-directory: android
         run: ./gradlew :app:assembleDebug lintDebug ktlintCheck detekt --no-daemon --stacktrace
 
+  kodi:
+    needs: changes
+    if: needs.changes.outputs.kodi == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The tests stub the Kodi modules and need only the standard library.
+      - name: unit tests
+        run: python3 -m unittest discover -s kodi/service.vibecast/tests
+
   docker-build:
     # Validates the from-source Dockerfile recipe (amd64, no push). Scoped to
     # Docker files only — the release image is assembled from prebuilt binaries
@@ -208,7 +224,7 @@ jobs:
   # a PR the way individually-required, path-filtered checks would.
   ci-success:
     if: always()
-    needs: [changes, fmt-clippy, test, msrv, deny, android, docker-build]
+    needs: [changes, fmt-clippy, test, msrv, deny, android, kodi, docker-build]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any required job did not succeed

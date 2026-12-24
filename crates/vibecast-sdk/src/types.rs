@@ -187,9 +187,10 @@ pub struct PlaybackStream {
     pub content_type: String,
     /// DRM configuration, if the stream is protected.
     pub drm: Option<DrmInfo>,
-    /// Query string (`name=value[&...]`, already URL-encoded) the manifest
-    /// proxy appends to every segment and initialization URL in the manifest,
-    /// for CDNs that authorize each media request with a token parameter.
+    /// Parameters (`name=value[&...]`, already URL-encoded) the manifest proxy
+    /// adds to the segment, initialization, HLS child playlist and DASH refresh
+    /// URLs of the manifest, for CDNs that authorize each request with a token
+    /// parameter. A URL keeps its own value of a parameter it already has.
     pub segment_query: Option<String>,
     /// HTTP headers required on the stream's manifest and media requests (e.g.
     /// a `User-Agent` a CDN token is bound to). The manifest proxy sends them
@@ -241,8 +242,8 @@ impl PlaybackStream {
         self
     }
 
-    /// Append `query` to every segment/initialization URL the proxied manifest
-    /// references (see [`segment_query`](Self::segment_query)).
+    /// Add the parameters of `query` to the URLs of the proxied manifest that lack
+    /// them (see [`segment_query`](Self::segment_query)).
     #[must_use]
     pub fn with_segment_query(mut self, query: impl Into<String>) -> Self {
         self.segment_query = Some(query.into());

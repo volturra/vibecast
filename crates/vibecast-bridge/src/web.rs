@@ -1,13 +1,13 @@
 //! Embedded web-player assets.
 //!
-//! Only two files ship with the receiver, so they are compiled into the binary
-//! with `include_str!` rather than read from disk at runtime.
+//! `include_str!` compiles both player files into the binary, so the receiver
+//! reads no assets from disk at runtime.
 
 /// The browser player HTML page (Shaka Player host).
-pub const PLAYER_HTML: &str = include_str!("../assets/player.html");
+pub(crate) const PLAYER_HTML: &str = include_str!("../assets/player.html");
 
 /// The browser player JavaScript (Shaka Player + WebSocket client).
-pub const PLAYER_JS: &str = include_str!("../assets/player.js");
+pub(crate) const PLAYER_JS: &str = include_str!("../assets/player.js");
 
 /// Content type served for [`PLAYER_HTML`].
 pub(crate) const PLAYER_HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
