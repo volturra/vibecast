@@ -55,6 +55,12 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` when `host`, as a bind address, stands for every interface.
+#[must_use]
+pub fn is_wildcard_host_str(host: &str) -> bool {
+    matches!(host, "" | "0.0.0.0" | "::")
+}
+
 /// Returns `true` when a hostname or IP string (with optional single matching
 /// bracket pair around an IPv6 literal, or at most one trailing DNS root dot
 /// on a hostname) designates a loopback host (`localhost`, `*.localhost`,

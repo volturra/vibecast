@@ -2,11 +2,9 @@
 //!
 //! The bridge exposes `POST /license/{session}`,
 //! `GET/HEAD /manifest/{session}/{route}`, and
-//! `GET/HEAD /media/{session}/{route}` routes. Resolution is delegated to
-//! session-scoped handlers registered by the coordinator. Requests and
-//! responses carry validated [`HeaderMap`]s and typed [`RouteId`] selectors so
-//! the proxy path never round-trips headers or route ids through lossy string
-//! maps.
+//! `GET/HEAD /media/{session}/{route}` routes. It delegates resolution to
+//! session-scoped handlers that the receiver hub registers. Requests and
+//! responses carry validated [`HeaderMap`]s and typed [`RouteId`] selectors.
 
 use std::fmt;
 use std::str::FromStr;
@@ -15,12 +13,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use http::HeaderMap;
 
-/// Error raised by a proxy handler; surfaced to the caller as HTTP 500.
+/// Error raised by a proxy handler. The bridge answers it with HTTP 500, or cuts
+/// the body short if it is already streaming a media response. For a failed
+/// upstream request a handler returns a response with an error status instead.
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
-    /// An upstream fetch (manifest/license origin) failed.
-    #[error("upstream request failed: {0}")]
-    Upstream(String),
     /// The handler could not fulfil the request for an internal reason.
     #[error("proxy handler failed: {0}")]
     Internal(String),
@@ -41,8 +38,8 @@ pub enum RouteKind {
 }
 
 /// A parsed proxy-route selector: a resource kind plus the stream index it
-/// applies to. Built once when generating proxy URLs and parsed once at the
-/// HTTP boundary, so route dispatch is never stringly typed internally.
+/// applies to. The hub builds it for the proxy URLs, and the bridge parses it from
+/// a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RouteId {
     kind: RouteKind,
@@ -145,7 +142,8 @@ pub struct LicenseRequest {
 pub struct LicenseResponse {
     /// Raw license body.
     pub body: Vec<u8>,
-    /// Response content type.
+    /// Response content type. The bridge serves anything but JSON as
+    /// `application/octet-stream`.
     pub content_type: String,
     /// HTTP status.
     pub status: u16,
@@ -179,8 +177,7 @@ pub struct ManifestProxyRequest {
     pub child: Option<usize>,
 }
 
-/// A manifest response returned by the handler (before the bridge filters
-/// hop-by-hop response headers and sets the content type).
+/// A manifest response returned by the handler.
 #[derive(Debug, Clone)]
 pub struct ManifestProxyResponse {
     /// Response body (already normalized).
@@ -189,7 +186,9 @@ pub struct ManifestProxyResponse {
     pub content_type: String,
     /// HTTP status.
     pub status: u16,
-    /// Upstream response headers to forward (filtered by the bridge).
+    /// The upstream's response headers. The bridge relays only those that
+    /// [`filter_upstream_response_headers`](crate::headers::filter_upstream_response_headers)
+    /// keeps.
     pub headers: HeaderMap,
 }
 
@@ -209,16 +208,14 @@ pub struct MediaProxyMeta {
     pub total_len: Option<u64>,
 }
 
-/// A byte-range media request received by the `/media/{session}/{route}` proxy route.
+/// A byte-range media request received by the `/media/{session}/{route}` proxy
+/// route. The bridge answers `HEAD` from [`MediaHandler::media_meta`] instead.
 #[derive(Debug, Clone)]
 pub struct MediaProxyRequest {
     /// The key its handler is registered under; see [`ProxyRegistrar`].
     pub session_id: String,
     /// Route selector (parsed from the `{route}` path segment).
     pub route_id: RouteId,
-    /// HTTP method (`GET` in bridge requests; the bridge answers `HEAD` from
-    /// [`MediaHandler::media_meta`] without calling `handle_media`).
-    pub method: http::Method,
     /// Filtered request headers.
     pub headers: HeaderMap,
     /// Start byte offset (inclusive).
@@ -237,14 +234,10 @@ pub struct MediaProxyResponse {
     pub content_type: String,
     /// Total length of the underlying media resource, if known.
     pub total_len: Option<u64>,
-    /// HTTP status. The bridge normalizes non-error codes (`< 400`) to `206`
-    /// for ranged requests and `200` for non-ranged requests; errors (`>= 400`)
-    /// are forwarded before streaming starts, or abort the stream with an I/O
-    /// error once `200 OK` headers have been sent.
+    /// HTTP status. To a request with a range the bridge answers `206`, or this
+    /// status if it is an error (`>= 400`). To one without it answers `200` before
+    /// it calls the handler, so an error status cuts the body short.
     pub status: u16,
-    /// Optional extra headers (currently ignored by the player bridge's
-    /// `/media/` route, which generates its own range and caching headers).
-    pub headers: HeaderMap,
 }
 
 /// Session-scoped manifest resolver.
@@ -277,7 +270,8 @@ pub trait MediaHandler: Send + Sync {
 /// uses a new one for every load, so it is not the Cast session id that a
 /// [`PlayerCommand`](crate::PlayerCommand) names.
 pub trait ProxyRegistrar: Send + Sync {
-    /// Register a session license handler; returns its proxy URL.
+    /// Register a session license handler; returns its proxy base URL. Append
+    /// `?route={RouteId::license(index)}` to select a stream's license route.
     fn register_license(&self, session_id: &str, handler: Arc<dyn LicenseHandler>) -> String;
     /// Unregister a session license handler.
     fn unregister_license(&self, session_id: &str);

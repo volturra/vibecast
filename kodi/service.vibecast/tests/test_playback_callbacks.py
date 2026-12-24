@@ -1,4 +1,5 @@
 import sys
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -126,6 +127,144 @@ class PlaybackCallbackTests(unittest.TestCase):
         svc._send_payload = lambda payload: svc.reports.append(payload)
         svc._query_json_rpc = lambda *_args: None
         return svc
+
+    def test_superseded_connection_is_not_reopened(self):
+        svc = self._make_service(is_paused=False)
+        svc._stop_event = threading.Event()
+        svc._superseded = False
+        svc._config.ws_url = "ws://test/player"
+        svc._config.ping_interval = 20.0
+        svc._config.ping_timeout = 10.0
+        svc._config.reconnect_seconds = 0.0
+        closes = [1006, 4001, 1000]
+        origins_suppressed = []
+
+        class ClosingApp:
+            def __init__(self, _url, on_close, **_callbacks):
+                self._on_close = on_close
+
+            def run_forever(self, **options):
+                origins_suppressed.append(options.get("suppress_origin"))
+                status = closes.pop(0)
+                if status == 1000:
+                    svc._stop_event.set()
+                self._on_close(self, status, "")
+
+        original = websocket.WebSocketApp
+        websocket.WebSocketApp = ClosingApp
+        try:
+            svc._ws_loop()
+        finally:
+            websocket.WebSocketApp = original
+
+        self.assertEqual(closes, [1000])
+        self.assertEqual(origins_suppressed, [True, True])
+
+    def test_superseded_player_stops_playing(self):
+        svc = self._make_service(is_paused=False)
+        svc._config.host = "tv.local"
+        svc._config.port = 8010
+        svc._connection_state = "connected"
+        svc._settings_catalog = mock.Mock()
+        svc._refresh_settings_dialog = lambda: None
+        notices = []
+        svc._notify = lambda message, _icon: notices.append(message)
+        svc._player.stop = lambda: svc._player.calls.append(("stop",))
+
+        with (
+            mock.patch("service.log"),
+            mock.patch.object(xbmc, "LOGERROR", 4, create=True),
+        ):
+            svc._handle_ws_close_event(4001, "")
+
+        self.assertEqual(svc._player.calls, [("stop",)])
+        self.assertEqual(len(notices), 1)
+
+    def test_bridge_urls_are_rebased_to_the_address_the_addon_uses(self):
+        svc = self._make_service(is_paused=False)
+        svc._config.rewrite_loopback_urls = True
+        svc._config.host = "tv.local"
+        svc._config.port = 443
+        svc._config.use_tls = True
+        for url, expected in (
+            (
+                "http://192.168.1.10:8010/manifest/s1-2/m0.mpd?v=1",
+                "https://tv.local:443/manifest/s1-2/m0.mpd?v=1",
+            ),
+            (
+                "http://127.0.0.1:8010/license/s1-2?route=r0",
+                "https://tv.local:443/license/s1-2?route=r0",
+            ),
+            ("http://127.0.0.1:9000/a.mp4", "http://tv.local:9000/a.mp4"),
+            ("https://cdn.example/media/other/b0", "https://cdn.example/media/other/b0"),
+        ):
+            self.assertEqual(svc._rebase_bridge_url(url, "s1"), expected)
+
+    def test_only_manifests_go_to_inputstream_adaptive(self):
+        svc = self._make_service(is_paused=False)
+        svc._config.rewrite_loopback_urls = False
+        svc._ensure_inputstream = lambda *_args: True
+        svc._populate_metadata = lambda *_args: None
+        svc._configure_drm = lambda *_args: (True, "")
+        played = []
+        svc._player.play = lambda item, listitem: played.append((item, listitem))
+        for stream, item, mime_type, adaptive in (
+            (
+                {"url": "http://a/m0.mpd?v=1"},
+                "http://a/m0.mpd?v=1",
+                "application/dash+xml",
+                True,
+            ),
+            (
+                {"url": "http://a/1", "contentType": "video/mp4", "headers": {"X-A": "b"}},
+                "http://a/1|X-A=b",
+                "video/mp4",
+                False,
+            ),
+            (
+                {"url": "http://a/x|verifypeer=false", "contentType": "video/mp4"},
+                "http://a/x%7Cverifypeer=false",
+                "video/mp4",
+                False,
+            ),
+            (
+                {"url": "http://a/4", "drm": {"system": "com.widevine.alpha"}},
+                "http://a/4",
+                "application/dash+xml",
+                True,
+            ),
+            (
+                {"url": "http://a/2", "contentType": "application/octet-stream"},
+                "http://a/2",
+                None,
+                False,
+            ),
+        ):
+            list_item = mock.Mock()
+            with mock.patch.object(
+                xbmcgui, "ListItem", lambda list_item=list_item, **_options: list_item, create=True
+            ):
+                self.assertEqual(svc._start_stream("s1", stream), (True, ""))
+            self.assertEqual(played[-1], (item, list_item))
+            properties = [call.args[0] for call in list_item.setProperty.call_args_list]
+            self.assertEqual("inputstream" in properties, adaptive)
+            list_item.setContentLookup.assert_called_once_with(mime_type is None)
+            if mime_type is not None:
+                list_item.setMimeType.assert_called_once_with(mime_type)
+
+        drm = {"system": "com.widevine.alpha", "licenseUrl": "http://a/l"}
+        started, _reason = svc._start_stream(
+            "s1", {"url": "http://a/3", "contentType": "video/mp4", "drm": drm}
+        )
+        self.assertFalse(started)
+
+    def test_an_image_url_cannot_carry_request_options(self):
+        svc = self._make_service(is_paused=False)
+        list_item = mock.Mock()
+        media = {"images": [{"url": "http://a/x.jpg|customrequest=POST"}]}
+        svc._populate_metadata(list_item, media)
+        art = list_item.setArt.call_args.args[0]
+        self.assertEqual(set(art.values()), {"http://a/x.jpg%7Ccustomrequest=POST"})
 
     def test_seek_followed_by_play_flushes_seek_before_resuming(self):
         svc = self._make_service(is_paused=True)
@@ -326,7 +465,7 @@ class PlaybackCallbackTests(unittest.TestCase):
             return True
 
         svc._ensure_inputstream = install_widevine
-        svc._rewrite_if_loopback = lambda url: url
+        svc._rebase_bridge_url = lambda url, _session_id: url
         media = {"streams": [{"url": "http://a.example/b.mpd"}]}
         with mock.patch.object(xbmcgui, "ListItem", mock.MagicMock(), create=True):
             svc._command_queue.put(

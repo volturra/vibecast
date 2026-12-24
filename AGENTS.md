@@ -65,19 +65,20 @@ vibecast is a **native Google Cast receiver** written in Rust. It impersonates a
 Chromecast: it speaks the CastV2 TLS protocol (device auth, heartbeat, receiver
 namespace), advertises itself over mDNS + the eureka `/setup/eureka_info` HTTP
 endpoint, and routes `LAUNCH`/`LOAD` to bundled app providers. A player bridge
-serves an embedded Shaka Player page over HTTP/WebSocket and proxies DRM license
-+ DASH/HLS manifest requests (with normalization).
+serves an embedded Shaka Player page over HTTP/WebSocket and proxies DRM license,
+DASH/HLS manifest (with normalization) and media byte requests.
 
 **Per-player receivers.** vibecast is not one advertised device: each *player*
 (the browser Shaka page, the Kodi add-on, a native player) connects to the
 shared player bridge's `/player` WebSocket and **registers** its identity + a
 `PlayerCapabilities` (platform, DRM systems + security level, codecs, max
-resolution, HDR, HDCP). The orchestrator (`vibecast-platform::manager`) then
+resolution, HDR, HDCP). A player can also be a *sink* inside the process, which
+registers through `RunningReceiver::register_sink`. The orchestrator (`vibecast-platform::manager`) then
 spins up a *dedicated* Cast receiver for that player — its own friendly name
 (`<reported name> [vibecast]`), stable installation-scoped device id, and
 dynamically-assigned CastV2/eureka ports — so senders see one distinct Chromecast per player,
-advertising that player's real capabilities. The receiver is torn down when the
-player disconnects (ephemeral). All per-player receivers share one harvested
+advertising that player's real capabilities. When the player disconnects, the
+orchestrator tears its receiver down. All per-player receivers share one harvested
 device certificate (varying only the identity strings). A player's capabilities
 reach app sessions via `ctx.receiver.capabilities`, so apps make conditional
 decisions per selected player (e.g. Prime Video derives its whole device profile
@@ -113,7 +114,7 @@ vibecast-settings     Typed app schemas + persisted live settings         (leaf)
 vibecast-player-api   Player/proxy seams + wire protocol + manifest utils (messages, settings)
 vibecast-sdk          Stable app-author SDK (+ capabilities/settings)     (messages, settings)
 vibecast-apps-*       Bundled apps (SVT Play, TV4 Play, Viaplay, Prime, DAZN) (sdk ONLY)
-vibecast-bridge       Player bridge: registration + routing + proxy      (player-api, settings)
+vibecast-bridge       Player bridge: registration + routing + proxy      (player-api, sdk, settings)
 vibecast-core         Receiver runtime: device hub + coordinator         (proto, cast, messages, player-api, sdk, settings)
 vibecast-receiver     Generic per-receiver composition (reusable)        (cast, core, discovery, security, messages, player-api, sdk, settings)
 vibecast-platform     Compose + per-player orchestrator + Config         (receiver, bridge, core, apps, …)
@@ -161,8 +162,9 @@ cargo run -p vibecast-cli -- --model "Chromecast"  # override the reported model
 cargo build -p vibecast-cli --release              # release binary
 
 # Tests
-cargo nextest run --all-features --profile ci     # main suite (CI profile)
+cargo nextest run --all-features --profile ci     # main suite (CI profile); needs node
 cargo test --doc --all-features                   # doctests
+python3 -m unittest discover -s kodi/service.vibecast/tests   # Kodi add-on
 
 # Lint / format / supply chain
 cargo fmt --all --check
@@ -254,10 +256,11 @@ receiver, not part of the receiver. Kodi add-ons are inherently Python, so this
 directory stays Python. The Rust receiver serves the `/player` endpoint the
 add-on connects to; no special flags are needed (player bridge is on by default).
 
-On connect the add-on sends a `register` frame (`{type:"register", playerId,
-name, capabilities}`) as its first message — its name defaults to `Kodi`
+On connect the add-on sends a `register` frame (`{type:"register",
+player:{playerId, name, capabilities}}`) as its first message — its name defaults to `Kodi`
 (configurable, plus resolution/codecs/HDR/Widevine level under the add-on's
-**Player** settings; auto-detected by default) — and vibecast advertises it as
+**Player** settings; resolution and Widevine level default to auto, codecs and HDR are
+toggles, with VP9, AV1, Opus and HDR off by default) — and vibecast advertises it as
 `Kodi [vibecast]`. The embedded browser player (`crates/vibecast-bridge/assets/
 player.js`) registers the same way.
 

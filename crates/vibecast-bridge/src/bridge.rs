@@ -1,6 +1,6 @@
 //! The player bridge: an axum HTTP/WebSocket server where external players
 //! (browser / Kodi) register, receive their command stream, and report playback
-//! state — plus DRM license and manifest proxy routes.
+//! state — plus the proxy routes for DRM licenses, manifests and media bytes.
 //!
 //! Each `/player` WebSocket connection is an independent player: its first frame
 //! is a `register` message carrying the player's id, name, and capabilities. The
@@ -9,28 +9,35 @@
 //! give that player its own Cast receiver. There is no cross-player fan-out: a
 //! command sent to one player's sink reaches only that player's socket.
 //!
-//! The license/manifest handler registries are plain maps keyed by session id
-//! (session ids are globally unique), shared across all players' receivers.
+//! The license, manifest and media handler registries are plain maps shared across
+//! all players' receivers. Each receiver chooses a globally unique key, the
+//! `session_id` of a [`ProxyRegistrar`], for every load.
 
 use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, ORIGIN, RANGE,
+    X_FRAME_OPTIONS,
 };
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Version};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -40,14 +47,17 @@ use vibecast_player_api::{
     LicenseRequest, ManifestHandler, ManifestProxyRequest, MediaHandler, MediaProxyRequest, Player,
     PlayerCommand, PlayerRegistration, PlayerReport, ProxyRegistrar, RouteId, RouteKind,
     ServerMessage, SettingOptionPayload, SettingPayload, SettingsSnapshotMessage,
-    SettingsUpdateResultMessage, SettingsUpdateStatus,
+    SettingsUpdateResultMessage, SettingsUpdateStatus, CLOSE_CODE_SUPERSEDED,
 };
-use vibecast_sdk::{format_url_host, is_loopback_host_str, parse_byte_range};
+use vibecast_sdk::{
+    base_mime, format_url_host, is_loopback_host_str, is_wildcard_host_str, parse_byte_range,
+};
 use vibecast_settings::{
     AppSettingsReader, AppSettingsSchema, PlayerSettings, SettingDescriptor, SettingMutation,
     SettingValue, SettingsService, SettingsServiceError, SettingsSnapshot,
 };
 
+use crate::listener::{counted_as, BoundedListener, Peer, PeerUsage, Slot};
 use crate::web::{PLAYER_HTML, PLAYER_HTML_CONTENT_TYPE, PLAYER_JS, PLAYER_JS_CONTENT_TYPE};
 
 /// Lifecycle events emitted by the bridge as players connect and disconnect.
@@ -74,7 +84,7 @@ pub enum PlayerEvent {
         /// from.
         epoch: u64,
     },
-    /// The player with this id disconnected; its receiver should be torn down.
+    /// The player with this id disconnected; the orchestrator tears down its receiver.
     Disconnected {
         /// The player id from its registration.
         player_id: String,
@@ -92,21 +102,88 @@ struct PlayerSink {
 #[async_trait]
 impl Player for PlayerSink {
     async fn send(&self, command: PlayerCommand) {
-        match serde_json::to_string(&ServerMessage::Playback(command)) {
-            Ok(text) => {
-                let _ = self.out.send(text).await;
-            }
-            Err(error) => tracing::error!(%error, "failed to serialize player command"),
+        if let Some(text) = to_json(&ServerMessage::Playback(command)) {
+            let _ = self.out.send(text).await;
         }
     }
 }
 
+fn to_json(message: &ServerMessage) -> Option<String> {
+    serde_json::to_string(message)
+        .inspect_err(|error| tracing::error!(%error, "failed to serialize a player message"))
+        .ok()
+}
+
 // -- bridge server ---------------------------------------------------------
 
-const MAX_WS_CONNECTIONS: usize = 32;
+/// Paths of the proxy routes, which the player page also knows.
+const LICENSE_PATH: &str = "/license";
+const MANIFEST_PATH: &str = "/manifest";
+const MEDIA_PATH: &str = "/media";
+
+/// How long [`PlayerBridge::stop`] waits for requests in progress. The platform
+/// gives the whole call 5 s.
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_WS_CONNECTIONS: usize = 64;
+/// `/player` sockets of one client address, so that others can still connect. All
+/// players behind one reverse proxy share it.
+const MAX_WS_CONNECTIONS_PER_PEER: usize = 32;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper bound on bytes read/buffered per HTTP media request or stream chunk.
-const MAX_MEDIA_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on one inbound WebSocket message; real client frames are a few KiB.
+const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
+/// How often the bridge pings a player. Any inbound frame proves it is alive.
+const PING_INTERVAL: Duration = Duration::from_secs(15);
+/// Consecutive unanswered pings after which a player counts as gone.
+const MAX_UNANSWERED_PINGS: u32 = 3;
+/// How long one outbound frame may wait on a player that stopped reading.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on a license challenge; real ones are a few KiB.
+const MAX_LICENSE_REQUEST_BYTES: usize = 256 * 1024;
+/// How long a client may take to send a license challenge.
+const LICENSE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Manifest requests that one client address may have in progress per session;
+/// more have to wait. A manifest can take tens of megabytes until the client has
+/// read it.
+const MAX_MANIFEST_REQUESTS: usize = 4;
+/// Manifests above this size share [`MAX_LARGE_MANIFEST_BYTES`].
+const LARGE_MANIFEST_BYTES: usize = 1024 * 1024;
+/// Memory that the large manifests of all sessions may take while clients read
+/// them. Beyond it, or beyond [`MAX_LARGE_MANIFEST_BYTES_PER_PEER`], the bridge
+/// answers 503 to requests for large manifests. Small ones are exempt.
+const MAX_LARGE_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+/// The part of [`MAX_LARGE_MANIFEST_BYTES`] that one client address may take.
+const MAX_LARGE_MANIFEST_BYTES_PER_PEER: usize = 128 * 1024 * 1024;
+/// How long a client may take to read a manifest.
+const MANIFEST_DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a manifest request may outlive its handler. A player that is still
+/// opening the old title must get the new LOAD first: it would report a failed
+/// request as an error of the session, which the new title shares.
+const REPLACED_MANIFEST_GRACE: Duration = Duration::from_secs(5);
+/// Close reason for a player whose id an in-process sink owns.
+const OWNED_IN_PROCESS: &str = "player id owned by an in-process sink";
+const MANIFEST_PIECE_BYTES: usize = 64 * 1024;
+/// Upper bound on bytes read/buffered per HTTP media request or stream chunk. The
+/// client gets the first byte only when the whole chunk is there, and every open
+/// connection can hold one chunk, so keep it small.
+const MAX_MEDIA_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Which manifest of a session a request asks for: its route and HLS child.
+type ManifestKey = (RouteId, Option<usize>);
+
+/// A session's manifest handler and what its requests share.
+struct SessionManifests {
+    handler: Arc<dyn ManifestHandler>,
+    /// [`MAX_MANIFEST_REQUESTS`] permits for each client.
+    permits: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
+    /// Memory that each manifest above [`LARGE_MANIFEST_BYTES`] took last time.
+    large: Mutex<HashMap<ManifestKey, usize>>,
+}
+
+struct ManifestEntry {
+    session: Arc<SessionManifests>,
+    /// Dropped with the entry, which ends the requests that subscribed to it.
+    registered: watch::Sender<()>,
+}
 
 /// Shared, cheaply-cloneable bridge state (axum handler state).
 #[derive(Clone)]
@@ -114,7 +191,9 @@ struct BridgeState {
     events: mpsc::Sender<PlayerEvent>,
     settings: SettingsService,
     licenses: Arc<Mutex<HashMap<String, Arc<dyn LicenseHandler>>>>,
-    manifests: Arc<Mutex<HashMap<String, Arc<dyn ManifestHandler>>>>,
+    manifests: Arc<Mutex<HashMap<String, ManifestEntry>>>,
+    /// Bytes counted against [`MAX_LARGE_MANIFEST_BYTES`].
+    large_manifests: PeerUsage,
     media: Arc<Mutex<HashMap<String, Arc<dyn MediaHandler>>>>,
     resolved_host: Arc<str>,
     configured_port: u16,
@@ -126,8 +205,10 @@ struct BridgeState {
     /// Player ids currently owned by trusted in-process sinks (`register_sink`),
     /// mapped to their claimed epoch so WebSocket clients cannot hijack them.
     inproc_players: Arc<Mutex<HashMap<String, u64>>>,
-    /// Concurrent WebSocket player connection cap.
-    ws_permits: Arc<Semaphore>,
+    /// Open `/player` sockets, limited to [`MAX_WS_CONNECTIONS`] and, per client
+    /// address, to [`MAX_WS_CONNECTIONS_PER_PEER`].
+    players: PeerUsage,
+    ping_interval: Duration,
 }
 
 impl BridgeState {
@@ -135,8 +216,14 @@ impl BridgeState {
         self.licenses.lock().unwrap().get(session_id).cloned()
     }
 
-    fn manifest_handler(&self, session_id: &str) -> Option<Arc<dyn ManifestHandler>> {
-        self.manifests.lock().unwrap().get(session_id).cloned()
+    /// The session's manifests, and a watch that ends when they are unregistered.
+    fn session_manifests(
+        &self,
+        session_id: &str,
+    ) -> Option<(Arc<SessionManifests>, watch::Receiver<()>)> {
+        let manifests = self.manifests.lock().unwrap();
+        let entry = manifests.get(session_id)?;
+        Some((entry.session.clone(), entry.registered.subscribe()))
     }
 
     fn media_handler(&self, session_id: &str) -> Option<Arc<dyn MediaHandler>> {
@@ -150,6 +237,12 @@ impl BridgeState {
 
     fn effective_port(&self) -> u16 {
         self.serving_port().unwrap_or(self.configured_port)
+    }
+
+    /// The base URL of a session's proxy route.
+    fn proxy_url(&self, path: &str, session_id: &str) -> String {
+        let host = format_url_host(&self.resolved_host);
+        format!("http://{host}:{}{path}/{session_id}", self.effective_port())
     }
 }
 
@@ -167,8 +260,8 @@ pub struct PlayerBridge {
 
 impl PlayerBridge {
     /// Create a bridge. Construction is side-effect free: no tasks are spawned
-    /// and no runtime is required until [`start`](Self::start). Player lifecycle
-    /// events are delivered on `events`, and `settings` supplies each registered
+    /// and no runtime is required until [`start`](Self::start). The bridge
+    /// sends player lifecycle events on `events`, and `settings` supplies each registered
     /// player with its scoped app settings.
     #[must_use]
     pub fn new(
@@ -178,7 +271,7 @@ impl PlayerBridge {
         settings: SettingsService,
     ) -> Self {
         let host = host.into();
-        let resolved_host = if host == "0.0.0.0" || host == "::" {
+        let resolved_host = if is_wildcard_host_str(&host) {
             "127.0.0.1".to_string()
         } else {
             host.clone()
@@ -189,6 +282,7 @@ impl PlayerBridge {
             settings,
             licenses: Arc::new(Mutex::new(HashMap::new())),
             manifests: Arc::new(Mutex::new(HashMap::new())),
+            large_manifests: PeerUsage::default(),
             media: Arc::new(Mutex::new(HashMap::new())),
             resolved_host: Arc::from(resolved_host.as_str()),
             configured_port: port,
@@ -196,7 +290,8 @@ impl PlayerBridge {
             epochs: Arc::new(AtomicU64::new(0)),
             current_epochs: Arc::new(Mutex::new(HashMap::new())),
             inproc_players: Arc::new(Mutex::new(HashMap::new())),
-            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
+            players: PeerUsage::default(),
+            ping_interval: PING_INTERVAL,
         };
 
         Self {
@@ -209,9 +304,14 @@ impl PlayerBridge {
     /// Claim `player_id` for an in-process sink so `/player` WebSocket clients
     /// cannot hijack it or continue issuing `settingsUpdate` under its old epoch.
     ///
-    /// Returns `Some(ws_watermark)` when the claim succeeds, or `None` if an
-    /// active in-process claim already holds `player_id` (preventing duplicate
-    /// callers from overwriting or wiping a live sink's ownership).
+    /// The bridge counts the epochs of WebSocket connections up from 0. The caller
+    /// must take `epoch` from a range that those never reach (the platform counts
+    /// up from `1 << 62`), and must not use one twice.
+    ///
+    /// Returns `None` if an active in-process claim already holds `player_id`.
+    /// Otherwise returns the WebSocket watermark: connections with a lower epoch
+    /// registered before the claim, so the sink replaces them, and those with a
+    /// higher one after it.
     pub fn claim_inproc_player(&self, player_id: &str, epoch: u64) -> Option<u64> {
         let mut inproc = self.state.inproc_players.lock().unwrap();
         if inproc.contains_key(player_id) {
@@ -224,7 +324,8 @@ impl PlayerBridge {
         Some(ws_watermark)
     }
 
-    /// Release in-process ownership when its [`SinkHandle`] unregisters/drops.
+    /// Release in-process ownership when its `vibecast_platform::SinkHandle`
+    /// unregisters or drops.
     pub fn release_inproc_player(&self, player_id: &str, epoch: u64) {
         let mut inproc = self.state.inproc_players.lock().unwrap();
         if inproc.get(player_id).copied() == Some(epoch) {
@@ -252,7 +353,8 @@ impl PlayerBridge {
         let app = router(self.state.clone());
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server_handle = tokio::spawn(async move {
-            let served = axum::serve(listener, app)
+            let app = app.into_make_service_with_connect_info::<Peer>();
+            let served = axum::serve(BoundedListener::new(listener), app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
                 })
@@ -278,29 +380,34 @@ impl PlayerBridge {
         Ok(())
     }
 
-    /// Gracefully stop serving, await task completion (with a bounded timeout
-    /// before aborting), and clear session handlers. Safe to call when not running.
+    /// Stop serving: clear the session handlers, close the listener, and wait up to
+    /// 3 s for requests in progress. Those that take longer run on until they
+    /// finish, their client goes away or the runtime ends. Safe to call when not
+    /// running.
     pub async fn stop(&self) {
+        // First, in case the caller stops waiting.
+        self.state.port.store(0, Ordering::SeqCst);
+        self.state.licenses.lock().unwrap().clear();
+        self.state.manifests.lock().unwrap().clear();
+        self.state.media.lock().unwrap().clear();
         let tasks = self.tasks.lock().unwrap().take();
         if let Some(tasks) = tasks {
             let _ = tasks.shutdown.send(());
             let mut server = tasks.server;
-            match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
+            match tokio::time::timeout(STOP_TIMEOUT, &mut server).await {
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "player bridge server task join failed");
                 }
                 Err(_) => {
-                    tracing::warn!("player bridge server did not stop within 5s; aborting");
+                    tracing::warn!(
+                        "player bridge requests still in progress; closing the listener"
+                    );
                     server.abort();
                     let _ = server.await;
                 }
                 Ok(Ok(())) => {}
             }
         }
-        self.state.port.store(0, Ordering::SeqCst);
-        self.state.licenses.lock().unwrap().clear();
-        self.state.manifests.lock().unwrap().clear();
-        self.state.media.lock().unwrap().clear();
         tracing::info!("player bridge stopped");
     }
 
@@ -309,106 +416,45 @@ impl PlayerBridge {
     pub fn serving_port(&self) -> Option<u16> {
         self.state.serving_port()
     }
-
-    /// Register a session license handler; returns its proxy URL.
-    pub fn register_license_handler(
-        &self,
-        session_id: impl Into<String>,
-        handler: Arc<dyn LicenseHandler>,
-    ) -> String {
-        let session_id = session_id.into();
-        self.state
-            .licenses
-            .lock()
-            .unwrap()
-            .insert(session_id.clone(), handler);
-        format!(
-            "http://{}:{}/license/{}",
-            format_url_host(&self.state.resolved_host),
-            self.state.effective_port(),
-            session_id
-        )
-    }
-
-    /// Unregister a session license handler.
-    pub fn unregister_license_handler(&self, session_id: &str) {
-        self.state.licenses.lock().unwrap().remove(session_id);
-    }
-
-    /// Register a session manifest handler; returns its proxy URL prefix.
-    pub fn register_manifest_handler(
-        &self,
-        session_id: impl Into<String>,
-        handler: Arc<dyn ManifestHandler>,
-    ) -> String {
-        let session_id = session_id.into();
-        self.state
-            .manifests
-            .lock()
-            .unwrap()
-            .insert(session_id.clone(), handler);
-        format!(
-            "http://{}:{}/manifest/{}",
-            format_url_host(&self.state.resolved_host),
-            self.state.effective_port(),
-            session_id
-        )
-    }
-
-    /// Unregister a session manifest handler.
-    pub fn unregister_manifest_handler(&self, session_id: &str) {
-        self.state.manifests.lock().unwrap().remove(session_id);
-    }
-
-    /// Register a session raw media byte-source handler; returns its proxy URL prefix.
-    pub fn register_media_handler(
-        &self,
-        session_id: impl Into<String>,
-        handler: Arc<dyn MediaHandler>,
-    ) -> String {
-        let session_id = session_id.into();
-        self.state
-            .media
-            .lock()
-            .unwrap()
-            .insert(session_id.clone(), handler);
-        format!(
-            "http://{}:{}/media/{}",
-            format_url_host(&self.state.resolved_host),
-            self.state.effective_port(),
-            session_id
-        )
-    }
-
-    /// Unregister a session raw media byte-source handler.
-    pub fn unregister_media_handler(&self, session_id: &str) {
-        self.state.media.lock().unwrap().remove(session_id);
-    }
 }
 
 impl ProxyRegistrar for PlayerBridge {
     fn register_license(&self, session_id: &str, handler: Arc<dyn LicenseHandler>) -> String {
-        self.register_license_handler(session_id.to_string(), handler)
+        let mut licenses = self.state.licenses.lock().unwrap();
+        licenses.insert(session_id.to_string(), handler);
+        self.state.proxy_url(LICENSE_PATH, session_id)
     }
 
     fn unregister_license(&self, session_id: &str) {
-        self.unregister_license_handler(session_id);
+        self.state.licenses.lock().unwrap().remove(session_id);
     }
 
     fn register_manifest(&self, session_id: &str, handler: Arc<dyn ManifestHandler>) -> String {
-        self.register_manifest_handler(session_id.to_string(), handler)
+        let entry = ManifestEntry {
+            session: Arc::new(SessionManifests {
+                handler,
+                permits: Mutex::default(),
+                large: Mutex::default(),
+            }),
+            registered: watch::Sender::new(()),
+        };
+        let mut manifests = self.state.manifests.lock().unwrap();
+        manifests.insert(session_id.to_string(), entry);
+        self.state.proxy_url(MANIFEST_PATH, session_id)
     }
 
     fn unregister_manifest(&self, session_id: &str) {
-        self.unregister_manifest_handler(session_id);
+        self.state.manifests.lock().unwrap().remove(session_id);
     }
 
     fn register_media(&self, session_id: &str, handler: Arc<dyn MediaHandler>) -> String {
-        self.register_media_handler(session_id.to_string(), handler)
+        let mut media = self.state.media.lock().unwrap();
+        media.insert(session_id.to_string(), handler);
+        self.state.proxy_url(MEDIA_PATH, session_id)
     }
 
     fn unregister_media(&self, session_id: &str) {
-        self.unregister_media_handler(session_id);
+        self.state.media.lock().unwrap().remove(session_id);
     }
 }
 
@@ -418,24 +464,66 @@ fn router(state: BridgeState) -> Router {
         .route("/index.html", get(serve_page))
         .route("/player.js", get(serve_script))
         .route("/player", get(ws_handler))
-        .route("/license/{session_id}", post(license_handler))
         .route(
-            "/manifest/{session_id}/{route_path}",
+            &format!("{LICENSE_PATH}/{{session_id}}"),
+            post(license_handler),
+        )
+        .route(
+            &format!("{MANIFEST_PATH}/{{session_id}}/{{route_path}}"),
             get(manifest_handler).head(manifest_handler),
         )
         .route(
-            "/media/{session_id}/{route_path}",
+            &format!("{MEDIA_PATH}/{{session_id}}/{{route_path}}"),
             get(media_handler).head(media_handler),
         )
+        .layer(middleware::from_fn(refuse_http2))
         .with_state(state)
 }
 
-async fn serve_page() -> impl IntoResponse {
-    ([(CONTENT_TYPE, PLAYER_HTML_CONTENT_TYPE)], PLAYER_HTML)
+/// The connection limits bound the requests of a client only while a connection
+/// carries one request at a time. No player needs HTTP/2, but another crate in the
+/// build can switch it on.
+async fn refuse_http2(request: Request, next: Next) -> Response {
+    if request.version() == Version::HTTP_2 {
+        return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+    }
+    next.run(request).await
+}
+
+async fn serve_page(headers: HeaderMap, State(state): State<BridgeState>) -> Response {
+    // `/player` refuses a page opened by another name, so say so here.
+    let requested = requested_url(&headers, "http");
+    if let Some(host) = requested.as_ref().and_then(Url::host_str) {
+        if !is_allowed_host_target(&bare_host(host), &state.resolved_host) {
+            return (
+                StatusCode::FORBIDDEN,
+                "Open this page by IP address, as localhost, by a .local name or by the \
+                 configured bind host. The player cannot connect from other host names.\n",
+            )
+                .into_response();
+        }
+    }
+    // The page registers a player as soon as it loads, so another site must not
+    // be able to load it in a frame.
+    (
+        [
+            (CONTENT_TYPE, PLAYER_HTML_CONTENT_TYPE),
+            (X_FRAME_OPTIONS, "DENY"),
+        ],
+        PLAYER_HTML,
+    )
+        .into_response()
 }
 
 async fn serve_script() -> impl IntoResponse {
     ([(CONTENT_TYPE, PLAYER_JS_CONTENT_TYPE)], PLAYER_JS)
+}
+
+/// The URL of the server as the client addressed it in `Host`. `scheme` gives a
+/// `Host` without a port its default.
+fn requested_url(headers: &HeaderMap, scheme: &str) -> Option<Url> {
+    let host = headers.get(HOST)?.to_str().ok()?;
+    Url::parse(&format!("{scheme}://{host}")).ok()
 }
 
 fn bare_host(host: &str) -> String {
@@ -453,9 +541,10 @@ fn is_allowed_host_target(host_bare: &str, resolved_host: &str) -> bool {
         || host_bare == bare_host(resolved_host)
 }
 
-fn is_allowed_ws_origin(headers: &HeaderMap, resolved_host: &str) -> bool {
+fn is_allowed_ws_origin(headers: &HeaderMap, resolved_host: &str, port: u16) -> bool {
     let Some(origin_header) = headers.get(ORIGIN) else {
-        // Non-browser WebSocket clients do not send Origin.
+        // Not a browser. A native client that does send Origin, as some
+        // WebSocket libraries do by default, must pass the checks below.
         return true;
     };
     let Ok(origin_raw) = origin_header.to_str() else {
@@ -478,10 +567,14 @@ fn is_allowed_ws_origin(headers: &HeaderMap, resolved_host: &str) -> bool {
         return false;
     };
 
-    let Some(host_raw) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+    // Behind a TLS proxy, a `Host` without a port means 443, the default of the
+    // origin's scheme. But a browser also omits the port when it connects to a
+    // bridge on port 80 directly, from the page of another server on the same host.
+    // Only a proxy can add the header, not a web page.
+    if port == 80 && origin_url.scheme() == "https" && !headers.contains_key("x-forwarded-proto") {
         return false;
-    };
-    let Ok(req_url) = Url::parse(&format!("http://{host_raw}")) else {
+    }
+    let Some(req_url) = requested_url(headers, origin_url.scheme()) else {
         return false;
     };
     if !req_url.username().is_empty()
@@ -495,8 +588,7 @@ fn is_allowed_ws_origin(headers: &HeaderMap, resolved_host: &str) -> bool {
     let Some(req_host) = req_url.host_str() else {
         return false;
     };
-    let req_port = req_url.port().unwrap_or(80);
-    if origin_port != req_port {
+    if req_url.port_or_known_default() != Some(origin_port) {
         return false;
     }
 
@@ -513,32 +605,79 @@ fn is_allowed_ws_origin(headers: &HeaderMap, resolved_host: &str) -> bool {
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     headers: HeaderMap,
     State(state): State<BridgeState>,
 ) -> Response {
-    if !is_allowed_ws_origin(&headers, &state.resolved_host) {
+    if !is_allowed_ws_origin(&headers, &state.resolved_host, state.effective_port()) {
+        tracing::warn!(
+            origin = ?headers.get(ORIGIN),
+            host = ?headers.get(HOST),
+            "rejected cross-origin player WebSocket"
+        );
         return (StatusCode::FORBIDDEN, "cross-origin WebSocket rejected").into_response();
     }
-    let Ok(permit) = state.ws_permits.clone().try_acquire_owned() else {
+    let slot = Slot::claim(
+        &state.players,
+        peer,
+        1,
+        MAX_WS_CONNECTIONS_PER_PEER,
+        MAX_WS_CONNECTIONS,
+    );
+    let Some(slot) = slot else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "too many connected players",
+            "too many connected players, in total or from this address",
         )
             .into_response();
     };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, permit))
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, slot))
 }
 
+/// Send one frame; `false` when the socket failed or the player stopped reading.
+async fn send_frame(sink: &mut SplitSink<WebSocket, Message>, frame: Message) -> bool {
+    matches!(
+        tokio::time::timeout(SEND_TIMEOUT, sink.send(frame)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Tell the player not to reconnect, because its id belongs to someone else.
+async fn close_superseded(sink: &mut SplitSink<WebSocket, Message>, reason: &'static str) {
+    let close = CloseFrame {
+        code: CLOSE_CODE_SUPERSEDED,
+        reason: reason.into(),
+    };
+    send_frame(sink, Message::Close(Some(close))).await;
+}
+
+/// The revision of each app's settings that the player has; `None` before it got
+/// any.
+type SentRevisions = Option<BTreeMap<String, u64>>;
+
+/// The snapshot frame that brings the player from `sent` up to date, if it is not.
 async fn settings_snapshot(
     service: &SettingsService,
     settings: &PlayerSettings,
-) -> Result<SettingsSnapshotMessage, SettingsServiceError> {
+    sent: &mut SentRevisions,
+) -> Result<Option<String>, SettingsServiceError> {
     let mut apps = Vec::new();
     for schema in service.catalog().apps() {
         let snapshot = settings.reader(schema.app_id()).await?.snapshot();
         apps.push(app_settings_payload(schema, &snapshot));
     }
-    Ok(SettingsSnapshotMessage::new(apps))
+    let revisions = apps
+        .iter()
+        .map(|app| (app.app_key.clone(), app.revision))
+        .collect();
+    if sent.as_ref() == Some(&revisions) {
+        return Ok(None);
+    }
+    *sent = Some(revisions);
+    let snapshot = SettingsSnapshotMessage::new(apps);
+    Ok(to_json(&ServerMessage::SettingsSnapshot(snapshot)))
 }
 
 fn app_settings_payload(
@@ -565,6 +704,16 @@ fn app_settings_payload(
                 SettingDescriptor::Number { .. } => ("number", Vec::new()),
                 SettingDescriptor::String { .. } => ("string", Vec::new()),
             };
+            let (min, max) = match descriptor {
+                SettingDescriptor::Integer { min, max, .. } => (
+                    min.map(SettingValue::Integer),
+                    max.map(SettingValue::Integer),
+                ),
+                SettingDescriptor::Number { min, max, .. } => {
+                    (min.map(SettingValue::Number), max.map(SettingValue::Number))
+                }
+                _ => (None, None),
+            };
             SettingPayload {
                 key: descriptor.key().to_owned(),
                 label: descriptor.label().to_owned(),
@@ -577,6 +726,8 @@ fn app_settings_payload(
                     .cloned()
                     .unwrap_or_else(|| descriptor.default_value()),
                 writable: descriptor.scope() == vibecast_settings::SettingScope::AppPlayer,
+                min,
+                max,
                 options,
             }
         })
@@ -640,8 +791,14 @@ async fn apply_settings_update(
             SettingsUpdateStatus::Conflict,
             current_app_settings_payload(service, settings, &app_key).await,
         ),
-        Err(_) => {
-            tracing::warn!(app_key, "player settings update rejected");
+        Err(error) => {
+            // The other errors can echo the client's input.
+            if matches!(error, SettingsServiceError::Persistence(_)) {
+                tracing::error!(app_key, %error, "failed to save player settings");
+            } else {
+                let app_key = schema.map(AppSettingsSchema::app_id);
+                tracing::warn!(app_key, "player settings update rejected");
+            }
             (
                 SettingsUpdateStatus::Rejected,
                 current_app_settings_payload(service, settings, &app_key).await,
@@ -658,7 +815,7 @@ async fn apply_settings_update(
     ServerMessage::SettingsUpdateResult(SettingsUpdateResultMessage::new(request_id, status, app))
 }
 
-async fn handle_socket(socket: WebSocket, state: BridgeState, _permit: OwnedSemaphorePermit) {
+async fn handle_socket(socket: WebSocket, state: BridgeState, _slot: Slot) {
     let (mut sink, mut stream) = socket.split();
 
     // The first frame must be a `register` client message within FIRST_FRAME_TIMEOUT.
@@ -675,59 +832,55 @@ async fn handle_socket(socket: WebSocket, state: BridgeState, _permit: OwnedSema
         return;
     };
 
-    if let Err(reason) = normalize_and_validate_registration(&mut registration) {
-        tracing::warn!(reason, "rejecting invalid player registration");
+    if let Err(error) = normalize_and_validate_registration(&mut registration) {
+        tracing::warn!(%error, "rejecting invalid player registration");
         return;
     }
 
     let player_id = registration.player_id.clone();
-    if state
-        .inproc_players
-        .lock()
-        .unwrap()
-        .contains_key(&player_id)
-    {
-        tracing::warn!(
-            player_id = %player_id,
-            "rejecting WebSocket registration: player_id owned by in-process sink"
-        );
+    let owned_in_process = |inproc: &HashMap<String, u64>| {
+        let owned = inproc.contains_key(&player_id);
+        if owned {
+            tracing::warn!(
+                player_id,
+                "an in-process sink owns the id of a new player; refusing it"
+            );
+        }
+        owned
+    };
+    let refused = owned_in_process(&state.inproc_players.lock().unwrap());
+    if refused {
+        close_superseded(&mut sink, OWNED_IN_PROCESS).await;
         return;
     }
     let player_settings = match state.settings.player(player_id.clone()) {
         Ok(settings) => settings,
-        Err(_) => return,
+        Err(error) => {
+            tracing::warn!(player_id, %error, "failed to open player settings");
+            return;
+        }
     };
     let mut settings_readers = Vec::new();
     for schema in state.settings.catalog().apps() {
         match player_settings.reader(schema.app_id()).await {
             Ok(reader) => settings_readers.push(reader),
-            Err(_) => {
-                tracing::warn!(player_id, "failed to subscribe to player settings");
+            Err(error) => {
+                tracing::warn!(player_id, %error, "failed to subscribe to player settings");
                 return;
             }
         }
     }
-    let snapshot = match settings_snapshot(&state.settings, &player_settings).await {
-        Ok(snapshot) => snapshot,
-        Err(_) => {
-            tracing::warn!(player_id, "failed to build player settings snapshot");
-            return;
-        }
-    };
-    let mut last_settings_revisions = snapshot
-        .apps
-        .iter()
-        .map(|app| (app.app_key.clone(), app.revision))
-        .collect::<BTreeMap<_, _>>();
-    let snapshot = ServerMessage::SettingsSnapshot(snapshot);
-    let snapshot = match serde_json::to_string(&snapshot) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            tracing::error!(%error, "failed to serialize player settings snapshot");
-            return;
-        }
-    };
-    if sink.send(Message::Text(snapshot.into())).await.is_err() {
+    let mut sent_revisions = None;
+    let snapshot =
+        match settings_snapshot(&state.settings, &player_settings, &mut sent_revisions).await {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(player_id, %error, "failed to build player settings snapshot");
+                return;
+            }
+        };
+    if !send_frame(&mut sink, Message::Text(snapshot.into())).await {
         return;
     }
 
@@ -758,83 +911,93 @@ async fn handle_socket(socket: WebSocket, state: BridgeState, _permit: OwnedSema
     };
     let epoch = {
         let inproc = state.inproc_players.lock().unwrap();
-        if inproc.contains_key(&player_id) {
-            tracing::warn!(
-                player_id = %player_id,
-                "rejecting WebSocket registration: player_id claimed by in-process sink"
-            );
-            return;
-        }
-        let epoch = state.epochs.fetch_add(1, Ordering::Relaxed);
-        state
-            .current_epochs
-            .lock()
-            .unwrap()
-            .insert(player_id.clone(), epoch);
-        permit.send(PlayerEvent::Registered {
-            registration,
-            player,
-            reports: reports_rx,
-            settings: player_settings.clone(),
-            epoch,
-        });
-        epoch
+        (!owned_in_process(&inproc)).then(|| {
+            let epoch = state.epochs.fetch_add(1, Ordering::Relaxed);
+            state
+                .current_epochs
+                .lock()
+                .unwrap()
+                .insert(player_id.clone(), epoch);
+            permit.send(PlayerEvent::Registered {
+                registration,
+                player,
+                reports: reports_rx,
+                settings: player_settings.clone(),
+                epoch,
+            });
+            epoch
+        })
+    };
+    let Some(epoch) = epoch else {
+        close_superseded(&mut sink, OWNED_IN_PROCESS).await;
+        return;
     };
     tracing::info!(player_id = %player_id, "player registered");
 
+    let mut ping = tokio::time::interval_at(
+        tokio::time::Instant::now() + state.ping_interval,
+        state.ping_interval,
+    );
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut unanswered_pings = 0;
+    // A report waiting for room in `reports_tx`. Reading and pinging pause until
+    // then, but commands keep flowing: the receiver's hub may be waiting for
+    // room in the command queue before it takes the next report.
+    let mut pending_report = None;
+
     loop {
         tokio::select! {
+            permit = reports_tx.reserve(), if pending_report.is_some() => {
+                if let (Ok(permit), Some(report)) = (permit, pending_report.take()) {
+                    permit.send(report);
+                }
+                unanswered_pings = 0;
+            }
+            _ = ping.tick(), if pending_report.is_none() => {
+                if unanswered_pings >= MAX_UNANSWERED_PINGS {
+                    tracing::info!(player_id = %player_id, "player stopped answering pings");
+                    break;
+                }
+                unanswered_pings += 1;
+                if !send_frame(&mut sink, Message::Ping(Bytes::new())).await {
+                    break;
+                }
+            }
             outgoing = out_rx.recv() => {
                 match outgoing {
                     Some(text) => {
-                        if sink.send(Message::Text(text.into())).await.is_err() {
+                        if !send_frame(&mut sink, Message::Text(text.into())).await {
                             break;
                         }
                     }
                     None => break,
                 }
             }
-            changed = settings_changed_rx.recv() => {
-                if changed.is_none() {
-                    break;
-                }
-                let snapshot = match settings_snapshot(&state.settings, &player_settings).await {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        tracing::warn!(%error, player_id, "failed to refresh player settings snapshot");
-                        continue;
-                    }
-                };
-                if snapshot.apps.iter().all(|app| {
-                    last_settings_revisions.get(&app.app_key).copied() == Some(app.revision)
-                }) {
-                    continue;
-                }
-                last_settings_revisions = snapshot
-                    .apps
-                    .iter()
-                    .map(|app| (app.app_key.clone(), app.revision))
-                    .collect();
-                let snapshot = ServerMessage::SettingsSnapshot(snapshot);
-                match serde_json::to_string(&snapshot) {
-                    Ok(text) => {
-                        if sink.send(Message::Text(text.into())).await.is_err() {
+            // Without apps in the catalog there is nothing to watch.
+            Some(()) = settings_changed_rx.recv() => {
+                match settings_snapshot(&state.settings, &player_settings, &mut sent_revisions)
+                    .await
+                {
+                    Ok(Some(text)) => {
+                        if !send_frame(&mut sink, Message::Text(text.into())).await {
                             break;
                         }
                     }
-                    Err(error) => tracing::error!(%error, "failed to serialize player settings snapshot"),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, player_id, "failed to refresh player settings snapshot");
+                    }
                 }
             }
-            incoming = stream.next() => {
+            incoming = stream.next(), if pending_report.is_none() => {
+                unanswered_pings = 0;
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<ClientMessage>(text.as_str()) {
                             Ok(message @ ClientMessage::State { .. })
                             | Ok(message @ ClientMessage::Error { .. })
                             | Ok(message @ ClientMessage::Volume { .. }) => {
-                                if let Some(report) = message.into_report() {
-                                    let _ = reports_tx.send(report).await;
-                                }
+                                pending_report = message.into_report();
                             }
                             Ok(ClientMessage::SettingsUpdate {
                                 request_id,
@@ -857,20 +1020,21 @@ async fn handle_socket(socket: WebSocket, state: BridgeState, _permit: OwnedSema
                                     changes,
                                 ).await;
                                 if let ServerMessage::SettingsUpdateResult(result) = &response {
-                                    last_settings_revisions
-                                        .insert(result.app.app_key.clone(), result.app.revision);
-                                }
-                                match serde_json::to_string(&response) {
-                                    Ok(text) => {
-                                        if sink.send(Message::Text(text.into())).await.is_err() {
-                                            break;
-                                        }
+                                    // Only catalog apps: a client can name any number of others.
+                                    if let Some(revision) = sent_revisions
+                                        .as_mut()
+                                        .and_then(|sent| sent.get_mut(&result.app.app_key))
+                                    {
+                                        *revision = result.app.revision;
                                     }
-                                    Err(error) => {
-                                        tracing::error!(%error, "failed to serialize settings update result");
+                                }
+                                if let Some(text) = to_json(&response) {
+                                    if !send_frame(&mut sink, Message::Text(text.into())).await {
+                                        break;
                                     }
                                 }
                             }
+                            Ok(ClientMessage::Ping) => {}
                             Ok(ClientMessage::Register { .. }) => {
                                 tracing::warn!(player_id, "ignoring repeated player registration");
                             }
@@ -894,9 +1058,16 @@ async fn handle_socket(socket: WebSocket, state: BridgeState, _permit: OwnedSema
             epoch,
         })
         .await;
-    let mut current_epochs = state.current_epochs.lock().unwrap();
-    if current_epochs.get(&player_id).copied() == Some(epoch) {
-        current_epochs.remove(&player_id);
+    let superseded = {
+        let mut current_epochs = state.current_epochs.lock().unwrap();
+        let current = current_epochs.get(&player_id).copied();
+        if current == Some(epoch) {
+            current_epochs.remove(&player_id);
+        }
+        current.is_some_and(|current| current != epoch)
+    };
+    if superseded {
+        close_superseded(&mut sink, "player id registered by a newer connection").await;
     }
     tracing::info!(player_id = %player_id, "player disconnected");
 }
@@ -919,10 +1090,17 @@ async fn license_handler(
     State(state): State<BridgeState>,
     Query(params): Query<HashMap<String, String>>,
     request_headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let Some(handler) = state.license_handler(&session_id) else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    // Read only now, so that a client without a session cannot fill memory.
+    let read = axum::body::to_bytes(body, MAX_LICENSE_REQUEST_BYTES);
+    let body = match tokio::time::timeout(LICENSE_REQUEST_TIMEOUT, read).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
 
     let content_type = request_headers
@@ -942,7 +1120,7 @@ async fn license_handler(
     match handler.handle_license(request).await {
         Ok(response) => Response::builder()
             .status(response.status)
-            .header(CONTENT_TYPE, response.content_type)
+            .header(CONTENT_TYPE, license_content_type(&response.content_type))
             .header("x-content-type-options", "nosniff")
             .body(Body::from(response.body))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
@@ -953,14 +1131,25 @@ async fn license_handler(
     }
 }
 
+/// The content type for a license response. The upstream chooses its own, and a
+/// browser would run HTML or XML with this bridge's origin.
+fn license_content_type(upstream: &str) -> &'static str {
+    if base_mime(upstream).eq_ignore_ascii_case("application/json") {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 async fn manifest_handler(
     method: Method,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     Path((session_id, route_path)): Path<(String, String)>,
     State(state): State<BridgeState>,
     Query(params): Query<HashMap<String, String>>,
     request_headers: HeaderMap,
 ) -> Response {
-    let Some(handler) = state.manifest_handler(&session_id) else {
+    let Some((session, registered)) = state.session_manifests(&session_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
@@ -985,29 +1174,82 @@ async fn manifest_handler(
         child,
     };
 
-    match handler.handle_manifest(request).await {
+    // Large manifests count from before the fetch, so that a refused request costs
+    // no fetch.
+    let key = (route_id, child);
+    let claim = |bytes| {
+        let slot = Slot::claim(
+            &state.large_manifests,
+            peer,
+            bytes,
+            MAX_LARGE_MANIFEST_BYTES_PER_PEER,
+            MAX_LARGE_MANIFEST_BYTES,
+        );
+        if slot.is_none() {
+            tracing::warn!(bytes, "too many large manifests in delivery");
+        }
+        slot
+    };
+    let permits = session
+        .permits
+        .lock()
+        .unwrap()
+        .entry(counted_as(peer))
+        .or_insert_with(|| Arc::new(Semaphore::new(MAX_MANIFEST_REQUESTS)))
+        .clone();
+    // A handler of one load must not hold up the next, so the requests for it end
+    // with it.
+    let mut replaced = Box::pin(handler_replaced(registered));
+    let answer = tokio::select! {
+        answer = async {
+            let permit = permits.acquire_owned().await;
+            let expected = session.large.lock().unwrap().get(&key).copied();
+            let memory = match expected {
+                Some(bytes) if !is_head => Some(claim(bytes)?),
+                _ => None,
+            };
+            Some((session.handler.handle_manifest(request).await, permit, memory))
+        } => answer,
+        _ = &mut replaced => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let Some((result, permit, expected_memory)) = answer else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match result {
         Ok(response) => {
             let mut builder = Response::builder()
                 .status(response.status)
                 .header(CONTENT_TYPE, response.content_type)
                 .header("x-content-type-options", "nosniff");
-            let forwarded = filter_upstream_response_headers(&response.headers);
-            for (name, value) in &forwarded {
-                // Drop upstream caching directives; the proxy URL is reused
-                // across stream switches (only the query version changes), so a
-                // cached manifest would stall playback on the previous stream.
-                if *name == http::header::CACHE_CONTROL
-                    || *name == http::header::EXPIRES
-                    || *name == http::header::ETAG
-                {
-                    continue;
-                }
+            for (name, value) in &filter_upstream_response_headers(&response.headers) {
                 builder = builder.header(name, value);
             }
+            // A live player refreshes the same URL, so a cached manifest would
+            // stall playback.
             builder = builder.header("cache-control", "no-store, max-age=0");
-            let body = if is_head { Vec::new() } else { response.body };
+            let body = if is_head {
+                // The handler does not know the length, and an empty body would
+                // state it as 0.
+                Body::from_stream(futures_util::stream::empty::<Result<Bytes, Infallible>>())
+            } else {
+                drop(expected_memory);
+                // The body can have reserved more than it uses.
+                let allocated = response.body.capacity();
+                let memory = if allocated > LARGE_MANIFEST_BYTES {
+                    session.large.lock().unwrap().insert(key, allocated);
+                    let Some(memory) = claim(allocated) else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    Some(memory)
+                } else {
+                    session.large.lock().unwrap().remove(&key);
+                    None
+                };
+                builder = builder.header(CONTENT_LENGTH, response.body.len());
+                deliver_manifest(response.body.into(), (permit, memory), replaced)
+            };
             builder
-                .body(Body::from(body))
+                .body(body)
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(error) => {
@@ -1015,6 +1257,49 @@ async fn manifest_handler(
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// Completes [`REPLACED_MANIFEST_GRACE`] after the [`ManifestEntry`] is dropped.
+async fn handler_replaced(mut registered: watch::Receiver<()>) {
+    let _ = registered.changed().await;
+    tokio::time::sleep(REPLACED_MANIFEST_GRACE).await;
+}
+
+/// A body that yields `manifest` in pieces and frees it, with `permits`, once the
+/// client has read it, went away or took longer than [`MANIFEST_DELIVERY_TIMEOUT`],
+/// or once `replaced` completes.
+fn deliver_manifest(
+    mut manifest: Bytes,
+    permits: impl Send + 'static,
+    replaced: Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> Body {
+    let (pieces, received) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+    tokio::spawn(async move {
+        let _permits = permits;
+        let delivery = tokio::time::timeout(MANIFEST_DELIVERY_TIMEOUT, async {
+            while !manifest.is_empty() {
+                // A copy: a slice would keep the whole manifest in memory while a
+                // client that stopped reading has it queued.
+                let piece = manifest.split_to(manifest.len().min(MANIFEST_PIECE_BYTES));
+                let piece = Bytes::copy_from_slice(&piece);
+                if pieces.send(Ok(piece)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::select! {
+            delivered = delivery => {
+                if delivered.is_err() {
+                    tracing::warn!("a player did not read its manifest in time; giving up");
+                }
+            }
+            _ = replaced => {}
+        }
+    });
+    Body::from_stream(futures_util::stream::unfold(
+        received,
+        |mut received| async move { received.recv().await.map(|piece| (piece, received)) },
+    ))
 }
 
 fn media_response_builder(
@@ -1115,18 +1400,19 @@ async fn media_handler(
     };
 
     if is_head {
-        let mut builder = if let Some((start, end_exclusive)) = requested_range {
+        // Without a total length, an open range has no end to state. A server may
+        // ignore the range of a HEAD request.
+        let requested_range =
+            requested_range.filter(|(_, end)| meta.total_len.is_some() || end.is_some());
+        let builder = if let Some((start, end_exclusive)) = requested_range {
             let bounded_end = bound_range_end(start, end_exclusive, max_chunk);
             let len = bounded_end.saturating_sub(start);
-            let mut b =
-                media_response_builder(StatusCode::PARTIAL_CONTENT, Some(&meta.content_type));
-            if meta.total_len.is_some() || end_exclusive.is_some() {
-                b = b.header(CONTENT_LENGTH, len.to_string()).header(
+            media_response_builder(StatusCode::PARTIAL_CONTENT, Some(&meta.content_type))
+                .header(CONTENT_LENGTH, len.to_string())
+                .header(
                     CONTENT_RANGE,
                     media_content_range(start, len, meta.total_len),
-                );
-            }
-            b
+                )
         } else {
             let mut b = media_response_builder(StatusCode::OK, Some(&meta.content_type));
             if let Some(total) = meta.total_len {
@@ -1134,9 +1420,6 @@ async fn media_handler(
             }
             b
         };
-        if builder.headers_ref().is_none() {
-            builder = media_response_builder(StatusCode::INTERNAL_SERVER_ERROR, None);
-        }
         return builder
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -1148,7 +1431,6 @@ async fn media_handler(
         let request = MediaProxyRequest {
             session_id,
             route_id,
-            method,
             headers: filter_upstream_headers(&request_headers),
             start,
             end_exclusive: Some(bounded_end),
@@ -1165,7 +1447,7 @@ async fn media_handler(
                     );
                 }
                 let actual_len = response.body.len() as u64;
-                if actual_len > requested_len || actual_len > max_chunk {
+                if actual_len > requested_len {
                     tracing::warn!(
                         actual_len,
                         requested_len,
@@ -1229,7 +1511,6 @@ async fn media_handler(
             let req = MediaProxyRequest {
                 session_id: st.session_id.clone(),
                 route_id: st.route_id,
-                method: Method::GET,
                 headers: st.headers.clone(),
                 start: st.offset,
                 end_exclusive: Some(end),
@@ -1247,7 +1528,7 @@ async fn media_handler(
                         ));
                     }
                     let chunk_len = resp.body.len() as u64;
-                    if chunk_len > requested_len || chunk_len > max_chunk {
+                    if chunk_len > requested_len {
                         st.done = true;
                         return Some((
                             Err(std::io::Error::other("media handler exceeded chunk bound")),
@@ -1291,6 +1572,7 @@ mod tests {
     use std::time::Duration;
 
     use axum::body::to_bytes;
+    use axum::extract::connect_info::MockConnectInfo;
     use axum::http::Request;
     use serde_json::{json, Value};
     use tokio_tungstenite::connect_async;
@@ -1375,12 +1657,22 @@ mod tests {
         .await
     }
 
+    const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20));
+
+    /// The routes as a client at `peer` reaches them.
+    fn router_for(state: &BridgeState, peer: IpAddr) -> Router {
+        router(state.clone()).layer(MockConnectInfo(Peer(peer)))
+    }
+
     async fn drive(
         bridge: &PlayerBridge,
         request: Request<Body>,
     ) -> (StatusCode, HeaderMap, Vec<u8>) {
         use tower::ServiceExt;
-        let response = router(bridge.state.clone()).oneshot(request).await.unwrap();
+        let response = router_for(&bridge.state, PEER)
+            .oneshot(request)
+            .await
+            .unwrap();
         let status = response.status();
         let headers = response.headers().clone();
         let body = to_bytes(response.into_body(), usize::MAX)
@@ -1403,7 +1695,28 @@ mod tests {
         let (status, headers, body) = http_get(&bridge, "/").await;
         assert_eq!(status, StatusCode::OK);
         assert!(content_type(&headers).starts_with("text/html"));
+        assert_eq!(headers[X_FRAME_OPTIONS], "DENY");
         assert!(!body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn page_is_refused_under_host_names_the_player_cannot_connect_from() {
+        let (bridge, _events) = bridge().await;
+        for (host, expected) in [
+            ("nas:8010", StatusCode::FORBIDDEN),
+            ("192.168.1.10:8010", StatusCode::OK),
+            ("[::1]:8010", StatusCode::OK),
+            ("tv.local:8010", StatusCode::OK),
+            ("localhost", StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .uri("/")
+                .header(HOST, host)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, _) = drive(&bridge, request).await;
+            assert_eq!(status, expected, "{host}");
+        }
     }
 
     #[tokio::test]
@@ -1422,6 +1735,153 @@ mod tests {
         assert!(bridge.serving_port().is_some());
         bridge.stop().await;
         assert!(bridge.serving_port().is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_finishes_in_the_time_its_caller_gives_it() {
+        use tokio::io::AsyncWriteExt;
+
+        struct Unanswered(mpsc::Sender<()>);
+
+        #[async_trait]
+        impl LicenseHandler for Unanswered {
+            async fn handle_license(
+                &self,
+                _request: LicenseRequest,
+            ) -> ProxyResult<LicenseResponse> {
+                self.0.send(()).await.unwrap();
+                std::future::pending().await
+            }
+        }
+
+        let (bridge, _events) = bridge().await;
+        bridge.start().await.expect("start");
+        let (reached_tx, mut reached) = mpsc::channel(1);
+        bridge.register_license("sess", Arc::new(Unanswered(reached_tx)));
+        let port = bridge.serving_port().unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = b"POST /license/sess HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        reached.recv().await.unwrap();
+
+        tokio::time::pause();
+        // The platform's limit.
+        tokio::time::timeout(Duration::from_secs(5), bridge.stop())
+            .await
+            .expect("stop finishes by itself");
+    }
+
+    #[test]
+    fn clients_know_the_paths_and_the_close_code() {
+        for path in [LICENSE_PATH, MANIFEST_PATH, MEDIA_PATH] {
+            assert!(PLAYER_JS.contains(&format!("\"{path}/\"")), "{path}");
+        }
+        let code = format!("CLOSE_CODE_SUPERSEDED = {CLOSE_CODE_SUPERSEDED}");
+        assert!(PLAYER_JS.contains(&code));
+        let kodi = include_str!("../../../kodi/service.vibecast/service.py");
+        assert!(kodi.contains(&code));
+    }
+
+    #[tokio::test]
+    async fn a_player_stays_connected_without_configurable_apps() {
+        let (events_tx, mut events) = mpsc::channel(16);
+        let settings = SettingsService::new(
+            SettingsCatalog::new(Vec::new()).unwrap(),
+            Arc::new(MemorySettingsPersistence::default()),
+        )
+        .await
+        .unwrap();
+        let bridge = PlayerBridge::new("127.0.0.1", 0, events_tx, settings);
+        bridge.start().await.expect("start");
+        let mut ws = connect(&bridge).await;
+        ws.send(WsMessage::Text(register_frame().into()))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut ws).await["apps"], json!([]));
+        let PlayerEvent::Registered { player, .. } = recv_event(&mut events).await else {
+            panic!("expected Registered");
+        };
+        player
+            .send(PlayerCommand::Pause {
+                session_id: "s1".into(),
+            })
+            .await;
+        assert_eq!(next_json(&mut ws).await["type"], "pause");
+        assert!(events.try_recv().is_err());
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_does_not_register_is_disconnected() {
+        let (bridge, _events) = bridge().await;
+        bridge.start().await.expect("start");
+        let mut ws = connect(&bridge).await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        while let Some(Ok(_)) = ws.next().await {}
+        let waited = started.elapsed();
+        assert!(
+            waited >= FIRST_FRAME_TIMEOUT / 2 && waited < FIRST_FRAME_TIMEOUT * 2,
+            "{waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_player_that_stops_reading_is_disconnected() {
+        let (mut bridge, mut events) = bridge().await;
+        // Only the send timeout can end the connection.
+        bridge.state.ping_interval = Duration::from_secs(3600);
+        bridge.start().await.expect("start");
+        let mut ws = connect(&bridge).await;
+        ws.send(WsMessage::Text(register_frame().into()))
+            .await
+            .unwrap();
+        let PlayerEvent::Registered { player, .. } = recv_event(&mut events).await else {
+            panic!("expected Registered");
+        };
+        let sender = tokio::spawn(async move {
+            for _ in 0..200 {
+                player
+                    .send(PlayerCommand::Pause {
+                        session_id: "x".repeat(1024 * 1024),
+                    })
+                    .await;
+            }
+        });
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let event = events.recv().await;
+        assert!(matches!(event, Some(PlayerEvent::Disconnected { .. })));
+        assert!(started.elapsed() < SEND_TIMEOUT * 2);
+        sender.abort();
+    }
+
+    #[tokio::test]
+    async fn a_web_page_of_another_origin_cannot_open_a_player_socket() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (bridge, _events) = bridge().await;
+        bridge.start().await.expect("start");
+        let port = bridge.serving_port().unwrap();
+        for (origin, allowed) in [
+            (format!("http://127.0.0.1:{port}"), true),
+            ("https://evil.example".into(), false),
+        ] {
+            let url = format!("ws://127.0.0.1:{port}/player");
+            let mut request = url.into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert(ORIGIN, origin.parse().unwrap());
+            match connect_async(request).await {
+                Ok(_) => assert!(allowed, "{origin}"),
+                Err(tokio_tungstenite::tungstenite::Error::Http(refused)) => {
+                    assert!(!allowed, "{origin}");
+                    assert_eq!(refused.status(), 403);
+                }
+                Err(error) => panic!("{origin}: {error}"),
+            }
+        }
+        bridge.stop().await;
     }
 
     fn register_frame() -> String {
@@ -1594,6 +2054,9 @@ mod tests {
                 { "value": "high", "label": "High" }
             ])
         );
+        assert!(snapshot["apps"][0]["settings"][0].get("min").is_none());
+        assert_eq!(snapshot["apps"][0]["settings"][1]["min"], 0.0);
+        assert_eq!(snapshot["apps"][0]["settings"][1]["max"], 1.0);
 
         let (_player, _reports, settings) = match recv_event(&mut events).await {
             PlayerEvent::Registered {
@@ -1779,6 +2242,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http2_requests_are_refused() {
+        let (bridge, _events) = bridge().await;
+        for (version, expected) in [(Version::HTTP_11, 200), (Version::HTTP_2, 505)] {
+            let request = Request::builder()
+                .uri("/player.js")
+                .version(version)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(drive(&bridge, request).await.0, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_address_cannot_hold_every_player_place() {
+        let (bridge, _events) = bridge().await;
+        bridge.start().await.unwrap();
+        let port = bridge.serving_port().unwrap();
+        let mut players = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut others = Vec::new();
+        for _ in 0..MAX_WS_CONNECTIONS_PER_PEER {
+            players.push(connect(&bridge).await);
+        }
+        let from = |address: [u8; 4]| async move {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind((address, 0).into()).unwrap();
+            let server = ([127, 0, 0, 1], port).into();
+            let stream = socket.connect(server).await.unwrap();
+            tokio_tungstenite::client_async(format!("ws://{server}/player"), stream).await
+        };
+        match from([127, 0, 0, 1]).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(refused)) => {
+                assert_eq!(refused.status(), 503);
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        #[cfg(target_os = "linux")] // Only Linux answers on all of 127.0.0.0/8.
+        {
+            for _ in MAX_WS_CONNECTIONS_PER_PEER..MAX_WS_CONNECTIONS {
+                let (ws, _) = from([127, 0, 0, 2])
+                    .await
+                    .expect("another address connects");
+                others.push(ws);
+            }
+            assert!(from([127, 0, 0, 3]).await.is_err(), "all places are taken");
+        }
+    }
+
+    #[tokio::test]
     async fn non_register_first_frame_is_rejected() {
         let (bridge, mut events) = bridge().await;
         bridge.start().await.expect("start");
@@ -1794,8 +2306,8 @@ mod tests {
         .await
         .expect("send");
 
-        let event = tokio::time::timeout(Duration::from_millis(300), events.recv()).await;
-        assert!(event.is_err(), "no event should be emitted");
+        assert_eq!(closed_with(&mut ws).await, None);
+        assert!(events.try_recv().is_err(), "no event should be emitted");
         bridge.stop().await;
     }
 
@@ -1816,10 +2328,154 @@ mod tests {
             ))
             .await
             .expect("send invalid registration");
+            assert_eq!(closed_with(&mut ws).await, None);
+        }
+        assert!(events.try_recv().is_err(), "no event should be emitted");
+        bridge.stop().await;
+    }
+
+    /// Drain `ws` until it ends, returning the close code if one was sent.
+    async fn closed_with(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Option<u16> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Close(frame))) => return frame.map(|f| f.code.into()),
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => return None,
+                }
+            }
+        })
+        .await
+        .expect("socket closed by the bridge")
+    }
+
+    #[tokio::test]
+    async fn superseded_connection_is_closed_with_the_superseded_code() {
+        let (bridge, mut events) = bridge().await;
+        bridge.start().await.expect("start");
+        let mut first = connect(&bridge).await;
+        first
+            .send(WsMessage::Text(register_frame_with_id("same").into()))
+            .await
+            .unwrap();
+        let first_registration = recv_event(&mut events).await;
+        let mut second = connect(&bridge).await;
+        second
+            .send(WsMessage::Text(register_frame_with_id("same").into()))
+            .await
+            .unwrap();
+        let _second_registration = recv_event(&mut events).await;
+
+        // The orchestrator retires the replaced receiver, dropping its sink.
+        drop(first_registration);
+        assert_eq!(closed_with(&mut first).await, Some(CLOSE_CODE_SUPERSEDED));
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn silent_player_is_disconnected_and_answering_player_is_kept() {
+        let (mut bridge, mut events) = bridge().await;
+        bridge.state.ping_interval = Duration::from_millis(250);
+        bridge.start().await.expect("start");
+
+        // Reading the socket answers pings.
+        let mut alive = connect(&bridge).await;
+        alive
+            .send(WsMessage::Text(register_frame_with_id("alive").into()))
+            .await
+            .unwrap();
+        let _alive = recv_event(&mut events).await;
+        let reader = tokio::spawn(async move { while let Some(Ok(_)) = alive.next().await {} });
+
+        // This one is never read again, like a player that lost power.
+        let mut silent = connect(&bridge).await;
+        silent
+            .send(WsMessage::Text(register_frame_with_id("silent").into()))
+            .await
+            .unwrap();
+        let _silent = recv_event(&mut events).await;
+
+        match recv_event(&mut events).await {
+            PlayerEvent::Disconnected { player_id, .. } => assert_eq!(player_id, "silent"),
+            PlayerEvent::Registered { .. } => panic!("expected Disconnected"),
+        }
+        // Longer than an unanswering player would stay.
+        tokio::time::sleep(bridge.state.ping_interval * (MAX_UNANSWERED_PINGS + 2)).await;
+        assert!(events.try_recv().is_err(), "answering player must stay");
+        assert!(!reader.is_finished());
+        reader.abort();
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn commands_flow_while_reports_wait_to_be_read() {
+        const COUNT: usize = 200;
+        let (bridge, mut events) = bridge().await;
+        bridge.start().await.expect("start");
+        let mut ws = connect(&bridge).await;
+        ws.send(WsMessage::Text(register_frame_with_id("busy").into()))
+            .await
+            .unwrap();
+        let PlayerEvent::Registered {
+            player,
+            mut reports,
+            ..
+        } = recv_event(&mut events).await
+        else {
+            panic!("expected Registered");
+        };
+
+        for i in 0..COUNT {
+            let frame = json!({
+                "type": "state",
+                "sessionId": "s1",
+                "playerState": "PLAYING",
+                "currentTime": i
+            });
+            ws.send(WsMessage::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let reader = tokio::spawn(async move { while let Some(Ok(_)) = ws.next().await {} });
+        while reports.len() < reports.max_capacity() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        let event = tokio::time::timeout(Duration::from_millis(300), events.recv()).await;
-        assert!(event.is_err(), "no event should be emitted");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..COUNT {
+                player
+                    .send(PlayerCommand::Pause {
+                        session_id: "s1".into(),
+                    })
+                    .await;
+            }
+        })
+        .await
+        .expect("commands must not wait for reports");
+
+        for i in 0..COUNT {
+            let report = tokio::time::timeout(Duration::from_secs(2), reports.recv())
+                .await
+                .expect("report within timeout");
+            let Some(PlayerReport::State { current_time, .. }) = report else {
+                panic!("expected a state report");
+            };
+            assert_eq!(current_time, i as f64);
+        }
+        reader.abort();
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_first_message_is_rejected() {
+        let (bridge, mut events) = bridge().await;
+        bridge.start().await.expect("start");
+        let mut ws = connect(&bridge).await;
+        let mut frame = register_frame_with_id("big");
+        frame.push_str(&" ".repeat(MAX_WS_MESSAGE_BYTES));
+        let _ = ws.send(WsMessage::Text(frame.into())).await;
+        closed_with(&mut ws).await;
+        assert!(events.try_recv().is_err());
         bridge.stop().await;
     }
 
@@ -1929,7 +2585,7 @@ mod tests {
     #[tokio::test]
     async fn license_proxy_round_trip() {
         let (bridge, _events) = bridge().await;
-        bridge.register_license_handler("sess", Arc::new(EchoLicense));
+        bridge.register_license("sess", Arc::new(EchoLicense));
         let request = Request::builder()
             .method(Method::POST)
             .uri("/license/sess")
@@ -1953,6 +2609,92 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn license_request_bodies_are_bounded() {
+        let (bridge, _events) = bridge().await;
+        bridge.register_license("sess", Arc::new(EchoLicense));
+        let stalled =
+            || Body::from_stream(futures_util::stream::pending::<Result<Bytes, Infallible>>());
+        let status = |session: &'static str, body: Body| {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/license/{session}"))
+                .body(body)
+                .unwrap();
+            let bridge = &bridge;
+            async move { drive(bridge, request).await.0 }
+        };
+
+        // Without a session, the body is not read.
+        let started = tokio::time::Instant::now();
+        assert_eq!(status("unknown", stalled()).await, StatusCode::NOT_FOUND);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(status("sess", stalled()).await, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(started.elapsed(), LICENSE_REQUEST_TIMEOUT);
+        let oversized = Body::from(vec![0; MAX_LICENSE_REQUEST_BYTES + 1]);
+        assert_eq!(
+            status("sess", oversized).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[tokio::test]
+    async fn route_and_child_selectors_reach_the_handlers() {
+        struct Selected;
+
+        #[async_trait]
+        impl LicenseHandler for Selected {
+            async fn handle_license(
+                &self,
+                request: LicenseRequest,
+            ) -> ProxyResult<LicenseResponse> {
+                Ok(LicenseResponse::ok(
+                    format!("{:?}", request.route_id).into_bytes(),
+                ))
+            }
+        }
+
+        #[async_trait]
+        impl ManifestHandler for Selected {
+            async fn handle_manifest(
+                &self,
+                request: ManifestProxyRequest,
+            ) -> ProxyResult<ManifestProxyResponse> {
+                Ok(ManifestProxyResponse {
+                    body: format!("{:?}", request.child).into_bytes(),
+                    content_type: "application/vnd.apple.mpegurl".into(),
+                    status: 200,
+                    headers: HeaderMap::new(),
+                })
+            }
+        }
+
+        let (bridge, _events) = bridge().await;
+        bridge.register_license("sess", Arc::new(Selected));
+        bridge.register_manifest("sess", Arc::new(Selected));
+        for (query, expected) in [
+            ("?route=r2", Some(RouteId::license(2))),
+            ("?route=nonsense", None),
+            ("", None),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/license/sess{query}"))
+                .body(Body::empty())
+                .unwrap();
+            let (_, _, body) = drive(&bridge, request).await;
+            assert_eq!(body, format!("{expected:?}").into_bytes(), "{query}");
+        }
+        for (query, status, body) in [
+            ("?child=3", 200, "Some(3)"),
+            ("", 200, "None"),
+            ("?child=-1", 400, ""),
+        ] {
+            let answer = http_get(&bridge, &format!("/manifest/sess/m0.m3u8{query}")).await;
+            assert_eq!((answer.0.as_u16(), answer.2), (status, body.into()));
+        }
+    }
+
     struct ErrorLicense;
 
     #[async_trait]
@@ -1969,7 +2711,7 @@ mod tests {
     #[tokio::test]
     async fn license_proxy_preserves_explicit_error_response() {
         let (bridge, _events) = bridge().await;
-        bridge.register_license_handler("sess", Arc::new(ErrorLicense));
+        bridge.register_license("sess", Arc::new(ErrorLicense));
         let request = Request::builder()
             .method(Method::POST)
             .uri("/license/sess")
@@ -1980,10 +2722,45 @@ mod tests {
         assert_eq!(body, b"denied");
     }
 
-    struct PanicLicense;
+    #[tokio::test]
+    async fn license_content_type_cannot_run_in_a_browser() {
+        struct TypedLicense(&'static str);
+
+        #[async_trait]
+        impl LicenseHandler for TypedLicense {
+            async fn handle_license(
+                &self,
+                _request: LicenseRequest,
+            ) -> ProxyResult<LicenseResponse> {
+                Ok(LicenseResponse {
+                    body: b"<script></script>".to_vec(),
+                    content_type: self.0.into(),
+                    status: 200,
+                })
+            }
+        }
+
+        let (bridge, _events) = bridge().await;
+        for (upstream, served) in [
+            ("text/html", "application/octet-stream"),
+            ("application/xhtml+xml", "application/octet-stream"),
+            ("application/json; charset=utf-8", "application/json"),
+        ] {
+            bridge.register_license("sess", Arc::new(TypedLicense(upstream)));
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/license/sess")
+                .body(Body::from(vec![0u8]))
+                .unwrap();
+            let (_status, headers, _body) = drive(&bridge, request).await;
+            assert_eq!(content_type(&headers), served);
+        }
+    }
+
+    struct FailingLicense;
 
     #[async_trait]
-    impl LicenseHandler for PanicLicense {
+    impl LicenseHandler for FailingLicense {
         async fn handle_license(&self, _request: LicenseRequest) -> ProxyResult<LicenseResponse> {
             Err(ProxyError::Internal("boom".into()))
         }
@@ -1992,7 +2769,7 @@ mod tests {
     #[tokio::test]
     async fn license_proxy_unhandled_error_returns_500() {
         let (bridge, _events) = bridge().await;
-        bridge.register_license_handler("sess", Arc::new(PanicLicense));
+        bridge.register_license("sess", Arc::new(FailingLicense));
         let request = Request::builder()
             .method(Method::POST)
             .uri("/license/sess")
@@ -2000,6 +2777,260 @@ mod tests {
             .unwrap();
         let (status, _headers, _body) = drive(&bridge, request).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unread_manifests_are_bounded_and_expire() {
+        use tower::ServiceExt;
+
+        struct Sized(usize);
+
+        #[async_trait]
+        impl ManifestHandler for Sized {
+            async fn handle_manifest(
+                &self,
+                _request: ManifestProxyRequest,
+            ) -> ProxyResult<ManifestProxyResponse> {
+                Ok(ManifestProxyResponse {
+                    body: vec![0; self.0],
+                    content_type: "application/dash+xml".into(),
+                    status: 200,
+                    headers: HeaderMap::new(),
+                })
+            }
+        }
+
+        let (bridge, _events) = bridge().await;
+        bridge.register_manifest("sess", Arc::new(Sized(1024 * 1024)));
+        let get_from = |session: String| {
+            let request = Request::builder()
+                .uri(format!("/manifest/{session}/m0.mpd"))
+                .body(Body::empty())
+                .unwrap();
+            router_for(&bridge.state, PEER).oneshot(request)
+        };
+        let get = || get_from("sess".into());
+        let started = tokio::time::Instant::now();
+        let mut unread = Vec::new();
+        for _ in 0..MAX_MANIFEST_REQUESTS {
+            unread.push(get().await.unwrap());
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        // The next request waits until the unread ones expire, and is complete.
+        let response = get().await.unwrap();
+        assert!(started.elapsed() >= MANIFEST_DELIVERY_TIMEOUT);
+        assert_eq!(response.headers()[CONTENT_LENGTH], "1048576");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.len(), 1024 * 1024);
+        let expired = to_bytes(unread.remove(0).into_body(), usize::MAX).await;
+        assert!(expired.unwrap().len() < 1024 * 1024);
+
+        // A new handler ends the requests for the old one, but not at once.
+        let read_late = get().await.unwrap();
+        let old = get().await.unwrap();
+        tokio::task::yield_now().await;
+        bridge.register_manifest("sess", Arc::new(Sized(1024 * 1024)));
+        let complete = to_bytes(old.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(complete.len(), 1024 * 1024);
+        tokio::time::sleep(REPLACED_MANIFEST_GRACE * 2).await;
+        let ended = to_bytes(read_late.into_body(), usize::MAX).await.unwrap();
+        assert!(ended.len() < 1024 * 1024);
+
+        // Another client does not wait for the places of this one.
+        let mut unread = Vec::new();
+        for _ in 0..MAX_MANIFEST_REQUESTS {
+            unread.push(get().await.unwrap());
+        }
+        let started = tokio::time::Instant::now();
+        let request = Request::builder()
+            .uri("/manifest/sess/m0.mpd")
+            .body(Body::empty())
+            .unwrap();
+        let other = router_for(&bridge.state, IpAddr::from([192, 168, 1, 21])).oneshot(request);
+        assert_eq!(other.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_manifests_share_limited_memory() {
+        use tower::ServiceExt;
+
+        /// Returns `len` bytes in a buffer of `capacity`, and counts its calls.
+        struct Reserved {
+            len: usize,
+            capacity: usize,
+            calls: AtomicU64,
+        }
+
+        #[async_trait]
+        impl ManifestHandler for Reserved {
+            async fn handle_manifest(
+                &self,
+                _request: ManifestProxyRequest,
+            ) -> ProxyResult<ManifestProxyResponse> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut body = Vec::with_capacity(self.capacity);
+                body.resize(self.len, 0);
+                Ok(ManifestProxyResponse {
+                    body,
+                    content_type: "application/dash+xml".into(),
+                    status: 200,
+                    headers: HeaderMap::new(),
+                })
+            }
+        }
+
+        let (bridge, _events) = bridge().await;
+        let register = |session: &str, len, capacity| {
+            let calls = AtomicU64::new(0);
+            let handler = Arc::new(Reserved {
+                len,
+                capacity,
+                calls,
+            });
+            bridge.register_manifest(session, handler.clone());
+            handler
+        };
+        let get = |session: &str, host: u8| {
+            let request = Request::builder()
+                .uri(format!("/manifest/{session}/m0.mpd"))
+                .body(Body::empty())
+                .unwrap();
+            let peer = IpAddr::from([192, 168, 1, host]);
+            let answer = router_for(&bridge.state, peer).oneshot(request);
+            async move { answer.await.unwrap() }
+        };
+        let half = MAX_LARGE_MANIFEST_BYTES_PER_PEER / 2;
+        register("small", 10, 10);
+        // The limit counts reserved memory, not only what the manifest uses.
+        register("a", 10, half);
+        register("b", half, half);
+        let refused = register("c", half, half);
+
+        let _a = get("a", 1).await;
+        let b = get("b", 1).await;
+        assert_eq!(
+            get("c", 1).await.status(),
+            503,
+            "this client's share is full"
+        );
+        assert_eq!(get("small", 1).await.status(), 200);
+        let _other = [get("a", 2).await, get("b", 2).await];
+        assert_eq!(get("c", 3).await.status(), 503, "all memory is taken");
+
+        // By now the size is known, so a refused request calls no handler.
+        let calls = refused.calls.load(Ordering::SeqCst);
+        assert_eq!(get("c", 1).await.status(), 503);
+        assert_eq!(refused.calls.load(Ordering::SeqCst), calls);
+
+        to_bytes(b.into_body(), usize::MAX).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(get("c", 1).await.status(), 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_within_the_grace_period_gets_no_second_one() {
+        use tower::ServiceExt;
+
+        struct Slow;
+
+        #[async_trait]
+        impl ManifestHandler for Slow {
+            async fn handle_manifest(
+                &self,
+                _request: ManifestProxyRequest,
+            ) -> ProxyResult<ManifestProxyResponse> {
+                tokio::time::sleep(REPLACED_MANIFEST_GRACE / 2).await;
+                Ok(ManifestProxyResponse {
+                    body: vec![0; LARGE_MANIFEST_BYTES],
+                    content_type: "application/dash+xml".into(),
+                    status: 200,
+                    headers: HeaderMap::new(),
+                })
+            }
+        }
+
+        let (bridge, _events) = bridge().await;
+        bridge.register_manifest("sess", Arc::new(Slow));
+        let request = Request::builder()
+            .uri("/manifest/sess/m0.mpd")
+            .body(Body::empty())
+            .unwrap();
+        let response = tokio::spawn(router_for(&bridge.state, PEER).oneshot(request));
+        tokio::task::yield_now().await;
+        bridge.unregister_manifest("sess");
+        let response = response.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::sleep(REPLACED_MANIFEST_GRACE * 3 / 4).await;
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(body.len() < LARGE_MANIFEST_BYTES);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_handler_ends_a_slow_request_after_a_grace_period() {
+        use tower::ServiceExt;
+
+        struct Unanswered;
+
+        #[async_trait]
+        impl ManifestHandler for Unanswered {
+            async fn handle_manifest(
+                &self,
+                _request: ManifestProxyRequest,
+            ) -> ProxyResult<ManifestProxyResponse> {
+                std::future::pending().await
+            }
+        }
+
+        let (bridge, _events) = bridge().await;
+        bridge.register_manifest("sess", Arc::new(Unanswered));
+        let request = Request::builder()
+            .uri("/manifest/sess/m0.mpd")
+            .body(Body::empty())
+            .unwrap();
+        let response = tokio::spawn(router_for(&bridge.state, PEER).oneshot(request));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        bridge.unregister_manifest("sess");
+        let replaced = tokio::time::Instant::now();
+        let response = response.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let waited = replaced.elapsed();
+        assert!(waited >= REPLACED_MANIFEST_GRACE && waited < REPLACED_MANIFEST_GRACE * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_manifest_leaves_memory_while_its_client_stalls() {
+        struct Owned {
+            bytes: Vec<u8>,
+            _alive: Arc<()>,
+        }
+
+        impl AsRef<[u8]> for Owned {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+
+        for unregisters in [false, true] {
+            let alive = Arc::new(());
+            let manifest = Bytes::from_owner(Owned {
+                bytes: vec![b'x'; 1024 * 1024],
+                _alive: alive.clone(),
+            });
+            let registered = watch::Sender::new(());
+            let replaced = Box::pin(handler_replaced(registered.subscribe()));
+            let mut stalled = deliver_manifest(manifest, (), replaced).into_data_stream();
+            let _unsent = stalled.next().await.unwrap().unwrap();
+            assert_eq!(Arc::strong_count(&alive), 2);
+            if unregisters {
+                drop(registered);
+                tokio::time::sleep(REPLACED_MANIFEST_GRACE * 2).await;
+            } else {
+                tokio::time::sleep(MANIFEST_DELIVERY_TIMEOUT * 2).await;
+            }
+            assert_eq!(Arc::strong_count(&alive), 1);
+        }
     }
 
     struct StaticManifest;
@@ -2011,7 +3042,11 @@ mod tests {
             request: ManifestProxyRequest,
         ) -> ProxyResult<ManifestProxyResponse> {
             Ok(ManifestProxyResponse {
-                body: format!("manifest for {}", request.route_id).into_bytes(),
+                body: if request.method == Method::HEAD {
+                    Vec::new()
+                } else {
+                    format!("manifest for {}", request.route_id).into_bytes()
+                },
                 content_type: "application/dash+xml".into(),
                 status: 200,
                 headers: HeaderMap::new(),
@@ -2022,7 +3057,7 @@ mod tests {
     #[tokio::test]
     async fn manifest_proxy_round_trip() {
         let (bridge, _events) = bridge().await;
-        bridge.register_manifest_handler("sess", Arc::new(StaticManifest));
+        bridge.register_manifest("sess", Arc::new(StaticManifest));
         let (status, headers, body) = http_get(&bridge, "/manifest/sess/m0.mpd").await;
         assert_eq!(status, StatusCode::OK);
         assert!(content_type(&headers).contains("dash"));
@@ -2032,15 +3067,48 @@ mod tests {
     #[tokio::test]
     async fn manifest_proxy_head_request() {
         let (bridge, _events) = bridge().await;
-        bridge.register_manifest_handler("sess", Arc::new(StaticManifest));
+        bridge.register_manifest("sess", Arc::new(StaticManifest));
         let request = Request::builder()
             .method(Method::HEAD)
             .uri("/manifest/sess/m0.mpd")
             .body(Body::empty())
             .unwrap();
-        let (status, _headers, body) = drive(&bridge, request).await;
+        let (status, headers, body) = drive(&bridge, request).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.is_empty());
+        assert!(
+            !headers.contains_key(CONTENT_LENGTH),
+            "the length is unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manifest_handler_learns_that_the_request_is_a_head() {
+        struct SeenMethods(Mutex<Vec<Method>>);
+
+        #[async_trait]
+        impl ManifestHandler for SeenMethods {
+            async fn handle_manifest(
+                &self,
+                request: ManifestProxyRequest,
+            ) -> ProxyResult<ManifestProxyResponse> {
+                self.0.lock().unwrap().push(request.method.clone());
+                StaticManifest.handle_manifest(request).await
+            }
+        }
+
+        let (bridge, _events) = bridge().await;
+        let handler = Arc::new(SeenMethods(Mutex::default()));
+        bridge.register_manifest("sess", handler.clone());
+        for method in [Method::HEAD, Method::GET] {
+            let request = Request::builder()
+                .method(method)
+                .uri("/manifest/sess/m0.mpd")
+                .body(Body::empty())
+                .unwrap();
+            drive(&bridge, request).await;
+        }
+        assert_eq!(*handler.0.lock().unwrap(), [Method::HEAD, Method::GET]);
     }
 
     struct HeaderManifest;
@@ -2053,7 +3121,10 @@ mod tests {
         ) -> ProxyResult<ManifestProxyResponse> {
             let mut headers = HeaderMap::new();
             headers.insert("connection", "keep-alive".parse().unwrap());
-            headers.insert("x-preserved", "yes".parse().unwrap());
+            headers.insert("cache-control", "max-age=600".parse().unwrap());
+            headers.insert("etag", "\"v1\"".parse().unwrap());
+            headers.insert("clear-site-data", "\"storage\"".parse().unwrap());
+            headers.insert("retry-after", "7".parse().unwrap());
             Ok(ManifestProxyResponse {
                 body: b"ok".to_vec(),
                 content_type: "application/dash+xml".into(),
@@ -2064,79 +3135,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manifest_proxy_filters_hop_by_hop_response_headers() {
+    async fn manifest_proxy_relays_no_hop_by_hop_caching_or_origin_wide_headers() {
         let (bridge, _events) = bridge().await;
-        bridge.register_manifest_handler("sess", Arc::new(HeaderManifest));
+        bridge.register_manifest("sess", Arc::new(HeaderManifest));
         let (status, headers, _body) = http_get(&bridge, "/manifest/sess/m0.mpd").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(!headers.contains_key("connection"));
-        assert_eq!(
-            headers.get("x-preserved").and_then(|v| v.to_str().ok()),
-            Some("yes")
-        );
+        for name in ["connection", "etag", "clear-site-data"] {
+            assert!(!headers.contains_key(name), "{name}");
+        }
+        let cache_control: Vec<_> = headers.get_all("cache-control").iter().collect();
+        assert_eq!(cache_control, ["no-store, max-age=0"]);
+        assert_eq!(headers["retry-after"], "7");
     }
 
     #[test]
     fn ws_origin_policy_rejects_cross_origin_rebinding_and_port_mismatch() {
         let resolved = "192.168.1.10";
         let native = HeaderMap::new();
-        assert!(is_allowed_ws_origin(&native, resolved));
+        assert!(is_allowed_ws_origin(&native, resolved, 8010));
 
         let mut evil = HeaderMap::new();
         evil.insert(ORIGIN, "https://evil.example".parse().unwrap());
         evil.insert(HOST, "192.168.1.10:8010".parse().unwrap());
-        assert!(!is_allowed_ws_origin(&evil, resolved));
+        assert!(!is_allowed_ws_origin(&evil, resolved, 8010));
 
         // DNS rebinding: attacker controls external Origin == Host pointing to local IP.
         let mut rebind = HeaderMap::new();
         rebind.insert(ORIGIN, "http://evil.example:8010".parse().unwrap());
         rebind.insert(HOST, "evil.example:8010".parse().unwrap());
-        assert!(!is_allowed_ws_origin(&rebind, resolved));
+        assert!(!is_allowed_ws_origin(&rebind, resolved, 8010));
 
         let mut same = HeaderMap::new();
         same.insert(ORIGIN, "http://192.168.1.10:8010".parse().unwrap());
         same.insert(HOST, "192.168.1.10:8010".parse().unwrap());
-        assert!(is_allowed_ws_origin(&same, resolved));
+        assert!(is_allowed_ws_origin(&same, resolved, 8010));
 
         // LAN mDNS hostname with port must not parse `mybox.local` as a URI scheme.
         let mut mdns_same = HeaderMap::new();
         mdns_same.insert(ORIGIN, "http://mybox.local:8010".parse().unwrap());
         mdns_same.insert(HOST, "mybox.local:8010".parse().unwrap());
-        assert!(is_allowed_ws_origin(&mdns_same, resolved));
+        assert!(is_allowed_ws_origin(&mdns_same, resolved, 8010));
 
         let mut loopback_same = HeaderMap::new();
         loopback_same.insert(ORIGIN, "http://127.0.0.1:8010".parse().unwrap());
         loopback_same.insert(HOST, "localhost:8010".parse().unwrap());
-        assert!(is_allowed_ws_origin(&loopback_same, resolved));
+        assert!(is_allowed_ws_origin(&loopback_same, resolved, 8010));
 
         // Reject cross-port loopback (e.g. localhost:3000 -> localhost:8010).
         let mut loopback_cross_port = HeaderMap::new();
         loopback_cross_port.insert(ORIGIN, "http://localhost:3000".parse().unwrap());
         loopback_cross_port.insert(HOST, "127.0.0.1:8010".parse().unwrap());
-        assert!(!is_allowed_ws_origin(&loopback_cross_port, resolved));
+        assert!(!is_allowed_ws_origin(&loopback_cross_port, resolved, 8010));
 
         // Reject cross-host loopback (localhost:8010 -> 192.168.1.10:8010).
         let mut loopback_cross_host = HeaderMap::new();
         loopback_cross_host.insert(ORIGIN, "http://localhost:8010".parse().unwrap());
         loopback_cross_host.insert(HOST, "192.168.1.10:8010".parse().unwrap());
-        assert!(!is_allowed_ws_origin(&loopback_cross_host, resolved));
+        assert!(!is_allowed_ws_origin(&loopback_cross_host, resolved, 8010));
 
         // Reject Origin without Host.
         let mut no_host = HeaderMap::new();
         no_host.insert(ORIGIN, "http://127.0.0.1:8010".parse().unwrap());
-        assert!(!is_allowed_ws_origin(&no_host, resolved));
+        assert!(!is_allowed_ws_origin(&no_host, resolved, 8010));
 
         let mut non_utf8 = HeaderMap::new();
         non_utf8.insert(
             ORIGIN,
             axum::http::HeaderValue::from_bytes(b"http://\xff.example").unwrap(),
         );
-        assert!(!is_allowed_ws_origin(&non_utf8, resolved));
+        assert!(!is_allowed_ws_origin(&non_utf8, resolved, 8010));
     }
 
     #[tokio::test]
     async fn inproc_ownership_blocks_websocket_hijacking() {
-        let (bridge, _events) = bridge().await;
+        let (bridge, mut events) = bridge().await;
         assert!(bridge.claim_inproc_player("sink-1", 42).is_some());
         // Neither older nor newer duplicate claims can overwrite a live in-process owner.
         assert!(bridge.claim_inproc_player("sink-1", 41).is_none());
@@ -2157,6 +3229,16 @@ mod tests {
                 .copied(),
             Some(42)
         );
+
+        // A player with that id is told not to reconnect.
+        bridge.start().await.expect("start");
+        let mut ws = connect(&bridge).await;
+        ws.send(WsMessage::Text(register_frame_with_id("sink-1").into()))
+            .await
+            .unwrap();
+        assert_eq!(closed_with(&mut ws).await, Some(CLOSE_CODE_SUPERSEDED));
+        assert!(events.try_recv().is_err());
+
         bridge.release_inproc_player("sink-1", 99);
         assert!(bridge
             .state
@@ -2174,7 +3256,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ipv6_proxy_urls_are_bracketed_and_ws_host_defaults_to_port_80() {
+    async fn ipv6_proxy_urls_are_bracketed_and_ws_host_port_defaults_by_origin_scheme() {
         assert_eq!(format_url_host("::1"), "[::1]");
         assert_eq!(format_url_host("[::1]"), "[::1]");
         assert_eq!(format_url_host("127.0.0.1"), "127.0.0.1");
@@ -2200,18 +3282,39 @@ mod tests {
         }
         let h = Arc::new(DummyHandler);
         assert_eq!(
-            ipv6_bridge.register_license_handler("s1", h.clone()),
+            ipv6_bridge.register_license("s1", h.clone()),
             "http://[::1]:8010/license/s1"
         );
         assert_eq!(
-            ipv6_bridge.register_manifest_handler("s1", h),
+            ipv6_bridge.register_manifest("s1", h),
             "http://[::1]:8010/manifest/s1"
         );
 
-        let mut cross_scheme = HeaderMap::new();
-        cross_scheme.insert(ORIGIN, "https://localhost".parse().unwrap());
-        cross_scheme.insert(HOST, "localhost".parse().unwrap());
-        assert!(!is_allowed_ws_origin(&cross_scheme, "127.0.0.1"));
+        for (origin, host, allowed) in [
+            ("http://localhost", "localhost", true),
+            // A TLS proxy on port 443 that keeps `Host`.
+            ("https://tv.local", "tv.local", true),
+            ("https://tv.local", "tv.local:8010", false),
+            ("https://tv.local", "tv.local:80", false),
+            ("http://tv.local", "tv.local:443", false),
+            ("https://evil.example", "tv.local", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(ORIGIN, origin.parse().unwrap());
+            headers.insert(HOST, host.parse().unwrap());
+            let result = is_allowed_ws_origin(&headers, "127.0.0.1", 8010);
+            assert_eq!(result, allowed, "{origin} -> {host}");
+        }
+
+        // On port 80, a browser that connects directly also omits the port.
+        let mut headers = HeaderMap::new();
+        headers.insert(ORIGIN, "https://tv.local".parse().unwrap());
+        headers.insert(HOST, "tv.local".parse().unwrap());
+        assert!(!is_allowed_ws_origin(&headers, "127.0.0.1", 80));
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(is_allowed_ws_origin(&headers, "127.0.0.1", 80));
+        headers.insert(ORIGIN, "http://tv.local".parse().unwrap());
+        assert!(is_allowed_ws_origin(&headers, "127.0.0.1", 80));
     }
 
     #[tokio::test]
@@ -2243,7 +3346,6 @@ mod tests {
                         content_type: "text/plain".into(),
                         total_len: None,
                         status: 404,
-                        headers: HeaderMap::new(),
                     });
                 }
                 let start = request.start as usize;
@@ -2251,28 +3353,26 @@ mod tests {
                     .end_exclusive
                     .map(|e| (e as usize).min(self.data.len()))
                     .unwrap_or(self.data.len());
-                if start >= self.data.len() && !self.data.is_empty() {
+                if self.expose_len && start >= self.data.len() && !self.data.is_empty() {
                     return Ok(MediaProxyResponse {
                         body: Bytes::new(),
                         content_type: "text/plain".into(),
                         total_len: self.expose_len.then_some(self.data.len() as u64),
                         status: 416,
-                        headers: HeaderMap::new(),
                     });
                 }
                 Ok(MediaProxyResponse {
-                    body: self.data.slice(start..end),
+                    body: self.data.slice(start.min(end)..end),
                     content_type: self.content_type.clone(),
                     total_len: self.expose_len.then_some(self.data.len() as u64),
                     status: 200,
-                    headers: HeaderMap::new(),
                 })
             }
         }
 
         let (b, _rx) = bridge().await;
         let payload = Bytes::from_static(b"0123456789abcdef");
-        let url_base = b.register_media_handler(
+        let url_base = b.register_media(
             "sess1",
             Arc::new(MemMediaHandler {
                 data: payload.clone(),
@@ -2291,7 +3391,7 @@ mod tests {
                     builder = builder.header(RANGE, r);
                 }
                 let req = builder.body(Body::empty()).unwrap();
-                tower::ServiceExt::oneshot(router(state), req)
+                tower::ServiceExt::oneshot(router_for(&state, PEER), req)
                     .await
                     .unwrap()
             }
@@ -2364,7 +3464,7 @@ mod tests {
 
         // Bounded hostile range on a resource larger than MAX_MEDIA_CHUNK_BYTES.
         let large_len = MAX_MEDIA_CHUNK_BYTES + 128;
-        b.register_media_handler(
+        b.register_media(
             "sess-large",
             Arc::new(MemMediaHandler {
                 data: Bytes::from(vec![b'x'; large_len]),
@@ -2403,7 +3503,7 @@ mod tests {
         );
 
         // Unregister removes route -> 404.
-        b.unregister_media_handler("sess1");
+        b.unregister_media("sess1");
         let after = send(Method::GET, "/media/sess1/b0?v=1", None).await;
         assert_eq!(after.status(), StatusCode::NOT_FOUND);
 
@@ -2440,11 +3540,10 @@ mod tests {
                     content_type: "audio/ogg".into(),
                     total_len: self.total_len,
                     status: 200,
-                    headers: HeaderMap::new(),
                 })
             }
         }
-        b.register_media_handler(
+        b.register_media(
             "sess-short",
             Arc::new(ShortReadHandler {
                 data: payload.clone(),
@@ -2460,7 +3559,7 @@ mod tests {
         );
 
         // Unknown-length source: bytes=0-u64::MAX succeeds, HEAD with Range includes Content-Range.
-        b.register_media_handler(
+        b.register_media(
             "sess-unknown",
             Arc::new(MemMediaHandler {
                 data: payload.clone(),
@@ -2479,9 +3578,18 @@ mod tests {
             "bytes 0-3/*"
         );
         assert_eq!(unk_head.headers().get(CONTENT_LENGTH).unwrap(), "4");
+        // Nothing to state in Content-Range, so the range is ignored.
+        let open_head = send(Method::HEAD, "/media/sess-unknown/b0", Some("bytes=4-")).await;
+        assert_eq!(open_head.status(), StatusCode::OK);
+        assert!(!open_head.headers().contains_key(CONTENT_RANGE));
+        let whole = send(Method::GET, "/media/sess-unknown/b0", None).await;
+        assert_eq!(
+            to_bytes(whole.into_body(), usize::MAX).await.unwrap(),
+            payload
+        );
 
         // Premature EOF on a short resource fails the stream instead of truncating as 200 OK.
-        b.register_media_handler(
+        b.register_media(
             "sess-trunc",
             Arc::new(ShortReadHandler {
                 data: Bytes::from_static(b"short"),

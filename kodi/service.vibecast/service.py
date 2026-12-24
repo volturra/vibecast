@@ -34,6 +34,9 @@ ADDON_NAME = "vibecast"
 
 INTERNAL_EVENT_TYPE = "__internal__"
 
+# Sent when a newer connection registered this player id (e.g. a copied profile).
+CLOSE_CODE_SUPERSEDED = 4001
+
 CONNECTION_STATE_STARTING = "starting"
 CONNECTION_STATE_WAITING = "waiting"
 CONNECTION_STATE_CONNECTED = "connected"
@@ -49,6 +52,8 @@ IDLE_REASON_INTERRUPTED = "INTERRUPTED"
 IDLE_REASON_FINISHED = "FINISHED"
 IDLE_REASON_ERROR = "ERROR"
 
+# Paths of the bridge's proxy routes; the session id comes next.
+BRIDGE_PROXY_PATHS = ("/license/", "/manifest/", "/media/")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 COMMAND_TICK_SECONDS = 0.1
@@ -376,6 +381,7 @@ class VibecastService:
         self._state_lock = threading.RLock()
         self._ws_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._superseded = False
 
         self._ws: websocket.WebSocketApp | None = None
         self._ws_connected = False
@@ -469,6 +475,9 @@ class VibecastService:
                     ping_interval=self._config.ping_interval,
                     ping_timeout=self._config.ping_timeout,
                     ping_payload="vibecast",
+                    # vibecast applies its browser checks to any Origin, and they
+                    # refuse a server named by a plain host name.
+                    suppress_origin=True,
                 )
             except (OSError, websocket.WebSocketException) as exc:
                 log(f"websocket loop failed: {exc}", xbmc.LOGWARNING)
@@ -478,7 +487,10 @@ class VibecastService:
                         self._ws = None
                         self._ws_connected = False
 
-            if self._stop_event.wait(self._config.reconnect_seconds):
+            # Reconnecting would evict the other player, which would do the same.
+            if self._superseded or self._stop_event.wait(
+                self._config.reconnect_seconds
+            ):
                 break
 
     def _ensure_player_id(self) -> str:
@@ -582,6 +594,8 @@ class VibecastService:
     ) -> None:
         with self._ws_lock:
             self._ws_connected = False
+        if status_code == CLOSE_CODE_SUPERSEDED:
+            self._superseded = True
         if self._stop_event.is_set():
             return
         self._enqueue_internal_event(
@@ -704,6 +718,22 @@ class VibecastService:
         with self._ws_lock:
             last_error = self._last_ws_error
             self._last_ws_error = None
+
+        if status_code == CLOSE_CODE_SUPERSEDED:
+            self._connection_state = CONNECTION_STATE_DISCONNECTED
+            # No sender can reach this player any more, so nobody could stop it.
+            self._handle_stop({"sessionId": self._active_session_id})
+            log(
+                "another player registered this player id; not reconnecting. "
+                "If this add-on profile was copied, delete its player_id file "
+                "and restart the add-on.",
+                xbmc.LOGERROR,
+            )
+            self._notify(
+                "Another player uses this player's id. See the Kodi log.",
+                xbmcgui.NOTIFICATION_WARNING,
+            )
+            return
 
         details = f" status={status_code} message={close_message}"
         if last_error:
@@ -1053,34 +1083,48 @@ class VibecastService:
         if stream_url is None:
             return False, "missing stream URL"
 
-        stream_url = self._rewrite_if_loopback(stream_url)
+        # Kodi takes what follows a "|" for options of its request.
+        stream_url = self._rebase_bridge_url(stream_url, session_id).replace("|", "%7C")
 
         content_type = _coerce_str(stream.get("contentType"))
         protocol, mime_type = self._infer_protocol(stream_url, content_type)
 
         drm = stream.get("drm")
-        if not self._ensure_inputstream(protocol, drm):
+        if protocol is None and isinstance(drm, dict):
+            if mime_type:
+                return False, f"no DRM support for {mime_type}"
+            # Kodi cannot play a protected file by itself, so assume DASH.
+            protocol, mime_type = "mpd", "application/dash+xml"
+        if protocol is not None and not self._ensure_inputstream(protocol, drm):
             return False, "inputstream setup failed"
 
-        list_item = xbmcgui.ListItem(path=stream_url, offscreen=True)
-        list_item.setMimeType(mime_type)
-        list_item.setContentLookup(False)
-        list_item.setProperty("inputstream", "inputstream.adaptive")
+        # Headers the stream's CDN requires (e.g. a User-Agent its token is
+        # bound to).
+        request_headers = stream_request_headers(stream)
+        item_url = stream_url
+        if protocol is None and request_headers:
+            item_url = f"{stream_url}|{request_headers}"
+
+        list_item = xbmcgui.ListItem(path=item_url, offscreen=True)
+        if mime_type:
+            list_item.setMimeType(mime_type)
+        # Kodi may look for itself only when the receiver names no type.
+        list_item.setContentLookup(not mime_type)
+        if protocol is not None:
+            list_item.setProperty("inputstream", "inputstream.adaptive")
 
         with self._state_lock:
             media = self._active_media
 
         self._populate_metadata(list_item, media)
 
-        # Headers the stream's CDN requires (e.g. a User-Agent its token is
-        # bound to). Kodi 21+ splits manifest and segment headers.
-        request_headers = stream_request_headers(stream)
-        if request_headers:
+        # Kodi 21+ splits manifest and segment headers.
+        if protocol is not None and request_headers:
             list_item.setProperty("inputstream.adaptive.manifest_headers", request_headers)
             list_item.setProperty("inputstream.adaptive.stream_headers", request_headers)
 
         if isinstance(drm, dict):
-            success, reason = self._configure_drm(list_item, drm)
+            success, reason = self._configure_drm(list_item, drm, session_id)
             if not success:
                 return False, reason
 
@@ -1092,12 +1136,12 @@ class VibecastService:
 
         with self._state_lock:
             self._opening_items += 1
-            self._newest_url = stream_url
+            self._newest_url = item_url
             self._newest_started = False
             if self._newest_due_at is not None:
                 # Preparing the item may have taken most of the time allowed.
                 self._newest_due_at = time.monotonic() + NEWEST_ITEM_TIMEOUT_SECONDS
-        self._player.play(item=stream_url, listitem=list_item)
+        self._player.play(item=item_url, listitem=list_item)
         return True, ""
 
     def _ensure_inputstream(self, protocol: str, drm: Any) -> bool:
@@ -1121,7 +1165,7 @@ class VibecastService:
         return bool(helper.check_inputstream())
 
     def _configure_drm(
-        self, list_item: xbmcgui.ListItem, drm: dict[str, Any]
+        self, list_item: xbmcgui.ListItem, drm: dict[str, Any], session_id: str
     ) -> tuple[bool, str]:
         drm_system = _coerce_str(drm.get("system"))
         if drm_system is None:
@@ -1131,7 +1175,7 @@ class VibecastService:
         if license_url is None:
             return False, "missing DRM license URL"
 
-        license_url = self._rewrite_if_loopback(license_url)
+        license_url = self._rebase_bridge_url(license_url, session_id)
 
         headers_value = ""
         raw_headers = drm.get("headers")
@@ -1183,6 +1227,8 @@ class VibecastService:
             image_url = _coerce_str(image.get("url"))
             if image_url is None:
                 continue
+            # As for the stream, Kodi would read request options after a "|".
+            image_url = image_url.replace("|", "%7C")
             list_item.setArt(
                 {
                     "thumb": image_url,
@@ -1194,9 +1240,11 @@ class VibecastService:
 
     def _infer_protocol(
         self, stream_url: str, content_type: str | None
-    ) -> tuple[str, str]:
+    ) -> tuple[str | None, str]:
+        """The inputstream.adaptive protocol, or None for a single media file
+        that Kodi plays by itself, and the MIME type."""
         lowered_type = (content_type or "").lower()
-        lowered_url = stream_url.lower()
+        lowered_url = urlparse(stream_url).path.lower()
 
         if "mpegurl" in lowered_type or lowered_url.endswith(".m3u8"):
             return "hls", "application/vnd.apple.mpegurl"
@@ -1204,7 +1252,9 @@ class VibecastService:
             return "ism", "application/vnd.ms-sstr+xml"
         if "dash" in lowered_type or lowered_url.endswith(".mpd"):
             return "mpd", "application/dash+xml"
-        return "mpd", "application/dash+xml"
+        if lowered_type == "application/octet-stream":
+            lowered_type = ""
+        return None, lowered_type
 
     def _is_active_session(self, session_id: str | None) -> bool:
         if session_id is None:
@@ -1412,13 +1462,18 @@ class VibecastService:
         result = response.get("result") if isinstance(response, dict) else None
         return result if isinstance(result, dict) else None
 
-    def _rewrite_if_loopback(self, url: str) -> str:
+    def _rebase_bridge_url(self, url: str, session_id: str) -> str:
+        """Replace the bridge's own address, which it takes from its bind
+        address, with the one this add-on reaches it at."""
         if not self._config.rewrite_loopback_urls:
             return url
 
         parsed = urlparse(url)
-        host = parsed.hostname
-        if host is None or host not in LOOPBACK_HOSTS:
+        # The receiver's proxy key starts with the session id.
+        is_proxied = parsed.path.startswith(
+            tuple(path + session_id for path in BRIDGE_PROXY_PATHS)
+        )
+        if not is_proxied and parsed.hostname not in LOOPBACK_HOSTS:
             return url
 
         replacement_host = self._config.host
@@ -1428,10 +1483,15 @@ class VibecastService:
         netloc_host = replacement_host
         if ":" in replacement_host and not replacement_host.startswith("["):
             netloc_host = f"[{replacement_host}]"
-        if parsed.port is not None:
-            netloc_host = f"{netloc_host}:{parsed.port}"
+        scheme = parsed.scheme
+        port = parsed.port
+        if is_proxied:
+            scheme = "https" if self._config.use_tls else "http"
+            port = self._config.port
+        if port is not None:
+            netloc_host = f"{netloc_host}:{port}"
 
-        rewritten = parsed._replace(netloc=netloc_host)
+        rewritten = parsed._replace(scheme=scheme, netloc=netloc_host)
         return urlunparse(rewritten)
 
     def _coalesce_seek_commands(

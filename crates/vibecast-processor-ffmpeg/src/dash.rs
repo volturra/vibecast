@@ -1,10 +1,9 @@
-//! Inline DASH MPD audio extraction using `xot` with iterative depth bounds.
+//! Inline DASH MPD audio extraction using `xot`.
 
 use url::Url;
+use vibecast_player_api::xml_within_limits;
 use vibecast_sdk::{is_audio_mime, is_video_mime, validate_outbound_url, PlayerCapabilities};
 use xot::{Node, Xot};
-
-const MAX_XML_DEPTH: usize = 256;
 
 #[derive(Debug, Clone)]
 struct AudioCandidate {
@@ -33,12 +32,12 @@ pub fn extract_audio_from_inline_mpd_with_policy(
     capabilities: &PlayerCapabilities,
     allow_loopback: bool,
 ) -> Option<(String, String)> {
+    if !xml_within_limits(manifest_xml) {
+        return None;
+    }
     let mut xot = Xot::new();
     let root = xot.parse(manifest_xml).ok()?;
     let doc_el = xot.document_element(root).ok()?;
-    if !xml_depth_within(&xot, doc_el, MAX_XML_DEPTH) {
-        return None;
-    }
 
     let mpd_base = direct_base_url(&xot, doc_el, None);
     let mut candidates = Vec::new();
@@ -157,21 +156,6 @@ fn is_http_url(raw: &str) -> bool {
     })
 }
 
-fn xml_depth_within(xot: &Xot, root: Node, max_depth: usize) -> bool {
-    let mut stack = vec![(root, 1usize)];
-    while let Some((node, depth)) = stack.pop() {
-        if depth > max_depth {
-            return false;
-        }
-        for child in xot.children(node) {
-            if xot.element(child).is_some() {
-                stack.push((child, depth + 1));
-            }
-        }
-    }
-    true
-}
-
 fn child_elements_named(xot: &Xot, parent: Node, local: &str) -> Vec<Node> {
     xot.children(parent)
         .filter(|&child| {
@@ -208,6 +192,20 @@ fn direct_base_url(xot: &Xot, parent: Node, inherited: Option<&str>) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifests_beyond_the_shared_xml_limits_are_not_parsed() {
+        let mpd = |attributes: usize| {
+            let attributes: String = (0..attributes).map(|i| format!(" a{i}=\"\"")).collect();
+            format!(
+                r#"<MPD{attributes}><Period><AdaptationSet contentType="audio"><Representation mimeType="audio/mp4"><BaseURL>https://cdn.example/a.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#
+            )
+        };
+        let extract =
+            |mpd: &str| extract_audio_from_inline_mpd(mpd, &PlayerCapabilities::default());
+        assert!(extract(&mpd(1)).is_some());
+        assert!(extract(&mpd(100_000)).is_none());
+    }
 
     #[test]
     fn rejects_metadata_and_loopback_base_urls_and_segment_template_prefixes() {

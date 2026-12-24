@@ -3657,7 +3657,6 @@ dependencies = [
  "async-trait",
  "axum",
  "futures-util",
- "http",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
@@ -3826,9 +3825,11 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
  "url",
  "vibecast-messages",
  "vibecast-settings",
+ "xmlparser",
  "xot",
 ]
 
@@ -3860,6 +3861,7 @@ dependencies = [
  "url",
  "uuid",
  "vibecast-audio-common",
+ "vibecast-player-api",
  "vibecast-sdk",
  "xot",
 ]

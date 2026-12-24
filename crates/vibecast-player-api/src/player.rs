@@ -4,12 +4,12 @@ use async_trait::async_trait;
 
 use crate::protocol::PlayerCommand;
 
-/// A player that plays media in response to bridge commands.
+/// A player that plays media in response to commands from its receiver.
 ///
-/// The browser bridge is the default implementation; a future native player
-/// can implement this trait without touching the coordinator.
+/// `vibecast-bridge` implements it for each `/player` WebSocket, and
+/// `vibecast-sinks-audio` for speakers that run in the same process.
 #[async_trait]
 pub trait Player: Send + Sync {
-    /// Deliver a command to the player(s).
+    /// Deliver a command to the player.
     async fn send(&self, command: PlayerCommand);
 }

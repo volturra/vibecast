@@ -361,7 +361,7 @@ impl RunningReceiver {
             )));
         }
         normalize_and_validate_registration(&mut registration)
-            .map_err(PlatformError::InvalidRegistration)?;
+            .map_err(|error| PlatformError::InvalidRegistration(error.0))?;
         let player_id = registration.player_id.clone();
         let settings = self.settings.player(player_id.clone())?;
         let epoch = self.next_inproc_epoch.fetch_add(1, Ordering::Relaxed);
@@ -1083,7 +1083,7 @@ async fn fetch_crl(http: &reqwest::Client) -> Result<Vec<u8>, reqwest::Error> {
 /// Best-effort LAN IP: use an explicit bind IP if given, else the address the
 /// kernel would route to the internet (no packets are actually sent).
 pub fn detect_local_ip(bind_host: &str) -> String {
-    if bind_host != "0.0.0.0" && bind_host != "::" && !bind_host.is_empty() {
+    if !vibecast_sdk::is_wildcard_host_str(bind_host) {
         if let Ok(ip) = bind_host.parse::<IpAddr>() {
             return ip.to_string();
         }
