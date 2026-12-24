@@ -117,6 +117,8 @@ struct NextVideo {
     /// The last reported position of the video it replaces.
     replaced: Option<f64>,
     start: f64,
+    /// Where the remote moved it before it was reported to start.
+    moved: Option<f64>,
     expected_at: Instant,
 }
 
@@ -136,7 +138,7 @@ impl Handover {
                 (position - replaced).abs() <= REPLACED_POSITION_TOLERANCE_SECONDS
             });
             let starts = report.player_state == PlayerState::Buffering
-                && (position == next.start || !near_replaced);
+                && (position == next.start || next.moved == Some(position) || !near_replaced);
             if !starts && next.expected_at.elapsed().as_secs_f64() < LATE_REPORT_SECONDS {
                 next.replaced = Some(position);
                 return true;
@@ -156,15 +158,16 @@ impl PlaybackSender {
         handover.next = Some(NextVideo {
             replaced: handover.latest,
             start: start_time,
+            moved: None,
             expected_at: Instant::now(),
         });
     }
 
-    /// Expects the next video, if there is one, to start at `position` instead.
+    /// Expects that the next video, if there is one, may start at `position`.
     /// Call this before the hub gets the seek.
     pub(crate) fn expect_seek(&self, position: f64) {
         if let Some(next) = &mut self.inner.state.lock().unwrap().handover.next {
-            next.start = position;
+            next.moved = Some(position);
         }
     }
 
@@ -4786,7 +4789,7 @@ mod tests {
         tx.send(&playing(1.0));
         tx.send(&playing(2.0));
         tx.send(&playing(3.0));
-        tx.send(&finished.clone());
+        tx.send(&finished);
         tx.send(&playing(0.0));
 
         assert_eq!(next(&mut rx).await.current_time, 3.0);
@@ -4799,11 +4802,11 @@ mod tests {
         let interrupted = idle(2.0, Some(IdleReason::Interrupted));
         let cancelled = idle(3.0, Some(IdleReason::Cancelled));
         let error = idle(4.0, Some(IdleReason::Error));
-        tx.send(&finished.clone());
+        tx.send(&finished);
         tx.send(&bare_idle);
         tx.send(&interrupted);
-        tx.send(&cancelled.clone());
-        tx.send(&error.clone());
+        tx.send(&cancelled);
+        tx.send(&error);
 
         assert_eq!(next(&mut rx).await, finished);
         assert_eq!(next(&mut rx).await, cancelled);
@@ -4812,9 +4815,9 @@ mod tests {
         // When all entries are terminal Idle, evict the oldest (index 0).
         let finished_2 = idle(5.0, Some(IdleReason::Finished));
         tx.send(&finished);
-        tx.send(&cancelled.clone());
-        tx.send(&error.clone());
-        tx.send(&finished_2.clone());
+        tx.send(&cancelled);
+        tx.send(&error);
+        tx.send(&finished_2);
 
         assert_eq!(next(&mut rx).await, cancelled);
         assert_eq!(next(&mut rx).await, error);
