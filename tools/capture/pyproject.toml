@@ -5,6 +5,7 @@ description = "Developer capture tool: a Cast MITM proxy (built on the vibecast 
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
+    "cryptography>=42",
     "mitmproxy>=11",
 ]
 

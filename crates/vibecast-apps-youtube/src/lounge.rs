@@ -626,10 +626,9 @@ impl LoungeConnection {
 
         // The server delivers loungeStatus/getNowPlaying/getDiscoveryDeviceId inside the
         // bind response and never resends them, so drain those before the poll loop.
-        for incoming in std::mem::take(&mut self.pending_incoming) {
-            if self.dispatch(&incoming, command_tx).await?.is_break() {
-                return Ok(());
-            }
+        let pending = std::mem::take(&mut self.pending_incoming);
+        if self.dispatch(&pending, command_tx).await?.is_break() {
+            return Ok(());
         }
 
         // One long-poll stays open across the other arms: dropping it on every
@@ -669,10 +668,8 @@ impl LoungeConnection {
                     match result {
                         Ok(batch) => {
                             self.bound.aid = self.bound.aid.max(batch.aid);
-                            for incoming in batch.messages {
-                                if self.dispatch(&incoming, command_tx).await?.is_break() {
-                                    return Ok(());
-                                }
+                            if self.dispatch(&batch.messages, command_tx).await?.is_break() {
+                                return Ok(());
                             }
                         }
                         Err(LoungeError::Http(error)) if error.is_timeout() => {}
@@ -713,22 +710,34 @@ impl LoungeConnection {
         }
     }
 
+    /// Applies one received batch. The server never resends it, so every command
+    /// reaches the player even when a post to the Lounge fails; only the replies
+    /// after the failure are skipped, and the next bind's opening batch announces
+    /// the resulting state.
     async fn dispatch(
         &mut self,
-        incoming: &Incoming,
+        messages: &[Incoming],
         command_tx: &mpsc::Sender<LoungeCommand>,
     ) -> Result<std::ops::ControlFlow<()>, LoungeError> {
-        tracing::debug!(incoming = %incoming.summary(), "YouTube Lounge message received");
-        let outbound = self.handle_internal(incoming);
-        if !outbound.is_empty() {
-            self.post(&outbound).await?;
-        }
-        if let Incoming::Command(command) = incoming {
-            if command_tx.send(command.clone()).await.is_err() {
-                return Ok(std::ops::ControlFlow::Break(()));
+        let mut posted = Ok(());
+        for incoming in messages {
+            tracing::debug!(incoming = %incoming.summary(), "YouTube Lounge message received");
+            let outbound = self.handle_internal(incoming);
+            if let Incoming::Command(command) = incoming {
+                if command_tx.send(command.clone()).await.is_err() {
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+            }
+            if posted.is_ok() && !outbound.is_empty() {
+                posted = self.post(&outbound).await;
+            } else if outbound
+                .iter()
+                .any(|item| matches!(item, Outbound::HasPreviousNext))
+            {
+                self.pending_has_previous_next = true;
             }
         }
-        Ok(std::ops::ControlFlow::Continue(()))
+        posted.map(|()| std::ops::ControlFlow::Continue(()))
     }
 
     fn handle_internal(&mut self, incoming: &Incoming) -> Vec<Outbound> {
@@ -3659,6 +3668,40 @@ mod tests {
                 assert_eq!(posts.len(), 1, "{label}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_post_does_not_drop_the_batch_commands() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut connection = bound_connection(&server);
+        let commands = [
+            LoungeCommand::SetPlaylist {
+                video_ids: vec!["vid-1".into(), "vid-2".into(), "vid-3".into()],
+                current_index: 0,
+                current_time: 0.0,
+                list_id: None,
+                ctt: None,
+                player_params: None,
+            },
+            LoungeCommand::Next,
+        ];
+        let batch = commands.clone().map(Incoming::Command);
+
+        let (command_tx, mut command_rx) = mpsc::channel(4);
+        assert!(connection.dispatch(&batch, &command_tx).await.is_err());
+
+        // The player got both commands, so it agrees with the Lounge state.
+        for command in commands {
+            assert_eq!(command_rx.try_recv().unwrap(), command);
+        }
+        assert_eq!(connection.current.video_id.as_deref(), Some("vid-2"));
+        assert!(connection.pending_has_previous_next);
+        // Replies after the failed one wait for the rebind.
+        assert_eq!(posted_forms(&server).await.len(), 1);
     }
 
     #[tokio::test]

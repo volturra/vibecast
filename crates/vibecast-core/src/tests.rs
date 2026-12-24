@@ -4339,6 +4339,18 @@ async fn hub_registers_rewrites_and_unregisters_byte_source_media_proxy() {
     let first_url = first_url.expect("expected player Load for ByteSource");
     assert!(first_url.contains("/media/"), "got {first_url}");
     assert!(first_url.contains("/b0?v="), "got {first_url}");
+
+    // Senders are told about the media, but never its proxy URL.
+    loop {
+        let message = next_json(&mut client).await;
+        assert!(
+            !message.to_string().contains("/media/"),
+            "proxy URL sent to a sender: {message}"
+        );
+        if message["status"][0]["playerState"] == "BUFFERING" {
+            break;
+        }
+    }
     assert!(proxy
         .events
         .lock()
