@@ -19,10 +19,13 @@ vibecast-platform = { path = "../vibecast-platform" }
 tokio = { workspace = true }
 uniffi = { workspace = true }
 thiserror = { workspace = true }
-serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # Android tracing sink (no liblog FFI). cfg-gated so host/iOS builds skip it.
 [target.'cfg(target_os = "android")'.dependencies]
 tracing-logcat = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+serde_json = { workspace = true }

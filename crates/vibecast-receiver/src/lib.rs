@@ -59,7 +59,7 @@ pub struct ReceiverParams {
     pub proxy: Arc<dyn ProxyRegistrar>,
     /// Reports from this receiver's player (state, volume and errors).
     pub reports: mpsc::Receiver<PlayerReport>,
-    /// Shared HTTP client.
+    /// HTTP client for the apps. Its cookies are shared by everything that uses it.
     pub http: reqwest::Client,
     /// Outbound HTTP request timeout propagated to app contexts.
     pub http_timeout: std::time::Duration,

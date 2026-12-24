@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once, Weak};
 
 use tracing::Level as TracingLevel;
 use tracing::Metadata;
@@ -47,9 +47,9 @@ impl From<TracingLevel> for LogLevel {
 }
 
 /// Receives mirrored log lines: the same formatted text the platform sink
-/// writes (logcat on Android), one call per line. Implemented by the native
-/// frontend to feed a log viewer; calls arrive on the fan-out dispatcher
-/// thread and must not call back into the receiver.
+/// writes (logcat on Android), one call per event; an event's text may span
+/// lines. The native frontend implements this to feed a log viewer; calls arrive
+/// on the fan-out dispatcher thread and must not call back into the receiver.
 #[uniffi::export(with_foreign)]
 pub trait LogSink: Send + Sync {
     fn on_log(&self, level: LogLevel, message: String) -> Result<(), CallbackError>;
@@ -84,9 +84,20 @@ static SINK: Mutex<Option<Arc<dyn LogSink>>> = Mutex::new(None);
 static DISPATCHER_OK: AtomicBool = AtomicBool::new(false);
 static DISPATCHER_SPAWN: Once = Once::new();
 
-/// Register (or, with `None`, unregister) the sink receiving mirrored lines.
-pub fn set_sink(sink: Option<Arc<dyn LogSink>>) {
-    *SINK.lock().expect("log sink mutex poisoned") = sink;
+/// Register (or, with `None`, unregister) the sink receiving mirrored lines. Returns the
+/// replaced one: dropping it may run foreign code, so the caller must hold no lock then.
+pub fn set_sink(sink: Option<Arc<dyn LogSink>>) -> Option<Arc<dyn LogSink>> {
+    std::mem::replace(&mut *SINK.lock().expect("log sink mutex poisoned"), sink)
+}
+
+/// Unregister `sink` if it is still the registered one; tells whether it was.
+pub fn remove_sink(sink: &Arc<dyn LogSink>) -> bool {
+    let mut registered = SINK.lock().expect("log sink mutex poisoned");
+    registered.take_if(|s| Arc::ptr_eq(s, sink)).is_some()
+}
+
+fn has_sink() -> bool {
+    SINK.lock().expect("log sink mutex poisoned").is_some()
 }
 
 fn push(level: LogLevel, message: String) {
@@ -113,8 +124,9 @@ fn push(level: LogLevel, message: String) {
 fn dispatch() {
     let mut failures = 0u32;
     // Identity of the sink the streak counts against; a replaced sink starts
-    // fresh instead of inheriting the previous one's failures.
-    let mut streaked: Option<Arc<dyn LogSink>> = None;
+    // fresh instead of inheriting the previous one's failures. Weak: an unregistered
+    // sink must not stay alive until the next line.
+    let mut streaked: Option<Weak<dyn LogSink>> = None;
     let mut entries = QUEUE.entries.lock().expect("log queue mutex poisoned");
     loop {
         while entries.is_empty() {
@@ -135,8 +147,9 @@ fn dispatch() {
             entries = QUEUE.entries.lock().expect("log queue mutex poisoned");
             continue;
         };
-        if streaked.as_ref().is_none_or(|s| !Arc::ptr_eq(s, &sink)) {
-            streaked = Some(sink.clone());
+        let same = |streaked: &Weak<_>| std::ptr::addr_eq(streaked.as_ptr(), Arc::as_ptr(&sink));
+        if !streaked.as_ref().is_some_and(same) {
+            streaked = Some(Arc::downgrade(&sink));
             failures = 0;
         }
         match sink.on_log(level, message) {
@@ -148,14 +161,14 @@ fn dispatch() {
                     streaked = None;
                     // Unregister only the sink that failed: a replacement
                     // registered while this callback was in flight survives.
-                    let mut registered = SINK.lock().expect("log sink mutex poisoned");
-                    if registered.as_ref().is_some_and(|s| Arc::ptr_eq(s, &sink)) {
-                        *registered = None;
+                    if remove_sink(&sink) {
                         tracing::warn!("log sink unregistered after repeated callback failures");
                     }
                 }
             }
         }
+        // This may be the last reference and run foreign code, so not under the lock.
+        drop(sink);
         entries = QUEUE.entries.lock().expect("log queue mutex poisoned");
     }
 }
@@ -174,6 +187,7 @@ impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for FanoutMakeWriter<W> {
         TeeWriter {
             inner: self.0.make_writer(),
             level: LogLevel::Info,
+            mirrored: has_sink(),
             buffer: Vec::new(),
         }
     }
@@ -182,6 +196,7 @@ impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for FanoutMakeWriter<W> {
         TeeWriter {
             inner: self.0.make_writer_for(meta),
             level: LogLevel::from(*meta.level()),
+            mirrored: has_sink(),
             buffer: Vec::new(),
         }
     }
@@ -193,13 +208,24 @@ impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for FanoutMakeWriter<W> {
 pub struct TeeWriter<W> {
     inner: W,
     level: LogLevel,
+    /// Whether a sink was registered when the event came.
+    mirrored: bool,
     buffer: Vec<u8>,
 }
 
 impl<W: io::Write> io::Write for TeeWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.buffer.extend_from_slice(buf);
-        self.inner.write(buf)
+        let result = self.inner.write(buf);
+        if self.mirrored {
+            // The caller sends again what was not taken, but gives up on an error.
+            let done = match &result {
+                Ok(written) => *written,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
+                Err(_) => buf.len(),
+            };
+            self.buffer.extend_from_slice(&buf[..done]);
+        }
+        result
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -217,7 +243,7 @@ impl<W> Drop for TeeWriter<W> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -226,8 +252,9 @@ mod tests {
 
     /// Tests share the global sink registry and dispatcher; serialize them so
     /// they also pass under plain `cargo test` (nextest runs each in its own
-    /// process anyway).
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// process anyway). A test that runs a server needs it too: its events reach
+    /// the registered sink.
+    pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Poll until `predicate` holds, panicking after `timeout`.
     fn eventually<T>(timeout: Duration, mut predicate: impl FnMut() -> Option<T>) -> T {
@@ -297,6 +324,32 @@ mod tests {
                     .expect("test gate lock poisoned");
             }
             Ok(())
+        }
+    }
+
+    /// Sink that unregisters itself in its callback, so that the dispatcher holds the last
+    /// reference, and tells whether the queue was free when it was released.
+    struct SelfRemovingSink {
+        queue_was_free: mpsc::Sender<bool>,
+    }
+
+    impl LogSink for SelfRemovingSink {
+        fn on_log(&self, _level: LogLevel, _message: String) -> Result<(), CallbackError> {
+            set_sink(None);
+            Ok(())
+        }
+    }
+
+    impl Drop for SelfRemovingSink {
+        fn drop(&mut self) {
+            // Other threads hold the queue only for a moment.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut free = false;
+            while !free && Instant::now() < deadline {
+                free = QUEUE.entries.try_lock().is_ok();
+                std::thread::yield_now();
+            }
+            let _ = self.queue_was_free.send(free);
         }
     }
 
@@ -450,18 +503,28 @@ mod tests {
         let inner = SharedBufMakeWriter::default();
         let rx = channel_sink();
 
-        // The fmt layer writes an event in several write() calls (level,
-        // then context, then message); the sink must see one joined line.
-        let dispatch = teed_subscriber(inner.clone());
-        tracing::dispatcher::with_default(&dispatch, || {
-            tracing::event!(TracingLevel::ERROR, "multi-write");
-        });
+        // An inner writer may take less than it is given; the sink must still see
+        // each byte once.
+        struct Short(SharedBuf);
+        impl io::Write for Short {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.write(&buf[..buf.len().min(3)])
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = inner.0.clone();
+        let mut writer = FanoutMakeWriter(move || Short(out.clone())).make_writer();
+        writer.level = LogLevel::Error;
+        io::Write::write_all(&mut writer, b"ERROR multi-write\n").unwrap();
+        drop(writer);
 
         let (level, line) = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("line forwarded to sink");
         assert_eq!(level, LogLevel::Error);
-        assert!(line.ends_with("multi-write"), "line: {line:?}");
+        assert_eq!(line, "ERROR multi-write");
         assert_eq!(
             inner_bytes(&inner).lines().count(),
             1,
@@ -486,9 +549,7 @@ mod tests {
 
         // Wait until the dispatcher has drained the failing lines and
         // unregistered the sink.
-        eventually(Duration::from_secs(10), || {
-            (failing.calls.load(Ordering::SeqCst) >= SINK_FAILURE_LIMIT).then_some(())
-        });
+        eventually(Duration::from_secs(10), || (!has_sink()).then_some(()));
 
         // Subsequent lines reach a freshly registered sink; the dispatcher's
         // own "unregistered" notice may arrive first, so skip until ours.
@@ -510,6 +571,47 @@ mod tests {
             "failing sink unregistered, no further calls"
         );
         set_sink(None);
+    }
+
+    #[test]
+    fn an_unregistered_sink_is_released_without_another_line() {
+        let _guard = TEST_LOCK.lock().expect("test lock poisoned");
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink { tx: Mutex::new(tx) });
+        set_sink(Some(sink.clone()));
+        let dispatch = teed_subscriber(SharedBufMakeWriter::default());
+        emit(&dispatch, "only line");
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        set_sink(None);
+        eventually(Duration::from_secs(10), || {
+            (Arc::strong_count(&sink) == 1).then_some(())
+        });
+    }
+
+    #[test]
+    fn a_sink_is_released_without_the_queue_lock() {
+        let _guard = TEST_LOCK.lock().expect("test lock poisoned");
+        let (tx, rx) = mpsc::channel();
+        set_sink(Some(Arc::new(SelfRemovingSink { queue_was_free: tx })));
+        let dispatch = teed_subscriber(SharedBufMakeWriter::default());
+        emit(&dispatch, "only line");
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+
+    #[test]
+    fn a_handle_unregisters_only_its_own_sink() {
+        let _guard = TEST_LOCK.lock().expect("test lock poisoned");
+        let sink = || {
+            let (tx, _) = mpsc::channel();
+            Some(Arc::new(ChannelSink { tx: Mutex::new(tx) }) as Arc<dyn LogSink>)
+        };
+        let (old, new) = (crate::ReceiverHandle::new(), crate::ReceiverHandle::new());
+        old.set_log_sink(sink());
+        new.set_log_sink(sink());
+        old.set_log_sink(None);
+        assert!(has_sink());
+        new.set_log_sink(None);
+        assert!(!has_sink());
     }
 
     #[test]
@@ -582,12 +684,13 @@ mod tests {
         *gated.resume.lock().expect("test gate lock poisoned") = true;
         gated.resume_cv.notify_all();
 
+        let newest = format!("burst-{}", QUEUE_CAPACITY + 19);
         // The newest burst line arrives; the oldest burst lines were dropped
         // in favor of it.
         eventually(Duration::from_secs(30), || {
             received_lines(&gated)
                 .iter()
-                .any(|l| l.contains("burst-1043"))
+                .any(|l| l.contains(&newest))
                 .then_some(())
         });
         let lines = received_lines(&gated);
