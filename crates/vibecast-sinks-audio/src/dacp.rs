@@ -1,5 +1,5 @@
 //! Authenticated loopback/LAN HTTP DACP remote-control server and mDNS
-//! `_dacp._tcp.local.` advertisement for AirPlay receivers (parity with `dacp.py`).
+//! `_dacp._tcp.local.` advertisement for AirPlay receivers.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -21,11 +21,22 @@ use vibecast_audio_common::{
     GuardedListener,
 };
 
+use crate::state::SinkError;
+
 /// Incoming DACP callbacks forwarded into `AirPlaySink`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DacpAction {
-    Control(&'static str),
-    Volume { level: f64, muted: bool },
+    Play,
+    Pause,
+    PlayPause,
+    Stop,
+    VolumeUp,
+    VolumeDown,
+    MuteToggle,
+    /// The speaker was muted; its level is not known.
+    Mute,
+    /// The speaker was set to this level (`0.0..=1.0`).
+    SetVolume(f64),
 }
 
 pub type DacpCallback = Arc<dyn Fn(DacpAction) + Send + Sync>;
@@ -47,12 +58,26 @@ struct DacpState {
     callback: DacpCallback,
 }
 
-/// Ephemeral DACP HTTP server + mDNS advertisement paired with a single
-/// `cliairplay` instance via `--dacp` and `--activeremote`.
+/// An mDNS advertisement, withdrawn when dropped.
+struct Advertisement {
+    daemon: ServiceDaemon,
+    fullname: String,
+}
+
+impl Drop for Advertisement {
+    fn drop(&mut self) {
+        let _ = self.daemon.unregister(&self.fullname);
+        let _ = self.daemon.shutdown();
+    }
+}
+
+/// Ephemeral DACP HTTP server + mDNS advertisement for a single `cliairplay`
+/// instance, which gets its token via `--activeremote` and, if the target has a
+/// device id, its id via `--dacp`.
 pub struct DacpServer {
     active_remote: String,
-    mdns_fullname: String,
-    mdns: Mutex<Option<ServiceDaemon>>,
+    port: u16,
+    advertisement: Mutex<Option<Advertisement>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -60,7 +85,7 @@ pub struct DacpServer {
 impl std::fmt::Debug for DacpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DacpServer")
-            .field("mdns_fullname", &self.mdns_fullname)
+            .field("port", &self.port)
             .finish()
     }
 }
@@ -73,13 +98,6 @@ impl Drop for DacpServer {
         if let Some(task) = self.task.lock().unwrap().take() {
             task.abort();
         }
-        if let Some(daemon) = self.mdns.lock().unwrap().take() {
-            let fullname = self.mdns_fullname.clone();
-            std::thread::spawn(move || {
-                let _ = daemon.unregister(&fullname);
-                let _ = daemon.shutdown();
-            });
-        }
     }
 }
 
@@ -91,7 +109,7 @@ impl DacpServer {
         target_host: &str,
         target_port: u16,
         callback: DacpCallback,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SinkError> {
         let dacp_id = dacp_id.into();
         let peer_ips = resolve_peer_ips(target_host, target_port).await?;
         let trimmed_target = target_host.trim();
@@ -154,14 +172,16 @@ impl DacpServer {
         .map_err(|e| format!("failed building DACP mDNS ServiceInfo: {e}"))?;
         let fullname = info.get_fullname().to_string();
 
-        let mdns = tokio::task::spawn_blocking(move || -> Result<ServiceDaemon, String> {
-            let mdns =
+        // If `start` is cancelled meanwhile, the dropped result withdraws the record.
+        let advertisement = tokio::task::spawn_blocking(move || {
+            let daemon =
                 ServiceDaemon::new().map_err(|e| format!("failed starting mDNS daemon: {e}"))?;
-            if let Err(err) = mdns.register(info) {
-                let _ = mdns.shutdown();
-                return Err(format!("DACP mDNS advertisement failed: {err}"));
-            }
-            Ok(mdns)
+            let advertisement = Advertisement { daemon, fullname };
+            advertisement
+                .daemon
+                .register(info)
+                .map_err(|e| format!("DACP mDNS advertisement failed: {e}"))?;
+            Ok::<_, String>(advertisement)
         })
         .await
         .map_err(|e| format!("DACP mDNS setup task failed: {e}"))??;
@@ -187,8 +207,8 @@ impl DacpServer {
 
         Ok(Self {
             active_remote,
-            mdns_fullname: fullname,
-            mdns: Mutex::new(Some(mdns)),
+            port: bound_port,
+            advertisement: Mutex::new(Some(advertisement)),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             task: Mutex::new(Some(task)),
         })
@@ -200,28 +220,25 @@ impl DacpServer {
         &self.active_remote
     }
 
-    /// Shut down mDNS advertisement and HTTP server cleanly.
+    /// Stop the HTTP server, waiting up to 2 s, then withdraw the mDNS advertisement.
     pub async fn close(&self) {
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
         let task = self.task.lock().unwrap().take();
-        if let Some(t) = task {
-            let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+        if let Some(mut t) = task {
+            if tokio::time::timeout(Duration::from_secs(2), &mut t)
+                .await
+                .is_err()
+            {
+                t.abort();
+            }
         }
-        let mdns = self.mdns.lock().unwrap().take();
-        let fullname = self.mdns_fullname.clone();
-        if let Some(daemon) = mdns {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = daemon.unregister(&fullname);
-                let _ = daemon.shutdown();
-            })
-            .await;
-        }
+        drop(self.advertisement.lock().unwrap().take());
     }
 }
 
-async fn resolve_peer_ips(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+async fn resolve_peer_ips(host: &str, port: u16) -> Result<Vec<IpAddr>, SinkError> {
     if let Some(ip) = parse_ip_ignoring_zone(host) {
         return Ok(vec![normalize_ip(ip)]);
     }
@@ -232,7 +249,7 @@ async fn resolve_peer_ips(host: &str, port: u16) -> Result<Vec<IpAddr>, String> 
         .collect();
     let ips: Vec<IpAddr> = addrs.into_iter().map(|s| normalize_ip(s.ip())).collect();
     if ips.is_empty() {
-        return Err(format!("AirPlay peer {host} resolved to no addresses"));
+        return Err(format!("AirPlay peer {host} resolved to no addresses").into());
     }
     Ok(ips)
 }
@@ -256,15 +273,15 @@ async fn handle_dacp(
     }
 
     match command.as_str() {
-        "play" => (state.callback)(DacpAction::Control("play")),
-        "pause" => (state.callback)(DacpAction::Control("pause")),
-        "playpause" => (state.callback)(DacpAction::Control("toggle_play_pause")),
-        "stop" => (state.callback)(DacpAction::Control("stop")),
-        "nextitem" => (state.callback)(DacpAction::Control("next")),
-        "previtem" => (state.callback)(DacpAction::Control("previous")),
-        "mutetoggle" => (state.callback)(DacpAction::Control("mutetoggle")),
-        "volumeup" => (state.callback)(DacpAction::Control("volumeup")),
-        "volumedown" => (state.callback)(DacpAction::Control("volumedown")),
+        "play" => (state.callback)(DacpAction::Play),
+        "pause" => (state.callback)(DacpAction::Pause),
+        "playpause" => (state.callback)(DacpAction::PlayPause),
+        "stop" => (state.callback)(DacpAction::Stop),
+        "mutetoggle" => (state.callback)(DacpAction::MuteToggle),
+        "volumeup" => (state.callback)(DacpAction::VolumeUp),
+        "volumedown" => (state.callback)(DacpAction::VolumeDown),
+        // A sink has no queue to move in.
+        "nextitem" | "previtem" => return StatusCode::NOT_IMPLEMENTED,
         "setproperty" => {
             if let Some(raw_db) = query.get("dmcp.device-volume") {
                 let Ok(db) = raw_db.parse::<f64>() else {
@@ -274,15 +291,9 @@ async fn handle_dacp(
                     return StatusCode::BAD_REQUEST;
                 }
                 if (db - (-144.0)).abs() < 1e-6 {
-                    (state.callback)(DacpAction::Volume {
-                        level: 0.0,
-                        muted: true,
-                    });
+                    (state.callback)(DacpAction::Mute);
                 } else if (-30.0..=0.0).contains(&db) {
-                    (state.callback)(DacpAction::Volume {
-                        level: ((db + 30.0) / 30.0).clamp(0.0, 1.0),
-                        muted: false,
-                    });
+                    (state.callback)(DacpAction::SetVolume((db + 30.0) / 30.0));
                 } else {
                     return StatusCode::BAD_REQUEST;
                 }
@@ -293,10 +304,7 @@ async fn handle_dacp(
                 if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
                     return StatusCode::BAD_REQUEST;
                 }
-                (state.callback)(DacpAction::Volume {
-                    level: pct / 100.0,
-                    muted: false,
-                });
+                (state.callback)(DacpAction::SetVolume(pct / 100.0));
             }
         }
         _ => return StatusCode::NOT_FOUND,
@@ -320,91 +328,76 @@ mod tests {
                 rec_clone.lock().unwrap().push(action);
             }),
         )
-        .await;
-        if let Ok(srv) = server {
-            let token = srv.active_remote().to_string();
-            assert!(!token.is_empty());
-            srv.close().await;
-        }
-
-        let rec2 = Arc::clone(&received);
-        let st = Arc::new(DacpState {
-            peers: vec!["127.0.0.1".parse().unwrap()],
-            active_remote: "424242".into(),
-            callback: Arc::new(move |action| {
-                rec2.lock().unwrap().push(action);
-            }),
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let peer_ips = st.peers.clone();
-        let app = Router::new()
-            .route("/ctrl-int/1/{command}", get(handle_dacp))
-            .with_state(st);
-        let guarded = GuardedListener::new(
-            listener,
-            16,
-            Duration::from_secs(10),
-            Duration::from_secs(5),
-            Some(Duration::from_secs(30)),
-            Some(peer_ips),
-        );
-        let h = tokio::spawn(async move {
-            let _ = axum::serve(
-                guarded,
-                app.into_make_service_with_connect_info::<DacpPeerAddr>(),
-            )
-            .await;
-        });
-
+        .await
+        .unwrap();
         let client = reqwest::Client::new();
-        let bad = client
-            .get(format!("http://127.0.0.1:{port}/ctrl-int/1/pause"))
-            .header("Active-Remote", "wrong")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad.status(), 403);
-
-        let ok = client
-            .get(format!("http://127.0.0.1:{port}/ctrl-int/1/pause"))
-            .header("Active-Remote", "424242")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ok.status(), 204);
-
-        let vol = client
-            .get(format!(
-                "http://127.0.0.1:{port}/ctrl-int/1/setproperty?dmcp.device-volume=-15"
-            ))
-            .header("Active-Remote", "424242")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(vol.status(), 204);
-
-        let bad_vol = client
-            .get(format!(
-                "http://127.0.0.1:{port}/ctrl-int/1/setproperty?dmcp.volume=150"
-            ))
-            .header("Active-Remote", "424242")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_vol.status(), 400);
-
-        h.abort();
-        let got = received.lock().unwrap();
+        let request = |command: &str, token: &str| {
+            client
+                .get(format!(
+                    "http://127.0.0.1:{}/ctrl-int/1/{command}",
+                    server.port
+                ))
+                .header("Active-Remote", token)
+                .send()
+        };
+        let token = server.active_remote();
+        assert_eq!(request("pause", "wrong").await.unwrap().status(), 403);
+        for (command, status) in [
+            ("pause", 204),
+            ("setproperty?dmcp.device-volume=-15", 204),
+            ("setproperty?dmcp.device-volume=-144", 204),
+            ("setproperty?dmcp.device-volume=-31", 400),
+            ("setproperty?dmcp.volume=150", 400),
+            ("nextitem", 501),
+            ("play", 204),
+            ("playpause", 204),
+            ("stop", 204),
+            ("mutetoggle", 204),
+            ("volumeup", 204),
+            ("volumedown", 204),
+            ("setproperty?dmcp.volume=25", 204),
+        ] {
+            let resp = request(command, token).await.unwrap();
+            assert_eq!(resp.status(), status, "{command}");
+        }
         assert_eq!(
-            got.as_slice(),
+            received.lock().unwrap().as_slice(),
             &[
-                DacpAction::Control("pause"),
-                DacpAction::Volume {
-                    level: 0.5,
-                    muted: false
-                }
+                DacpAction::Pause,
+                DacpAction::SetVolume(0.5),
+                DacpAction::Mute,
+                DacpAction::Play,
+                DacpAction::PlayPause,
+                DacpAction::Stop,
+                DacpAction::MuteToggle,
+                DacpAction::VolumeUp,
+                DacpAction::VolumeDown,
+                DacpAction::SetVolume(0.25),
             ]
         );
+        server.close().await;
+        assert!(request("pause", token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dacp_refuses_the_right_token_from_another_address() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&received);
+        let state = Arc::new(DacpState {
+            peers: vec!["192.168.1.50".parse().unwrap()],
+            active_remote: "1234".into(),
+            callback: Arc::new(move |action| rec_clone.lock().unwrap().push(action)),
+        });
+        for (peer, status) in [("192.168.1.51:9", 403), ("192.168.1.50:9", 204)] {
+            let answer = handle_dacp(
+                ConnectInfo(DacpPeerAddr(peer.parse().unwrap())),
+                Path("play".into()),
+                Query(HashMap::new()),
+                HeaderMap::from_iter([("Active-Remote".parse().unwrap(), "1234".parse().unwrap())]),
+                State(Arc::clone(&state)),
+            );
+            assert_eq!(answer.await.into_response().status(), status, "{peer}");
+        }
+        assert_eq!(received.lock().unwrap().as_slice(), &[DacpAction::Play]);
     }
 }

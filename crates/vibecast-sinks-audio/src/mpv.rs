@@ -1765,7 +1765,8 @@ mod tests {
             .stdout(Stdio::piped());
         let mut child = PlayerProcess::spawn(&mut cmd).unwrap();
         let player = read_pid_file(&mut child).await;
-        assert!(is_sleeping(&player));
+        // `/proc/PID/cmdline` is empty for a moment while `sleep` starts.
+        crate::upnp::tests::wait_until("the player", || is_sleeping(&player)).await;
         let sink = MpvSink::new("mpv");
         sink.runtime.lock().await.child = Some(child);
         sink.shutdown().await;

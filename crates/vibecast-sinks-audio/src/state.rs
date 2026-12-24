@@ -25,7 +25,7 @@ pub fn is_trusted_loopback_origin(
 /// Why a sink could not carry out a command.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SinkError {
-    /// The output's player cannot run, so no stream would play.
+    /// The output or its player cannot run or fails, so no stream would play.
     #[error("{0}")]
     OutputUnavailable(String),
     /// Anything else. After a failed LOAD, another stream may still play.
@@ -182,6 +182,17 @@ impl SinkProxySlot {
         *self.active_grant.lock().unwrap() = Some(grant_guard);
         Ok(proxy_url)
     }
+}
+
+/// As much of `text` as fits into `max_bytes`.
+pub(crate) fn truncated(text: &str, max_bytes: usize) -> &str {
+    let end = text
+        .char_indices()
+        .map(|(start, c)| start + c.len_utf8())
+        .take_while(|&end| end <= max_bytes)
+        .last()
+        .unwrap_or(0);
+    &text[..end]
 }
 
 /// Protocol-neutral metadata forwarded to concrete audio backends on `Load`.

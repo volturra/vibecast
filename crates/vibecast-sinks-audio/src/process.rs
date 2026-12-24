@@ -4,11 +4,11 @@
 use std::process::ExitStatus;
 
 use rustix::process::{kill_process_group, test_kill_process_group, Pid, Signal};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 /// A player that takes its whole process group with it: on [`Self::kill`], on
-/// drop, and when [`Self::try_wait`] finds that it has exited. Only
-/// [`Self::wait`] leaves the rest of the group to the caller.
+/// drop, after [`Self::finish`], and when [`Self::try_wait`] finds that it has
+/// exited. Only [`Self::wait`] leaves the rest of the group to the caller.
 pub(crate) struct PlayerProcess(Child);
 
 impl PlayerProcess {
@@ -38,12 +38,29 @@ impl PlayerProcess {
         let _ = self.wait().await;
     }
 
-    #[cfg(test)]
-    pub(crate) fn stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+    /// Wait for the player to exit, then end what it left running.
+    pub(crate) async fn finish(&mut self) -> std::io::Result<ExitStatus> {
+        let pid = self.id();
+        let status = self.wait().await;
+        if let Some(pid) = pid {
+            let _ = signal_group(pid, Signal::KILL);
+        }
+        status
+    }
+
+    pub(crate) fn stdin(&mut self) -> Option<ChildStdin> {
+        self.0.stdin.take()
+    }
+
+    pub(crate) fn stdout(&mut self) -> Option<ChildStdout> {
         self.0.stdout.take()
     }
 
-    fn kill_group(&self) {
+    pub(crate) fn stderr(&mut self) -> Option<ChildStderr> {
+        self.0.stderr.take()
+    }
+
+    pub(crate) fn kill_group(&self) {
         // No id once the child is reaped: the pid may belong to another process.
         if let Some(pid) = self.id() {
             let _ = signal_group(pid, Signal::KILL);

@@ -32,7 +32,8 @@ use vibecast_sdk::MediaProcessor;
 use vibecast_sinks_audio::{
     discover_airplay, discover_dlna, discover_sonos, validate_target_host, AirPlayOptions,
     AirPlaySink, AirPlayTarget, AudioBackend, CommandSink, DiscoveredAirPlayDevice,
-    DiscoveredDlnaDevice, DiscoveredSonosDevice, DlnaSink, MpvSink, SinkDriver, SonosSink,
+    DiscoveredDlnaDevice, DiscoveredSonosDevice, DlnaSink, MpvSink, SinkDriver, SinkError,
+    SonosSink,
 };
 
 use crate::config::{resolve_secret, AudioDaemonConfig, SinkEntry};
@@ -206,7 +207,11 @@ fn clamp_discovery_timeout(raw: f64) -> Duration {
 }
 
 /// The devices found, or none and a note in `failed`.
-fn found_or_note<T>(kind: &str, res: Result<Vec<T>, String>, failed: &mut Vec<String>) -> Vec<T> {
+fn found_or_note<T>(
+    kind: &str,
+    res: Result<Vec<T>, SinkError>,
+    failed: &mut Vec<String>,
+) -> Vec<T> {
     res.unwrap_or_else(|err| {
         failed.push(format!("{kind}: {err}"));
         Vec::new()
@@ -522,6 +527,7 @@ async fn register_configured_sink(
             port,
             protocol,
             device_id,
+            txt,
             credentials,
             credentials_file,
             legacy_secret,
@@ -564,7 +570,7 @@ async fn register_configured_sink(
                 legacy_secret,
                 password,
                 interface: interface.clone(),
-                ..AirPlayTarget::default()
+                txt: txt.clone(),
             };
             let mut options = AirPlayOptions {
                 cliairplay_bin: cliairplay_bin.clone(),
@@ -770,10 +776,16 @@ pub fn render_discovery_toml(
                 "protocol = {}\n",
                 toml_quote(target.protocol.as_str())
             ));
-            out.push_str(&format!(
-                "device_id = {}\n\n",
-                toml_quote(&target.device_id)
-            ));
+            out.push_str(&format!("device_id = {}\n", toml_quote(&target.device_id)));
+            if !target.txt.is_empty() {
+                let records: Vec<String> = target
+                    .txt
+                    .iter()
+                    .map(|(key, value)| format!("{} = {}", toml_quote(key), toml_quote(value)))
+                    .collect();
+                out.push_str(&format!("txt = {{ {} }}\n", records.join(", ")));
+            }
+            out.push('\n');
         }
     }
     out
@@ -885,7 +897,7 @@ mod tests {
                 host: "bedroom.local".into(),
                 address: "192.168.1.50".into(),
                 port: 7000,
-                properties: BTreeMap::new(),
+                properties: BTreeMap::from([("am".into(), "Audio\"5,1".into())]),
             }),
         }];
 
@@ -895,6 +907,24 @@ mod tests {
         assert_eq!(parsed.sinks.len(), 4);
         assert_eq!(parsed.sinks[0].id(), "sonos-office");
         assert_eq!(parsed.sinks[1].id(), "sonos-office-2");
+        let SinkEntry::Airplay { txt, .. } = &parsed.sinks[3] else {
+            panic!("the last sink is the AirPlay one");
+        };
+        assert_eq!(txt["am"], "Audio\"5,1");
+        parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn long_names_of_devices_give_a_valid_config() {
+        let xml = format!(
+            "<device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>\
+             <friendlyName>{0}</friendlyName><modelName>{0}</modelName></device>",
+            "x".repeat(300)
+        );
+        let url = "http://192.168.1.42/desc.xml";
+        let device = vibecast_sinks_audio::parse_dlna_renderer(&xml, url).unwrap();
+        let rendered = render_discovery_toml(&[], &[device.clone(), device], &[]);
+        let parsed: AudioDaemonConfig = toml::from_str(&rendered).unwrap();
         parsed.validate().unwrap();
     }
 
