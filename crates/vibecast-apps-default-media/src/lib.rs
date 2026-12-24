@@ -2,7 +2,7 @@
 //!
 //! Resolves direct HTTP(S) audio and video URLs sent by generic Cast senders
 //! (Home Assistant, Chrome, Pocket Casts, Jellyfin, etc.) into canonical
-//! [`PlaybackMedia`] for negotiation by the core `MediaPipeline`.
+//! [`PlaybackMedia`] for negotiation by the SDK's `MediaPipeline`.
 
 #![forbid(unsafe_code)]
 
@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use vibecast_sdk::{
-    normalize_stream_type, validate_outbound_dns, validate_outbound_url, AppContext, AppManifest,
-    AppProvider, AppSession, LaunchCredentials, LaunchError, LoadRequest, MediaImage,
+    base_mime, infer_container, normalize_stream_type, validate_outbound_url, AppContext,
+    AppManifest, AppProvider, AppSession, LaunchCredentials, LaunchError, LoadRequest,
     MediaResolveError, PlaybackMedia, PlaybackStream,
 };
 
@@ -25,8 +25,8 @@ pub struct DefaultMedia {
 
 impl DefaultMedia {
     /// Construct a [`DefaultMedia`] provider that blocks loopback, unspecified,
-    /// link-local, ULA, CGNAT, broadcast, multicast, unresolvable DNS, and
-    /// credential-bearing URLs.
+    /// link-local, ULA, CGNAT, broadcast, multicast, and credential-bearing
+    /// URLs.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -34,7 +34,8 @@ impl DefaultMedia {
         }
     }
 
-    /// Construct a [`DefaultMedia`] provider that permits loopback URLs (for local tests).
+    /// Construct a [`DefaultMedia`] provider that permits loopback URLs. The
+    /// receiver must permit them too (`allow_loopback_proxy`).
     #[must_use]
     pub fn allowing_loopback() -> Self {
         Self {
@@ -64,17 +65,34 @@ struct DefaultMediaSession {
     allow_loopback: bool,
 }
 
-async fn validate_media_url(
-    raw: &str,
-    allow_loopback: bool,
-) -> Result<(String, String), MediaResolveError> {
-    let parsed =
-        validate_outbound_url(raw, allow_loopback).map_err(MediaResolveError::invalid_request)?;
-    validate_outbound_dns(&parsed, allow_loopback)
-        .await
-        .map_err(MediaResolveError::invalid_request)?;
-    let path = parsed.path().to_string();
-    Ok((parsed.to_string(), path))
+/// An `.opus` file is Ogg. Browsers do not play `audio/opus`, the type of the
+/// bare codec.
+const OGG_OPUS: &str = "audio/ogg; codecs=opus";
+
+/// The type to give the player for media a sender calls `given`. Empty if it is
+/// unknown, so the player detects it.
+fn content_type_for(given: &str, path: &str) -> String {
+    let inferred = infer_mime_from_path(path);
+    let base = base_mime(given).to_ascii_lowercase();
+    // Senders also send "music" or a generic type.
+    if !base.contains('/') || base.ends_with("/octet-stream") || base.ends_with("/*") {
+        return inferred.unwrap_or_default().to_string();
+    }
+    // The receiver proxies a playlist URL as a playlist whatever its type says.
+    let is_playlist = |mime: &str| matches!(infer_container(mime), Some("hls" | "dash"));
+    if let Some(playlist) = inferred.filter(|mime| is_playlist(mime) && !is_playlist(&base)) {
+        return playlist.to_string();
+    }
+    // Senders often call an `.opus` file just Ogg, which hides the codec.
+    let names_no_codec =
+        infer_container(&base) == Some("ogg") && !given.to_ascii_lowercase().contains("codecs");
+    if base == "audio/opus" && inferred == Some("video/webm") {
+        return "audio/webm; codecs=opus".to_string();
+    }
+    if base == "audio/opus" || (inferred == Some(OGG_OPUS) && names_no_codec) {
+        return OGG_OPUS.to_string();
+    }
+    given.to_string()
 }
 
 fn infer_mime_from_path(path: &str) -> Option<&'static str> {
@@ -90,7 +108,7 @@ fn infer_mime_from_path(path: &str) -> Option<&'static str> {
         "m4a" => Some("audio/mp4"),
         "aac" => Some("audio/aac"),
         "ogg" | "oga" => Some("audio/ogg"),
-        "opus" => Some("audio/opus"),
+        "opus" => Some(OGG_OPUS),
         "mp4" | "m4v" => Some("video/mp4"),
         "webm" => Some("video/webm"),
         "m3u8" => Some("application/vnd.apple.mpegurl"),
@@ -120,24 +138,23 @@ impl AppSession for DefaultMediaSession {
             ));
         }
 
-        let (validated_url, validated_path) =
-            validate_media_url(raw_url, self.allow_loopback).await?;
+        // The receiver also checks where the host name leads.
+        let url = validate_outbound_url(raw_url, self.allow_loopback)
+            .map_err(MediaResolveError::invalid_request)?;
 
-        let content_type = if request.media.content_type.trim().is_empty() {
-            infer_mime_from_path(&validated_path)
-                .unwrap_or("application/octet-stream")
-                .to_string()
-        } else {
-            request.media.content_type.trim().to_string()
-        };
+        let content_type = content_type_for(request.media.content_type.trim(), url.path());
 
         let mut media = PlaybackMedia::new(
             ctx.session_id.clone(),
-            vec![PlaybackStream::url(validated_url.clone(), content_type)],
+            vec![PlaybackStream::url(url.clone(), content_type)],
             normalize_stream_type(request.media.stream_type),
         );
         media.content_id = if request.media.content_id.trim().is_empty() {
-            Some(validated_url)
+            // Every sender sees the id, and the query may hold an access token.
+            let mut id = url;
+            id.set_query(None);
+            id.set_fragment(None);
+            Some(id.into())
         } else {
             Some(request.media.content_id.clone())
         };
@@ -153,18 +170,7 @@ impl AppSession for DefaultMediaSession {
             media.album_name = meta.album_name.clone();
             media.track_number = meta.track_number;
             media.disc_number = meta.disc_number;
-            for img in &meta.images {
-                match validate_media_url(&img.url, self.allow_loopback).await {
-                    Ok((validated_img, _)) => media.images.push(MediaImage {
-                        url: validated_img,
-                        height: img.height,
-                        width: img.width,
-                    }),
-                    Err(error) => {
-                        tracing::debug!(url = %img.url, reason = %error.reason(), "dropping invalid metadata image URL");
-                    }
-                }
-            }
+            media.images = meta.images.clone();
         }
         Ok(media)
     }
@@ -173,7 +179,9 @@ impl AppSession for DefaultMediaSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibecast_sdk::{MediaInfo, MediaMetadata, NoopSenderChannel, ReceiverContext, StreamType};
+    use vibecast_sdk::{
+        MediaImage, MediaInfo, MediaMetadata, NoopSenderChannel, ReceiverContext, StreamType,
+    };
 
     fn test_ctx() -> AppContext {
         AppContext::new(
@@ -248,33 +256,21 @@ mod tests {
                     album_name: Some("Album Name".into()),
                     track_number: Some(2),
                     disc_number: Some(1),
-                    images: vec![
-                        MediaImage {
-                            url: "https://93.184.216.34/cover.jpg".into(),
-                            height: None,
-                            width: None,
-                        },
-                        MediaImage {
-                            url: "javascript:alert(1)".into(),
-                            height: None,
-                            width: None,
-                        },
-                        MediaImage {
-                            url: "http://[fd00:ec2::254]/cover.jpg".into(),
-                            height: None,
-                            width: None,
-                        },
-                    ],
+                    images: vec![MediaImage {
+                        url: "https://93.184.216.34/cover.jpg".into(),
+                        height: None,
+                        width: None,
+                    }],
                     ..MediaMetadata::default()
                 }),
                 duration: Some(12.5),
-                custom_data: None,
+                custom_data: Some("data".into()),
                 content_url: None,
                 media_category: None,
                 start_absolute_time: None,
                 is_live_media: None,
             },
-            autoplay: true,
+            autoplay: false,
             current_time: 1.5,
             custom_data: None,
         };
@@ -296,12 +292,51 @@ mod tests {
         assert_eq!(resolved.disc_number, Some(1));
         assert_eq!(resolved.duration, Some(12.5));
         assert_eq!(resolved.start_time, 1.5);
+        assert!(!resolved.autoplay);
+        assert_eq!(resolved.custom_data, request.media.custom_data);
         assert_eq!(resolved.images.len(), 1);
         assert_eq!(resolved.images[0].url, "https://93.184.216.34/cover.jpg");
     }
 
     #[tokio::test]
-    async fn rejects_ssrf_credentials_unresolvable_dns_and_infers_mime_from_extension() {
+    async fn the_content_type_is_kept_inferred_or_left_empty() {
+        let ctx = test_ctx();
+        let session = DefaultMedia::new()
+            .launch(&ctx, LaunchCredentials::default())
+            .await
+            .unwrap();
+        for (path, given, expected) in [
+            ("radio.mp3", "music", "audio/mpeg"),
+            ("radio.mp3", "Application/Octet-Stream", "audio/mpeg"),
+            ("radio.mp3", "audio/*", "audio/mpeg"),
+            ("song.opus", "", "audio/ogg; codecs=opus"),
+            ("song.opus", "audio/ogg", "audio/ogg; codecs=opus"),
+            (
+                "song.opus",
+                "audio/ogg; Codecs=vorbis",
+                "audio/ogg; Codecs=vorbis",
+            ),
+            ("song.ogg", "audio/ogg", "audio/ogg"),
+            ("stream", "", ""),
+            ("stream", "audio/opus", "audio/ogg; codecs=opus"),
+            ("song.webm", "audio/opus", "audio/webm; codecs=opus"),
+            ("stream", "audio/aacp", "audio/aacp"),
+            ("show.m3u8", "audio/mpeg", "application/vnd.apple.mpegurl"),
+            ("show.m3u8", "audio/x-mpegurl", "audio/x-mpegurl"),
+            (
+                "radio.mp3",
+                "audio/ogg; codecs=opus",
+                "audio/ogg; codecs=opus",
+            ),
+        ] {
+            let request = req_with(&format!("https://93.184.216.34/{path}"), given, Vec::new());
+            let media = session.resolve_media(&ctx, &request).await.unwrap();
+            assert_eq!(media.streams[0].content_type, expected, "{path} {given}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_ssrf_credentials_and_infers_mime_from_extension() {
         let ctx = test_ctx();
         let session = DefaultMedia::new()
             .launch(&ctx, LaunchCredentials::default())
@@ -321,7 +356,6 @@ mod tests {
             "http://[::1]/local",
             "http://[::ffff:127.0.0.1]/mapped",
             "https://user:pass@93.184.216.34/audio.mp3",
-            "https://unresolvable.invalid/audio.mp3",
         ] {
             let req = req_with(bad, "audio/mpeg", Vec::new());
             assert!(
@@ -338,6 +372,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(inferred.streams[0].content_type, "audio/mpeg");
+
+        // `contentUrl` wins, and its token stays out of the id all senders see.
+        let mut request = req_with("", "", Vec::new());
+        request.media.content_url = Some("https://93.184.216.34/a.mp3?token=1#t".into());
+        for (content_id, expected) in [("", "https://93.184.216.34/a.mp3"), ("ep-1", "ep-1")] {
+            request.media.content_id = content_id.into();
+            let media = session.resolve_media(&ctx, &request).await.unwrap();
+            assert_eq!(
+                media.streams[0].source.as_url(),
+                request.media.content_url.as_deref()
+            );
+            assert_eq!(media.content_id.as_deref(), Some(expected));
+        }
 
         let loopback_session = DefaultMedia::allowing_loopback()
             .launch(&ctx, LaunchCredentials::default())

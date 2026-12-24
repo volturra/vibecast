@@ -89,6 +89,12 @@ pub struct PlaybackMediaPayload {
     /// Display subtitle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
+    /// Track artist (music).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    /// Album name (music).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_name: Option<String>,
     /// Poster / artwork images.
     #[serde(default)]
     pub images: Vec<MediaImage>,
@@ -113,6 +119,8 @@ impl Default for PlaybackMediaPayload {
             stream_type: StreamType::default(),
             title: None,
             subtitle: None,
+            artist: None,
+            album_name: None,
             images: Vec::new(),
             duration: None,
             autoplay: true,
@@ -137,6 +145,7 @@ fn empty_object() -> Value {
     rename_all = "lowercase",
     rename_all_fields = "camelCase"
 )]
+#[allow(clippy::large_enum_variant)] // queues of commands are short, so the size doesn't matter
 pub enum PlayerCommand {
     /// Load and prepare media.
     Load {

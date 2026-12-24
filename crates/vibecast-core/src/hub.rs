@@ -53,6 +53,7 @@ use vibecast_settings::PlayerSettings;
 use crate::coordinator::{loading_media_info, media_info, Coordinator};
 use crate::identity::DeviceIdentity;
 use crate::jobs::AppJob;
+use crate::media_urls::check_media_urls;
 use crate::outbox::PlayerOutbox;
 use crate::pipeline::{MediaPipeline, ProcessingContext};
 use crate::proxy::{
@@ -597,7 +598,8 @@ impl DeviceHub {
         }
     }
 
-    /// Enable or disable loopback targets for proxy and media-pipeline HTTP clients.
+    /// Allow loopback targets in the stream and artwork URLs that apps return, and
+    /// for the proxy and media-pipeline HTTP clients.
     #[must_use]
     pub fn with_loopback_proxy(mut self, allow: bool) -> Self {
         self.allow_loopback_proxy = allow;
@@ -1666,12 +1668,14 @@ impl DeviceHub {
             http: http.outbound,
         });
         let pipeline = self.pipeline.clone();
+        let allow_loopback = self.allow_loopback_proxy;
         let tx = self.self_tx.clone();
         let session_id = session_id.to_string();
         let has_entered = entered.clone();
         let task = tokio::spawn(async move {
             let prepare = async {
-                let media = resolve.await?;
+                let mut media = resolve.await?;
+                check_media_urls(&mut media, allow_loopback).await?;
                 let context = context
                     .ok_or_else(|| MediaResolveError::internal("HTTP_CLIENT_UNAVAILABLE"))?;
                 has_entered.store(true, Ordering::Release);
@@ -1916,6 +1920,8 @@ impl DeviceHub {
         if let Some(position) = session.held_controls.position {
             media.start_time = position;
         }
+        // An app may copy a negative position from its sender.
+        media.start_time = media.start_time.max(0.0);
         let byte_sourced = media
             .streams
             .first()

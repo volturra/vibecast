@@ -3503,7 +3503,6 @@ dependencies = [
  "async-trait",
  "reqwest",
  "tokio",
- "tracing",
  "vibecast-sdk",
 ]
 
@@ -3543,10 +3542,12 @@ name = "vibecast-apps-svtplay"
 version = "0.4.2"
 dependencies = [
  "async-trait",
+ "futures-util",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
@@ -3953,6 +3954,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

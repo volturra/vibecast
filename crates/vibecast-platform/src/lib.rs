@@ -107,7 +107,8 @@ pub struct PlatformInputs {
     /// Additional [`MediaProcessor`] stages executed before the built-in
     /// `ProfileNegotiator` stage.
     pub media_processors: Vec<Arc<dyn MediaProcessor>>,
-    /// Allow proxy/pipeline HTTP fetches against loopback targets (disabled by default).
+    /// Allow loopback targets in media: the stream and artwork URLs that apps
+    /// return, and proxy/pipeline HTTP fetches (disabled by default).
     pub allow_loopback_proxy: bool,
 }
 
@@ -195,7 +196,7 @@ pub enum PlatformError {
     /// The derived `CAST-DEVICE-CAPABILITIES` header value was invalid.
     #[error("invalid CAST-DEVICE-CAPABILITIES header")]
     InvalidHeader(#[from] reqwest::header::InvalidHeaderValue),
-    /// Building the shared HTTP client failed.
+    /// Building an HTTP client failed.
     #[error("building HTTP client")]
     HttpClient(#[source] reqwest::Error),
     /// Starting the player bridge failed.
@@ -493,9 +494,9 @@ pub async fn run(
     })
     .await??;
 
-    // --- shared HTTP client (apps and proxies) ---
+    // --- HTTP client for startup requests (each player's apps get their own) ---
     let http_timeout = resolve_http_timeout(&config);
-    let http = build_http_client(&config, http_timeout)?;
+    let http = build_http_client(&config.cast.user_agent, http_timeout, Default::default())?;
 
     // --- certificates / identity provider (shared across every per-player receiver) ---
     let identity_provider =
@@ -504,7 +505,10 @@ pub async fn run(
     let resolver = CertResolver::new(&bundle)?;
 
     // --- apps (extra_apps can override built-in providers by app_key or app_id) ---
-    let registry = AppRegistry::new(merge_app_providers(build_app_providers(), extra_apps))?;
+    let registry = AppRegistry::new(merge_app_providers(
+        build_app_providers(allow_loopback_proxy),
+        extra_apps,
+    ))?;
     tracing::info!(
         apps = ?registry
             .all()
@@ -556,7 +560,6 @@ pub async fn run(
         bridge: bridge.clone(),
         registry,
         installation_id,
-        http,
         http_timeout,
         data_dir,
         model,
@@ -767,8 +770,14 @@ pub fn install_default_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-/// The compiled-in app providers.
-fn build_app_providers() -> Vec<Arc<dyn AppProvider>> {
+/// The compiled-in app providers. `allow_loopback` lets the default media app accept
+/// loopback URLs; it must match the hub's policy.
+fn build_app_providers(allow_loopback: bool) -> Vec<Arc<dyn AppProvider>> {
+    let default_media = if allow_loopback {
+        DefaultMedia::allowing_loopback()
+    } else {
+        DefaultMedia::new()
+    };
     vec![
         Arc::new(SvtPlay::new()),
         Arc::new(Tv4Play::new()),
@@ -778,7 +787,7 @@ fn build_app_providers() -> Vec<Arc<dyn AppProvider>> {
         Arc::new(YouTube::new()),
         Arc::new(Dazn::new()),
         Arc::new(AudibleApp::default()),
-        Arc::new(DefaultMedia::new()),
+        Arc::new(default_media),
     ]
 }
 
@@ -1045,10 +1054,15 @@ fn resolve_http_timeout(config: &Config) -> Duration {
     Duration::from_secs_f64(timeout_secs)
 }
 
-fn build_http_client(config: &Config, timeout: Duration) -> Result<reqwest::Client, PlatformError> {
+/// Build an app HTTP client that keeps its cookies in `jar`.
+fn build_http_client(
+    user_agent: &str,
+    timeout: Duration,
+    jar: Arc<reqwest::cookie::Jar>,
+) -> Result<reqwest::Client, PlatformError> {
     reqwest::Client::builder()
-        .user_agent(&config.cast.user_agent)
-        .cookie_store(true)
+        .user_agent(user_agent)
+        .cookie_provider(jar)
         // Request URLs can carry tokens, which a redirect must not pass on.
         .referer(false)
         .timeout(timeout)
@@ -1125,7 +1139,7 @@ mod tests {
 
     #[test]
     fn app_providers_are_registered() {
-        let providers = build_app_providers();
+        let providers = build_app_providers(false);
         let keys: Vec<&str> = providers.iter().map(|app| app.manifest().app_key).collect();
         assert!(keys.contains(&"svtplay"));
         assert!(keys.contains(&"tv4play"));
@@ -1135,6 +1149,34 @@ mod tests {
         assert!(keys.contains(&"dazn"));
         assert!(keys.contains(&"audible"));
         assert!(keys.contains(&"default_media"));
+    }
+
+    #[tokio::test]
+    async fn default_media_follows_the_loopback_policy_of_the_receiver() {
+        let request: vibecast_sdk::LoadRequest = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "media": { "contentId": "http://127.0.0.1:8123/tts.mp3", "contentType": "audio/mpeg" },
+        }))
+        .unwrap();
+        for allow_loopback in [false, true] {
+            let registry = AppRegistry::new(build_app_providers(allow_loopback)).unwrap();
+            let app = registry.get("CC1AD845").unwrap();
+            let ctx = vibecast_sdk::AppContext::new(
+                "s",
+                "s",
+                "CC1AD845",
+                reqwest::Client::new(),
+                vibecast_sdk::ReceiverContext::new("Hall", "Cast Audio", "d", PathBuf::new()),
+                Arc::new(vibecast_sdk::NoopSenderChannel),
+            );
+            let session = app
+                .provider
+                .launch(&ctx, vibecast_sdk::LaunchCredentials::default())
+                .await
+                .unwrap();
+            let resolved = session.resolve_media(&ctx, &request).await;
+            assert_eq!(resolved.is_ok(), allow_loopback);
+        }
     }
 
     #[tokio::test]
@@ -1198,7 +1240,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/first?token=secret", server.local_addr().unwrap());
-        let client = build_http_client(&Config::default(), Duration::from_secs(5)).unwrap();
+        let client = build_http_client("", Duration::from_secs(5), Arc::default()).unwrap();
         let request = tokio::spawn(client.get(url).send());
         let mut received = String::new();
         for reply in ["302 Found\r\nLocation: /second", "200 OK"] {
@@ -1213,6 +1255,27 @@ mod tests {
         assert!(request.await.unwrap().unwrap().status().is_success());
         assert!(received.starts_with("GET /second "), "{received}");
         assert!(!received.contains("secret"), "{received}");
+    }
+
+    #[tokio::test]
+    async fn clients_with_the_same_jar_share_their_cookies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let jar = Arc::<reqwest::cookie::Jar>::default();
+        let mut received = String::new();
+        for _ in 0..2 {
+            let client = build_http_client("", Duration::from_secs(5), jar.clone()).unwrap();
+            let request = tokio::spawn(client.get(&url).send());
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let length = stream.read(&mut buffer).await.unwrap();
+            received = String::from_utf8_lossy(&buffer[..length]).to_ascii_lowercase();
+            let reply = b"HTTP/1.1 200 OK\r\nSet-Cookie: signed-in=yes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(reply).await.unwrap();
+            assert!(request.await.unwrap().unwrap().status().is_success());
+        }
+        assert!(received.contains("cookie: signed-in=yes"), "{received}");
     }
 
     fn temp_data_dir(label: &str) -> PathBuf {
@@ -1376,7 +1439,8 @@ mod tests {
             }
         }
 
-        let merged = merge_app_providers(build_app_providers(), vec![Arc::new(OverrideDefault)]);
+        let merged =
+            merge_app_providers(build_app_providers(false), vec![Arc::new(OverrideDefault)]);
         let registry = AppRegistry::new(merged).unwrap();
         let entry = registry.get("CC1AD845").unwrap();
         assert_eq!(entry.manifest.app_key, "custom_default");
@@ -1385,7 +1449,7 @@ mod tests {
 
     #[test]
     fn youtube_music_app_id_launches_the_youtube_provider() {
-        let registry = AppRegistry::new(build_app_providers()).unwrap();
+        let registry = AppRegistry::new(build_app_providers(false)).unwrap();
         for app_id in ["233637DE", "2DB7CC49"] {
             assert_eq!(registry.get(app_id).unwrap().manifest.app_key, "youtube");
         }
@@ -1449,7 +1513,8 @@ mod tests {
 
     #[test]
     fn spotify_app_is_registered_in_builtin_providers() {
-        let registry = AppRegistry::new(build_app_providers()).expect("valid builtin registry");
+        let registry =
+            AppRegistry::new(build_app_providers(false)).expect("valid builtin registry");
         let app = registry
             .get("CC32E753")
             .expect("Spotify app CC32E753 must be registered");
@@ -1462,7 +1527,8 @@ mod tests {
 
     #[test]
     fn audible_app_is_registered_in_builtin_providers() {
-        let registry = AppRegistry::new(build_app_providers()).expect("valid builtin registry");
+        let registry =
+            AppRegistry::new(build_app_providers(false)).expect("valid builtin registry");
         let app = registry
             .get("25456794")
             .expect("Audible app 25456794 must be registered");

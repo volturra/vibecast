@@ -44,13 +44,14 @@ impl MediaResolveCode {
 }
 
 /// A structured media-resolution failure returned by an app session.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaResolveError {
     /// Canonical failure code (drives the `LOAD_FAILED` reason).
     pub code: MediaResolveCode,
     /// App-specific detail code for diagnostics.
     pub detail_code: Option<String>,
-    /// Human-readable message.
+    /// Human-readable message, part of the `Display` text. The receiver neither
+    /// logs it nor sends it to the sender, so an app logs what it needs itself.
     pub message: Option<String>,
     /// Whether retrying the request may succeed.
     pub retryable: bool,
@@ -99,8 +100,8 @@ impl MediaResolveError {
         let (code, retryable) = match status {
             401 => (MediaResolveCode::AuthRequired, false),
             403 => (MediaResolveCode::AccessDenied, false),
-            404 => (MediaResolveCode::ContentUnavailable, false),
-            429 => (MediaResolveCode::UpstreamFailure, true),
+            404 | 410 | 451 => (MediaResolveCode::ContentUnavailable, false),
+            408 | 429 => (MediaResolveCode::UpstreamFailure, true),
             s if s >= 500 => (MediaResolveCode::UpstreamFailure, true),
             s if s >= 400 => (MediaResolveCode::InvalidRequest, false),
             _ => (MediaResolveCode::UpstreamFailure, true),
@@ -137,6 +138,8 @@ impl std::error::Error for MediaResolveError {}
 
 impl From<reqwest::Error> for MediaResolveError {
     fn from(error: reqwest::Error) -> Self {
+        // The URL may hold a token.
+        let error = error.without_url();
         if let Some(status) = error.status() {
             return Self::from_http_status(status.as_u16(), None).with_message(error.to_string());
         }
@@ -195,6 +198,9 @@ mod tests {
             (401, MediaResolveCode::AuthRequired, false),
             (403, MediaResolveCode::AccessDenied, false),
             (404, MediaResolveCode::ContentUnavailable, false),
+            (410, MediaResolveCode::ContentUnavailable, false),
+            (451, MediaResolveCode::ContentUnavailable, false),
+            (408, MediaResolveCode::UpstreamFailure, true),
             (429, MediaResolveCode::UpstreamFailure, true),
             (503, MediaResolveCode::UpstreamFailure, true),
             (400, MediaResolveCode::InvalidRequest, false),

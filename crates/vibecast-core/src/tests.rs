@@ -201,6 +201,17 @@ impl AppSession for FakeSession {
                 ));
             }
             "fail-internal" => return Err(MediaResolveError::internal("BOOM")),
+            // An app that hands the sender's URLs on unchecked.
+            url if url.contains("://") => {
+                let streams = vec![PlaybackStream::url(url, "video/mp4")];
+                let mut media = PlaybackMedia::new("", streams, StreamType::Buffered);
+                let metadata = request.media.metadata.clone().unwrap_or_default();
+                media.images = metadata.images;
+                media.artist = metadata.artist;
+                media.album_name = metadata.album_name;
+                media.start_time = request.current_time;
+                return Ok(media);
+            }
             _ => {}
         }
         if request.media.content_id == "blocks" {
@@ -263,7 +274,7 @@ impl AppSession for FakeSession {
                     let mut media = PlaybackMedia::new(
                         ctx.session_id.clone(),
                         vec![PlaybackStream::url(
-                            "https://cdn.example/video.mp4",
+                            "https://93.184.216.34/video.mp4",
                             "video/mp4",
                         )],
                         StreamType::Buffered,
@@ -682,6 +693,48 @@ async fn load_failure_sends_load_failed() {
 }
 
 #[tokio::test]
+async fn the_player_gets_checked_artwork_and_music_metadata() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await;
+    let load = serde_json::json!({
+        "type": "LOAD",
+        "requestId": 9,
+        "currentTime": -5,
+        "media": {
+            "contentId": "https://93.184.216.34/a.mp4",
+            "contentType": "video/mp4",
+            "metadata": {
+                "metadataType": 3,
+                "artist": "Artist",
+                "albumName": " ",
+                "images": [
+                    {"url": "smb://attacker/share/x.jpg"},
+                    {"url": "https://93.184.216.34/cover.jpg"},
+                ],
+            },
+        },
+    });
+    send(client, ns::MEDIA, &transport, &load.to_string()).await;
+    let _loading = next_json(client).await;
+    let _buffering = next_json(client).await;
+
+    let player = harness.player.clone();
+    wait_until(|| !player.commands().is_empty()).await;
+    let commands = player.commands();
+    let PlayerCommand::Load { media, .. } = &commands[0] else {
+        panic!("expected a load, got {commands:?}");
+    };
+    assert_eq!(media.start_time, 0.0);
+    assert_eq!(media.artist.as_deref(), Some("Artist"));
+    assert_eq!(media.album_name, None);
+    let images: Vec<_> = media.images.iter().map(|i| i.url.as_str()).collect();
+    assert_eq!(images, ["https://93.184.216.34/cover.jpg"]);
+}
+
+#[tokio::test]
 async fn load_failure_maps_detailed_error_code() {
     let mut harness = setup().await;
     let client = &mut harness.client;
@@ -692,6 +745,7 @@ async fn load_failure_maps_detailed_error_code() {
     for (request_id, content_id, expected_reason, expected_code) in [
         (10, "fail-upstream", "UPSTREAM_FAILURE", 103),
         (11, "fail-internal", "INTERNAL_ERROR", 999),
+        (12, "http://127.0.0.1:8080/admin", "INVALID_REQUEST", 905),
     ] {
         send(
             client,
@@ -2063,7 +2117,7 @@ impl MediaProcessor for TestRewriteProcessor {
         mut media: vibecast_sdk::PlaybackMedia,
     ) -> Result<vibecast_sdk::PlaybackMedia, MediaProcessError> {
         media.streams[0].source =
-            vibecast_sdk::StreamSource::Url("https://cdn.example/transcoded.mp3".into());
+            vibecast_sdk::StreamSource::Url("https://93.184.216.34/transcoded.mp3".into());
         media.streams[0].content_type = "audio/mpeg".into();
         Ok(media)
     }
@@ -2147,7 +2201,7 @@ async fn hub_runs_media_pipeline_before_player_load_and_maps_errors() {
     assert_eq!(buffering["status"][0]["media"]["mediaCategory"], "AUDIO");
     match player.commands().last().unwrap() {
         PlayerCommand::Load { media, .. } => {
-            assert_eq!(media.streams[0].url, "https://cdn.example/transcoded.mp3");
+            assert_eq!(media.streams[0].url, "https://93.184.216.34/transcoded.mp3");
             assert_eq!(media.streams[0].content_type, "audio/mpeg");
         }
         other => panic!("expected Load, got {other:?}"),
@@ -3545,7 +3599,7 @@ impl AppSession for GatedResolveApp {
         let mut media = PlaybackMedia::new(
             ctx.session_id.clone(),
             vec![PlaybackStream::url(
-                "https://cdn.example/video.mp4",
+                "https://93.184.216.34/video.mp4",
                 "video/mp4",
             )],
             StreamType::Buffered,
@@ -3968,7 +4022,7 @@ async fn app_stop_current_spares_a_load_received_after_its_message() {
 }
 
 fn app_media() -> PlaybackMedia {
-    let stream = PlaybackStream::url("https://cdn.example/app.mp4", "video/mp4");
+    let stream = PlaybackStream::url("https://93.184.216.34/app.mp4", "video/mp4");
     PlaybackMedia::new("", vec![stream], StreamType::Buffered)
 }
 
@@ -4894,7 +4948,7 @@ async fn hub_registers_rewrites_and_unregisters_byte_source_media_proxy() {
                 Ok(PlaybackMedia::new(
                     &ctx.session_id,
                     vec![vibecast_sdk::PlaybackStream::url(
-                        "https://cdn.example/next.mp3",
+                        "https://93.184.216.34/next.mp3",
                         "audio/mpeg",
                     )],
                     StreamType::Buffered,
@@ -5806,7 +5860,7 @@ async fn an_app_seek_meant_for_replaced_media_does_not_move_its_replacement() {
     let transport = launch(&mut harness.client).await;
     let playback = harness.app_playback.lock().unwrap().clone().unwrap();
     let media = |content_id: &str| {
-        let stream = PlaybackStream::url("https://cdn.example/a.mp4", "video/mp4");
+        let stream = PlaybackStream::url("https://93.184.216.34/a.mp4", "video/mp4");
         let mut media = PlaybackMedia::new("", vec![stream], StreamType::Buffered);
         media.content_id = Some(content_id.to_string());
         media

@@ -42,14 +42,14 @@
 ## 2. Sources (`AppProvider` / `AppSession`)
 Sources resolve a Cast `LOAD` into canonical `PlaybackMedia` candidates without knowing what speaker or display will play them. Register additional sources at runtime with `PlatformInputs::extra_apps`.
 
-Built-in sources include `DefaultMedia` (`CC1AD845`, which blocks loopback, unspecified, and link-local/metadata URLs by default via `DefaultMedia::new()`, with opt-in `DefaultMedia::allowing_loopback()` paired with `PlatformInputs::allow_loopback_proxy`), `YouTube`, `PrimeVideo`, `DAZN`, `SVT Play`, `TV4 Play`, and `Viaplay`. Extra sources supplied via `PlatformInputs::extra_apps` can override built-in providers claiming the same `app_key` or `app_id`.
+Built-in sources include `DefaultMedia` (`CC1AD845`, which blocks loopback, unspecified, and link-local/metadata URLs by default via `DefaultMedia::new()`, or allows loopback if `PlatformInputs::allow_loopback_proxy` is set), `YouTube`, `PrimeVideo`, `DAZN`, `SVT Play`, `TV4 Play`, `Viaplay`, `Spotify`, and `Audible`. Extra sources supplied via `PlatformInputs::extra_apps` can override built-in providers claiming the same `app_key` or `app_id`.
 
 ## 3. Media Processing Pipeline (`vibecast-sdk::pipeline`)
 Off the `DeviceHub` mailbox, before the hub points stream URLs at the `SessionProxy` and sends `PlayerCommand::Load`, resolved streams pass through `MediaPipeline` (`(ProcessingContext { session_id, app_id, capabilities, http }, PlaybackMedia)`):
 - Custom `PlatformInputs::media_processors` stages execute first so adapters/transcoders can inspect or rewrite all source candidates, and receive `MediaProcessor::on_session_stop` once a load's media ends, fails, is stopped or is replaced.
 - **`ProfileNegotiator`** (appended by default):
-  - When `capabilities.is_audio_only()` is true (`SinkKind::Audio` or empty `video_codecs`), strips pure `video/*` streams, rejects video-only media with `IncompatibleMedia`, and ranks `audio/*` streams ahead of adaptive manifests.
-  - When `capabilities.has_container_preferences()` is true, promotes matching containers first within each audio tier in a single stable sort.
+  - When `capabilities.is_audio_only()` is true (`SinkKind::Audio` or empty `video_codecs`), strips pure `video/*` streams and streams whose DRM system the sink lacks, fails with `IncompatibleMedia` if no stream is left, and ranks `audio/*` streams ahead of adaptive manifests.
+  - When `capabilities.has_container_preferences()` is true, puts matching containers first within each tier and otherwise keeps the app's order.
 
 ## 4. Sinks (`Video` and `Audio`)
 A single `vibecast` instance can advertise and drive any mix of video and audio sinks simultaneously:
@@ -72,6 +72,7 @@ A single `vibecast` instance can advertise and drive any mix of video and audio 
   }
 }
 ```
+- `containers` names the formats the player takes: `mp3`, `mp4`, `aac` (raw ADTS, not part of `mp4`), `flac`, `ogg`, `wav`, `webm`, `hls` and `dash`. Streams of these play first; leave it empty for no preference.
 - `kind: "audio"` clears `VIDEO_OUT` (`ca = 201220` in mDNS) and sets `display_supported: false` in `/setup/eureka_info` and `CAST-DEVICE-CAPABILITIES`.
 - `kind: "video"` (default when omitted) sets `VIDEO_OUT` (`ca = 201221`) and `display_supported: true`.
 

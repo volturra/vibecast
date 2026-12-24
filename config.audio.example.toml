@@ -43,7 +43,7 @@ bind_host = "0.0.0.0"
 relay_port = 0                     # 0 = ephemeral OS-assigned port
 max_media_bytes = 67108864         # 64 MiB cap per prepared audio track
 prepare_timeout_secs = 90
-allow_loopback_sources = false
+allow_loopback_sources = false     # true lets senders reach services on this host (needs enabled = true)
 
 # --- Audio Output Sinks (`[[sinks]]`) ---
 # Remove or set `enabled = false` on sinks you do not want advertised.

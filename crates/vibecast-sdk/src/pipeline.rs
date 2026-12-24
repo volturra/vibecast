@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::{MediaResolveError, PlaybackMedia, PlayerCapabilities};
+use crate::{MediaResolveError, PlaybackMedia, PlaybackStream, PlayerCapabilities};
 
 /// Context supplied to each [`MediaProcessor`] stage.
 #[derive(Debug, Clone)]
@@ -27,7 +27,8 @@ pub struct ProcessingContext {
 }
 
 impl ProcessingContext {
-    /// Build a processing context with a default HTTP client.
+    /// Build a processing context for tests. Its HTTP client has no SSRF checks,
+    /// unlike the one the receiver supplies.
     #[must_use]
     pub fn new(
         session_id: impl Into<String>,
@@ -52,6 +53,9 @@ pub enum MediaProcessError {
     /// A processing stage (for example remuxing or transcoding) failed.
     #[error("media processing failed: {0}")]
     ProcessingFailed(String),
+    /// The media's origin could not deliver it.
+    #[error("media source failed: {0}")]
+    Upstream(MediaResolveError),
 }
 
 impl From<MediaProcessError> for MediaResolveError {
@@ -59,6 +63,7 @@ impl From<MediaProcessError> for MediaResolveError {
         match error {
             MediaProcessError::IncompatibleMedia(msg) => MediaResolveError::invalid_request(msg),
             MediaProcessError::ProcessingFailed(msg) => MediaResolveError::internal(msg),
+            MediaProcessError::Upstream(error) => error,
         }
     }
 }
@@ -96,18 +101,18 @@ impl MediaPipeline {
         Self { processors }
     }
 
-    /// Build a pipeline pre-populated with custom stages followed by [`ProfileNegotiator`].
+    /// Build a pipeline that runs the `custom` stages, then [`ProfileNegotiator`].
     ///
     /// Custom stages run first so format/transcode adapters see all source
-    /// streams, and [`ProfileNegotiator`] validates and ranks the final streams
-    /// against the target sink's capabilities before proxy registration.
+    /// streams. [`ProfileNegotiator`] then filters the final streams for an
+    /// audio-only sink and ranks them.
     #[must_use]
     pub fn with_default_negotiator(mut custom: Vec<Arc<dyn MediaProcessor>>) -> Self {
         custom.push(Arc::new(ProfileNegotiator));
         Self::new(custom)
     }
 
-    /// Build a pipeline pre-populated with [`ProfileNegotiator`].
+    /// Build a pipeline that runs only [`ProfileNegotiator`].
     #[must_use]
     pub fn with_default_processors() -> Self {
         Self::new(vec![Arc::new(ProfileNegotiator)])
@@ -135,7 +140,7 @@ impl MediaPipeline {
         for processor in &self.processors {
             tracing::trace!(
                 processor = processor.name(),
-                session_id = %ctx.session_id,
+                load_key = %ctx.session_id,
                 "running media processor"
             );
             media = processor.process(ctx, media).await?;
@@ -164,7 +169,14 @@ pub fn is_audio_mime(content_type: &str) -> bool {
     starts_with_ascii_ignore_case(base, "audio/") || base.eq_ignore_ascii_case("application/ogg")
 }
 
-/// Whether a MIME `Content-Type` denotes a pure video stream container.
+/// Whether a MIME `Content-Type` names Opus. It looks for `opus` anywhere in the
+/// type, so it finds both `audio/opus` and a codec parameter.
+#[must_use]
+pub fn is_opus_mime(content_type: &str) -> bool {
+    content_type.to_ascii_lowercase().contains("opus")
+}
+
+/// Whether a MIME `Content-Type` is `video/*`.
 #[must_use]
 pub fn is_video_mime(content_type: &str) -> bool {
     starts_with_ascii_ignore_case(base_mime(content_type), "video/")
@@ -195,7 +207,9 @@ pub fn infer_container(content_type: &str) -> Option<&'static str> {
     let base = base_mime(content_type);
     match base.to_ascii_lowercase().as_str() {
         "audio/mpeg" | "audio/mp3" => Some("mp3"),
-        "audio/mp4" | "video/mp4" | "audio/aac" | "audio/m4a" | "audio/x-m4a" => Some("mp4"),
+        "audio/mp4" | "video/mp4" | "audio/m4a" | "audio/x-m4a" => Some("mp4"),
+        // Raw ADTS frames, not an MP4 file.
+        "audio/aac" | "audio/aacp" | "audio/x-aac" | "audio/vnd.dlna.adts" => Some("aac"),
         "audio/flac" | "audio/x-flac" => Some("flac"),
         "audio/ogg" | "application/ogg" | "audio/opus" => Some("ogg"),
         "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => Some("wav"),
@@ -210,13 +224,27 @@ pub fn infer_container(content_type: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether the receiver proxies `stream` as a manifest. It goes by the path of a
+/// URL too, because some apps give a playlist an audio type.
+fn is_manifest(stream: &PlaybackStream) -> bool {
+    let is_manifest_type = |mime: &str| matches!(infer_container(mime), Some("dash" | "hls"));
+    is_manifest_type(&stream.content_type)
+        || stream
+            .source
+            .as_url()
+            .and_then(mime_from_url_path)
+            .is_some_and(is_manifest_type)
+}
+
 /// Default negotiation stage: matches candidate streams to [`PlayerCapabilities`].
 ///
 /// - For audio-only sinks (`is_audio_only()`), filters out pure `video/*`
-///   streams, rejects media containing only pure `video/*` streams, and
-///   ranks `audio/*` streams ahead of adaptive manifests.
-/// - When [`PlayerCapabilities::has_container_preferences`] is true, promotes
-///   matching containers first within each tier in a single stable sort.
+///   streams and streams whose DRM system the sink lacks, rejects media with
+///   no other stream, and ranks `audio/*` streams ahead of adaptive manifests
+///   (by type or URL path), and those ahead of all other types.
+/// - When [`PlayerCapabilities::has_container_preferences`] is true, puts
+///   matching containers first within each tier and otherwise keeps the app's
+///   order.
 #[derive(Debug, Default)]
 pub struct ProfileNegotiator;
 
@@ -239,22 +267,29 @@ impl MediaProcessor for ProfileNegotiator {
 
         let audio_only = ctx.capabilities.is_audio_only();
         if audio_only {
-            media
-                .streams
-                .retain(|stream| !is_video_mime(&stream.content_type));
+            // Audio sinks play the first stream and try no other.
+            media.streams.retain(|stream| {
+                !is_video_mime(&stream.content_type)
+                    && stream
+                        .drm
+                        .as_ref()
+                        .is_none_or(|drm| ctx.capabilities.supports_drm(drm.system))
+            });
             if media.streams.is_empty() {
                 return Err(MediaProcessError::IncompatibleMedia(
-                    "audio-only sink cannot play video-only media".into(),
+                    "audio-only sink cannot play video-only or protected media".into(),
                 ));
             }
         }
 
         let has_containers = ctx.capabilities.has_container_preferences();
         media.streams.sort_by_key(|stream| {
-            let audio_tier = if !audio_only || is_audio_mime(&stream.content_type) {
+            let audio_tier = if !audio_only {
                 0_u8
-            } else if matches!(infer_container(&stream.content_type), Some("dash" | "hls")) {
+            } else if is_manifest(stream) {
                 1_u8
+            } else if is_audio_mime(&stream.content_type) {
+                0_u8
             } else {
                 2_u8
             };
@@ -288,18 +323,10 @@ mod tests {
             assert_eq!(mime_from_url_path(url), expected, "{url}");
         }
     }
-    use crate::{
-        capabilities::Resolution, NoopSenderChannel, PlaybackStream, ReceiverContext, SinkKind,
-        StreamType,
-    };
+    use crate::{SinkKind, StreamType};
 
     fn test_ctx(capabilities: PlayerCapabilities) -> ProcessingContext {
-        ProcessingContext {
-            session_id: "sess-1".into(),
-            app_id: "app-1".into(),
-            capabilities,
-            http: reqwest::Client::new(),
-        }
+        ProcessingContext::new("load-1", "app-1", capabilities)
     }
 
     #[test]
@@ -310,6 +337,10 @@ mod tests {
         assert!(is_video_mime("video/webm; codecs=vp9"));
         assert_eq!(infer_container("audio/m4a; codecs=aac"), Some("mp4"));
         assert_eq!(infer_container("audio/opus"), Some("ogg"));
+        assert_eq!(infer_container("audio/aac"), Some("aac"));
+        assert_eq!(infer_container("audio/aacp"), Some("aac"));
+        assert_eq!(infer_container("audio/x-aac"), Some("aac"));
+        assert_eq!(infer_container("audio/vnd.dlna.adts"), Some("aac"));
         assert_eq!(infer_container("audio/x-mpegurl"), Some("hls"));
         assert_eq!(infer_container("application/mpegurl"), Some("hls"));
     }
@@ -330,21 +361,23 @@ mod tests {
             vec![
                 PlaybackStream::url("https://93.184.216.34/video.mp4", "video/mp4"),
                 PlaybackStream::url("https://93.184.216.34/stream.mpd", "application/dash+xml"),
+                PlaybackStream::url("https://93.184.216.34/a.m3u8", "audio/x-mpegurl"),
+                PlaybackStream::url("https://93.184.216.34/b.m3u8", "audio/mpeg"),
                 PlaybackStream::url("https://93.184.216.34/audio.mp3", "audio/mpeg"),
                 PlaybackStream::url("https://93.184.216.34/audio.m4a", "audio/m4a"),
             ],
             StreamType::Buffered,
         );
         let negotiated = negotiator.process(&ctx, mixed).await.unwrap();
-        let types: Vec<&str> = negotiated
+        let files: Vec<&str> = negotiated
             .streams
             .iter()
-            .map(|s| s.content_type.as_str())
+            .map(|s| s.source.as_url().unwrap().rsplit('/').next().unwrap())
             .collect();
-        // Native audio before dash, and supported container ("mp4") before unsupported ("mp3").
+        // Native audio before manifests, and a supported container before others.
         assert_eq!(
-            types,
-            vec!["audio/m4a", "audio/mpeg", "application/dash+xml"]
+            files,
+            ["audio.m4a", "audio.mp3", "stream.mpd", "a.m3u8", "b.m3u8"]
         );
 
         let video_only = PlaybackMedia::new(
@@ -360,12 +393,62 @@ mod tests {
             Err(MediaProcessError::IncompatibleMedia(_))
         ));
 
-        let video_caps = PlayerCapabilities {
-            max_resolution: Resolution::new(1920, 1080),
+        let empty = PlaybackMedia::new("sess-1", Vec::new(), StreamType::Buffered);
+        assert!(matches!(
+            negotiator.process(&ctx, empty).await,
+            Err(MediaProcessError::IncompatibleMedia(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_video_sink_keeps_every_stream_in_the_order_of_the_app() {
+        use crate::{DrmInfo, DrmSystem};
+        let drm = DrmInfo::new(DrmSystem::Widevine, "https://93.184.216.34/wv");
+        let streams = vec![
+            PlaybackStream::url("https://93.184.216.34/a.mpd", "application/dash+xml")
+                .with_drm(drm),
+            PlaybackStream::url("https://93.184.216.34/b.mp3", "audio/mpeg"),
+            PlaybackStream::url("https://93.184.216.34/c.mp4", "video/mp4"),
+        ];
+        let media = PlaybackMedia::new("sess-1", streams.clone(), StreamType::Buffered);
+        let ctx = test_ctx(PlayerCapabilities::default());
+        let negotiated = ProfileNegotiator.process(&ctx, media).await.unwrap();
+        assert_eq!(negotiated.streams, streams);
+    }
+
+    #[tokio::test]
+    async fn audio_only_sinks_get_no_stream_they_cannot_decrypt() {
+        use crate::{DrmCapability, DrmInfo, DrmSystem};
+        let clear = PlaybackStream::url("https://93.184.216.34/clear.mpd", "application/dash+xml");
+        let encrypted =
+            PlaybackStream::url("https://93.184.216.34/enc.mpd", "application/dash+xml").with_drm(
+                DrmInfo::new(DrmSystem::ClearKey, "https://93.184.216.34/ck"),
+            );
+        let media = |streams| PlaybackMedia::new("sess-1", streams, StreamType::Buffered);
+        let mut caps = PlayerCapabilities {
+            sink_kind: SinkKind::Audio,
             ..PlayerCapabilities::default()
         };
-        let _ = ReceiverContext::new("n", "m", "d", std::path::PathBuf::new());
-        let _ = NoopSenderChannel;
-        assert!(video_caps.supports_video());
+
+        let both = media(vec![encrypted.clone(), clear.clone()]);
+        let negotiated = ProfileNegotiator
+            .process(&test_ctx(caps.clone()), both)
+            .await
+            .unwrap();
+        assert_eq!(negotiated.streams, [clear]);
+        let only_encrypted = media(vec![encrypted.clone()]);
+        assert!(matches!(
+            ProfileNegotiator
+                .process(&test_ctx(caps.clone()), only_encrypted.clone())
+                .await,
+            Err(MediaProcessError::IncompatibleMedia(_))
+        ));
+
+        caps.drm = vec![DrmCapability::new(DrmSystem::ClearKey, None)];
+        let negotiated = ProfileNegotiator
+            .process(&test_ctx(caps), only_encrypted)
+            .await
+            .unwrap();
+        assert_eq!(negotiated.streams, [encrypted]);
     }
 }

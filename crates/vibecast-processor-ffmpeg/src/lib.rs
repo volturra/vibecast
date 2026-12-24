@@ -22,10 +22,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::watch;
 use vibecast_audio_common::{send_validated_request, ProbeMode, SsrfSafeProxy};
+use vibecast_player_api::{infer_manifest_kind, ManifestKind};
 use vibecast_sdk::{
-    base_mime, infer_container, is_loopback_host_str, is_video_mime, validate_outbound_dns,
-    validate_outbound_url, MediaByteSource, MediaProcessError, MediaProcessor, Platform,
-    PlaybackMedia, PlaybackStream, PlayerCapabilities, ProcessingContext, StreamSource, StreamType,
+    base_mime, check_outbound_dns, infer_container, is_audio_mime, is_loopback_host_str,
+    is_opus_mime, is_video_mime, validate_outbound_url, MediaByteSource, MediaProcessError,
+    MediaProcessor, MediaResolveCode, MediaResolveError, OutboundDnsError, Platform, PlaybackMedia,
+    PlaybackStream, PlayerCapabilities, ProcessingContext, StreamSource, StreamType,
 };
 
 pub use dash::{extract_audio_from_inline_mpd, extract_audio_from_inline_mpd_with_policy};
@@ -44,6 +46,9 @@ pub const DEFAULT_REMOTE_PULL_PLATFORMS: &[&str] = &["sonos", "dlna"];
 const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
 /// Upper bound on range requests for one relay source download.
 const MAX_RANGE_REQUESTS: usize = 256;
+/// How long audio that is ready waits for its optional artwork. After that the
+/// sink gets the original image URL.
+const ARTWORK_GRACE: Duration = Duration::from_secs(3);
 /// Chunk size used when draining an in-process [`MediaByteSource`] to disk.
 const BYTE_SOURCE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 /// In-memory buffer size for temp-file writes in `download_validated_audio` and
@@ -134,31 +139,61 @@ impl Default for FfmpegProcessorConfig {
     }
 }
 
-/// Copy-eligible containers matching `cast_audio_lab/dlna_media.py::COPY_FORMATS`.
-fn copy_format_for(mime: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    match mime {
-        "audio/mpeg" | "audio/mp3" => Some(("mp3", "mp3", "mp3")),
-        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some(("ipod", "m4a", "mp4")),
-        "audio/flac" | "audio/x-flac" => Some(("flac", "flac", "flac")),
-        "audio/wav" | "audio/x-wav" => Some(("wav", "wav", "wav")),
-        "audio/webm" => Some(("webm", "webm", "webm")),
-        "audio/ogg" => Some(("ogg", "ogg", "ogg")),
+/// Demuxers a fetched audio file may use. The bytes are untrusted: a playlist
+/// format (DASH, ffconcat, HLS, ...) could make ffmpeg open other local files.
+const AUDIO_FILE_DEMUXERS: &str =
+    "aac,ac3,aiff,amr,ape,asf,au,caf,eac3,flac,matroska,mov,mp3,mpegts,ogg,tta,w64,wav,wv";
+
+/// The ffmpeg muxer and file suffix for audio that can be stream-copied.
+fn copy_format_for(mime: &str) -> Option<(&'static str, &'static str)> {
+    match infer_container(mime).filter(|_| is_audio_mime(mime))? {
+        "mp3" => Some(("mp3", "mp3")),
+        "mp4" => Some(("ipod", "m4a")),
+        "flac" => Some(("flac", "flac")),
+        "wav" => Some(("wav", "wav")),
+        "webm" => Some(("webm", "webm")),
+        "ogg" => Some(("ogg", "ogg")),
         _ => None,
     }
 }
 
-/// Select `-c:a copy` if the container is copyable and accepted by `capabilities`,
-/// otherwise transcode to MP3.
+/// Whether the sink takes audio of type `mime`: its container and, in Ogg or for
+/// Opus, the codec, because a sink that takes Ogg may decode only Vorbis or Opus.
+fn sink_takes(mime: &str, capabilities: &PlayerCapabilities) -> bool {
+    let container = infer_container(mime);
+    container.is_some_and(|c| capabilities.supports_container(c))
+        && if is_opus_mime(mime) {
+            capabilities.supports_audio_codec("opus")
+        } else {
+            // Without a codec, Ogg is taken for Vorbis.
+            let mime = mime.to_ascii_lowercase();
+            let is_vorbis = !mime.contains("codecs") || mime.contains("vorbis");
+            !(container == Some("ogg") && is_vorbis) || capabilities.supports_audio_codec("vorbis")
+        }
+}
+
+/// Select `-c:a copy` if the container is copyable and the sink takes it (and, for
+/// Opus and Vorbis, the codec), otherwise transcode to MP3. Opus in MP4 is always
+/// transcoded, and Ogg that names no codec is taken for Vorbis.
 #[must_use]
 pub fn select_encoding(
     mime_type: &str,
     capabilities: &PlayerCapabilities,
 ) -> AudioTranscodeProfile {
     let base = base_mime(mime_type).to_ascii_lowercase();
-    if let Some((muxer, suffix, container_token)) = copy_format_for(&base) {
-        if capabilities.supports_container(container_token) {
+    if let Some((muxer, suffix)) = copy_format_for(&base) {
+        let is_opus = is_opus_mime(mime_type);
+        // Few sinks that take Opus and MP4 take Opus in MP4.
+        if sink_takes(mime_type, capabilities) && !(is_opus && muxer == "ipod") {
+            // The codec tells Opus from Vorbis. The rest of the type is the
+            // sender's own text.
+            let mime_type = match muxer {
+                "mp3" => "audio/mpeg".to_string(),
+                _ if is_opus && !is_opus_mime(&base) => format!("{base}; codecs=opus"),
+                _ => base,
+            };
             return AudioTranscodeProfile::Copy {
-                mime_type: base,
+                mime_type,
                 muxer,
                 suffix,
             };
@@ -227,11 +262,7 @@ fn needs_relay_with_platforms<S: AsRef<str>>(
     }
 
     if capabilities.has_container_preferences() {
-        let base = base_mime(content_type).to_ascii_lowercase();
-        let container = infer_container(&base);
-        return !container
-            .map(|c| capabilities.supports_container(c))
-            .unwrap_or(false);
+        return !sink_takes(content_type, capabilities);
     }
 
     false
@@ -403,9 +434,14 @@ impl FfmpegAudioProcessor {
         let allow_loopback = self.config.allow_loopback_sources;
         let initial_url = validate_outbound_url(source_url, allow_loopback)
             .map_err(|reason| MediaProcessError::IncompatibleMedia(reason.to_string()))?;
-        validate_outbound_dns(&initial_url, allow_loopback)
+        check_outbound_dns(&initial_url, allow_loopback)
             .await
-            .map_err(|reason| MediaProcessError::IncompatibleMedia(reason.to_string()))?;
+            .map_err(|error| match error {
+                OutboundDnsError::Refused(reason) => {
+                    MediaProcessError::IncompatibleMedia(reason.into())
+                }
+                OutboundDnsError::LookupFailed => MediaProcessError::Upstream(error.into()),
+            })?;
 
         let profile = select_encoding(source_mime, &ctx.capabilities);
         let (_, suffix) = profile.muxer_and_suffix();
@@ -539,6 +575,7 @@ impl FfmpegAudioProcessor {
         cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
         if use_file_only {
             cmd.args(["-protocol_whitelist", "file"]);
+            cmd.args(["-format_whitelist", AUDIO_FILE_DEMUXERS]);
         } else {
             cmd.args(["-protocol_whitelist", "http,tcp", "-rw_timeout", "15000000"]);
         }
@@ -592,11 +629,17 @@ impl FfmpegAudioProcessor {
                         let _ = child_guard.child.take();
                         let stderr_msg = collect_stderr(stderr_task).await;
                         if !status.success() {
-                            return Err(MediaProcessError::ProcessingFailed(if stderr_msg.is_empty() {
+                            let detail = if stderr_msg.is_empty() {
                                 "ffmpeg audio preparation exited with error".into()
                             } else {
                                 format!("ffmpeg audio preparation exited with error: {stderr_msg}")
-                            }));
+                            };
+                            // Given a manifest, ffmpeg fetches the media itself.
+                            return Err(if use_file_only {
+                                MediaProcessError::ProcessingFailed(detail)
+                            } else {
+                                source_failed(detail)
+                            });
                         }
                     }
                 }
@@ -746,14 +789,14 @@ impl FfmpegAudioProcessor {
 }
 
 fn is_manifest_stream(url: &str, mime: &str) -> bool {
-    if matches!(infer_container(mime), Some("hls" | "dash")) {
-        return true;
-    }
-    if let Ok(parsed) = url::Url::parse(url) {
-        let lower_path = parsed.path().to_ascii_lowercase();
-        return lower_path.ends_with(".m3u8") || lower_path.ends_with(".mpd");
-    }
-    false
+    infer_manifest_kind(Some(mime), url) != ManifestKind::Unknown
+}
+
+fn source_failed(detail: String) -> MediaProcessError {
+    MediaProcessError::Upstream(MediaResolveError::new(
+        MediaResolveCode::UpstreamFailure,
+        detail,
+    ))
 }
 
 async fn download_validated_audio(
@@ -783,9 +826,7 @@ async fn download_validated_audio(
     for _ in 0..MAX_RANGE_REQUESTS {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(MediaProcessError::ProcessingFailed(
-                "audio download timed out".into(),
-            ));
+            return Err(source_failed("audio download timed out".into()));
         }
         // googlevideo throttles range-less requests to about twice real time,
         // which can outlast `prepare_timeout`, but serves open ranges at full
@@ -801,14 +842,20 @@ async fn download_validated_audio(
             &[],
             remaining,
             ProbeMode::Get {
-                allow_non_2xx: false,
+                allow_non_2xx: true,
             },
             Some(&range),
             false,
         )
         .await
-        .map_err(MediaProcessError::ProcessingFailed)?
+        .map_err(source_failed)?
         .response;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let detail = format!("audio source returned HTTP {status}");
+            let error = MediaResolveError::from_http_status(status, Some(detail));
+            return Err(MediaProcessError::Upstream(error));
+        }
         let expected_total = if resp.status().as_u16() == 206 {
             let (start, full_len) = resp
                 .headers()
@@ -816,17 +863,17 @@ async fn download_validated_audio(
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range)
                 .ok_or_else(|| {
-                    MediaProcessError::ProcessingFailed(
+                    source_failed(
                         "audio source sent a partial response without a valid Content-Range".into(),
                     )
                 })?;
             if start != total {
-                return Err(MediaProcessError::ProcessingFailed(
+                return Err(source_failed(
                     "audio source sent a partial response for the wrong range".into(),
                 ));
             }
             if total > 0 && full_len != stated_total {
-                return Err(MediaProcessError::ProcessingFailed(
+                return Err(source_failed(
                     "audio source changed length mid-download".into(),
                 ));
             }
@@ -836,7 +883,7 @@ async fn download_validated_audio(
             // The server ignored the range and sent the whole file.
             None
         } else {
-            return Err(MediaProcessError::ProcessingFailed(
+            return Err(source_failed(
                 "audio source stopped honouring range requests mid-download".into(),
             ));
         };
@@ -862,7 +909,7 @@ async fn download_validated_audio(
             };
             let chunk = tokio::select! {
                 c = resp.chunk() => {
-                    c.map_err(|e| MediaProcessError::ProcessingFailed(format!("reading audio chunk: {e}")))?
+                    c.map_err(|e| source_failed(format!("reading audio chunk: {}", e.without_url())))?
                 }
                 () = cancel_fut => {
                     return Err(MediaProcessError::ProcessingFailed(
@@ -887,7 +934,7 @@ async fn download_validated_audio(
         match expected_total {
             Some(len) if total < len => {
                 if total == received_before {
-                    return Err(MediaProcessError::ProcessingFailed(
+                    return Err(source_failed(
                         "audio source sent an empty partial response".into(),
                     ));
                 }
@@ -900,7 +947,7 @@ async fn download_validated_audio(
             }
         }
     }
-    Err(MediaProcessError::ProcessingFailed(
+    Err(source_failed(
         "audio source needed too many range requests".into(),
     ))
 }
@@ -1046,10 +1093,6 @@ fn stream_direct_compatible<S: AsRef<str>>(
     ) {
         return false;
     }
-    if capabilities.has_container_preferences() {
-        return infer_container(&stream.content_type)
-            .is_some_and(|c| capabilities.supports_container(c));
-    }
     true
 }
 
@@ -1129,12 +1172,27 @@ impl MediaProcessor for FfmpegAudioProcessor {
 
         // 3. If any non-DRM audio stream plays directly without relay, filter out
         // relay-requiring streams (and, for remote-pull sinks, manifest-extracted
-        // URLs) so ProfileNegotiator + SinkDriver.first() never pick an
-        // unplayable URL at index 0.
+        // URLs) so the sink, which plays the first stream, never gets an
+        // unplayable URL.
         let remote_pull = self.is_remote_pull(&ctx.capabilities);
+        let is_live = media.stream_type == StreamType::Live;
+        let is_compatible = |s: &PlaybackStream| {
+            stream_direct_compatible(s, &ctx.capabilities, &self.remote_pull_platforms)
+        };
+        // A live stream cannot be relayed, so the sink tries one of unknown type
+        // itself. The UPnP sinks announce it as MP3.
+        let may_try = |s: &PlaybackStream| {
+            is_live
+                && s.content_type.is_empty()
+                && !matches!(&s.source, StreamSource::Url(url) if is_manifest_stream(url, ""))
+                && is_compatible(&PlaybackStream {
+                    content_type: "audio/mpeg".into(),
+                    ..s.clone()
+                })
+        };
         let plays_direct = |s: &PlaybackStream| {
             s.drm.is_none()
-                && stream_direct_compatible(s, &ctx.capabilities, &self.remote_pull_platforms)
+                && (is_compatible(s) || may_try(s))
                 && !(remote_pull
                     && matches!(&s.source, StreamSource::Url(url) if manifest_extracted.contains(url)))
         };
@@ -1143,9 +1201,11 @@ impl MediaProcessor for FfmpegAudioProcessor {
             media.streams = expanded;
             if self.is_remote_pull(&ctx.capabilities) && !media.images.is_empty() {
                 let (cancel_rx, _cancel_guard) = self.register_session_cancel(&ctx.session_id);
-                let art_url = self
-                    .prepare_remote_artwork_if_needed(ctx, &cancel_rx, &mut media.images)
-                    .await;
+                let art_fut =
+                    self.prepare_remote_artwork_if_needed(ctx, &cancel_rx, &mut media.images);
+                let art_url = tokio::time::timeout(ARTWORK_GRACE, art_fut)
+                    .await
+                    .unwrap_or_default();
                 if *cancel_rx.borrow() {
                     if let Some(url) = art_url {
                         self.relay.remove_url(&url).await;
@@ -1213,11 +1273,15 @@ impl MediaProcessor for FfmpegAudioProcessor {
             tokio::pin!(art_fut);
             let mut audio_done = None;
             let mut art_done: Option<Option<String>> = None;
+            let mut art_deadline = tokio::time::Instant::now();
             while audio_done.is_none() || art_done.is_none() {
                 tokio::select! {
                     res = &mut audio_fut, if audio_done.is_none() => {
                         match res {
-                            Ok(val) => audio_done = Some(val),
+                            Ok(val) => {
+                                audio_done = Some(val);
+                                art_deadline = tokio::time::Instant::now() + ARTWORK_GRACE;
+                            }
                             Err(err) => {
                                 if let Some(Some(art_url)) = art_done {
                                     self.relay.remove_url(&art_url).await;
@@ -1228,6 +1292,9 @@ impl MediaProcessor for FfmpegAudioProcessor {
                     }
                     art = &mut art_fut, if art_done.is_none() => {
                         art_done = Some(art);
+                    }
+                    () = tokio::time::sleep_until(art_deadline), if audio_done.is_some() => {
+                        art_done = Some(None);
                     }
                 }
             }
@@ -1276,7 +1343,7 @@ mod tests {
                 "alac".into(),
                 "wav".into(),
             ],
-            containers: vec!["flac".into(), "mp3".into(), "mp4".into(), "wav".into()],
+            containers: ["flac", "mp3", "mp4", "aac", "wav"].map(Into::into).into(),
             ..PlayerCapabilities::default()
         }
     }
@@ -1406,6 +1473,16 @@ mod tests {
             proc.process(&ctx, media).await,
             Err(MediaProcessError::IncompatibleMedia(_))
         ));
+
+        // A live stream of unknown type goes to the sink, unless it is a playlist.
+        for (url, direct) in [
+            ("http://cdn.example/radio", true),
+            ("http://cdn.example/radio.m3u8", false),
+        ] {
+            let live =
+                PlaybackMedia::new("s1", vec![PlaybackStream::url(url, "")], StreamType::Live);
+            assert_eq!(proc.process(&ctx, live).await.is_ok(), direct, "{url}");
+        }
 
         // Video-only passes through unchanged for ProfileNegotiator rejection.
         let video_only = PlaybackMedia::new(
@@ -2143,6 +2220,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stalled_cover_does_not_hold_back_ready_audio() {
+        let (port, srv_handle) = spawn_test_media_http_server().await;
+        // Its backlog accepts connections and nothing answers them.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cover = format!("http://{}/cover.jpg", stalled.local_addr().unwrap());
+        let proc = FfmpegAudioProcessor::start(FfmpegProcessorConfig {
+            bind_host: "127.0.0.1".into(),
+            allow_loopback_sources: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let load = |session: &str, url: String, content_type: &str| {
+            let mut media = PlaybackMedia::new(
+                session,
+                vec![PlaybackStream::url(url, content_type)],
+                StreamType::Buffered,
+            );
+            media.images = vec![vibecast_sdk::MediaImage {
+                url: cover.clone(),
+                width: None,
+                height: None,
+            }];
+            let ctx = ProcessingContext {
+                session_id: session.into(),
+                app_id: "default-media".into(),
+                capabilities: sonos_caps(),
+                http: reqwest::Client::new(),
+            };
+            let proc = &proc;
+            async move { proc.process(&ctx, media).await.unwrap() }
+        };
+        let relayed = format!("http://127.0.0.1:{port}/track.wav");
+        let loads = async {
+            tokio::join!(
+                load("direct", "http://198.51.100.10/a.mp3".into(), "audio/mpeg"),
+                load("relayed", relayed, "audio/x-unknown"),
+            )
+        };
+        // The artwork fetch alone gives up only after 8 s.
+        let (direct, relayed) = tokio::time::timeout(Duration::from_secs(7), loads)
+            .await
+            .expect("both loads finish without the cover");
+        assert_eq!(direct.images[0].url, cover);
+        assert_eq!(relayed.images[0].url, cover);
+        assert!(matches!(
+            &relayed.streams[0].source,
+            StreamSource::Url(url) if url.starts_with(&proc.relay().base_url())
+        ));
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
     async fn process_fails_promptly_and_cleans_artwork_when_relay_fails_with_valid_cover() {
         use axum::http::StatusCode;
         use axum::routing::get;
@@ -2234,7 +2365,7 @@ mod tests {
             height: None,
         }];
         let err_a = proc.process(&ctx, media_art_first).await.unwrap_err();
-        assert!(matches!(err_a, MediaProcessError::ProcessingFailed(_)));
+        assert!(matches!(err_a, MediaProcessError::Upstream(_)));
         assert_eq!(
             std::fs::read_dir(proc.relay().temp_root()).unwrap().count(),
             0
@@ -2256,7 +2387,7 @@ mod tests {
         }];
         let start = tokio::time::Instant::now();
         let err_b = proc.process(&ctx, media_audio_first).await.unwrap_err();
-        assert!(matches!(err_b, MediaProcessError::ProcessingFailed(_)));
+        assert!(matches!(err_b, MediaProcessError::Upstream(_)));
         assert!(
             start.elapsed() < Duration::from_secs(2),
             "process waited on hanging artwork: {:?}",
@@ -2691,10 +2822,7 @@ mod tests {
         // The relay's outbound DNS check rejects the unresolvable host.
         let result = proc.process(&ctx, media).await;
         assert!(
-            matches!(
-                &result,
-                Err(MediaProcessError::IncompatibleMedia(reason)) if reason.starts_with("media URL")
-            ),
+            matches!(&result, Err(MediaProcessError::Upstream(_))),
             "expected the relay's DNS check to reject the source, got: {:?}",
             result.map(|media| media.streams)
         );
@@ -2828,7 +2956,10 @@ mod tests {
         )
         .await;
 
-        assert!(result.is_err(), "download outlasted its timeout");
+        assert!(
+            matches!(result, Err(MediaProcessError::Upstream(_))),
+            "{result:?}"
+        );
         // The one deadline covers every part: it fails near 1 s, not after all ten (2 s).
         assert!(
             started.elapsed() < Duration::from_millis(1_800),
@@ -2978,6 +3109,196 @@ mod tests {
         let after = reqwest::get(relay_url).await.unwrap();
         assert_eq!(after.status(), 404);
 
+        // "Audio" that is really a playlist must not make ffmpeg read other files.
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("private.m4a");
+        let synth = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .args(["sine=duration=0.2", "-c:a", "aac"])
+            .arg(&secret)
+            .status()
+            .unwrap();
+        assert!(synth.success());
+        let mpd = format!(
+            r#"<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" mediaPresentationDuration="PT1S"><Period><AdaptationSet mimeType="audio/mp4"><Representation id="1" bandwidth="1000" codecs="mp4a.40.2"><BaseURL>{}</BaseURL></Representation></AdaptationSet></Period></MPD>"#,
+            secret.display()
+        );
+        let disguised = PlaybackMedia::new(
+            "disguised",
+            vec![PlaybackStream::byte_source(
+                Arc::new(TestByteSource {
+                    data: mpd.into(),
+                    advertise_len: true,
+                }),
+                "audio/x-foo",
+            )],
+            StreamType::Buffered,
+        );
+        let ctx = ProcessingContext {
+            session_id: "disguised".into(),
+            ..ctx
+        };
+        assert!(proc.process(&ctx, disguised).await.is_err());
+
         proc.shutdown().await;
+    }
+
+    #[test]
+    fn every_mime_of_a_supported_container_is_copied() {
+        let caps = PlayerCapabilities {
+            containers: vec!["ogg".into(), "wav".into()],
+            audio_codecs: vec!["opus".into(), "vorbis".into()],
+            ..PlayerCapabilities::default()
+        };
+        let vorbis_only = PlayerCapabilities {
+            audio_codecs: vec!["vorbis".into()],
+            ..caps.clone()
+        };
+        assert!(matches!(
+            select_encoding("audio/opus", &vorbis_only),
+            AudioTranscodeProfile::Mp3
+        ));
+        for mime in [
+            "audio/opus",
+            "application/ogg",
+            "audio/wave",
+            "audio/vnd.wave",
+        ] {
+            assert!(
+                matches!(
+                    select_encoding(mime, &caps),
+                    AudioTranscodeProfile::Copy { .. }
+                ),
+                "{mime} was re-encoded"
+            );
+        }
+        let any = PlayerCapabilities {
+            containers: ["ogg", "mp3", "mp4", "aac", "webm"].map(Into::into).into(),
+            ..caps
+        };
+        for (given, announced) in [
+            ("audio/ogg; codecs=\"opus\"\r\n", "audio/ogg; codecs=opus"),
+            ("audio/opus", "audio/opus"),
+            ("audio/mp3", "audio/mpeg"),
+        ] {
+            assert_eq!(select_encoding(given, &any).mime_type(), announced);
+        }
+        // Opus in MP4, raw ADTS and video files are not copied into an audio container.
+        for mime in [
+            "audio/mp4; codecs=opus",
+            "audio/aac",
+            "video/mp4",
+            "video/webm",
+        ] {
+            assert!(matches!(
+                select_encoding(mime, &any),
+                AudioTranscodeProfile::Mp3
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_playlist_that_ffmpeg_cannot_fetch_is_an_upstream_failure() {
+        // Fails like ffmpeg does when the origin refuses the playlist.
+        let processor = FfmpegAudioProcessor::start(FfmpegProcessorConfig {
+            ffmpeg_bin: "false".into(),
+            bind_host: "127.0.0.1".into(),
+            allow_loopback_sources: true,
+            ..FfmpegProcessorConfig::default()
+        })
+        .await
+        .unwrap();
+        let stream = PlaybackStream::url("http://127.0.0.1:9/a.m3u8", "application/x-mpegurl");
+        let media = PlaybackMedia::new("s", vec![stream], StreamType::Buffered);
+        let ctx = ProcessingContext::new("s", "app", sonos_caps());
+        let error = processor.process(&ctx, media).await.unwrap_err();
+        let error = MediaResolveError::from(error);
+        assert_eq!(error.code, MediaResolveCode::UpstreamFailure);
+        processor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_origin_error_is_reported_as_the_origins() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dest = tempfile::NamedTempFile::new().unwrap();
+        let (_cancel, cancel_rx) = watch::channel(false);
+        for (status, code) in [
+            ("503 Busy", MediaResolveCode::UpstreamFailure),
+            ("404 Gone", MediaResolveCode::ContentUnavailable),
+            // Without a Content-Range.
+            ("206 Partial", MediaResolveCode::UpstreamFailure),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/a.mp3", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 4096]).await.unwrap();
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let error = download_validated_audio(
+                &url,
+                &HashMap::new(),
+                true,
+                Duration::from_secs(5),
+                1024,
+                &dest.path().to_path_buf(),
+                &cancel_rx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(MediaResolveError::from(error).code, code, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_sink_without_vorbis_never_gets_it() {
+        let opus_only = PlayerCapabilities {
+            containers: vec!["ogg".into()],
+            audio_codecs: vec!["opus".into()],
+            ..sonos_caps()
+        };
+        for vorbis in [
+            "audio/ogg",
+            "audio/ogg; codecs=vorbis",
+            "audio/ogg; Codecs=Vorbis",
+        ] {
+            assert!(select_encoding(vorbis, &opus_only).is_converted());
+            assert!(needs_relay(
+                "http://192.168.1.5/a.ogg",
+                vorbis,
+                false,
+                &opus_only
+            ));
+        }
+        assert!(!select_encoding("audio/ogg; codecs=flac", &opus_only).is_converted());
+        assert!(!select_encoding("audio/ogg; codecs=opus", &opus_only).is_converted());
+    }
+
+    #[test]
+    fn a_sink_without_opus_never_gets_opus_directly() {
+        let vorbis_only = PlayerCapabilities {
+            sink_kind: SinkKind::Audio,
+            platform: Platform::Other("dlna".into()),
+            audio_codecs: vec!["vorbis".into()],
+            containers: vec!["ogg".into()],
+            ..PlayerCapabilities::default()
+        };
+        for (mime, takes) in [
+            ("audio/ogg", true),
+            ("audio/opus", false),
+            ("audio/ogg; codecs=\"opus\"", false),
+        ] {
+            assert_eq!(
+                !needs_relay("http://192.168.1.5/a", mime, false, &vorbis_only),
+                takes,
+                "{mime}"
+            );
+            assert_eq!(
+                !select_encoding(mime, &vorbis_only).is_converted(),
+                takes,
+                "{mime}"
+            );
+        }
     }
 }

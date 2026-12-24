@@ -26,11 +26,13 @@ use vibecast_player_api::{
     ProxyResult, RouteId,
 };
 use vibecast_sdk::{
-    base_mime, build_hardened_http_client, build_same_host_http_client, read_body_bounded,
-    validate_outbound_url, AppContext, AppSession, DrmSystem, LicenseForwarder, LicenseRequest,
-    LicenseResponse, LicenseRoute as SdkLicenseRoute, MediaByteError, MediaByteSource,
-    PlaybackMedia, PlaybackStream, StreamSource,
+    base_mime, build_hardened_http_client, build_same_host_http_client, infer_container,
+    read_body_bounded, validate_outbound_url, AppContext, AppSession, DrmSystem, LicenseForwarder,
+    LicenseRequest, LicenseResponse, LicenseRoute as SdkLicenseRoute, MediaByteError,
+    MediaByteSource, PlaybackMedia, PlaybackStream, StreamSource,
 };
+
+use crate::coordinator::non_empty;
 
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LICENSE_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -263,17 +265,12 @@ fn resolve_manifest_content_type(raw: Option<&str>, route: &ManifestRoute) -> St
 /// `text/plain;, text/html` as HTML, so nothing after the type may pass.
 fn sanitize_manifest_content_type(raw: &str) -> String {
     let base = base_mime(raw).to_ascii_lowercase();
-    match base.as_str() {
-        "application/dash+xml"
-        | "application/vnd.apple.mpegurl"
-        | "application/x-mpegurl"
-        | "application/mpegurl"
-        | "audio/mpegurl"
-        | "audio/x-mpegurl"
-        | "video/mp2t"
-        | "application/octet-stream"
-        | "text/plain" => base,
-        _ => "application/octet-stream".to_string(),
+    let is_allowed = matches!(infer_container(&base), Some("dash" | "hls"))
+        || matches!(base.as_str(), "video/mp2t" | "text/plain");
+    if is_allowed {
+        base
+    } else {
+        "application/octet-stream".to_string()
     }
 }
 
@@ -984,6 +981,8 @@ pub(crate) fn to_payload(media: &PlaybackMedia) -> PlaybackMediaPayload {
         stream_type: media.stream_type,
         title: media.title.clone(),
         subtitle: media.subtitle.clone(),
+        artist: non_empty(media.artist.as_deref()),
+        album_name: non_empty(media.album_name.as_deref()),
         images: media.images.clone(),
         duration: media.duration,
         autoplay: media.autoplay,
@@ -1375,6 +1374,7 @@ mod tests {
             "application/x-mpegurl",
             "application/mpegurl",
             "audio/mpegurl",
+            "audio/x-mpegurl",
         ] {
             assert_eq!(
                 infer_manifest_kind(Some(content_type), ""),
@@ -2147,48 +2147,18 @@ mod tests {
             )
             .mount(&server)
             .await;
+        // One redirect more than the limit allows.
+        let last_hop = MAX_PROXY_REDIRECTS + 2;
+        for hop in 1..last_hop {
+            let next = format!("{}/hop{}", server.uri(), hop + 1);
+            Mock::given(method("GET"))
+                .and(path(format!("/hop{hop}")))
+                .respond_with(ResponseTemplate::new(302).insert_header("location", next))
+                .mount(&server)
+                .await;
+        }
         Mock::given(method("GET"))
-            .and(path("/hop1"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("location", format!("{}/hop2", server.uri())),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/hop2"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("location", format!("{}/hop3", server.uri())),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/hop3"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("location", format!("{}/hop4", server.uri())),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/hop4"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("location", format!("{}/hop5", server.uri())),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/hop5"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("location", format!("{}/hop6", server.uri())),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/hop6"))
+            .and(path(format!("/hop{last_hop}")))
             .respond_with(
                 // Reached only if the redirect limit is not enforced.
                 ResponseTemplate::new(200).set_body_raw(b"<MPD/>", "application/dash+xml"),
@@ -2211,7 +2181,7 @@ mod tests {
             child: None,
         };
 
-        // Production SessionProxy::new (allow_loopback = false) blocks direct loopback up front.
+        // With allow_loopback = false, as in production, a direct loopback URL is blocked up front.
         let direct_media = PlaybackMedia::new(
             "sess",
             vec![PlaybackStream::url(
@@ -2220,7 +2190,15 @@ mod tests {
             )],
             StreamType::Buffered,
         );
-        let (direct_routes, _, _) = collect_routes(&direct_media);
+        // `/html.mpd` would answer 200, so only the up-front check can refuse it.
+        let (direct_routes, _, _) = collect_routes(&PlaybackMedia::new(
+            "sess",
+            vec![PlaybackStream::url(
+                format!("{}/html.mpd", server.uri()),
+                "application/dash+xml",
+            )],
+            StreamType::Buffered,
+        ));
         let prod_proxy = SessionProxy::for_test_without_loopback(
             Arc::new(UnreachableSession),
             test_context(),
@@ -2229,6 +2207,7 @@ mod tests {
         );
         let direct_resp = prod_proxy.handle_manifest(req.clone()).await.unwrap();
         assert_eq!(direct_resp.status, 502);
+        assert!(server.received_requests().await.unwrap().is_empty());
 
         // Production license proxy also blocks loopback/restricted targets.
         let lic_routes = HashMap::from([(
@@ -2267,8 +2246,18 @@ mod tests {
         );
         let redir_resp = redir_proxy.handle_manifest(req.clone()).await.unwrap();
         assert_eq!(redir_resp.status, 502);
+        // The redirect policy refuses it, not a failed connection.
+        let client =
+            vibecast_sdk::build_hardened_http_client(None, true, 5, Duration::from_secs(5))
+                .unwrap();
+        let error = client
+            .get(format!("{}/redirect.mpd", server.uri()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_redirect(), "{error:?}");
 
-        // Redirect exhaustion (> 5 hops) must fail closed (502), never returning raw 302 Location.
+        // Redirect exhaustion must fail closed (502), never returning raw 302 Location.
         let loop_media = PlaybackMedia::new(
             "sess",
             vec![PlaybackStream::url(

@@ -92,7 +92,7 @@ impl SonosSink {
                     "alac".into(),
                     "wav".into(),
                 ],
-                containers: vec!["flac".into(), "mp3".into(), "mp4".into(), "wav".into()],
+                containers: ["flac", "mp3", "mp4", "aac", "wav"].map(Into::into).into(),
                 ..PlayerCapabilitiesPayload::default()
             },
         }
@@ -134,10 +134,13 @@ impl AudioBackend for SonosSink {
         let _guard = self.cmd_lock.lock().await;
         cancel_upnp_polling(&self.poll_task).await;
 
-        let proto_extra = if content_type.eq_ignore_ascii_case("audio/mpeg") {
-            "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000"
-        } else {
-            "*"
+        // Announce the alias `audio/mp3` as `audio/mpeg`.
+        let (content_type, proto_extra) = match vibecast_sdk::infer_container(content_type) {
+            Some("mp3") => (
+                "audio/mpeg",
+                "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+            ),
+            _ => (content_type, "*"),
         };
         let av = self.av_url();
         upnp_load_common(
@@ -328,8 +331,8 @@ mod tests {
 
         // Verify autoplay = false stays Paused across polls (does not abort after 1s).
         sink.load(
-            "http://192.168.1.10:8080/track2.flac",
-            "audio/flac",
+            "http://192.168.1.10:8080/track2.mp3",
+            "audio/mp3",
             &HashMap::new(),
             false,
             0.0,
@@ -346,6 +349,11 @@ mod tests {
         sink.set_volume(0.4, false).await.unwrap();
         sink.stop().await.unwrap();
 
+        assert!(recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body.contains("audio/mpeg:DLNA.ORG_PN=MP3")));
         let calls: Vec<String> = recorded
             .lock()
             .unwrap()
