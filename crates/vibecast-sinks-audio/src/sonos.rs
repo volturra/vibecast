@@ -42,7 +42,7 @@ impl SonosSink {
     /// Rejects hosts that carry URL syntax or are restricted addresses. Does
     /// not contact the speaker.
     pub fn new(host: &str) -> Result<Self, SinkError> {
-        let trimmed = validate_target_host(host)?;
+        let trimmed = validate_target_host(host).map_err(|e| e.to_string())?;
         let formatted_host = vibecast_sdk::format_url_host(&trimmed);
         let base_url = format!("http://{formatted_host}:1400");
         Self::with_base_url_and_policy(base_url, false)

@@ -48,9 +48,11 @@ pub struct ProcessorConfig {
     /// Fixed HTTP relay TCP port (`0` selects an ephemeral port).
     pub relay_port: u16,
     /// Maximum finite prepared audio file size in bytes (default 64 MiB, at
-    /// least 1024). A larger track is refused.
+    /// least 1024). A larger track is refused. All files together may take eight
+    /// times as much, or 512 MiB if that is more.
     pub max_media_bytes: u64,
-    /// Preparation timeout in seconds (default 90, at least 5).
+    /// Limit in seconds for the download of a track, and again for its conversion
+    /// (default 90, at least 5).
     pub prepare_timeout_secs: u64,
     /// Allow loopback URLs in media (default `false`): `ffmpeg` preparation, the
     /// receiver's own check, its manifest and license proxies, and the local sinks.

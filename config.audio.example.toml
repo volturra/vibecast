@@ -49,7 +49,7 @@ bind_host = "0.0.0.0"
 # public_host = "192.168.1.10"     # optional explicit LAN IP advertised to speakers
 relay_port = 0                     # 0 = ephemeral OS-assigned port
 max_media_bytes = 67108864         # 64 MiB; a larger prepared track is refused
-prepare_timeout_secs = 90
+prepare_timeout_secs = 90         # for the download, and again for the conversion
 allow_loopback_sources = false     # true lets senders reach services on this host (needs enabled = true)
 
 # --- Audio Output Sinks (`[[sinks]]`) ---

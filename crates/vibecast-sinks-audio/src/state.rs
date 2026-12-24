@@ -105,8 +105,7 @@ pub fn validate_sink_media_url(url: &str, allow_loopback: bool) -> Result<String
 /// entry the proxy could not rewrite (one in an archive, say) then still goes
 /// to the proxy, which refuses it, instead of straight to its host.
 pub(crate) fn player_http_proxy(proxied_url: &str) -> Result<String, String> {
-    let url = url::Url::parse(proxied_url).map_err(|err| format!("invalid proxy URL: {err}"))?;
-    Ok(url[..url::Position::BeforePath].to_string())
+    vibecast_audio_common::http_proxy_for(proxied_url).ok_or_else(|| "invalid proxy URL".into())
 }
 
 /// Shared lazy [`SsrfSafeProxy`] + single active grant holder for local
@@ -130,6 +129,13 @@ impl SinkProxySlot {
         grant.as_ref().map(ProxyGrantGuard::answered)
     }
 
+    /// See [`ProxyGrantGuard::single_audio_stream`].
+    pub(crate) fn first_audio_only(&self) {
+        if let Some(grant) = self.active_grant.lock().unwrap().as_ref() {
+            grant.single_audio_stream(vibecast_audio_common::AudioStream::Played);
+        }
+    }
+
     /// Drop any active grant, then shut down the proxy server.
     pub async fn shutdown(&self) {
         self.clear_grant();
@@ -141,7 +147,7 @@ impl SinkProxySlot {
     /// Validate `url` and bind it behind the loopback `SsrfSafeProxy` so child
     /// players cannot perform unpinned DNS lookups, follow unvalidated redirects,
     /// leak auth headers cross-origin, or resolve SSRF playlists (including when
-    /// `allow_loopback == true`).
+    /// `allow_loopback == true`). This ends the grant of the URL prepared before.
     pub async fn prepare_url(
         &self,
         url: &str,
