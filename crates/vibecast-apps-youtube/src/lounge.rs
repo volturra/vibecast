@@ -154,7 +154,7 @@ struct NextVideo {
     /// Where the remote moved it, and when.
     moved: Option<(f64, Instant)>,
     /// Whether the player has reported a position of its own after that, or
-    /// the video was moved while paused.
+    /// that the video is paused. A video that starts paused may never play.
     placed: bool,
 }
 
@@ -196,16 +196,15 @@ impl Handover {
                     next.misplaced = Some(position);
                     report.current_time = from;
                 } else {
-                    // A seek while paused shows as `Paused` away from the start.
-                    next.placed |= next.misplaced.is_some()
-                        || (report.player_state == PlayerState::Paused && position != next.start);
+                    next.placed |=
+                        next.misplaced.is_some() || report.player_state == PlayerState::Paused;
                 }
             } else {
                 // The hub reports a start as `Buffering`, at the start position
                 // unless a seek moved it in the meantime.
                 let near_replaced =
                     (next.replaced).is_some_and(|replaced| replaced.is_near(position, 0.0));
-                let starts = buffering && (position == next.start || !near_replaced);
+                let starts = buffering && (position == from || !near_replaced);
                 if !starts && next.expected_at.elapsed().as_secs_f64() < LATE_REPORT_SECONDS {
                     next.replaced = Some(Progress::new(report));
                     return true;
