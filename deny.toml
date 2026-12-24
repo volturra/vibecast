@@ -2,7 +2,9 @@
 [advisories]
 version = 2
 # Fail on any known advisory. The pure-Rust `rsa` crate (RUSTSEC-2023-0071,
-# Marvin timing attack) is deliberately NOT a dependency — we sign via aws-lc-rs.
+# Marvin timing attack) is deliberately NOT a dependency: device
+# auth replays signatures made elsewhere. The check does not cover vendor/mdns-sd,
+# which is no registry crate: see its VIBECAST.md.
 yanked = "deny"
 ignore = [
     # proc-macro-error (unmaintained; NOT a vulnerability) is pulled in only at

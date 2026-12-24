@@ -1,9 +1,13 @@
 package com.vibecast.receiver
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 
 /**
@@ -12,6 +16,9 @@ import androidx.appcompat.app.AppCompatActivity
  * running, "off" is force-stopping the app or uninstalling it.
  */
 class MainActivity : AppCompatActivity() {
+    private val localNetworkRequest =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { renderConnection() }
+
     private lateinit var connectionView: TextView
     private lateinit var logScroll: ScrollView
     private lateinit var logView: TextView
@@ -25,6 +32,9 @@ class MainActivity : AppCompatActivity() {
 
         // Always-on: ensure the receiver service is running.
         CastReceiverService.start(this)
+        if (savedInstanceState == null) {
+            missingPermission()?.let { localNetworkRequest.launch(it) }
+        }
     }
 
     override fun onStart() {
@@ -41,7 +51,20 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    /** Since Android 17, players and senders reach the app only with this permission. */
+    private fun missingPermission(): String? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
+            Manifest.permission.ACCESS_LOCAL_NETWORK
+                .takeIf { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        } else {
+            null
+        }
+
     private fun renderConnection() {
+        if (missingPermission() != null) {
+            connectionView.setText(R.string.local_network_denied)
+            return
+        }
         connectionView.text =
             ReceiverState.current.connectionHint
                 .takeIf { it.isNotEmpty() }

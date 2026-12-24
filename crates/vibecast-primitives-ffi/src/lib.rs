@@ -527,6 +527,14 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_can_never_complete_is_an_error() {
+        let oversized = try_parse_frame(vec![0xFF; 5]);
+        assert!(matches!(oversized, Err(PrimitivesError::Framing { .. })));
+        let undecodable = try_parse_frame(vec![0, 0, 0, 1, 0xFF]);
+        assert!(matches!(undecodable, Err(PrimitivesError::Framing { .. })));
+    }
+
+    #[test]
     fn decode_payload_json_shows_no_bytes_of_a_response() {
         let bundle = CertBundle {
             bundle: test_bundle(),

@@ -26,7 +26,11 @@ wg_mitm.conf
 # Certificates / secrets — never commit
 *.pem
 *.key
+*.jks
+*.keystore
+*.token
 certs/
+certs.json
 
 # nextest CI artifact
 junit.xml

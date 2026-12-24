@@ -74,7 +74,7 @@ A single `vibecast` instance can advertise and drive any mix of video and audio 
 ```
 - `containers` names the formats the player takes: `mp3`, `mp4`, `aac` (raw ADTS, not part of `mp4`), `flac`, `ogg`, `wav`, `webm`, `hls` and `dash`. Streams of these play first; leave it empty for no preference.
 - `kind: "audio"` clears `VIDEO_OUT` (`ca = 201220` in mDNS) and sets `display_supported: false` in `/setup/eureka_info` and `CAST-DEVICE-CAPABILITIES`.
-- `kind: "video"` (default when omitted) sets `VIDEO_OUT` (`ca = 201221`) and `display_supported: true`.
+- `kind: "video"` (default when omitted) sets `VIDEO_OUT` (`ca = 201221`) and `display_supported: true`. If `videoCodecs` is empty, vibecast assumes H.264 and HEVC, so an audio player must send `kind: "audio"`.
 
 ### In-Process Rust Sink
 Implement `vibecast_player_api::Player` and register directly without WebSockets:

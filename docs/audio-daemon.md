@@ -59,7 +59,7 @@ Cast apps often resolve streams that hardware speakers cannot fetch directly (in
 When `[processor].enabled = true`, `FfmpegAudioProcessor::process`:
 
 1. Extracts direct audio streams from inline DASH manifests when present.
-2. Checks whether the sink can play the stream directly. It cannot if it does not support the container or the codec, or if the stream is a buffered source without a URL. A speaker that fetches the URL itself (Sonos, DLNA) also cannot if the URL comes from an inline manifest, needs request headers or has a loopback address, and a DLNA renderer cannot if it has HTTPS.
+2. Checks whether the sink can play the stream directly. It cannot if it does not support the container or the codec, or if the stream is a buffered source without a URL, unless it is live and the sink is on this host. A speaker that fetches the URL itself (Sonos, DLNA) also cannot if the URL comes from an inline manifest, needs request headers or has a loopback address, and a DLNA renderer cannot if it has HTTPS.
 3. Otherwise downloads/remuxes (`-c:a copy`) or transcodes (`libmp3lame` 192 kbps) to a temporary file and rewrites `PlaybackStream` to `MediaRelayServer` over the routed LAN IP (or `[processor].public_host`).
 4. Removes temporary session media immediately when `on_session_stop` fires.
 

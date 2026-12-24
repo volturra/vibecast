@@ -13,8 +13,13 @@ plugins {
 // Both run from the Cargo workspace root (the repo, one level above android/).
 // ---------------------------------------------------------------------------
 val workspaceDir: File = rootProject.projectDir.parentFile
-val cargoBinDir = File(System.getProperty("user.home"), ".cargo/bin")
-val cargo: String = File(cargoBinDir, "cargo").absolutePath
+val cargoHome = System.getenv("CARGO_HOME") ?: "${System.getProperty("user.home")}/.cargo"
+val cargoBinDir = File(cargoHome, "bin")
+
+// The rustup location, as an IDE may start Gradle without it on PATH; else PATH.
+val cargo: String = File(cargoBinDir, "cargo").takeIf { it.exists() }?.absolutePath ?: "cargo"
+
+// For the native library; it runs on any level from here on, so also on minSdk.
 val androidApiLevel = 24
 val rustAbis = listOf("arm64-v8a", "x86_64")
 
@@ -23,15 +28,18 @@ val rustAbis = listOf("arm64-v8a", "x86_64")
 val appVersionName = "0.4.2" // x-release-please-version
 
 // Derive a monotonic versionCode from the semver name
-// (MAJOR*10000 + MINOR*100 + PATCH), ignoring any prerelease suffix. Floored at
-// 1 so pipeline test builds (e.g. 0.0.0-test.N) still yield a valid code.
+// (MAJOR*10000 + MINOR*100 + PATCH), ignoring any prerelease or build suffix.
+// Floored at 1, the lowest valid code. From 100 on, a minor or patch number would
+// repeat the code of another version.
 fun versionCodeFrom(name: String): Int {
     val (major, minor, patch) =
         name
             .substringBefore('-')
+            .substringBefore('+')
             .split('.')
             .map { it.toIntOrNull() ?: 0 }
             .let { Triple(it.getOrElse(0) { 0 }, it.getOrElse(1) { 0 }, it.getOrElse(2) { 0 }) }
+    require(minor < 100 && patch < 100) { "version $name does not fit the versionCode scheme" }
     return maxOf(1, major * 10000 + minor * 100 + patch)
 }
 
@@ -48,11 +56,13 @@ fun resolveNdkHome(): String =
             "ndk",
         ).listFiles()
             ?.filter { it.isDirectory }
-            ?.maxByOrNull { it.name }
+            ?.maxWithOrNull(compareBy({ it.name.substringBefore('.').toIntOrNull() ?: 0 }, { it.name }))
             ?.absolutePath
         ?: throw GradleException("NDK not found: set ANDROID_NDK_HOME or install one via sdkmanager")
 
 fun Exec.applyCargoEnvironment() {
+    // Build scripts of the crates have no business with the signing key.
+    setEnvironment(environment.filterKeys { !it.startsWith("ANDROID_KEY") })
     environment("ANDROID_NDK_HOME", resolveNdkHome())
     environment(
         "ANDROID_HOME",
@@ -62,6 +72,9 @@ fun Exec.applyCargoEnvironment() {
     )
     environment("PATH", "${cargoBinDir.absolutePath}${File.pathSeparator}${System.getenv("PATH")}")
 }
+
+// CI and release builds must use the committed Cargo.lock.
+val cargoLockArgs = if (System.getenv("CI") != null) listOf("--locked") else emptyList()
 
 val cargoBuildAndroid =
     tasks.register<Exec>("cargoBuildAndroid") {
@@ -83,7 +96,7 @@ val cargoBuildAndroid =
                 "-p",
                 "vibecast-ffi",
             )
-        commandLine(cmd)
+        commandLine(cmd + cargoLockArgs)
     }
 
 // Build an *unstripped host* library for binding generation: the shipped
@@ -97,7 +110,7 @@ val cargoBuildHostFfi =
         workingDir = workspaceDir
         val self = this
         doFirst { self.applyCargoEnvironment() }
-        commandLine(cargo, "build", "-p", "vibecast-ffi")
+        commandLine(listOf(cargo, "build", "-p", "vibecast-ffi") + cargoLockArgs)
     }
 
 val generateUniffiKotlin =
@@ -112,7 +125,8 @@ val generateUniffiKotlin =
         doFirst {
             self.applyCargoEnvironment()
             uniffiGenDir.get().asFile.mkdirs()
-            val debugDir = File(workspaceDir, "target/debug")
+            val targetDir = System.getenv("CARGO_TARGET_DIR") ?: "target"
+            val debugDir = workspaceDir.resolve(targetDir).resolve("debug")
             val lib =
                 listOf("libvibecast_ffi.dylib", "libvibecast_ffi.so", "vibecast_ffi.dll")
                     .map { File(debugDir, it) }
@@ -122,6 +136,7 @@ val generateUniffiKotlin =
                 cargo,
                 "run",
                 "-q",
+                *cargoLockArgs.toTypedArray(),
                 "-p",
                 "uniffi-bindgen",
                 "--",
@@ -160,7 +175,7 @@ android {
 
     // Release signing is wired only when the keystore env vars are present (CI
     // release builds inject them from secrets). Local/dev release builds fall
-    // back to no signing config → an unsigned APK, which is fine for testing.
+    // back to no signing config → an unsigned APK, which cannot be installed.
     val keystoreFile: String? = System.getenv("ANDROID_KEYSTORE_FILE")
     signingConfigs {
         if (keystoreFile != null) {
@@ -195,7 +210,7 @@ android {
         warningsAsErrors = true
         abortOnError = true
         // Advisory/environmental checks — dependency + tooling freshness, ChromeOS
-        // ABI hints, backup-rules boilerplate — are noise for a native LAN server
+        // ABI hints — are noise for a native LAN server
         // and would break CI on every upstream release. Real code-quality checks
         // stay on; NewApi for the generated UniFFI cleaner is scoped in lint.xml.
         //
@@ -209,7 +224,6 @@ android {
                 "UseTomlInstead",
                 "VectorRaster",
                 "ChromeOsAbiSupport",
-                "DataExtractionRules",
                 "OldTargetApi",
             )
     }
@@ -219,7 +233,7 @@ android {
 tasks.named("preBuild") { dependsOn(cargoBuildAndroid, generateUniffiKotlin) }
 
 ktlint {
-    version.set("1.3.1")
+    version.set(libs.versions.ktlintEngine)
     android.set(true)
     // Never lint the generated UniFFI bindings.
     filter {
@@ -243,7 +257,7 @@ tasks.withType<Detekt>().configureEach {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
-    // JNA (@aar bundles the native dispatch libs per ABI) — required by the
+    // JNA (the AAR bundles the native dispatch libs per ABI) — required by the
     // UniFFI-generated Kotlin bindings.
-    implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
+    implementation(variantOf(libs.jna) { artifactType("aar") })
 }

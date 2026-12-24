@@ -56,10 +56,10 @@ pub struct ServerConfig {
     /// Player-bridge port where players connect to register (e.g. 8010).
     pub player_port: u16,
     /// LAN IP of the receiver, which eureka reports as `ip_address` when the
-    /// sender's connection does not tell a better one. Supply
-    /// the frontend's LAN address (Android: first site-local IPv4 resolved
-    /// from `NetworkInterface` enumeration); `None` falls back to a
-    /// concrete `bind_host`, else the routed-interface heuristic.
+    /// sender's connection does not tell a better one. Supply the frontend's LAN
+    /// address (Android: a site-local IPv4 from `NetworkInterface` enumeration,
+    /// Ethernet and Wi-Fi first); `None` falls back to a concrete `bind_host`, else
+    /// the routed-interface heuristic.
     pub local_ip: Option<String>,
 }
 
@@ -140,7 +140,8 @@ pub enum ReceiverError {
     },
 }
 
-/// Error a foreign observer may raise; the Rust side logs and continues.
+/// Error that a foreign callback may raise. The Rust side continues: it logs an
+/// observer's error, and unregisters a [`LogSink`] that keeps failing.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CallbackError {
     /// The foreign observer implementation failed.
@@ -180,7 +181,8 @@ pub trait ReceiverObserver: Send + Sync {
     /// A player disconnected; unregister its receiver from discovery.
     fn on_player_stopped(&self, player_id: String) -> Result<(), CallbackError>;
     /// A player's receiver did not start, or certificate rotation failed (each
-    /// cause is reported once until rotation works again, at most eight). The server keeps running.
+    /// cause is reported once until rotation works again, at most eight). The server keeps
+    /// running. The failure is in the log too.
     fn on_error(&self, message: String) -> Result<(), CallbackError>;
 }
 
@@ -251,12 +253,15 @@ pub struct ReceiverHandle {
 
 #[uniffi::export]
 impl ReceiverHandle {
-    /// Create a handle: init the platform log layer + rustls provider once,
-    /// then build the owned multi-threaded Tokio runtime.
+    /// Create a handle: init the platform log layer + rustls provider once, raise
+    /// the open file limit of the process, then build the owned multi-threaded
+    /// Tokio runtime.
     #[uniffi::constructor]
     fn new() -> Arc<Self> {
         init_logging();
         vibecast_platform::install_default_crypto_provider();
+        #[cfg(unix)]
+        vibecast_platform::raise_open_file_limit();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("vibecast-rt")
@@ -324,11 +329,11 @@ impl ReceiverHandle {
     /// Register the sink receiving mirrored log lines, or `None` to
     /// unregister (the default). The sink receives the same formatted lines
     /// the platform log receives (logcat on Android), one call per event, on
-    /// the fan-out dispatcher thread. Without a sink, the fan-out drops events;
-    /// if the sink cannot keep up, it drops the oldest events. At most one sink
-    /// is active per process: a later call replaces the previous one, and a sink
-    /// that keeps failing is unregistered. `None` does not unregister a sink
-    /// that another handle registered afterward.
+    /// the fan-out dispatcher thread; an event is cut after 8 KiB. Without a
+    /// sink, the fan-out drops events; if the sink cannot keep up, it drops the
+    /// oldest events. At most one sink is active per process: a later call
+    /// replaces the previous one, and a sink that keeps failing is unregistered.
+    /// `None`, and releasing the handle, unregister only the sink of this handle.
     fn set_log_sink(&self, sink: Option<Arc<dyn LogSink>>) {
         let mut own = self.log_sink.lock().expect("log sink mutex poisoned");
         let displaced = match &sink {
@@ -344,6 +349,12 @@ impl ReceiverHandle {
         // Not under the lock: this may run foreign code.
         drop(own);
         drop((displaced, replaced));
+    }
+}
+
+impl Drop for ReceiverHandle {
+    fn drop(&mut self) {
+        self.set_log_sink(None);
     }
 }
 
@@ -555,6 +566,74 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Recorder {
+        started: Mutex<Vec<PlayerStartedInfo>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl ReceiverObserver for Recorder {
+        fn on_player_started(&self, started: PlayerStartedInfo) -> Result<(), CallbackError> {
+            self.started.lock().unwrap().push(started);
+            Ok(())
+        }
+        fn on_player_stopped(&self, player_id: String) -> Result<(), CallbackError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("stopped {player_id}"));
+            Err(CallbackError::Failed {
+                reason: "test observer".to_owned(),
+            })
+        }
+        fn on_error(&self, message: String) -> Result<(), CallbackError> {
+            self.calls.lock().unwrap().push(format!("error {message}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_started_player_reaches_the_frontend_with_all_its_discovery_facts() {
+        let recorder = Arc::new(Recorder::default());
+        let observer = ForeignObserver {
+            inner: recorder.clone(),
+        };
+        observer.on_player_started(PlayerStarted {
+            player_id: "id".to_owned(),
+            name: "TV [vibecast]".to_owned(),
+            instance_name: "TV-1".to_owned(),
+            cast_port: 1,
+            eureka_http_port: 2,
+            txt: vec![("fn".to_owned(), "TV".to_owned())],
+            mdns_subtypes: vec!["CC32E753".to_owned()],
+        });
+
+        let started = recorder.started.lock().unwrap().pop().expect("one call");
+        assert_eq!(started.player_id, "id");
+        assert_eq!(started.name, "TV [vibecast]");
+        assert_eq!(started.instance_name, "TV-1");
+        assert_eq!((started.cast_port, started.eureka_http_port), (1, 2));
+        assert_eq!(started.txt.len(), 1);
+        assert_eq!(started.txt[0].key, "fn");
+        assert_eq!(started.txt[0].value, "TV");
+        assert_eq!(started.mdns_subtypes, ["CC32E753"]);
+    }
+
+    #[test]
+    fn stops_and_errors_reach_the_frontend_and_its_failures_are_not_fatal() {
+        let _guard = log_fanout::tests::TEST_LOCK.lock().unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let observer = ForeignObserver {
+            inner: recorder.clone(),
+        };
+        observer.on_player_stopped("id");
+        observer.on_error("no port");
+        assert_eq!(
+            *recorder.calls.lock().unwrap(),
+            ["stopped id", "error no port"]
+        );
+    }
+
     fn test_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vibecast-ffi-{label}-{}", std::process::id()))
     }
@@ -616,7 +695,67 @@ mod tests {
             .start_with_external_auth(startable("auth", 0), auth, Arc::new(Silent))
             .unwrap_err();
         assert!(matches!(error, ReceiverError::Config { .. }), "{error:?}");
-        for label in ["taken", "host", "auth"] {
+        let mut config = startable("certs", 0);
+        config.certs_path = "/nonexistent/certs.json".into();
+        let error = receiver.start(config, Arc::new(Silent)).unwrap_err();
+        assert!(matches!(error, ReceiverError::Certs { .. }), "{error:?}");
+        for label in ["taken", "host", "auth", "certs"] {
+            std::fs::remove_dir_all(test_dir(label)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_registering_player_is_reported_to_the_observer_of_a_running_receiver() {
+        use std::io::Write;
+
+        let _guard = log_fanout::tests::TEST_LOCK.lock().unwrap();
+        let receiver = ReceiverHandle::new();
+        let recorder = Arc::new(Recorder::default());
+        let port = loop {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = free.local_addr().unwrap().port();
+            drop(free);
+            match receiver.start(startable("wired", port), recorder.clone()) {
+                // Another process took the port in between.
+                Err(ReceiverError::BindFailed { .. }) => {}
+                result => break result.map(|()| port).unwrap(),
+            }
+        };
+        let again = receiver.start(startable("wired-2", 0), Arc::new(Silent));
+        assert!(matches!(again, Err(ReceiverError::AlreadyRunning)));
+
+        // A WebSocket upgrade, then the registration in one text frame with a zero mask.
+        let mut player = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            player,
+            "GET /player HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        .unwrap();
+        let register = r#"{"type":"register","player":{"playerId":"wired","name":"TV"}}"#;
+        let mut frame = vec![
+            0x81,
+            0x80 | u8::try_from(register.len()).unwrap(),
+            0,
+            0,
+            0,
+            0,
+        ];
+        frame.extend_from_slice(register.as_bytes());
+        player.write_all(&frame).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let started = loop {
+            if let Some(started) = recorder.started.lock().unwrap().pop() {
+                break started;
+            }
+            assert!(std::time::Instant::now() < deadline, "no player reported");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(started.name, "TV [vibecast]");
+        receiver.stop();
+        for label in ["wired", "wired-2"] {
             std::fs::remove_dir_all(test_dir(label)).unwrap();
         }
     }
@@ -657,7 +796,7 @@ mod tests {
         runs.recv().unwrap();
         let started = std::time::Instant::now();
         drop(receiver);
-        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         drop(release);
     }
 
@@ -687,5 +826,20 @@ mod tests {
         assert_eq!(config.auth.tls_key.as_deref(), Some("key.pem"));
         assert_eq!(config.auth.token_file.as_deref(), Some("signer.token"));
         assert!(config.auth.allow_cert_mismatch);
+    }
+
+    #[test]
+    fn blank_external_auth_paths_count_as_absent() {
+        let (config, _) = build_config_with_external_auth(
+            base_config(),
+            ExternalAuthConfig {
+                url: "http://127.0.0.1:8011".into(),
+                tls_key: Some(" ".into()),
+                token_file: Some(String::new()),
+                allow_cert_mismatch: false,
+            },
+        );
+        assert_eq!(config.auth.tls_key, None);
+        assert_eq!(config.auth.token_file, None);
     }
 }

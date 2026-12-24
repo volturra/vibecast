@@ -995,7 +995,7 @@ impl PlayerManager {
             Ok(receiver) => receiver,
             Err(error) => {
                 let cause = error_chain(&error);
-                tracing::error!(player_id = %player_id, error = %cause, "failed to start receiver for player");
+                tracing::error!(player_id = %player_id, name = %friendly_name, error = %cause, "failed to start receiver for player");
                 self.report_error(&format!("{friendly_name} could not start: {cause}"));
                 self.cleanup_failed_spawn(
                     &player_id,

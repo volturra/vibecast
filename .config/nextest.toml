@@ -3,8 +3,9 @@
 fail-fast = true
 
 [profile.ci]
-# In CI, run everything and emit a JUnit report for PR annotations.
+# In CI, run everything, end a hung test and write a JUnit report.
 fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 5 }
 failure-output = "immediate-final"
 
 [profile.ci.junit]
