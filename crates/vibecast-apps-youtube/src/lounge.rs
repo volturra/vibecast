@@ -23,7 +23,7 @@ use vibecast_sdk::{
     ReceiverContext, VolumeState,
 };
 
-use crate::{cancelled, plausible_progress, QueueAction, QueueState};
+use crate::{cancelled, QueueAction, QueueState};
 
 /// What the session tells the Lounge about playback, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,139 +94,56 @@ pub(crate) fn playback_channel(capacity: usize) -> (PlaybackSender, PlaybackRece
     )
 }
 
-/// How far a `Buffering` report may be from where the replaced video can have
-/// played to and still have that video's position: about two report intervals.
+/// How far a `Buffering` report may be from the replaced video's last position
+/// and still be about that video: about two report intervals.
 const REPLACED_POSITION_TOLERANCE_SECONDS: f64 = 2.5;
 /// How long reports about the replaced video may still arrive after the hub was
 /// given the next one. The hub sends none while it prepares that one.
 const LATE_REPORT_SECONDS: f64 = 1.0;
 
-/// What a report said about a video.
-#[derive(Clone, Copy)]
-struct Progress {
-    position: f64,
-    duration: Option<f64>,
-    /// When it was reported, if it was playing.
-    playing_at: Option<Instant>,
-}
-
-impl Progress {
-    fn new(report: &PlaybackState) -> Self {
-        Self {
-            position: report.current_time,
-            duration: report.duration,
-            playing_at: (report.player_state == PlayerState::Playing).then(Instant::now),
-        }
-    }
-
-    /// Whether the video can be reported at `position` after playing on for at
-    /// most `played` seconds.
-    fn is_near(&self, position: f64, played: f64) -> bool {
-        let moved = position - self.position;
-        moved >= -REPLACED_POSITION_TOLERANCE_SECONDS
-            && moved <= played + REPLACED_POSITION_TOLERANCE_SECONDS
-    }
-}
-
-/// Tells reports about the video the hub starts next from reports about the
-/// one it replaces. A report names a video, but that can be the same one again.
-/// Also, the browser player's first `Buffering` report about a video still has
-/// the replaced one's position and duration, or 0. The hub keeps both, so it
-/// can repeat them, until the player reports the new ones.
+/// Tells late reports about a video that is being replaced from the first one
+/// about the next video. A report names a video, but that can be the same one
+/// again. From the start of the next video on, the hub drops reports about
+/// earlier loads.
 #[derive(Default)]
 struct Handover {
-    /// The last report about the current video.
-    latest: Option<Progress>,
-    /// The next video, until it is reported to play.
+    /// The last reported position of the current video.
+    latest: Option<f64>,
+    /// The next video, until the hub reports that it started it.
     next: Option<NextVideo>,
 }
 
 struct NextVideo {
-    replaced: Option<Progress>,
+    /// The last reported position of the video it replaces.
+    replaced: Option<f64>,
     start: f64,
     expected_at: Instant,
-    /// When the hub started it.
-    started_at: Option<Instant>,
-    /// Its duration as the hub first reported it.
-    duration: Option<f64>,
-    /// The position that the player reported for it, but that is not its own.
-    misplaced: Option<f64>,
-    /// Where the remote moved it, and when.
-    moved: Option<(f64, Instant)>,
-    /// Whether the player has reported a position of its own after that, or
-    /// that the video is paused. A video that starts paused may never play.
-    placed: bool,
 }
 
 impl Handover {
-    /// Whether `report` is about the replaced video. If not, corrects what the
-    /// player has not updated yet: a position that is the replaced video's, or
-    /// 0, becomes where the next video is, and the replaced video's duration
-    /// becomes the one the hub first gave for the next video. Once the next
-    /// video has started, `Idle` is always about it: the hub drops reports that
-    /// name an earlier load.
-    fn is_stale(&mut self, report: &mut PlaybackState) -> bool {
+    /// Whether `report` is about the replaced video.
+    fn is_stale(&mut self, report: &PlaybackState) -> bool {
         if report.content_id.is_none() {
             // Playback was stopped, or the next video failed to load.
             *self = Self::default();
             return false;
         }
+        let position = report.current_time;
         if let Some(next) = &mut self.next {
-            let position = report.current_time;
-            let buffering = report.player_state == PlayerState::Buffering;
-            let (from, since) = next
-                .moved
-                .unwrap_or((next.start, next.started_at.unwrap_or(next.expected_at)));
-            if let Some(started_at) = next.started_at {
-                let own = plausible_progress(position - from, since.elapsed().as_secs_f64());
-                let misplaced = if buffering {
-                    // The hub is silent while it prepares a video, but the
-                    // replaced one can play on until the next one starts.
-                    let near_replaced = next.replaced.is_some_and(|replaced| {
-                        let played = replaced
-                            .playing_at
-                            .map_or(Duration::ZERO, |at| started_at.duration_since(at));
-                        replaced.is_near(position, played.as_secs_f64())
-                    });
-                    near_replaced || position == 0.0
-                } else {
-                    next.misplaced == Some(position)
-                };
-                if misplaced && !own && !next.placed && report.player_state != PlayerState::Idle {
-                    next.misplaced = Some(position);
-                    report.current_time = from;
-                } else {
-                    next.placed |=
-                        next.misplaced.is_some() || report.player_state == PlayerState::Paused;
-                }
-            } else {
-                // The hub reports a start as `Buffering`, at the start position
-                // unless a seek moved it in the meantime.
-                let near_replaced =
-                    (next.replaced).is_some_and(|replaced| replaced.is_near(position, 0.0));
-                let starts = buffering && (position == from || !near_replaced);
-                if !starts && next.expected_at.elapsed().as_secs_f64() < LATE_REPORT_SECONDS {
-                    next.replaced = Some(Progress::new(report));
-                    return true;
-                }
-                next.start = position;
-                next.started_at = Some(Instant::now());
-                next.duration = report.duration;
+            // The hub reports a start as `Buffering`, at the start position
+            // unless a seek moved it in the meantime.
+            let near_replaced = next.replaced.is_some_and(|replaced| {
+                (position - replaced).abs() <= REPLACED_POSITION_TOLERANCE_SECONDS
+            });
+            let starts = report.player_state == PlayerState::Buffering
+                && (position == next.start || !near_replaced);
+            if !starts && next.expected_at.elapsed().as_secs_f64() < LATE_REPORT_SECONDS {
+                next.replaced = Some(position);
+                return true;
             }
-            // `Paused` does not prove that it plays: the browser player reports
-            // it while loading.
-            if report.player_state == PlayerState::Playing
-                && ![from, next.start].contains(&report.current_time)
-            {
-                self.next = None;
-            } else if next
-                .replaced
-                .is_some_and(|replaced| replaced.duration == report.duration)
-            {
-                report.duration = next.duration;
-            }
+            self.next = None;
         }
-        self.latest = Some(Progress::new(report));
+        self.latest = Some(position);
         false
     }
 }
@@ -240,34 +157,27 @@ impl PlaybackSender {
             replaced: handover.latest,
             start: start_time,
             expected_at: Instant::now(),
-            started_at: None,
-            duration: None,
-            misplaced: None,
-            moved: None,
-            placed: false,
         });
     }
 
-    /// Expects the next video at `position`, if it has yet to play. Call this
-    /// before the hub gets the seek.
+    /// Expects the next video, if there is one, to start at `position` instead.
+    /// Call this before the hub gets the seek.
     pub(crate) fn expect_seek(&self, position: f64) {
         if let Some(next) = &mut self.inner.state.lock().unwrap().handover.next {
-            next.moved = Some((position, Instant::now()));
+            next.start = position;
         }
     }
 
-    /// Corrects and queues a report, unless it is about a video that is being
-    /// replaced (see [`Handover`]). Returns whether it is about the current one
-    /// and had that one's position.
-    pub(crate) fn send(&self, item: &mut PlaybackState) -> bool {
-        let position = item.current_time;
+    /// Queues a report, unless it is about a video that is being replaced (see
+    /// [`Handover`]). Returns whether it is about the current one.
+    pub(crate) fn send(&self, item: &PlaybackState) -> bool {
         {
             let mut state = self.inner.state.lock().unwrap();
             if state.handover.is_stale(item) {
                 return false;
             }
             if state.closed {
-                return item.current_time == position;
+                return true;
             }
             if state.queue.len() >= self.inner.capacity {
                 // Eviction order: see [`PlaybackSender`].
@@ -297,7 +207,7 @@ impl PlaybackSender {
             state.queue.push_back(PlaybackEvent::Report(item.clone()));
         }
         self.inner.notify.notify_one();
-        item.current_time == position
+        true
     }
 
     /// Announces a video a Cast sender is loading directly, and returns the
@@ -4871,13 +4781,13 @@ mod tests {
             playback_rate: 1.0,
             media_dropped: false,
         };
-        let mut finished = idle(10.0, Some(IdleReason::Finished));
+        let finished = idle(10.0, Some(IdleReason::Finished));
 
-        tx.send(&mut playing(1.0));
-        tx.send(&mut playing(2.0));
-        tx.send(&mut playing(3.0));
-        tx.send(&mut finished.clone());
-        tx.send(&mut playing(0.0));
+        tx.send(&playing(1.0));
+        tx.send(&playing(2.0));
+        tx.send(&playing(3.0));
+        tx.send(&finished.clone());
+        tx.send(&playing(0.0));
 
         assert_eq!(next(&mut rx).await.current_time, 3.0);
         assert_eq!(next(&mut rx).await, finished);
@@ -4885,15 +4795,15 @@ mod tests {
 
         // When every slot is Idle, evict non-terminal Idle (None/Interrupted) before
         // terminal Idle (Finished/Cancelled/Error).
-        let mut bare_idle = idle(1.0, None);
-        let mut interrupted = idle(2.0, Some(IdleReason::Interrupted));
+        let bare_idle = idle(1.0, None);
+        let interrupted = idle(2.0, Some(IdleReason::Interrupted));
         let cancelled = idle(3.0, Some(IdleReason::Cancelled));
         let error = idle(4.0, Some(IdleReason::Error));
-        tx.send(&mut finished.clone());
-        tx.send(&mut bare_idle);
-        tx.send(&mut interrupted);
-        tx.send(&mut cancelled.clone());
-        tx.send(&mut error.clone());
+        tx.send(&finished.clone());
+        tx.send(&bare_idle);
+        tx.send(&interrupted);
+        tx.send(&cancelled.clone());
+        tx.send(&error.clone());
 
         assert_eq!(next(&mut rx).await, finished);
         assert_eq!(next(&mut rx).await, cancelled);
@@ -4901,10 +4811,10 @@ mod tests {
 
         // When all entries are terminal Idle, evict the oldest (index 0).
         let finished_2 = idle(5.0, Some(IdleReason::Finished));
-        tx.send(&mut finished);
-        tx.send(&mut cancelled.clone());
-        tx.send(&mut error.clone());
-        tx.send(&mut finished_2.clone());
+        tx.send(&finished);
+        tx.send(&cancelled.clone());
+        tx.send(&error.clone());
+        tx.send(&finished_2.clone());
 
         assert_eq!(next(&mut rx).await, cancelled);
         assert_eq!(next(&mut rx).await, error);
@@ -5490,7 +5400,7 @@ mod tests {
             (PlayerState::Playing, None),
             (PlayerState::Idle, Some(IdleReason::Finished)),
         ] {
-            playback.send(&mut report(Some("a"), state, reason));
+            playback.send(&report(Some("a"), state, reason));
         }
         // The work, e.g. a bind, ends only once the next track was requested.
         let work = connection.while_unbound(
@@ -5816,14 +5726,14 @@ mod tests {
     #[test]
     fn a_direct_load_replaces_queued_reports_and_is_never_evicted() {
         let (tx, mut rx) = playback_channel(2);
-        tx.send(&mut report(Some("a"), PlayerState::Playing, None));
+        tx.send(&report(Some("a"), PlayerState::Playing, None));
         tx.send_loaded(
             "b".into(),
             4.0,
             Arc::new(crate::tests::RecordingPlayback::default()),
         );
         for _ in 0..3 {
-            tx.send(&mut report(
+            tx.send(&report(
                 Some("b"),
                 PlayerState::Idle,
                 Some(IdleReason::Finished),
