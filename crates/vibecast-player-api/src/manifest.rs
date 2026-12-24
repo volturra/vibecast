@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use url::Url;
+use vibecast_net::with_missing_query;
 use xmlparser::{ElementEnd, Token, Tokenizer};
 use xot::{NameId, Node, Xot};
 
@@ -163,25 +164,6 @@ pub fn append_segment_query(body: &[u8], kind: ManifestKind, query: &str) -> Vec
         ManifestKind::Hls => append_hls_segment_query(&text, query).into_bytes(),
         ManifestKind::Unknown => body.to_vec(),
     }
-}
-
-/// Append the parameters of `query` that `url` does not already carry, so a URL
-/// the CDN tokenized itself keeps its own token.
-#[must_use]
-pub fn with_missing_query(url: &str, query: &str) -> String {
-    let (path, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
-    let present = path.split_once('?').map_or("", |(_, present)| present);
-    let name = |pair: &str| pair.split('=').next().unwrap_or(pair).to_owned();
-    let present: Vec<String> = present.split('&').map(name).collect();
-    let missing: Vec<&str> = query
-        .split('&')
-        .filter(|pair| !pair.is_empty() && !present.contains(&name(pair)))
-        .collect();
-    if missing.is_empty() {
-        return url.to_owned();
-    }
-    let separator = if path.contains('?') { '&' } else { '?' };
-    format!("{path}{separator}{}{fragment}", missing.join("&"))
 }
 
 /// Appends `query` to the URLs of one manifest, within [`MAX_APPENDED_QUERY_BYTES`].

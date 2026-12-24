@@ -93,13 +93,19 @@ impl Coordinator {
         }
     }
 
-    /// Active single-item media matching the optional `media_session_id` filter.
-    fn active_queue_media(
-        &self,
-        media_session_id: Option<i64>,
-        allow_loading: bool,
-    ) -> Option<&MediaInfo> {
-        if (self.player_state == PlayerState::Idle && !allow_loading)
+    /// The id of the current media, if it has one.
+    pub(crate) fn content_id(&self) -> Option<String> {
+        self.current_media
+            .as_ref()
+            .map(|m| m.content_id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Active or loading single-item media matching the optional
+    /// `media_session_id` filter.
+    fn active_queue_media(&self, media_session_id: Option<i64>) -> Option<&MediaInfo> {
+        if (self.player_state == PlayerState::Idle && !self.loading)
             || media_session_id.is_some_and(|id| id != self.media_session_id)
         {
             return None;
@@ -108,15 +114,8 @@ impl Coordinator {
     }
 
     /// Queue item ids for the active media, optionally filtered by `media_session_id`.
-    pub(crate) fn queue_item_ids(
-        &self,
-        media_session_id: Option<i64>,
-        allow_loading: bool,
-    ) -> Vec<i64> {
-        if self
-            .active_queue_media(media_session_id, allow_loading)
-            .is_some()
-        {
+    pub(crate) fn queue_item_ids(&self, media_session_id: Option<i64>) -> Vec<i64> {
+        if self.active_queue_media(media_session_id).is_some() {
             vec![SINGLE_ITEM_ID]
         } else {
             Vec::new()
@@ -129,12 +128,11 @@ impl Coordinator {
         &self,
         media_session_id: Option<i64>,
         item_ids: &[i64],
-        allow_loading: bool,
     ) -> Vec<QueueItem> {
         if !item_ids.contains(&SINGLE_ITEM_ID) {
             return Vec::new();
         }
-        self.active_queue_media(media_session_id, allow_loading)
+        self.active_queue_media(media_session_id)
             .map(|media| {
                 vec![QueueItem {
                     item_id: SINGLE_ITEM_ID,

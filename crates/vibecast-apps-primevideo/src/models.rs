@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum PrimeResponse {
-    /// Reply to an `AmIRegistered` query; `error` is present when unregistered.
+    /// Reply to an `AmIRegistered` query.
     #[serde(rename = "AmIRegisteredResponse")]
     AmIRegistered {
-        /// Registration error, omitted when the device is registered.
+        /// Omitted when the device is registered; also set for a query without
+        /// a device id.
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<XpErrorPayload>,
     },
@@ -32,7 +33,8 @@ pub enum PrimeResponse {
     /// Acknowledges a `Register` message.
     #[serde(rename = "RegisterResponse")]
     Register {
-        /// Error, omitted when registration succeeded.
+        /// Error, omitted when registration succeeded or the sender brought no
+        /// link code or actor id, so that no new account was registered.
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<XpErrorPayload>,
     },
@@ -44,7 +46,7 @@ pub enum PrimeResponse {
 pub struct XpErrorPayload {
     /// Machine-readable error code.
     pub code: String,
-    /// Internal error name (mirrors `code` for receiver-raised errors).
+    /// Error name, e.g. `InvalidRequest`.
     pub internal_name: String,
     /// Human-readable description.
     pub message: String,
@@ -109,24 +111,45 @@ pub struct ApplySettingsMessage {
     pub settings: Option<serde_json::Value>,
 }
 
+/// The trimmed value, unless it is blank.
+pub(crate) fn non_empty(value: Option<String>) -> Option<String> {
+    let trimmed = value?.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 /// A sender-provided playback envelope: the opaque envelope string plus the
 /// correlation id Prime's TAGS service needs to refresh it and the content
 /// classification the sender derived when minting it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreloadEnvelope {
+    #[serde(default)]
     pub envelope: String,
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// `VOD`, `LIVE`, or `LINEAR`; selects which PRS pipeline may serve the
-    /// title (`LINEAR` forces the live-linear API).
+    /// `VOD`, `LIVE`, or `LINEAR`. Only `LINEAR` selects a pipeline (the
+    /// live-linear API); see `ContentKind::classify`.
     #[serde(default)]
     pub playback_resource_type: Option<String>,
+}
+
+impl PreloadEnvelope {
+    /// The envelope with blank optional fields removed, or `None` when the
+    /// envelope itself is blank.
+    pub fn normalized(self) -> Option<Self> {
+        Some(Self {
+            envelope: non_empty(Some(self.envelope))?,
+            correlation_id: non_empty(self.correlation_id),
+            playback_resource_type: non_empty(self.playback_resource_type),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreloadMessage {
+    #[serde(default)]
+    pub device_id: Option<String>,
     #[serde(default)]
     pub content_id: Option<String>,
     #[serde(default)]
@@ -135,15 +158,13 @@ pub struct PreloadMessage {
 
 // -- API responses -----------------------------------------------------------
 
-/// A Prime service error object: the `globalError` of a PRS response, one
-/// section's `error`, or an auth/TAGS failure. `code` carries the wire code
+/// A Prime service error object in a 200 response: the `globalError` of a
+/// playback or license response, or one section's `error`. `code` carries the wire code
 /// callers match on (e.g. `PlaybackEnvelope.WrongApi.UseLiveLinear`).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PrimeServiceError {
     #[serde(default)]
     pub code: Option<String>,
-    #[serde(default)]
-    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -231,7 +252,9 @@ pub struct RefreshedEnvelopeResponse {
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackUrlSetPayload {
     pub url_set_id: String,
-    pub url: String,
+    /// A set without one is skipped.
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -375,6 +398,8 @@ pub struct WidevineLicensePayload {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WidevineLicenseResponse {
+    #[serde(default)]
+    pub global_error: Option<PrimeServiceError>,
     #[serde(default)]
     pub widevine_license: Option<WidevineLicensePayload>,
 }

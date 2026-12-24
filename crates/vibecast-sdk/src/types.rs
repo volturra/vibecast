@@ -309,7 +309,8 @@ pub struct PlaybackMedia {
     pub duration: Option<f64>,
     /// Whether playback starts automatically.
     pub autoplay: bool,
-    /// Resume position in seconds.
+    /// Resume position in seconds. 0 starts at the beginning, or at the live
+    /// edge of a live stream.
     pub start_time: f64,
     /// Optional initial playback rate multiplier.
     ///

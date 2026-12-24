@@ -13,6 +13,7 @@ use url::Host;
 
 pub use vibecast_net::{
     format_url_host, is_loopback_host_str, is_loopback_ip, is_restricted_ip, is_wildcard_host_str,
+    with_missing_query,
 };
 
 /// Parse and validate an untrusted media/manifest URL (`http`/`https`, no
