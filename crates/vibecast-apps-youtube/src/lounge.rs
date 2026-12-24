@@ -409,6 +409,7 @@ pub(crate) enum LoungeCommand {
         list_id: Option<String>,
         ctt: Option<String>,
         player_params: Option<String>,
+        autoplay: bool,
     },
     /// A Cast sender started to load this video directly, which replaces the
     /// queue.
@@ -429,6 +430,7 @@ pub(crate) enum LoungeCommand {
         list_id: Option<String>,
         ctt: Option<String>,
         player_params: Option<String>,
+        autoplay: bool,
     },
     AddVideo {
         video_id: String,
@@ -1354,7 +1356,11 @@ impl LoungeConnection {
         match self.current.queue.advance(command) {
             QueueAction::None => Vec::new(),
             QueueAction::Edited => vec![Outbound::HasPreviousNext],
-            QueueAction::Load(video_id, start_time) => {
+            QueueAction::Load {
+                video_id,
+                start_time,
+                ..
+            } => {
                 self.current.select(video_id, start_time);
                 match command {
                     LoungeCommand::SetPlaylist { player_params, .. }
@@ -1834,7 +1840,7 @@ impl Outbound {
         let key = |name: &str| format!("{prefix}{name}");
         form.append_pair(&key("_sc"), self.name());
         match self {
-            // vibecast plays only what the remote queues; it never autoplays.
+            // vibecast plays only what the remote queues; it never autoplays related videos.
             Self::AutoplayMode => {
                 form.append_pair(&key("autoplayMode"), "UNSUPPORTED");
             }
@@ -1844,8 +1850,7 @@ impl Outbound {
                 };
                 form.append_pair(&key("videoId"), video_id);
                 if let Some(state) = &current.state {
-                    append_state_fields(form, prefix, state);
-                    form.append_pair(&key("cpn"), &current.cpn);
+                    append_state_fields(form, prefix, state, &current.cpn);
                 }
                 for (name, value) in [
                     ("listId", current.queue.list_id.as_deref()),
@@ -1860,16 +1865,17 @@ impl Outbound {
                     let index = current.queue.current_index.to_string();
                     form.append_pair(&key("currentIndex"), &index);
                 }
+                let video_ids = &current.queue.video_ids;
+                let in_list = current
+                    .queue
+                    .list_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty());
+                if video_ids.len() > 1 || (in_list && !video_ids.is_empty()) {
+                    form.append_pair(&key("mdxExpandedReceiverVideoIdList"), &video_ids.join(","));
+                }
             }
-            Self::State(state) => {
-                append_state_fields(form, prefix, state);
-                let playability = match state.idle_reason {
-                    Some(IdleReason::Error) => "ERROR",
-                    _ => "OK",
-                };
-                form.append_pair(&key("cpn"), &current.cpn)
-                    .append_pair(&key("playabilityStatus"), playability);
-            }
+            Self::State(state) => append_state_fields(form, prefix, state, &current.cpn),
             Self::HasPreviousNext => {
                 form.append_pair(&key("hasPrevious"), bool_str(current.has_previous()))
                     .append_pair(&key("hasNext"), bool_str(current.has_next()));
@@ -1946,7 +1952,12 @@ fn append_state_fields(
     form: &mut url::form_urlencoded::Serializer<'_, String>,
     prefix: &str,
     state: &PlaybackState,
+    cpn: &str,
 ) {
+    let playability = match state.idle_reason {
+        Some(IdleReason::Error) => "ERROR",
+        _ => "OK",
+    };
     form.append_pair(&format!("{prefix}state"), lounge_state(state))
         .append_pair(
             &format!("{prefix}currentTime"),
@@ -1964,7 +1975,9 @@ fn append_state_fields(
         .append_pair(
             &format!("{prefix}seekableEndTime"),
             &state.duration.unwrap_or_default().to_string(),
-        );
+        )
+        .append_pair(&format!("{prefix}cpn"), cpn)
+        .append_pair(&format!("{prefix}playabilityStatus"), playability);
 }
 
 async fn initial_bind(
@@ -2198,6 +2211,22 @@ fn parse_message(message: &[Value]) -> Incoming {
     }
 }
 
+/// Whether the video starts playing: the remote can select it paused.
+fn parse_autoplay(params: &Value) -> bool {
+    !params
+        .get("playbackState")
+        .and_then(Value::as_str)
+        .is_some_and(|state| state.eq_ignore_ascii_case("PAUSED"))
+}
+
+/// The position that a video starts at, or 0.
+fn parse_start_time(params: &Value) -> f64 {
+    params
+        .get("currentTime")
+        .and_then(value_as_position)
+        .unwrap_or_default()
+}
+
 fn parse_set_playlist(params: Option<&Value>) -> Option<LoungeCommand> {
     let params = params?;
     let event_video_id = params
@@ -2222,13 +2251,11 @@ fn parse_set_playlist(params: Option<&Value>) -> Option<LoungeCommand> {
     Some(LoungeCommand::SetPlaylist {
         video_ids,
         current_index,
-        current_time: params
-            .get("currentTime")
-            .and_then(value_as_position)
-            .unwrap_or_default(),
+        current_time: parse_start_time(params),
         list_id: string_param(params, "listId"),
         ctt: string_param(params, "ctt"),
         player_params: string_param(params, "playerParams"),
+        autoplay: parse_autoplay(params),
     })
 }
 
@@ -2254,16 +2281,13 @@ fn parse_update_playlist(params: Option<&Value>) -> Option<LoungeCommand> {
 fn parse_set_video(params: Option<&Value>) -> Option<LoungeCommand> {
     let params = params?;
     let video_id = string_param(params, "videoId")?;
-    let current_time = params
-        .get("currentTime")
-        .and_then(value_as_position)
-        .unwrap_or_default();
     Some(LoungeCommand::SetVideo {
         video_id,
-        current_time,
+        current_time: parse_start_time(params),
         list_id: string_param(params, "listId"),
         ctt: string_param(params, "ctt"),
         player_params: string_param(params, "playerParams"),
+        autoplay: parse_autoplay(params),
     })
 }
 
@@ -2392,9 +2416,11 @@ fn value_as_f64(value: &Value) -> Option<f64> {
         .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
 }
 
-/// A position in a video, in seconds.
+/// A position in a video, in seconds. "-0" counts as 0.
 fn value_as_position(value: &Value) -> Option<f64> {
-    value_as_f64(value).filter(|position| position.is_finite() && *position >= 0.0)
+    value_as_f64(value)
+        .filter(|position| position.is_finite() && *position >= 0.0)
+        .map(f64::abs)
 }
 
 fn value_as_usize(value: &Value) -> Option<usize> {
@@ -2647,18 +2673,24 @@ fn build_bind_url(
 }
 
 /// Headers the Cast-hosted YouTube TV page sends on every bind, post and poll.
+/// Without an `app_id`, they name the YouTube app.
 fn lounge_headers(receiver: &ReceiverContext, app_id: &str) -> HeaderMap {
     let user_agent = if receiver.user_agent.is_empty() {
         USER_AGENT
     } else {
         receiver.user_agent.as_str()
     };
+    let cast_app_id = if app_id.is_empty() {
+        crate::APP_IDS[0]
+    } else {
+        app_id
+    };
     let mut headers = HeaderMap::new();
     for (name, value) in [
         ("user-agent", user_agent),
         ("origin", "https://www.youtube.com"),
         ("referer", "https://www.youtube.com/tv?castv=2.0"),
-        ("cast-app-id", app_id),
+        ("cast-app-id", cast_app_id),
         ("cast-app-device-id", receiver.cloud_device_id.as_str()),
         (
             "cast-device-capabilities",
@@ -2809,8 +2841,25 @@ mod tests {
         );
         assert!(matches!(
             negative,
-            Incoming::Command(LoungeCommand::Seek(time)) if time == 0.0
+            Incoming::Command(LoungeCommand::Seek(time)) if time == 0.0 && time.is_sign_positive()
         ));
+
+        for raw in [r#""Infinity""#, r#""-0""#, "-0.0"] {
+            let clamped = parse_message(
+                &serde_json::from_str::<Vec<Value>>(&format!(
+                    r#"["seekTo",{{"currentTime":{raw}}}]"#
+                ))
+                .unwrap(),
+            );
+            assert!(
+                matches!(
+                    clamped,
+                    Incoming::Command(LoungeCommand::Seek(time))
+                        if time == 0.0 && time.is_sign_positive()
+                ),
+                "raw={raw}"
+            );
+        }
     }
 
     #[test]
@@ -3216,6 +3265,11 @@ mod tests {
         assert_eq!(values["req1_playerParams"], "YADIAQCQAgE=");
         assert_eq!(values["req1_currentIndex"], "0");
         assert_eq!(values["req1_cpn"].len(), 16);
+        assert_eq!(values["req1_playabilityStatus"], "OK");
+        assert_eq!(
+            values["req1_mdxExpandedReceiverVideoIdList"],
+            "Az9BrdBTKpo,yUbu5YuZEnw"
+        );
 
         let remote = parse_message(
             &serde_json::from_str::<Vec<Value>>(r#"["remoteConnected",{"id":"x"}]"#).unwrap(),
@@ -3278,7 +3332,7 @@ mod tests {
         let mut connection = LoungeConnection::establish_at(
             reqwest::Client::new(),
             &receiver,
-            "app-id",
+            "2DB7CC49",
             &format!("{}/api/lounge", server.uri()),
         )
         .await
@@ -3297,11 +3351,29 @@ mod tests {
         connection.flush().await.unwrap();
         assert_eq!(connection.bound.aid, 4, "forward ACK must not advance AID");
 
+        let bind_requests: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.url.path().ends_with("bc/bind"))
+            .collect();
+        assert!(!bind_requests.is_empty());
+        for request in bind_requests {
+            assert_eq!(
+                request
+                    .headers
+                    .get("cast-app-id")
+                    .and_then(|v| v.to_str().ok()),
+                Some("2DB7CC49")
+            );
+        }
+
         // A second pairing reuses the persisted screen and lounge device id.
         let again = LoungeConnection::establish_at(
             reqwest::Client::new(),
             &receiver,
-            "app-id",
+            crate::APP_IDS[0],
             &format!("{}/api/lounge", server.uri()),
         )
         .await
@@ -3314,7 +3386,6 @@ mod tests {
             .iter()
             .filter(|request| request.url.path().ends_with("bc/bind"));
         for bind in binds {
-            assert_eq!(bind.headers["cast-app-id"], "app-id");
             assert_eq!(bind.headers["cast-app-device-id"], "cloud-1");
         }
         let generated = requests
@@ -3868,6 +3939,7 @@ mod tests {
                 list_id: Some(list_id),
                 ctt: Some(ctt),
                 player_params: Some(player_params),
+                autoplay: true,
             }) if video_id == "vid1" && current_time == 12.5 && list_id == "PL1" && ctt == "secret-ctt" && player_params == "pp"
         ));
 
@@ -3957,6 +4029,7 @@ mod tests {
             list_id: Some("L1".into()),
             ctt: Some("ctt-a".into()),
             player_params: Some("pp-a".into()),
+            autoplay: true,
         }));
         let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
         assert_eq!(values["req0__sc"], "onHasPreviousNextChanged");
@@ -4066,6 +4139,7 @@ mod tests {
             list_id: None,
             ctt: Some("stale-ctt".into()),
             player_params: Some("stale-pp".into()),
+            autoplay: true,
         }));
         assert!(connection
             .handle_internal(&Incoming::Command(LoungeCommand::Next))
@@ -4161,6 +4235,7 @@ mod tests {
             list_id: Some("PL1".into()),
             ctt: Some("ctt-1".into()),
             player_params: Some("pp-1".into()),
+            autoplay: true,
         }));
         let old_cpn = connection.current.cpn.clone();
         connection.current.reported_active = true;
@@ -4252,6 +4327,7 @@ mod tests {
             list_id: None,
             ctt: None,
             player_params: None,
+            autoplay: true,
         }));
         connection.current.reported_active = true;
         connection.current.state = Some(PlaybackState {
@@ -4320,6 +4396,7 @@ mod tests {
             list_id: None,
             ctt: None,
             player_params: None,
+            autoplay: true,
         }));
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -4382,6 +4459,7 @@ mod tests {
                 list_id: None,
                 ctt: None,
                 player_params: None,
+                autoplay: true,
             }));
             connection.current.state = Some(PlaybackState {
                 content_id: Some("vid-1".into()),
@@ -4446,6 +4524,7 @@ mod tests {
                 list_id: None,
                 ctt: None,
                 player_params: None,
+                autoplay: true,
             }));
             let old_cpn = connection.current.cpn.clone();
             connection.current.reported_active = true;
@@ -4520,6 +4599,7 @@ mod tests {
                 list_id: None,
                 ctt: None,
                 player_params: None,
+                autoplay: true,
             },
             LoungeCommand::Next,
         ];
@@ -4569,6 +4649,7 @@ mod tests {
             list_id: None,
             ctt: None,
             player_params: None,
+            autoplay: true,
         }));
         connection.current.reported_active = true;
         connection.current.state = Some(PlaybackState {
@@ -4729,6 +4810,7 @@ mod tests {
             list_id: None,
             ctt: None,
             player_params: None,
+            autoplay: true,
         }));
         connection.current.reported_active = true;
         connection.current.state = Some(PlaybackState {
@@ -4806,6 +4888,7 @@ mod tests {
             list_id: None,
             ctt: None,
             player_params: None,
+            autoplay: true,
         }));
         connection.current.reported_active = true;
         connection.current.state = Some(PlaybackState {
@@ -4907,6 +4990,7 @@ mod tests {
             list_id: None,
             ctt: Some("ctt-1".into()),
             player_params: Some("pp-1".into()),
+            autoplay: true,
         }));
         assert_eq!(connection.current.queue.current_index, 1);
         assert_eq!(connection.current.video_id.as_deref(), Some("vid-2"));
@@ -4919,6 +5003,7 @@ mod tests {
             list_id: None,
             ctt: Some("ctt-1".into()),
             player_params: Some("pp-1".into()),
+            autoplay: true,
         }));
         connection.current.reported_active = true;
         connection.handle_internal(&Incoming::Command(LoungeCommand::Next));
@@ -4948,6 +5033,7 @@ mod tests {
             list_id: None,
             ctt: None,
             player_params: None,
+            autoplay: true,
         }
     }
 
@@ -5450,6 +5536,7 @@ mod tests {
                 list_id: None,
                 ctt: None,
                 player_params: None,
+                autoplay: true,
             },
             LoungeCommand::LoadedBySender {
                 load: 1,
@@ -5768,7 +5855,7 @@ mod tests {
             while let Ok(command) = commands.try_recv() {
                 assert!(!matches!(
                     queue.advance(&command),
-                    crate::QueueAction::Load(..) | crate::QueueAction::Stop
+                    crate::QueueAction::Load { .. } | crate::QueueAction::Stop
                 ));
             }
             assert_eq!(queue.video_ids, ["b", "c"]);
@@ -5861,7 +5948,7 @@ mod tests {
             while let Ok(command) = commands.try_recv() {
                 assert!(!matches!(
                     queue.advance(&command),
-                    crate::QueueAction::Load(..) | crate::QueueAction::Stop
+                    crate::QueueAction::Load { .. } | crate::QueueAction::Stop
                 ));
             }
             assert_eq!(connection.current.video_id, None);
@@ -6264,5 +6351,153 @@ mod tests {
             )))
             .mount(server)
             .await;
+    }
+
+    #[test]
+    fn parses_autoplay_and_clamps_start_time_for_playlist_and_video() {
+        for (raw_state, expected) in [
+            (r#""PAUSED""#, false),
+            (r#""paused""#, false),
+            (r#""PLAYING""#, true),
+        ] {
+            let pl = parse_message(
+                &serde_json::from_str::<Vec<Value>>(&format!(
+                    r#"["setPlaylist",{{"videoIds":"v1,v2","currentTime":"-5","playbackState":{raw_state}}}]"#
+                ))
+                .unwrap(),
+            );
+            assert!(matches!(
+                pl,
+                Incoming::Command(LoungeCommand::SetPlaylist {
+                    current_time,
+                    autoplay,
+                    ..
+                }) if current_time == 0.0 && autoplay == expected
+            ));
+
+            let vid = parse_message(
+                &serde_json::from_str::<Vec<Value>>(&format!(
+                    r#"["setVideo",{{"videoId":"v1","currentTime":"NaN","playbackState":{raw_state}}}]"#
+                ))
+                .unwrap(),
+            );
+            assert!(matches!(
+                vid,
+                Incoming::Command(LoungeCommand::SetVideo {
+                    current_time,
+                    autoplay,
+                    ..
+                }) if current_time == 0.0 && autoplay == expected
+            ));
+        }
+
+        let omitted = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["setPlaylist",{"videoIds":"v1"}]"#).unwrap(),
+        );
+        assert!(matches!(
+            omitted,
+            Incoming::Command(LoungeCommand::SetPlaylist { autoplay: true, .. })
+        ));
+
+        let omitted_vid = parse_message(
+            &serde_json::from_str::<Vec<Value>>(r#"["setVideo",{"videoId":"v1"}]"#).unwrap(),
+        );
+        assert!(matches!(
+            omitted_vid,
+            Incoming::Command(LoungeCommand::SetVideo { autoplay: true, .. })
+        ));
+
+        for raw in [r#""Infinity""#, r#""-0""#, "-0.0"] {
+            let pl = parse_message(
+                &serde_json::from_str::<Vec<Value>>(&format!(
+                    r#"["setPlaylist",{{"videoIds":"v1","currentTime":{raw}}}]"#
+                ))
+                .unwrap(),
+            );
+            assert!(
+                matches!(
+                    pl,
+                    Incoming::Command(LoungeCommand::SetPlaylist { current_time, .. })
+                        if current_time == 0.0 && current_time.is_sign_positive()
+                ),
+                "playlist raw={raw}"
+            );
+
+            let vid = parse_message(
+                &serde_json::from_str::<Vec<Value>>(&format!(
+                    r#"["setVideo",{{"videoId":"v1","currentTime":{raw}}}]"#
+                ))
+                .unwrap(),
+            );
+            assert!(
+                matches!(
+                    vid,
+                    Incoming::Command(LoungeCommand::SetVideo { current_time, .. })
+                        if current_time == 0.0 && current_time.is_sign_positive()
+                ),
+                "video raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn now_playing_includes_expanded_list_only_for_playlists_or_multi_item_queues() {
+        let mut connection = test_connection();
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::SetVideo {
+            video_id: "solo".into(),
+            current_time: 0.0,
+            list_id: None,
+            ctt: None,
+            player_params: None,
+            autoplay: false,
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req1_playabilityStatus"], "OK");
+        assert!(!values.contains_key("req1_mdxExpandedReceiverVideoIdList"));
+
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::AddVideo {
+            video_id: "second".into(),
+        }));
+        let mut batch = outbound;
+        batch.push(Outbound::NowPlaying);
+        let values = form(&form_body(&batch, 0, &connection.current, "", ""));
+        assert_eq!(values["req1_mdxExpandedReceiverVideoIdList"], "solo,second");
+
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::SetVideo {
+            video_id: "solo-empty-list".into(),
+            current_time: 0.0,
+            list_id: Some(String::new()),
+            ctt: None,
+            player_params: None,
+            autoplay: false,
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert!(!values.contains_key("req1_mdxExpandedReceiverVideoIdList"));
+
+        let outbound = connection.handle_internal(&Incoming::Command(LoungeCommand::SetVideo {
+            video_id: "single-list".into(),
+            current_time: 0.0,
+            list_id: Some("PL1".into()),
+            ctt: None,
+            player_params: None,
+            autoplay: true,
+        }));
+        let values = form(&form_body(&outbound, 0, &connection.current, "", ""));
+        assert_eq!(values["req1_mdxExpandedReceiverVideoIdList"], "single-list");
+    }
+
+    #[test]
+    fn lounge_headers_uses_app_id_and_falls_back_when_empty() {
+        let receiver = ReceiverContext::new(
+            "Living Room",
+            "Model",
+            "device-1",
+            std::path::PathBuf::from("/tmp"),
+        );
+        let ytm = lounge_headers(&receiver, "2DB7CC49");
+        assert_eq!(ytm["cast-app-id"], "2DB7CC49");
+
+        let fallback = lounge_headers(&receiver, "");
+        assert_eq!(fallback["cast-app-id"], crate::APP_IDS[0]);
     }
 }
