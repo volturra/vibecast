@@ -12,6 +12,7 @@ use crate::queue::{Enqueue, Queue};
 /// only sessions started and stopped during the stall can add up to this.
 const MAX_QUEUED_PLAYER_COMMANDS: usize = 256;
 
+#[allow(clippy::large_enum_variant)] // nearly every entry is a command
 enum Outgoing {
     Command(PlayerCommand),
     /// Acknowledge once every earlier command has been sent.

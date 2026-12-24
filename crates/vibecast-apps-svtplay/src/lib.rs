@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use url::Url;
 use vibecast_sdk::{
     normalize_stream_type, AppContext, AppManifest, AppProvider, AppSession, LaunchCredentials,
-    LaunchError, LoadRequest, MediaMetadata, MediaResolveError, PlaybackMedia, PlaybackStream,
-    StreamSource,
+    LaunchError, LoadRequest, MediaMetadata, MediaResolveCode, MediaResolveError, PlaybackMedia,
+    PlaybackStream,
 };
 
 use crate::api::{SvtError, SvtPlayApi, SvtResolvedStream};
@@ -81,77 +81,63 @@ impl AppSession for SvtSession {
         let streams: Vec<PlaybackStream> = resolved
             .streams
             .into_iter()
-            .map(
-                |SvtResolvedStream {
-                     url,
-                     content_type,
-                     drm,
-                 }| PlaybackStream {
-                    source: StreamSource::Url(url),
-                    content_type,
-                    drm,
-                    segment_query: None,
-                    request_headers: Default::default(),
-                },
-            )
+            .map(|stream: SvtResolvedStream| PlaybackStream {
+                drm: stream.drm,
+                ..PlaybackStream::url(stream.url, stream.content_type)
+            })
             .collect();
-        if streams.is_empty() {
-            return Err(MediaResolveError::content_unavailable(
-                "NO_RESOLVED_STREAMS",
-            ));
-        }
         tracing::info!(
             session_id = %ctx.session_id,
             svt_id = %svt_id,
             streams = streams.len(),
-            first_url = %streams
-                .first()
-                .and_then(|s| s.source.as_url())
-                .unwrap_or(""),
             "svt stream resolved"
         );
 
         let metadata = media.metadata.as_ref();
+        let stream_type = normalize_stream_type(media.stream_type);
         Ok(PlaybackMedia {
-            session_id: ctx.session_id.clone(),
-            streams,
-            stream_type: normalize_stream_type(media.stream_type),
-            content_id: None,
             title: resolved.title.or_else(|| metadata_title(metadata)),
             subtitle: resolved.subtitle.or_else(|| metadata_subtitle(metadata)),
-            artist: None,
-            album_artist: None,
-            album_name: None,
-            track_number: None,
-            disc_number: None,
             images: metadata.map(|m| m.images.clone()).unwrap_or_default(),
             duration: resolved.duration.or(media.duration),
             autoplay: request.autoplay,
             start_time: request.current_time,
             playback_rate: None,
             custom_data: Some(resolved.custom_data),
+            ..PlaybackMedia::new(ctx.session_id.clone(), streams, stream_type)
         })
     }
 }
 
+/// The video id, or an empty string if there is none. Never other text: the id
+/// is logged and becomes a path segment, and a URL may hold a token.
 fn extract_svt_id(content_id: &str) -> String {
+    let id = svt_id_candidate(content_id);
+    let is_id = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if id.chars().all(is_id) {
+        id
+    } else {
+        String::new()
+    }
+}
+
+fn svt_id_candidate(content_id: &str) -> String {
     let stripped = content_id.trim();
     if !stripped.contains("://") {
         return stripped.to_string();
     }
     let path = match Url::parse(stripped) {
         Ok(url) => url.path().trim_end_matches('/').to_string(),
-        Err(_) => return stripped.to_string(),
+        Err(_) => return String::new(),
     };
     if let Some(index) = path.find("/video/") {
-        return path[index + "/video/".len()..].to_string();
+        let tail = &path[index + "/video/".len()..];
+        return tail.split('/').next().unwrap_or(tail).to_string();
     }
     if let Some((_, tail)) = path.rsplit_once('/') {
-        if !tail.is_empty() {
-            return tail.to_string();
-        }
+        return tail.to_string();
     }
-    stripped.to_string()
+    String::new()
 }
 
 fn metadata_title(metadata: Option<&MediaMetadata>) -> Option<String> {
@@ -165,13 +151,14 @@ fn metadata_subtitle(metadata: Option<&MediaMetadata>) -> Option<String> {
 fn map_svt_error(error: SvtError) -> MediaResolveError {
     match error {
         SvtError::NoDashReference => MediaResolveError::content_unavailable("NO_DASH_REFERENCE"),
-        SvtError::NoResolvedStreams => {
-            MediaResolveError::content_unavailable("NO_RESOLVED_STREAMS")
-        }
         SvtError::Http(error) => {
             let mut mapped = MediaResolveError::from(error);
             mapped.detail_code = Some("SVT_RESOLVE_EXCEPTION".to_string());
             mapped
+        }
+        error @ (SvtError::Body(_) | SvtError::Json(_) | SvtError::Stalled) => {
+            MediaResolveError::new(MediaResolveCode::UpstreamFailure, "SVT_RESOLVE_EXCEPTION")
+                .with_message(error.to_string())
         }
     }
 }
@@ -180,11 +167,12 @@ fn map_svt_error(error: SvtError) -> MediaResolveError {
 mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use serde_json::json;
     use url::Url;
-    use vibecast_sdk::{DrmSystem, MediaInfo, ReceiverContext, StreamType};
-    use wiremock::matchers::method;
+    use vibecast_sdk::{DrmSystem, MediaImage, MediaInfo, ReceiverContext, StreamType};
+    use wiremock::matchers::{method, path_regex};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     use crate::api::{SvtApiConfig, SvtPlayApi};
@@ -247,6 +235,19 @@ mod tests {
             "eXv13pb"
         );
         assert_eq!(extract_svt_id("https://www.svtplay.se/foo/bar"), "bar");
+        assert_eq!(
+            extract_svt_id("https://www.svtplay.se/video/egWnL16/hundarna/1-nu-kor-vi"),
+            "egWnL16"
+        );
+        // The id is logged, so a URL without one must not stand in for it.
+        for url in [
+            "https://www.svtplay.se/?token=secret",
+            "https://[bad/x?token=secret",
+            "www.svtplay.se/video/x?token=secret",
+            "..",
+        ] {
+            assert_eq!(extract_svt_id(url), "", "{url}");
+        }
     }
 
     #[test]
@@ -321,21 +322,29 @@ mod tests {
             .await;
 
         let session = session(&server);
+        let cover = MediaImage {
+            url: "https://93.184.216.34/cover.jpg".into(),
+            height: None,
+            width: None,
+        };
+        let mut request = load(
+            "egWnL16",
+            Some(json!({
+                "client": "svt-play",
+                "videoTrackPreference": {"kind": "Original"}
+            })),
+        );
+        request.media.metadata = Some(MediaMetadata {
+            images: vec![cover.clone()],
+            ..MediaMetadata::default()
+        });
         let media = session
-            .resolve_media(
-                &context(),
-                &load(
-                    "egWnL16",
-                    Some(json!({
-                        "client": "svt-play",
-                        "videoTrackPreference": {"kind": "Original"}
-                    })),
-                ),
-            )
+            .resolve_media(&context(), &request)
             .await
             .expect("resolve should succeed");
 
-        assert!(media.streams.len() >= 2);
+        assert_eq!(media.streams.len(), 2);
+        assert_eq!(media.images, [cover]);
 
         let ditto = Url::parse(media.streams[0].source.as_url().unwrap()).unwrap();
         let params: HashMap<String, String> = ditto.query_pairs().into_owned().collect();
@@ -436,16 +445,9 @@ mod tests {
             .await
             .expect("resolve should succeed");
 
-        assert!(
-            media.streams.len() >= 3,
-            "expected >= 3 streams, got {}",
-            media.streams.len()
-        );
-        assert!(media.streams.iter().any(|stream| stream
-            .drm
-            .as_ref()
-            .is_some_and(|d| d.system == DrmSystem::ClearKey)));
-        assert!(media.streams.iter().any(|stream| stream.drm.is_none()));
+        // Ditto and the primary are encrypted, the fallback is not.
+        let encrypted: Vec<bool> = media.streams.iter().map(|s| s.drm.is_some()).collect();
+        assert_eq!(encrypted, [true, true, false]);
 
         let clearkey = media
             .streams
@@ -458,11 +460,186 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stream_without_its_license_url_goes_last() {
+        let server = MockServer::start().await;
+        let protected = r#"<MPD><ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/></MPD>"#;
+        Mock::given(path_regex("^/(ditto|manifest/main)"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(protected))
+            .mount(&server)
+            .await;
+        let refs = json!([
+            reference(&server, "main", "dash-full"),
+            reference(&server, "hbbtv", "dash-hbbtv-avc"),
+        ]);
+        serve_asset(&server, refs, json!({}), &[]).await;
+        let media = session(&server)
+            .resolve_media(&context(), &load("asset", None))
+            .await
+            .unwrap();
+        assert_eq!(media.streams.len(), 3);
+        let first = media.streams[0].source.as_url().unwrap();
+        assert!(first.ends_with("/manifest/hbbtv.mpd"), "{first}");
+    }
+
+    #[tokio::test]
     async fn invalid_content_id_is_rejected() {
         let server = MockServer::start().await;
         let session = session(&server);
         let result = session.resolve_media(&context(), &load("   ", None)).await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().reason(), "INVALID_REQUEST");
+    }
+
+    /// Serve `default_refs` for `/video/asset`, `{base}/manifest/<name>.mpd` for
+    /// `/resolve/<name>`, and answer the paths in `failing` with their status, or
+    /// not at all for [`STALL`].
+    async fn serve_asset(
+        server: &MockServer,
+        default_refs: serde_json::Value,
+        variants: serde_json::Value,
+        failing: &'static [(&'static str, u16)],
+    ) {
+        let base = server.uri();
+        let mut video = json!({"svtId": "asset", "videoReferences": default_refs});
+        video["variants"] = variants;
+        Mock::given(method("GET"))
+            .respond_with(move |request: &Request| {
+                let path = request.url.path();
+                if let Some((_, status)) = failing.iter().find(|(p, _)| path.starts_with(p)) {
+                    return match *status {
+                        STALL => ResponseTemplate::new(200).set_delay(Duration::from_secs(60)),
+                        status => ResponseTemplate::new(status),
+                    };
+                }
+                if path == "/video/asset" {
+                    return ResponseTemplate::new(200).set_body_json(&video);
+                }
+                if let Some(name) = path.strip_prefix("/resolve/") {
+                    return ResponseTemplate::new(200)
+                        .set_body_json(json!({"location": format!("{base}/manifest/{name}.mpd")}));
+                }
+                ResponseTemplate::new(200).set_body_string("<MPD/>")
+            })
+            .mount(server)
+            .await;
+    }
+
+    const STALL: u16 = 0;
+
+    fn reference(server: &MockServer, name: &str, format: &str) -> serde_json::Value {
+        let base = server.uri();
+        json!({
+            "format": format,
+            "url": format!("{base}/vod/{name}.mpd"),
+            "resolve": format!("{base}/resolve/{name}"),
+        })
+    }
+
+    #[tokio::test]
+    async fn failed_optional_references_do_not_fail_the_load() {
+        let server = MockServer::start().await;
+        let refs = json!([
+            reference(&server, "main", "dash-full"),
+            reference(&server, "hbbtv", "dash-hbbtv-avc"),
+        ]);
+        let variants = json!({
+            "signInterpreted": {"videoReferences": [reference(&server, "sign", "dash-full")]},
+            "audioDescribed": {"videoReferences": [reference(&server, "audio", "dash-full")]},
+        });
+        let failing = &[
+            ("/resolve/hbbtv", 404),
+            ("/resolve/sign", 503),
+            ("/resolve/audio", 404),
+        ];
+        serve_asset(&server, refs, variants, failing).await;
+
+        let media = session(&server)
+            .resolve_media(&context(), &load("asset", None))
+            .await
+            .expect("the main programme is playable");
+        let urls: Vec<_> = media
+            .streams
+            .iter()
+            .map(|s| s.source.as_url().unwrap())
+            .collect();
+        assert_eq!(urls.len(), 2, "{urls:?}");
+        assert!(urls[0].contains("/ditto?") && !urls[0].contains("manifestUrlSign"));
+        assert_eq!(urls[1], format!("{}/manifest/main.mpd", server.uri()));
+    }
+
+    #[tokio::test]
+    async fn a_resolved_fallback_plays_when_the_primary_does_not_resolve() {
+        let server = MockServer::start().await;
+        let refs = json!([
+            reference(&server, "main", "dash-full"),
+            reference(&server, "hbbtv", "dash-hbbtv-avc"),
+        ]);
+        serve_asset(&server, refs, json!({}), &[("/resolve/main", 503)]).await;
+        let media = session(&server)
+            .resolve_media(&context(), &load("asset", None))
+            .await
+            .expect("the fallback is playable");
+        let last = media.streams.last().unwrap().source.as_url().unwrap();
+        assert!(last.ends_with("/manifest/hbbtv.mpd"), "{last}");
+    }
+
+    #[tokio::test]
+    async fn stalled_requests_do_not_hold_up_a_playable_programme() {
+        let server = MockServer::start().await;
+        let refs = json!([
+            reference(&server, "main", "dash-full"),
+            reference(&server, "hbbtv", "dash-hbbtv-avc"),
+        ]);
+        let variants = json!({
+            "signInterpreted": {"videoReferences": [reference(&server, "sign", "dash-full")]},
+        });
+        let stalled = &[("/resolve/sign", STALL), ("/manifest/hbbtv", STALL)];
+        serve_asset(&server, refs, variants, stalled).await;
+        let session = session(&server);
+        let (context, request) = (context(), load("asset", None));
+        let media = tokio::time::timeout(
+            Duration::from_secs(20),
+            session.resolve_media(&context, &request),
+        )
+        .await
+        .expect("waited for a stalled server")
+        .unwrap();
+        assert_eq!(media.streams.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unreachable_manifests_are_not_offered_as_clear_streams() {
+        let server = MockServer::start().await;
+        let refs = json!([
+            reference(&server, "main", "dash-full"),
+            reference(&server, "hbbtv", "dash-hbbtv-avc"),
+        ]);
+        let failing = &[("/ditto", 503), ("/manifest/main", 503)];
+        serve_asset(&server, refs, json!({}), failing).await;
+        let media = session(&server)
+            .resolve_media(&context(), &load("asset", None))
+            .await
+            .unwrap();
+        assert_eq!(media.streams.len(), 1);
+        assert!(media.streams[0]
+            .source
+            .as_url()
+            .unwrap()
+            .ends_with("/hbbtv.mpd"));
+
+        let blocked = MockServer::start().await;
+        let refs = json!([reference(&blocked, "main", "dash-full")]);
+        serve_asset(
+            &blocked,
+            refs,
+            json!({}),
+            &[("/ditto", 403), ("/manifest", 403)],
+        )
+        .await;
+        let error = session(&blocked)
+            .resolve_media(&context(), &load("asset", None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "ACCESS_DENIED");
     }
 }

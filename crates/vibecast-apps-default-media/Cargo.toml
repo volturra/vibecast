@@ -12,7 +12,6 @@ publish.workspace = true
 vibecast-sdk = { path = "../vibecast-sdk" }
 
 async-trait = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 reqwest = { workspace = true }

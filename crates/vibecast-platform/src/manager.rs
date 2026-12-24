@@ -41,6 +41,8 @@ use crate::{CastDeviceCapabilities, IdentityProvider, PlatformError};
 /// `CertificateStore` replaces a certificate this long before it expires, so checks
 /// must be closer together than that.
 const MAX_ROTATION_POLL_SECS: f64 = ROTATE_BEFORE_EXPIRY_SECS as f64 / 2.0;
+/// How many cookie jars are kept before those of absent players are dropped.
+const MAX_COOKIE_JARS: usize = 256;
 
 /// Facts about a player's receiver, reported to a frontend that owns discovery
 /// (e.g. Android `NsdManager`) so it can advertise the service per player.
@@ -85,7 +87,6 @@ pub(crate) struct ManagerConfig {
     pub bridge: Arc<PlayerBridge>,
     pub registry: AppRegistry,
     pub installation_id: uuid::Uuid,
-    pub http: reqwest::Client,
     pub http_timeout: Duration,
     pub data_dir: PathBuf,
     pub model: String,
@@ -313,6 +314,8 @@ pub(crate) struct PlayerManager {
     active_spawns: usize,
     next_spawn_id: u64,
     last_ws_epoch: HashMap<String, u64>,
+    /// App sign-in cookies per player id, kept across reconnects.
+    cookie_jars: HashMap<String, Arc<reqwest::cookie::Jar>>,
     retiring_players: HashMap<String, usize>,
     player_barrier: HashMap<String, watch::Receiver<bool>>,
     retire_tx: mpsc::UnboundedSender<RetireResult>,
@@ -342,6 +345,7 @@ impl PlayerManager {
             active_spawns: 0,
             next_spawn_id: 1,
             last_ws_epoch: HashMap::new(),
+            cookie_jars: HashMap::new(),
             retiring_players: HashMap::new(),
             player_barrier: HashMap::new(),
             retire_tx,
@@ -719,6 +723,14 @@ impl PlayerManager {
         let cast_device_capabilities = header_caps.header_value();
         let bundle_generation = self.bundle_generation;
 
+        let jar = self.cookie_jar(&player_id);
+        let timeout = self.config.http_timeout;
+        let http = crate::build_http_client(&self.config.user_agent, timeout, jar.clone())
+            .or_else(|error| {
+                tracing::warn!(%error, "apps on this player send no user agent");
+                crate::build_http_client("", timeout, jar)
+            })
+            .unwrap_or_default();
         let params = ReceiverParams {
             identity: DeviceIdentity::new(friendly_name.clone(), model, device_id),
             eureka_identity,
@@ -726,7 +738,7 @@ impl PlayerManager {
             player,
             proxy: self.config.bridge.clone(),
             reports,
-            http: self.config.http.clone(),
+            http,
             http_timeout: self.config.http_timeout,
             data_dir: self.config.data_dir.clone(),
             allow_loopback_proxy: self.config.allow_loopback_proxy,
@@ -995,6 +1007,17 @@ impl PlayerManager {
         }
         tracing::info!("rotated active certificate (TLS + device-auth)");
         true
+    }
+
+    /// The app cookies of `player_id`. Another player may be signed in to another
+    /// account, and a reconnect must not sign this one out.
+    fn cookie_jar(&mut self, player_id: &str) -> Arc<reqwest::cookie::Jar> {
+        if self.cookie_jars.len() >= MAX_COOKIE_JARS && !self.cookie_jars.contains_key(player_id) {
+            // A player chooses its id, so forget those that are gone.
+            self.cookie_jars.retain(|_, jar| Arc::strong_count(jar) > 1);
+        }
+        let jar = self.cookie_jars.entry(player_id.to_string()).or_default();
+        jar.clone()
     }
 
     fn eureka_identity(
@@ -1386,7 +1409,6 @@ mod tests {
                 bridge,
                 registry: AppRegistry::new(Vec::new()).unwrap(),
                 installation_id: uuid::Uuid::new_v4(),
-                http: reqwest::Client::new(),
                 http_timeout: Duration::from_secs(15),
                 data_dir: std::env::temp_dir(),
                 model: "Test".into(),
@@ -1414,6 +1436,18 @@ mod tests {
             },
             initial.clone(),
         );
+        // A player keeps its sign-in cookies across reconnects and shares them
+        // with no other player.
+        let jar = manager.cookie_jar("a");
+        assert!(Arc::ptr_eq(&jar, &manager.cookie_jar("a")));
+        assert!(!Arc::ptr_eq(&jar, &manager.cookie_jar("b")));
+
+        for i in 0..MAX_COOKIE_JARS {
+            manager.cookie_jar(&format!("gone-{i}"));
+        }
+        assert!(manager.cookie_jars.len() < MAX_COOKIE_JARS);
+        assert!(Arc::ptr_eq(&jar, &manager.cookie_jar("a")));
+
         // Poison pending_rotation with invalid TLS material that cannot apply.
         let mut bad = initial;
         bad.peer_key_pem = b"invalid key".to_vec();

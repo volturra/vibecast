@@ -359,7 +359,7 @@ fn is_non_empty_object(value: &Value) -> bool {
     !matches!(value, Value::Object(map) if map.is_empty())
 }
 
-fn non_empty(value: Option<&str>) -> Option<String> {
+pub(crate) fn non_empty(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
         .filter(|s| !s.is_empty())

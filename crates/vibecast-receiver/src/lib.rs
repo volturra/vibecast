@@ -65,8 +65,8 @@ pub struct ReceiverParams {
     pub http_timeout: std::time::Duration,
     /// Base data directory.
     pub data_dir: PathBuf,
-    /// Allow the media proxy and the media pipeline to fetch from loopback
-    /// addresses.
+    /// Allow loopback targets in the stream and artwork URLs that apps return, and
+    /// for the media proxy and the media pipeline.
     pub allow_loopback_proxy: bool,
     /// Initial receiver volume.
     pub volume: Volume,

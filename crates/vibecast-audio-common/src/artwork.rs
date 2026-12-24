@@ -193,6 +193,10 @@ async fn prepare_square_artwork_with_client(
     })
 }
 
+/// Demuxers a downloaded cover may use. The bytes are untrusted: a playlist
+/// format (DASH, ffconcat, ...) could make ffmpeg open other local files.
+const IMAGE_DEMUXERS: &str = "image2,jpeg_pipe,jpegxl_pipe,png_pipe,apng,gif,gif_pipe,bmp_pipe,tiff_pipe,webp_pipe,webp_anim,mov";
+
 async fn run_artwork_pipeline(
     work_dir: &Path,
     raw_bytes: &[u8],
@@ -220,6 +224,8 @@ async fn run_artwork_pipeline(
             "-nostdin",
             "-protocol_whitelist",
             "file",
+            "-format_whitelist",
+            IMAGE_DEMUXERS,
             "-i",
             &input_str,
             "-an",
@@ -458,5 +464,42 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(dns_err_outcome, ArtworkPrepOutcome::Rejected);
+    }
+
+    #[tokio::test]
+    async fn a_playlist_disguised_as_a_cover_reads_no_local_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("private.mp4");
+        // Skip gracefully if ffmpeg is not installed in the test environment.
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc=duration=1:size=64x64", "-c:v", "mpeg4"])
+            .arg(&video)
+            .status()
+            .is_ok_and(|status| status.success());
+        if !made {
+            return;
+        }
+        let png = dir.path().join("cover.png");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-i"])
+            .arg(&video)
+            .args(["-frames:v", "1"])
+            .arg(&png)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mpd = format!(
+            r#"<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" mediaPresentationDuration="PT1S"><Period><AdaptationSet mimeType="video/mp4"><Representation id="1" bandwidth="1000"><BaseURL>{}</BaseURL></Representation></AdaptationSet></Period></MPD>"#,
+            video.display()
+        );
+        for (bytes, accepted) in [(std::fs::read(&png).unwrap(), true), (mpd.into(), false)] {
+            let work = tempfile::tempdir().unwrap();
+            let out = work.path().join("out.jpg");
+            let done = run_artwork_pipeline(work.path(), &bytes, &out, "ffmpeg")
+                .await
+                .unwrap();
+            assert_eq!(done, accepted);
+        }
     }
 }

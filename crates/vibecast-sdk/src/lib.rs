@@ -22,11 +22,12 @@
 //! 3. Optionally override the other [`AppSession`] callbacks:
 //!    - [`AppSession::on_message`] for custom-namespace messages (declared via
 //!      [`AppManifest::namespaces`]).
-//!    - [`AppSession::resolve_license`] to transform DRM challenges/responses
-//!      before they hit the license proxy (e.g. Prime Video's custom flow). The
-//!      default forwards unchanged.
+//!    - [`AppSession::resolve_license`] to transform DRM challenges and responses
+//!      inside the license proxy (e.g. Prime Video's custom flow). The default
+//!      forwards unchanged.
 //!    - [`AppSession::on_playback_update`] to react to canonical playback state
 //!      (e.g. broadcast progress on a custom namespace).
+//!    - [`AppSession::on_volume_update`] to react to volume changes.
 //!    - [`AppSession::on_sender_connected`] / [`AppSession::on_stop`] for
 //!      lifecycle hooks.
 //! 4. Register the provider in `vibecast-platform` (`build_app_providers` or `PlatformInputs::extra_apps`).
@@ -98,16 +99,16 @@ pub use context::{
 pub use error::{LaunchError, MediaResolveCode, MediaResolveError};
 pub use license::{LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRoute};
 pub use net::{
-    build_hardened_http_client, build_same_host_http_client, filter_resolved_addrs,
-    format_url_host, hardened_client_builder, is_loopback_host_str, is_loopback_ip,
-    is_restricted_ip, is_wildcard_host_str, parse_byte_range, read_body_bounded,
+    build_hardened_http_client, build_same_host_http_client, check_outbound_dns,
+    filter_resolved_addrs, format_url_host, hardened_client_builder, is_loopback_host_str,
+    is_loopback_ip, is_restricted_ip, is_wildcard_host_str, parse_byte_range, read_body_bounded,
     try_read_body_bounded, validate_outbound_dns, validate_outbound_parsed_url,
-    validate_outbound_url, BodyError, SsrfSafeResolver,
+    validate_outbound_url, BodyError, OutboundDnsError, SsrfSafeResolver,
 };
 pub use nulls::null_as_default;
 pub use pipeline::{
-    base_mime, infer_container, is_audio_mime, is_video_mime, mime_from_url_path, MediaPipeline,
-    MediaProcessError, MediaProcessor, ProcessingContext, ProfileNegotiator,
+    base_mime, infer_container, is_audio_mime, is_opus_mime, is_video_mime, mime_from_url_path,
+    MediaPipeline, MediaProcessError, MediaProcessor, ProcessingContext, ProfileNegotiator,
 };
 pub use types::{
     is_valid_playback_rate, DrmInfo, DrmSystem, LaunchCredentials, MediaByteError, MediaByteSource,
@@ -168,6 +169,10 @@ pub struct AppManifest {
 
 impl AppManifest {
     /// Build a manifest around an already validated settings schema.
+    ///
+    /// # Panics
+    ///
+    /// If `app_key` is not the app id of `settings`.
     #[must_use]
     pub fn new(
         app_key: &'static str,
@@ -192,6 +197,10 @@ impl AppManifest {
     }
 
     /// Build a manifest for an app with no configurable settings.
+    ///
+    /// # Panics
+    ///
+    /// If `app_key` or `display_name` is empty.
     #[must_use]
     pub fn without_settings(
         app_key: &'static str,
@@ -232,6 +241,11 @@ pub trait AppProvider: Send + Sync {
     fn manifest(&self) -> AppManifest;
 
     /// Launch a session for one of the manifest's Cast application ids.
+    ///
+    /// `ctx` cannot reach any sender: its [`send_custom`](AppContext::send_custom)
+    /// and [`broadcast_custom`](AppContext::broadcast_custom) drop the message,
+    /// even from a clone kept in the session. Send with the context given to each
+    /// session callback.
     ///
     /// The receiver handles nothing else until this returns, so return
     /// promptly: leave network work to the session's callbacks. Do not await a
@@ -319,13 +333,12 @@ pub trait AppSession: Send + Sync {
     /// skip that one too, so do not wait for it without a time limit.
     async fn on_playback_update(&self, _ctx: &AppContext, _state: PlaybackState) {}
 
-    /// Called with the receiver's output volume once the hub knows it (a
-    /// player reported its level or was sent a volume command), at session
-    /// start if that already happened, then with the latest level after each
-    /// change that reaches the output (sender volume keys or slider, or the
-    /// player reporting its level). The hub keeps only the latest level, so
-    /// an app busy in another callback skips the levels in between; this
-    /// callback may run out of order with the session's other callbacks.
+    /// Called with the receiver's output volume once a player has reported its
+    /// level or been sent a volume command (at session start if that already
+    /// happened), then after each change that reaches the output. The hub keeps
+    /// only the latest level, so an app busy in another callback misses
+    /// intermediate levels. May run out of order with the session's other
+    /// callbacks.
     async fn on_volume_update(&self, _ctx: &AppContext, _volume: VolumeState) {}
 
     /// Called when the session ends. The hub may already have told senders that

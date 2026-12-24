@@ -13,15 +13,19 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
-/// Whether a setting is shared by an installation or overridden per player.
+/// Who holds a setting's value. A setting never has both a shared and a
+/// per-player value.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SettingScope {
+    /// One value per installation, written only through [`HostSettings`].
+    /// Player UIs show it read-only.
     App,
+    /// A separate value per player, written only through [`PlayerSettings`].
     AppPlayer,
 }
 
-/// A setting value represented as a clean JSON primitive.
+/// A setting value, serialized as an untagged JSON primitive.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum SettingValue {
@@ -414,7 +418,8 @@ pub enum ValueValidationError {
     TooLong { max: usize, actual: usize },
 }
 
-/// A validated schema for one app.
+/// A validated schema for one app. Its app id is the app's own stable key (the
+/// SDK's `AppManifest::app_key`), not a Cast app id.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppSettingsSchema {
     app_id: String,
@@ -637,7 +642,7 @@ pub struct PersistedSettings {
     pub players: BTreeMap<String, BTreeMap<String, PersistedAppSettings>>,
 }
 
-/// Persisted overrides and their last effective revision.
+/// Persisted overrides and the service revision at which they last changed.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedAppSettings {
@@ -647,14 +652,16 @@ pub struct PersistedAppSettings {
 
 pub type PersistenceError = Box<dyn Error + Send + Sync + 'static>;
 
-/// Storage abstraction. Implementations should replace all persisted state atomically.
+/// Loads and saves all settings state. `save` must replace the persisted state
+/// atomically. One [`SettingsService`] must own the storage: it loads once and
+/// each `save` overwrites what another process wrote.
 #[async_trait]
 pub trait SettingsPersistence: Send + Sync {
     async fn load(&self) -> Result<PersistedSettings, PersistenceError>;
     async fn save(&self, settings: &PersistedSettings) -> Result<(), PersistenceError>;
 }
 
-/// Volatile persistence useful for embedding and tests.
+/// In-memory persistence for embedding and tests; state is lost on drop.
 #[derive(Default)]
 pub struct MemorySettingsPersistence {
     state: Mutex<PersistedSettings>,
@@ -704,6 +711,9 @@ impl SettingsService {
         AppSettingsReader { receiver }
     }
 
+    /// Load the stored settings and reconcile them with `catalog`: overrides for
+    /// an app or setting it lacks, or with a value it no longer allows, are deleted
+    /// from the storage too.
     pub async fn new(
         catalog: SettingsCatalog,
         persistence: Arc<dyn SettingsPersistence>,
@@ -727,6 +737,7 @@ impl SettingsService {
                     persisted,
                     watchers: BTreeMap::new(),
                 }),
+                writing: AsyncMutex::default(),
                 handles: Mutex::default(),
             }),
         })
@@ -757,7 +768,9 @@ impl SettingsService {
     }
 }
 
-/// Handle for installation-scoped app settings.
+/// Handle for installation-scoped app settings, for an embedder's own UI or
+/// configuration. No bundled app declares such a setting. A change needs a Tokio
+/// runtime and completes even if its future is dropped.
 #[derive(Clone)]
 pub struct HostSettings {
     inner: Arc<ServiceInner>,
@@ -774,7 +787,7 @@ impl HostSettings {
         mutations: Vec<SettingMutation>,
     ) -> Result<Arc<SettingsSnapshot>, SettingsServiceError> {
         self.inner
-            .mutate(app_id, None, None, mutations, false)
+            .mutate(app_id, None, None, Change::Apply(mutations))
             .await
     }
 
@@ -801,7 +814,7 @@ impl HostSettings {
         app_id: &str,
     ) -> Result<Arc<SettingsSnapshot>, SettingsServiceError> {
         self.inner
-            .mutate(app_id, None, None, Vec::new(), true)
+            .mutate(app_id, None, None, Change::ResetApp)
             .await
     }
 }
@@ -823,6 +836,10 @@ impl PlayerSettings {
         self.inner.reader(app_id, Some(&self.player_id)).await
     }
 
+    /// Apply `mutations` if `expected_revision` is still the revision of this
+    /// player's [`SettingsSnapshot`] for the app, else fail with
+    /// [`SettingsServiceError::Conflict`]. Changing nothing keeps the revision.
+    /// The change completes even if this future is dropped.
     pub async fn compare_and_set(
         &self,
         app_id: &str,
@@ -834,8 +851,7 @@ impl PlayerSettings {
                 app_id,
                 Some(&self.player_id),
                 Some(expected_revision),
-                mutations,
-                false,
+                Change::Apply(mutations),
             )
             .await
     }
@@ -875,8 +891,7 @@ impl PlayerSettings {
                 app_id,
                 Some(&self.player_id),
                 Some(expected_revision),
-                Vec::new(),
-                true,
+                Change::ResetApp,
             )
             .await
     }
@@ -886,6 +901,8 @@ struct ServiceInner {
     catalog: Arc<SettingsCatalog>,
     persistence: Arc<dyn SettingsPersistence>,
     state: AsyncMutex<ServiceState>,
+    /// Held for a whole mutation, so that readers need not wait for the save.
+    writing: AsyncMutex<()>,
     /// The players that have a [`PlayerSettings`], such as the connected ones.
     handles: Mutex<BTreeMap<String, Weak<str>>>,
 }
@@ -896,6 +913,11 @@ struct ServiceInner {
 /// preferences of every player that is offline; refusing new players instead would lock them out
 /// until someone edits the file.
 const MAX_STORED_PLAYERS: usize = 256;
+
+enum Change {
+    Apply(Vec<SettingMutation>),
+    ResetApp,
+}
 
 struct ServiceState {
     persisted: PersistedSettings,
@@ -959,16 +981,41 @@ impl ServiceInner {
         Ok(AppSettingsReader { receiver })
     }
 
+    /// Runs in a task of its own, so a caller that gives up during the save cannot
+    /// leave the state behind the storage.
     async fn mutate(
+        self: &Arc<Self>,
+        app_id: &str,
+        player_id: Option<&str>,
+        expected_revision: Option<u64>,
+        change: Change,
+    ) -> Result<Arc<SettingsSnapshot>, SettingsServiceError> {
+        let inner = self.clone();
+        let app_id = app_id.to_owned();
+        let player_id = player_id.map(str::to_owned);
+        let mutation = tokio::spawn(async move {
+            inner
+                .mutate_now(&app_id, player_id.as_deref(), expected_revision, change)
+                .await
+        });
+        match mutation.await {
+            Ok(result) => result,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        }
+    }
+
+    async fn mutate_now(
         &self,
         app_id: &str,
         player_id: Option<&str>,
         expected_revision: Option<u64>,
-        mutations: Vec<SettingMutation>,
-        reset_app: bool,
+        mut change: Change,
     ) -> Result<Arc<SettingsSnapshot>, SettingsServiceError> {
         let schema = self.schema(app_id)?;
-        validate_mutations(schema, player_id.is_some(), &mutations)?;
+        if let Change::Apply(mutations) = &mut change {
+            validate_mutations(schema, player_id.is_some(), mutations)?;
+        }
+        let _writing = self.writing.lock().await;
         let mut state = self.state.lock().await;
         let current = build_snapshot(schema, &state.persisted, player_id);
         if let Some(expected) = expected_revision {
@@ -984,16 +1031,17 @@ impl ServiceInner {
         let mut values = stored
             .map(|stored| stored.values.clone())
             .unwrap_or_default();
-        if reset_app {
-            values.clear();
-        } else {
-            for mutation in mutations {
-                match mutation {
-                    SettingMutation::Set { key, value } => {
-                        values.insert(key, value);
-                    }
-                    SettingMutation::Reset { key } => {
-                        values.remove(&key);
+        match change {
+            Change::ResetApp => values.clear(),
+            Change::Apply(mutations) => {
+                for mutation in mutations {
+                    match mutation {
+                        SettingMutation::Set { key, value } => {
+                            values.insert(key, value);
+                        }
+                        SettingMutation::Reset { key } => {
+                            values.remove(&key);
+                        }
                     }
                 }
             }
@@ -1029,12 +1077,22 @@ impl ServiceInner {
             proposed.apps.insert(app_id.to_owned(), replacement);
         }
 
+        drop(state);
         self.persistence
             .save(&proposed)
             .await
             .map_err(SettingsServiceError::Persistence)?;
-        state.persisted = proposed;
+        let mut state = self.state.lock().await;
+        let stored = std::mem::replace(&mut state.persisted, proposed);
         publish_app(&self.catalog, &mut state, app_id, player_id);
+        // An evicted player may have connected during the save.
+        for evicted in stored.players.keys() {
+            if !state.persisted.players.contains_key(evicted) {
+                for schema in self.catalog.apps() {
+                    publish_app(&self.catalog, &mut state, schema.app_id(), Some(evicted));
+                }
+            }
+        }
         Ok(Arc::new(build_snapshot(
             schema,
             &state.persisted,
@@ -1052,7 +1110,7 @@ impl ServiceInner {
 fn validate_mutations(
     schema: &AppSettingsSchema,
     player_scoped: bool,
-    mutations: &[SettingMutation],
+    mutations: &mut [SettingMutation],
 ) -> Result<(), SettingsServiceError> {
     let required_scope = if player_scoped {
         SettingScope::AppPlayer
@@ -1061,7 +1119,7 @@ fn validate_mutations(
     };
     let mut keys = BTreeSet::new();
     for mutation in mutations {
-        if !keys.insert(mutation.key()) {
+        if !keys.insert(mutation.key().to_owned()) {
             return Err(SettingsServiceError::DuplicateMutation(
                 mutation.key().to_owned(),
             ));
@@ -1080,16 +1138,26 @@ fn validate_mutations(
                 target: required_scope,
             });
         }
-        if let SettingMutation::Set { value, .. } = mutation {
+        if let SettingMutation::Set { key, value } = mutation {
+            widen_integer(descriptor, value);
             descriptor.validate_value(value).map_err(|source| {
                 SettingsServiceError::InvalidValue {
-                    key: mutation.key().to_owned(),
+                    key: key.clone(),
                     source,
                 }
             })?;
         }
     }
     Ok(())
+}
+
+/// JSON may write the number `1.0` as `1`, which parses as an integer. Accept it for
+/// a `Number` setting.
+fn widen_integer(descriptor: &SettingDescriptor, value: &mut SettingValue) {
+    if let (SettingDescriptor::Number { .. }, SettingValue::Integer(integer)) = (descriptor, &value)
+    {
+        *value = SettingValue::Number(*integer as f64);
+    }
 }
 
 fn build_snapshot(
@@ -1102,16 +1170,12 @@ fn build_snapshot(
         .iter()
         .map(|setting| (setting.key().to_owned(), setting.default_value()))
         .collect::<BTreeMap<_, _>>();
-    let host = persisted.apps.get(schema.app_id());
+    let host = stored_settings(persisted, schema.app_id(), None);
     if let Some(host) = host {
         values.extend(host.values.clone());
     }
-    let player = player_id.and_then(|player_id| {
-        persisted
-            .players
-            .get(player_id)
-            .and_then(|apps| apps.get(schema.app_id()))
-    });
+    let player = player_id
+        .and_then(|player_id| stored_settings(persisted, schema.app_id(), Some(player_id)));
     if let Some(player) = player {
         values.extend(player.values.clone());
     }
@@ -1231,33 +1295,40 @@ fn validate_stored_revision(
 
 fn reconcile_persisted(catalog: &SettingsCatalog, persisted: &mut PersistedSettings) -> bool {
     let original = persisted.clone();
-    persisted.apps.retain(|app_id, settings| {
-        let Some(schema) = catalog.app(app_id) else {
-            return false;
-        };
-        settings.values.retain(|key, value| {
-            schema.setting(key).is_some_and(|descriptor| {
-                descriptor.scope() == SettingScope::App && descriptor.validate_value(value).is_ok()
-            })
-        });
-        true
-    });
+    reconcile_apps(catalog, SettingScope::App, &mut persisted.apps);
     for apps in persisted.players.values_mut() {
-        apps.retain(|app_id, settings| {
-            let Some(schema) = catalog.app(app_id) else {
-                return false;
-            };
-            settings.values.retain(|key, value| {
-                schema.setting(key).is_some_and(|descriptor| {
-                    descriptor.scope() == SettingScope::AppPlayer
-                        && descriptor.validate_value(value).is_ok()
-                })
-            });
-            true
-        });
+        reconcile_apps(catalog, SettingScope::AppPlayer, apps);
     }
     persisted.players.retain(|_, apps| !apps.is_empty());
     *persisted != original
+}
+
+fn reconcile_apps(
+    catalog: &SettingsCatalog,
+    scope: SettingScope,
+    apps: &mut BTreeMap<String, PersistedAppSettings>,
+) {
+    apps.retain(|app_id, settings| {
+        let Some(schema) = catalog.app(app_id) else {
+            tracing::warn!(app_id, "dropping the stored settings of an unknown app");
+            return false;
+        };
+        settings.values.retain(|key, value| {
+            let is_valid = schema.setting(key).is_some_and(|descriptor| {
+                widen_integer(descriptor, value);
+                descriptor.scope() == scope && descriptor.validate_value(value).is_ok()
+            });
+            if !is_valid {
+                tracing::warn!(
+                    app_id,
+                    key,
+                    "dropping a stored setting that is not valid now"
+                );
+            }
+            is_valid
+        });
+        true
+    });
 }
 
 #[derive(Debug, Error)]
@@ -1785,7 +1856,7 @@ mod tests {
                             "quality".to_owned(),
                             SettingValue::String("high".to_owned()),
                         ),
-                        ("volume".to_owned(), SettingValue::Integer(1)),
+                        ("volume".to_owned(), SettingValue::Integer(2)),
                         ("enabled".to_owned(), SettingValue::Bool(true)),
                         ("removed".to_owned(), SettingValue::Bool(true)),
                     ]),
@@ -1868,5 +1939,141 @@ mod tests {
             result,
             Err(SettingsServiceError::InvalidPersisted(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_whole_number_is_a_valid_number_when_set_and_when_stored() {
+        let (service, persistence) = service().await;
+        let player = service.player("player").unwrap();
+        let whole = SettingMutation::Set {
+            key: VOLUME.as_str().to_owned(),
+            value: SettingValue::Integer(1),
+        };
+        let snapshot = player.compare_and_set("app", 0, vec![whole]).await.unwrap();
+        assert_eq!(snapshot.get(VOLUME).unwrap().unwrap(), 1.0);
+
+        let mut stored = persistence.state();
+        let app = stored.players.get_mut("player").unwrap().get_mut("app");
+        app.unwrap()
+            .values
+            .insert("volume".to_owned(), SettingValue::Integer(0));
+        let persistence = Arc::new(MemorySettingsPersistence::new(stored));
+        let service = SettingsService::new(catalog(), persistence).await.unwrap();
+        let reader = service
+            .player("player")
+            .unwrap()
+            .reader("app")
+            .await
+            .unwrap();
+        assert_eq!(reader.snapshot().get(VOLUME).unwrap().unwrap(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn reset_app_removes_only_the_overrides_of_that_player() {
+        let (service, _) = service().await;
+        let player = service.player("player").unwrap();
+        let other = service.player("other").unwrap();
+        for settings in [&player, &other] {
+            let high = "high".to_owned();
+            settings
+                .compare_and_set_value("app", 0, QUALITY, high)
+                .await
+                .unwrap();
+        }
+        let revision = player.reader("app").await.unwrap().snapshot().revision();
+        assert!(matches!(
+            player.reset_app("app", revision - 1).await,
+            Err(SettingsServiceError::Conflict { .. })
+        ));
+        let reset = player.reset_app("app", revision).await.unwrap();
+        assert_eq!(reset.get(QUALITY).unwrap().unwrap(), "auto");
+        let kept = other.reader("app").await.unwrap().snapshot();
+        assert_eq!(kept.get(QUALITY).unwrap().unwrap(), "high");
+    }
+
+    /// Reports when a save starts, and finishes it only when told to.
+    #[derive(Default)]
+    struct SlowPersistence {
+        stored: PersistedSettings,
+        started: tokio::sync::Notify,
+        finish: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl SettingsPersistence for SlowPersistence {
+        async fn load(&self) -> Result<PersistedSettings, PersistenceError> {
+            Ok(self.stored.clone())
+        }
+
+        async fn save(&self, _settings: &PersistedSettings) -> Result<(), PersistenceError> {
+            self.started.notify_one();
+            self.finish.notified().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_blocks_no_reader_and_survives_a_caller_that_gives_up() {
+        let persistence = Arc::new(SlowPersistence::default());
+        let service = SettingsService::new(catalog(), persistence.clone())
+            .await
+            .unwrap();
+        let player = service.player("player").unwrap();
+        let mut reader = {
+            let high = "high".to_owned();
+            let change = player.compare_and_set_value("app", 0, QUALITY, high);
+            tokio::pin!(change);
+            tokio::select! {
+                _ = &mut change => panic!("the save cannot have finished"),
+                () = persistence.started.notified() => {}
+            }
+            let reader = tokio::time::timeout(Duration::from_secs(5), player.reader("app"));
+            reader.await.expect("a reader waited for the save").unwrap()
+        };
+        assert_eq!(reader.snapshot().get(QUALITY).unwrap().unwrap(), "auto");
+        persistence.finish.notify_one();
+        let changed = tokio::time::timeout(Duration::from_secs(5), reader.changed());
+        let changed = changed.await.expect("the saved change was lost").unwrap();
+        assert_eq!(changed.get(QUALITY).unwrap().unwrap(), "high");
+    }
+
+    #[tokio::test]
+    async fn a_player_that_connects_while_it_is_evicted_gets_its_new_state() {
+        let mut stored = PersistedSettings::default();
+        for index in 0..MAX_STORED_PLAYERS {
+            stored.revision += 1;
+            let high = SettingValue::String("high".to_owned());
+            let settings = PersistedAppSettings {
+                revision: stored.revision,
+                values: BTreeMap::from([("quality".to_owned(), high)]),
+            };
+            let apps = BTreeMap::from([("app".to_owned(), settings)]);
+            stored.players.insert(format!("player-{index}"), apps);
+        }
+        let persistence = Arc::new(SlowPersistence {
+            stored,
+            ..SlowPersistence::default()
+        });
+        let service = SettingsService::new(catalog(), persistence.clone())
+            .await
+            .unwrap();
+        let new = service.player("new").unwrap();
+        let high = "high".to_owned();
+        let change =
+            tokio::spawn(async move { new.compare_and_set_value("app", 0, QUALITY, high).await });
+        persistence.started.notified().await;
+        let evicted = service.player("player-0").unwrap();
+        let reader = evicted.reader("app").await.unwrap();
+        persistence.finish.notify_one();
+        change.await.unwrap().unwrap();
+
+        let snapshot = reader.snapshot();
+        assert_eq!(snapshot.get(QUALITY).unwrap().unwrap(), "auto");
+        persistence.finish.notify_one();
+        let high = "high".to_owned();
+        evicted
+            .compare_and_set_value("app", snapshot.revision(), QUALITY, high)
+            .await
+            .unwrap();
     }
 }

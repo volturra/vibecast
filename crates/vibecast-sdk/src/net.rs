@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::{MediaResolveCode, MediaResolveError};
 use http::HeaderValue;
 use reqwest::Url;
 use url::Host;
@@ -15,7 +16,8 @@ pub use vibecast_net::{
 };
 
 /// Parse and validate an untrusted media/manifest URL (`http`/`https`, no
-/// embedded credentials, non-restricted host/IP).
+/// embedded credentials, non-restricted host/IP). A host name is not looked up:
+/// for that, also call [`check_outbound_dns`].
 pub fn validate_outbound_url(raw: &str, allow_loopback: bool) -> Result<Url, &'static str> {
     let parsed = Url::parse(raw).map_err(|_| "invalid media URL")?;
     validate_outbound_parsed_url(&parsed, allow_loopback)?;
@@ -70,25 +72,61 @@ where
     Ok(collected)
 }
 
+const LOOKUP_FAILED: &str = "media URL DNS lookup failed";
+
+/// Why [`check_outbound_dns`] did not permit a URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OutboundDnsError {
+    /// The URL, or an address its host resolves to, is not permitted.
+    #[error("{0}")]
+    Refused(&'static str),
+    /// The host could not be looked up. A retry may succeed.
+    #[error("{LOOKUP_FAILED}")]
+    LookupFailed,
+}
+
+impl From<OutboundDnsError> for MediaResolveError {
+    fn from(error: OutboundDnsError) -> Self {
+        match error {
+            OutboundDnsError::Refused(reason) => Self::invalid_request(reason),
+            OutboundDnsError::LookupFailed => {
+                Self::new(MediaResolveCode::UpstreamFailure, error.to_string())
+            }
+        }
+    }
+}
+
+/// Like [`validate_outbound_dns`], with an error that tells a failed lookup from
+/// a forbidden address.
+pub async fn check_outbound_dns(
+    parsed: &Url,
+    allow_loopback: bool,
+) -> Result<(), OutboundDnsError> {
+    validate_outbound_parsed_url(parsed, allow_loopback).map_err(OutboundDnsError::Refused)?;
+    if let Some(Host::Domain(domain)) = parsed.host() {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let addrs = tokio::net::lookup_host((domain, port))
+            .await
+            .map_err(|_| OutboundDnsError::LookupFailed)?;
+        filter_resolved_addrs(addrs, allow_loopback).map_err(|_| {
+            OutboundDnsError::Refused("media URL resolves to a restricted IP address")
+        })?;
+    }
+    Ok(())
+}
+
 /// Fail-closed DNS validation for a parsed URL's domain host.
 ///
 /// Rejects DNS lookup errors, empty address results, and any resolved address
 /// matching [`is_restricted_ip`]. Non-domain hosts (IPv4/IPv6 literals) are
 /// validated directly via [`validate_outbound_parsed_url`].
 pub async fn validate_outbound_dns(parsed: &Url, allow_loopback: bool) -> Result<(), &'static str> {
-    validate_outbound_parsed_url(parsed, allow_loopback)?;
-    if allow_loopback {
-        return Ok(());
-    }
-    if let Some(Host::Domain(domain)) = parsed.host() {
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        let addrs = tokio::net::lookup_host((domain, port))
-            .await
-            .map_err(|_| "media URL DNS lookup failed")?;
-        filter_resolved_addrs(addrs, false)
-            .map_err(|_| "media URL resolves to a restricted IP address")?;
-    }
-    Ok(())
+    check_outbound_dns(parsed, allow_loopback)
+        .await
+        .map_err(|error| match error {
+            OutboundDnsError::Refused(reason) => reason,
+            OutboundDnsError::LookupFailed => LOOKUP_FAILED,
+        })
 }
 
 fn parse_ascii_u64(raw: &str) -> Option<u64> {
@@ -106,7 +144,8 @@ fn parse_ascii_u64(raw: &str) -> Option<u64> {
 /// inverted bounds, zero suffixes, and out-of-range offsets). Returns the
 /// half-open interval `(start, end_exclusive)`, where `end_exclusive: None`
 /// means open-ended through EOF (including `bytes=START-18446744073709551615`
-/// when `total_len` is `None`).
+/// when `total_len` is `None`). A suffix needs a known `total_len`: without one
+/// it returns `None`.
 pub fn parse_byte_range(raw: &str, total_len: Option<u64>) -> Option<(u64, Option<u64>)> {
     let trimmed = raw.trim();
     let prefix = trimmed.get(..6)?;
@@ -160,7 +199,7 @@ pub fn parse_byte_range(raw: &str, total_len: Option<u64>) -> Option<(u64, Optio
 /// socket address via [`filter_resolved_addrs`] before connecting.
 #[derive(Debug, Clone, Copy)]
 pub struct SsrfSafeResolver {
-    /// Permit loopback targets (`true` only in explicit test configurations).
+    /// Permit loopback targets, for tests or because the operator allows them.
     pub allow_loopback: bool,
 }
 
@@ -183,8 +222,11 @@ impl reqwest::dns::Resolve for SsrfSafeResolver {
 /// Construct an outbound HTTP client with SSRF protections: system proxies
 /// disabled, [`SsrfSafeResolver`] attached, redirect hops capped and validated
 /// via [`validate_outbound_parsed_url`], no shared cookie jar, and a bounded
-/// request timeout. A chain of `max_redirects` redirects fails: only fewer are
-/// followed. Fails closed (`Err`) rather than falling back to defaults.
+/// request timeout. Fails closed (`Err`) rather than falling back to defaults.
+///
+/// The first URL of a request is not checked: pass it through
+/// [`validate_outbound_url`] before sending, because an IP-literal host never
+/// reaches the resolver.
 pub fn build_hardened_http_client(
     user_agent: Option<&str>,
     allow_loopback: bool,
@@ -226,7 +268,8 @@ fn build_client(
                 reason,
             ));
         }
-        if attempt.previous().len() >= max_redirects {
+        // `previous` starts with the initial URL, which is no redirect.
+        if attempt.previous().len() > max_redirects {
             return attempt.error(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "too many HTTP redirects",
@@ -252,6 +295,8 @@ pub fn hardened_client_builder(
         .no_proxy()
         .dns_resolver(Arc::new(SsrfSafeResolver { allow_loopback }))
         .redirect(reqwest::redirect::Policy::none())
+        // Request URLs can carry tokens, which a redirect must not pass on.
+        .referer(false)
         .timeout(timeout);
     if let Some(ua) = user_agent.filter(|ua| !ua.is_empty()) {
         if HeaderValue::from_str(ua).is_ok() {
@@ -382,5 +427,113 @@ mod tests {
             filter_resolved_addrs([public], false).unwrap(),
             vec![public]
         );
+    }
+
+    /// Serve `/N` as a redirect to `/N-1` and `/0` as a page, `hops` + 1 times.
+    async fn redirect_chain(hops: usize) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..=hops {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let left: usize = head[5..].split(' ').next().unwrap().parse().unwrap();
+                let reply = if left == 0 {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nlocation: /{}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        left - 1
+                    )
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn hardened_client_follows_exactly_max_redirects() {
+        for (max, hops, ok) in [(0, 0, true), (0, 1, false), (2, 2, true), (2, 3, false)] {
+            let addr = redirect_chain(hops).await;
+            let client =
+                build_hardened_http_client(None, true, max, Duration::from_secs(5)).unwrap();
+            let result = client.get(format!("http://{addr}/{hops}")).send().await;
+            assert_eq!(result.is_ok(), ok, "max {max}, hops {hops}");
+        }
+    }
+
+    #[tokio::test]
+    async fn allowing_loopback_still_checks_dns() {
+        // A label over 63 bytes cannot be looked up, so no resolver is asked.
+        let unresolvable = Url::parse(&format!("http://{}.example/", "a".repeat(64))).unwrap();
+        assert!(validate_outbound_dns(&unresolvable, true).await.is_err());
+        let literal = Url::parse("http://127.0.0.1:1/").unwrap();
+        assert!(validate_outbound_dns(&literal, true).await.is_ok());
+    }
+
+    /// Answers one connection per reply and returns the requests.
+    async fn serve(replies: Vec<String>) -> (SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 4096];
+                let length = stream.read(&mut buffer).await.unwrap();
+                requests.push(String::from_utf8_lossy(&buffer[..length]).into_owned());
+                // The client may hang up early.
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+            requests
+        });
+        (address, requests)
+    }
+
+    #[tokio::test]
+    async fn a_body_is_limited_by_its_declared_and_by_its_received_length() {
+        let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n";
+        let declared = format!("{head}Content-Length: 6\r\n\r\nabcdef");
+        let chunked =
+            format!("{head}Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n");
+        for reply in [declared, chunked] {
+            let (address, _requests) = serve(vec![reply.clone(), reply.clone()]).await;
+            let client = build_hardened_http_client(None, true, 0, Duration::from_secs(5)).unwrap();
+            let get = || client.get(format!("http://{address}/")).send();
+            let body = try_read_body_bounded(get().await.unwrap(), 6)
+                .await
+                .unwrap();
+            assert_eq!(body, b"abcdef", "{reply}");
+            assert!(matches!(
+                try_read_body_bounded(get().await.unwrap(), 5).await,
+                Err(BodyError::TooLarge(5))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_are_checked_and_send_no_referer() {
+        let redirect = |to: &str| {
+            format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        };
+        let client = build_hardened_http_client(None, true, 5, Duration::from_secs(5)).unwrap();
+        let (address, _requests) = serve(vec![redirect("http://169.254.169.254/")]).await;
+        let refused = client.get(format!("http://{address}/")).send().await;
+        assert!(refused.unwrap_err().is_redirect());
+
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (address, requests) = serve(vec![redirect("/second"), ok.into()]).await;
+        let url = format!("http://{address}/first?token=secret");
+        assert!(client.get(url).send().await.unwrap().status().is_success());
+        let requests = requests.await.unwrap();
+        assert!(requests[1].starts_with("GET /second "), "{requests:?}");
+        assert!(!requests[1].contains("secret"), "{requests:?}");
     }
 }
