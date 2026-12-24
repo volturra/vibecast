@@ -2458,6 +2458,11 @@ mod tests {
         tx.expect_start(60.0);
         tx.expect_seek(100.0);
         check(&[(Buffering, 100.0), (Paused, 100.0)]);
+        // The hub may have started it already, near where the replaced one was.
+        check(&[(Playing, 1.0)]);
+        tx.expect_start(0.0);
+        tx.expect_seek(100.0);
+        check(&[(Buffering, 0.0), (Paused, 0.0), (Paused, 100.0)]);
     }
 
     #[tokio::test]

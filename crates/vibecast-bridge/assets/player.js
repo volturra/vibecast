@@ -1341,7 +1341,8 @@
           if (isOpening()) app.seekWhenLoaded = command.position;
           else seekElement(command.position);
         }
-        sendCurrentState(true);
+        if (app.loading) sendStateReport(command.sessionId, "BUFFERING", null, true);
+        else sendCurrentState(true);
         break;
       case "stop":
         pushLog("ws-recv", "<< stop", command);

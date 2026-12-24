@@ -643,6 +643,25 @@ for (const [when, seek] of [
   });
 }
 
+test("a seek while Shaka loads is reported at once", async () => {
+  const page = await openPage();
+  await page.load("s1", ["https://b/1"], { startTime: 60 });
+  await page.command({ type: "seek", sessionId: "s1", position: 10 });
+  assert.deepEqual(positions(page), ["BUFFERING@60", "BUFFERING@10"]);
+});
+
+test("a seek before the metadata of an item that starts playing takes effect", async () => {
+  const page = await openWithoutMetadata({ startTime: 60 });
+  await page.command({ type: "seek", sessionId: "s1", position: 0 });
+  page.metadata();
+  page.moverTick();
+  page.video.started();
+  await settle();
+  const last = page.reports("state").at(-1);
+  assert.equal(last.playerState, "PLAYING");
+  assert.ok(last.currentTime < 0.01, last.currentTime);
+});
+
 test("a seek to 0 just after the metadata is not undone", async () => {
   const page = await openWithoutMetadata({ startTime: 60, autoplay: false });
   page.metadata();
