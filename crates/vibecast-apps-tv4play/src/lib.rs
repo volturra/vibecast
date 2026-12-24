@@ -1,21 +1,23 @@
 //! Bundled TV4 Play app.
 //!
-//! The owned `Tv4Session` holds its mutable auth/playback state behind a
-//! `tokio::Mutex`, and its custom-namespace snapshot (`Tv4Message`) is
-//! broadcast through `AppContext::broadcast_custom`.
+//! `Tv4Session` holds its mutable auth/playback state behind a `tokio::Mutex`
+//! and broadcasts `Tv4Message` snapshots through
+//! `AppContext::broadcast_custom`.
 
 #![forbid(unsafe_code)]
 
 mod api;
 mod models;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use vibecast_sdk::{
-    normalize_stream_type, AppContext, AppManifest, AppProvider, AppSession, DrmInfo, DrmSystem,
+    build_same_host_http_client, mime_from_url_path, normalize_stream_type, validate_outbound_dns,
+    validate_outbound_url, AppContext, AppManifest, AppProvider, AppSession, DrmInfo, DrmSystem,
     LaunchCredentials, LaunchError, LoadRequest, MediaImage, MediaMetadata, MediaResolveCode,
     MediaResolveError, MessageDisposition, PlaybackMedia, PlaybackState, PlaybackStream,
     StreamSource, StreamType,
@@ -30,6 +32,9 @@ use crate::models::{
 const NS_TV4: &str = "urn:x-cast:avod.chromecast";
 const APP_IDS: &[&str] = &["B6470434"];
 const ICON_URL: &str = "https://cast-receiver.a2d.tv/images/tv4play/logo.svg";
+
+/// A chain of this many redirects fails a request.
+const MAX_REDIRECTS: usize = 5;
 
 /// TV4 Play app provider.
 #[derive(Debug, Default)]
@@ -55,16 +60,45 @@ impl AppProvider for Tv4Play {
         ctx: &AppContext,
         _credentials: LaunchCredentials,
     ) -> Result<Arc<dyn AppSession>, LaunchError> {
+        let user_agent = Some(ctx.receiver.user_agent.as_str());
+        let clients =
+            build_same_host_http_client(user_agent, false, MAX_REDIRECTS, ctx.http_timeout())
+                .and_then(|api| Ok((api, ctx.build_hardened_http_client(false, MAX_REDIRECTS)?)));
+        let (client, url_client) = clients
+            .map_err(|err| LaunchError::with_source("failed to build TV4 HTTP client", err))?;
         Ok(Arc::new(Tv4Session {
-            api: Tv4PlayApi::new(ctx.http.clone()),
+            api: Tv4PlayApi::new(client, url_client),
+            login: Arc::default(),
             state: Mutex::new(Tv4State::default()),
+            allow_loopback: false,
         }))
+    }
+}
+
+const MAX_KNOWN_TOKENS: usize = 16;
+
+/// The TV4 login this session uses.
+struct Login {
+    /// Its latest refresh tokens, up to [`MAX_KNOWN_TOKENS`]. A refresh rotates
+    /// the token, but a sender may still supply an earlier one: its LOAD failed,
+    /// or another sender's LOAD did the refresh.
+    known: Vec<String>,
+    tokens: Tv4AuthTokens,
+    profile_id: Option<String>,
+}
+
+/// Make `token` the latest of `known`, dropping the one longest unused if there
+/// are too many.
+fn remember(known: &mut Vec<String>, token: String) {
+    known.retain(|earlier| *earlier != token);
+    known.push(token);
+    if known.len() > MAX_KNOWN_TOKENS {
+        known.remove(0);
     }
 }
 
 #[derive(Default)]
 struct Tv4State {
-    tokens: Option<Tv4AuthTokens>,
     asset_id: Option<String>,
     media: Option<PlaybackMedia>,
     playback: Option<Tv4PlaybackResponse>,
@@ -74,7 +108,12 @@ struct Tv4State {
 /// A running TV4 Play session owning its auth + playback state.
 struct Tv4Session {
     api: Tv4PlayApi,
+    /// The latest login, also for LOADs that supply none. Locked during a
+    /// refresh, so an overlapping LOAD waits for its outcome.
+    login: Arc<Mutex<Option<Login>>>,
     state: Mutex<Tv4State>,
+    /// Permit loopback media URLs (`true` only in tests).
+    allow_loopback: bool,
 }
 
 #[async_trait]
@@ -85,49 +124,81 @@ impl AppSession for Tv4Session {
         request: &LoadRequest,
     ) -> Result<PlaybackMedia, MediaResolveError> {
         let asset_id = extract_asset_id(request);
-        if asset_id.is_empty() {
+        // Dots, and control characters that a URL drops, would name another path.
+        if asset_id.chars().all(|c| c == '.' || c.is_control()) {
             return Err(MediaResolveError::invalid_request("INVALID_CONTENT_ID"));
         }
         if asset_id.contains("://") {
-            return Ok(direct_media(ctx, request, &asset_id));
+            let media = direct_media(ctx, request, &asset_id, self.allow_loopback).await?;
+            // Not a TV4 asset: there is nothing to announce on the namespace.
+            *self.state.lock().await = Tv4State::default();
+            return Ok(media);
         }
 
         let mut custom_data = merged_custom_data(&[
             request.custom_data.as_ref(),
             request.media.custom_data.as_ref(),
         ]);
-        let mut access_token = optional_string(custom_data.get("accessToken"));
         let refresh_token = optional_string(custom_data.get("refreshToken"));
         let profile_id = optional_string(custom_data.get("profileId"));
 
-        if let Some(refresh_token) = refresh_token {
-            let tokens = self
-                .api
-                .refresh_auth(&refresh_token, profile_id.as_deref())
-                .await
-                .map_err(|error| map_tv4_error(error, "TV4_AUTH_REFRESH_FAILED"))?;
-            access_token = Some(tokens.access_token.clone());
-            custom_data.insert(
-                "refreshToken".to_string(),
-                Value::String(tokens.refresh_token.clone()),
-            );
-            self.state.lock().await.tokens = Some(tokens);
-        } else if let Some(tokens) = self.state.lock().await.tokens.as_ref() {
-            access_token = Some(tokens.access_token.clone());
-        }
+        let access_token = optional_string(custom_data.get("accessToken"));
 
-        let Some(access_token) = access_token else {
-            return Err(MediaResolveError::new(
-                MediaResolveCode::AuthRequired,
-                "NOT_AUTHENTICATED",
-            ));
+        // A login supplied with this LOAD wins over the session's stored one.
+        let mut login_error = None;
+        let (token, renewable) = if let Some(refresh_token) = refresh_token {
+            match self.sign_in(refresh_token, profile_id).await {
+                Ok(tokens) => {
+                    echo_refresh_token(&mut custom_data, &tokens);
+                    (tokens.access_token, true)
+                }
+                Err(error) => match access_token.clone() {
+                    Some(access_token) => {
+                        tracing::warn!(%error, "TV4 refresh failed; using the LOAD's access token");
+                        login_error = Some(error);
+                        (access_token, false)
+                    }
+                    None => return Err(map_refresh_error(error)),
+                },
+            }
+        } else if let Some(access_token) = access_token.clone() {
+            (access_token, false)
+        } else {
+            let login = self.login.lock().await;
+            let login = login.as_ref().ok_or_else(|| {
+                MediaResolveError::new(MediaResolveCode::AuthRequired, "NOT_AUTHENTICATED")
+            })?;
+            (login.tokens.access_token.clone(), true)
         };
 
-        let resolved = self
+        let mut resolved = self
             .api
-            .resolve_media(&asset_id, Some(&access_token), &custom_data)
-            .await
-            .map_err(|error| map_tv4_error(error, "TV4_RESOLVE_FAILED"))?;
+            .resolve_media(&asset_id, Some(&token), &custom_data)
+            .await;
+        if renewable && matches!(&resolved, Err(error) if error.is_unauthorized()) {
+            // The access token has expired; renew it once.
+            let token = match (self.renew().await, access_token) {
+                (Ok(tokens), _) => {
+                    echo_refresh_token(&mut custom_data, &tokens);
+                    tokens.access_token
+                }
+                (Err(error), Some(access_token)) => {
+                    tracing::warn!(%error, "TV4 renewal failed; using the LOAD's access token");
+                    login_error = Some(error);
+                    access_token
+                }
+                (Err(error), None) => return Err(map_refresh_error(error)),
+            };
+            resolved = self
+                .api
+                .resolve_media(&asset_id, Some(&token), &custom_data)
+                .await;
+        }
+        let resolved = resolved.map_err(|error| match login_error {
+            // The fallback token was no good either: report what stopped the login.
+            Some(login_error) if error.is_unauthorized() => map_refresh_error(login_error),
+            _ => map_tv4_error(error, "TV4_RESOLVE_FAILED"),
+        })?;
 
         let media = playback_media_from_resolved(ctx, request, &resolved, &custom_data, &asset_id);
 
@@ -136,6 +207,8 @@ impl AppSession for Tv4Session {
             state.asset_id = Some(asset_id);
             state.media = Some(media.clone());
             state.playback = Some(resolved.playback);
+            // The previous asset's position says nothing about this one.
+            state.playback_state = None;
         }
         self.broadcast_snapshot(ctx).await;
         Ok(media)
@@ -155,23 +228,103 @@ impl AppSession for Tv4Session {
     }
 
     async fn on_sender_connected(&self, ctx: &AppContext, _sender_id: &str) {
-        self.broadcast_snapshot(ctx).await;
+        let ended = self
+            .state
+            .lock()
+            .await
+            .playback_state
+            .as_ref()
+            .is_some_and(|state| state.idle_reason.is_some());
+        if !ended {
+            self.broadcast_snapshot(ctx).await;
+        }
     }
 
     async fn on_playback_update(&self, ctx: &AppContext, state: PlaybackState) {
-        let (media, playback_state) = {
+        let progress = {
             let mut guard = self.state.lock().await;
+            let Some(media) = &guard.media else {
+                return;
+            };
+            if state.content_id.is_some() && state.content_id != media.content_id {
+                // A late report about the asset before this one.
+                return;
+            }
+            let progress = progress(media, Some(&state));
             guard.playback_state = Some(state);
-            (guard.media.clone(), guard.playback_state.clone())
+            progress
         };
-        let Some(media) = media else {
-            return;
-        };
-        broadcast_progress(ctx, &media, playback_state.as_ref()).await;
+        ctx.broadcast_custom(NS_TV4, progress).await;
     }
 }
 
 impl Tv4Session {
+    /// The tokens for the login a LOAD supplies, which becomes the session's.
+    async fn sign_in(
+        &self,
+        supplied: String,
+        profile_id: Option<String>,
+    ) -> Result<Tv4AuthTokens, Tv4Error> {
+        let mut slot = self.login.clone().lock_owned().await;
+        let known = slot
+            .as_mut()
+            .filter(|login| login.known.contains(&supplied));
+        let (refresh_token, known) = match known {
+            Some(login) => {
+                remember(&mut login.known, supplied);
+                if login.profile_id == profile_id {
+                    return Ok(login.tokens.clone());
+                }
+                (login.tokens.refresh_token.clone(), login.known.clone())
+            }
+            None => (supplied.clone(), vec![supplied]),
+        };
+        self.refresh(slot, refresh_token, known, profile_id).await
+    }
+
+    /// Refresh the session's login, for the profile it was obtained with.
+    async fn renew(&self) -> Result<Tv4AuthTokens, Tv4Error> {
+        let slot = self.login.clone().lock_owned().await;
+        let Some(login) = slot.as_ref() else {
+            return Err(Tv4Error::NoAccessToken);
+        };
+        let refresh_token = login.tokens.refresh_token.clone();
+        let known = login.known.clone();
+        let profile_id = login.profile_id.clone();
+        self.refresh(slot, refresh_token, known, profile_id).await
+    }
+
+    /// Exchange `refresh_token` and store the result in `slot`. A failure
+    /// leaves the stored login as it was.
+    async fn refresh(
+        &self,
+        mut slot: OwnedMutexGuard<Option<Login>>,
+        refresh_token: String,
+        mut known: Vec<String>,
+        profile_id: Option<String>,
+    ) -> Result<Tv4AuthTokens, Tv4Error> {
+        let api = self.api.clone();
+        // On its own task: the hub drops a superseded LOAD's future, and losing
+        // the response would lose the only copy of the rotated token.
+        tokio::spawn(async move {
+            let tokens = api
+                .refresh_auth(&refresh_token, profile_id.as_deref())
+                .await?;
+            remember(&mut known, tokens.refresh_token.clone());
+            *slot = Some(Login {
+                known,
+                tokens: tokens.clone(),
+                profile_id,
+            });
+            Ok(tokens)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "TV4 refresh task failed");
+            Err(Tv4Error::NoAccessToken)
+        })
+    }
+
     async fn broadcast_snapshot(&self, ctx: &AppContext) {
         let snapshot = {
             let state = self.state.lock().await;
@@ -209,15 +362,12 @@ impl Tv4Session {
             },
         )
         .await;
-        broadcast_progress(ctx, &media, playback_state.as_ref()).await;
+        ctx.broadcast_custom(NS_TV4, progress(&media, playback_state.as_ref()))
+            .await;
     }
 }
 
-async fn broadcast_progress(
-    ctx: &AppContext,
-    media: &PlaybackMedia,
-    playback_state: Option<&PlaybackState>,
-) {
+fn progress(media: &PlaybackMedia, playback_state: Option<&PlaybackState>) -> Tv4Message {
     let duration = playback_state
         .and_then(|s| s.duration)
         .or(media.duration)
@@ -234,12 +384,11 @@ async fn broadcast_progress(
             end: duration,
         },
     };
-    let message = if media.stream_type == StreamType::Live {
+    if media.stream_type == StreamType::Live {
         Tv4Message::LiveProgressData(progress)
     } else {
         Tv4Message::ProgressData(progress)
-    };
-    ctx.broadcast_custom(NS_TV4, message).await;
+    }
 }
 
 fn extract_asset_id(request: &LoadRequest) -> String {
@@ -265,21 +414,38 @@ fn optional_string(value: Option<&Value>) -> Option<String> {
     }
 }
 
-fn direct_media(ctx: &AppContext, request: &LoadRequest, content_id: &str) -> PlaybackMedia {
+/// Put the rotated refresh token in the media's customData, so that the sender
+/// can use it next time. Deliberate, although every connected sender sees it,
+/// along with any token the LOAD itself carried.
+fn echo_refresh_token(custom_data: &mut Map<String, Value>, tokens: &Tv4AuthTokens) {
+    let token = Value::String(tokens.refresh_token.clone());
+    custom_data.insert("refreshToken".to_string(), token);
+}
+
+async fn direct_media(
+    ctx: &AppContext,
+    request: &LoadRequest,
+    content_id: &str,
+    allow_loopback: bool,
+) -> Result<PlaybackMedia, MediaResolveError> {
     let media = &request.media;
-    let url = media
-        .content_url
-        .clone()
-        .unwrap_or_else(|| content_id.to_string());
+    let url = media.content_url.as_deref().unwrap_or(content_id);
+    let parsed =
+        validate_outbound_url(url, allow_loopback).map_err(MediaResolveError::invalid_request)?;
+    validate_outbound_dns(&parsed, allow_loopback)
+        .await
+        .map_err(MediaResolveError::invalid_request)?;
+    let url = parsed.to_string();
     let content_type = if media.content_type.is_empty() {
-        content_type_for_url(content_id)
+        mime_from_url_path(&url).unwrap_or("video/mp4").to_string()
     } else {
         media.content_type.clone()
     };
     let metadata = media.metadata.as_ref();
+    // Echoed with any tokens it carries, deliberately; see `echo_refresh_token`.
     let custom_data =
         merged_custom_data(&[request.custom_data.as_ref(), media.custom_data.as_ref()]);
-    PlaybackMedia {
+    Ok(PlaybackMedia {
         session_id: ctx.session_id.clone(),
         streams: vec![PlaybackStream {
             source: StreamSource::Url(url),
@@ -303,7 +469,7 @@ fn direct_media(ctx: &AppContext, request: &LoadRequest, content_id: &str) -> Pl
         start_time: request.current_time,
         playback_rate: None,
         custom_data: Some(Value::Object(custom_data)),
-    }
+    })
 }
 
 fn playback_media_from_resolved(
@@ -375,11 +541,16 @@ fn playback_media_from_resolved(
 
 fn drm_info(item: Option<&Tv4PlaybackItem>) -> Option<DrmInfo> {
     let license = item?.license.as_ref()?;
-    let server = license.castlabs_server.as_ref().filter(|s| !s.is_empty())?;
-    let token = license.castlabs_token.as_ref().filter(|t| !t.is_empty())?;
-    let mut drm = DrmInfo::new(DrmSystem::Widevine, server.clone());
-    drm.headers
-        .insert("x-dt-auth-token".to_string(), token.clone());
+    let present = |value: &Option<String>| value.clone().filter(|s| !s.is_empty());
+    let (Some(server), Some(token)) = (
+        present(&license.castlabs_server),
+        present(&license.castlabs_token),
+    ) else {
+        tracing::warn!("TV4 license without a server or token; playing without DRM");
+        return None;
+    };
+    let mut drm = DrmInfo::new(DrmSystem::Widevine, server);
+    drm.headers.insert("x-dt-auth-token".to_string(), token);
     Some(drm)
 }
 
@@ -433,7 +604,7 @@ fn images(metadata: Option<&Tv4Media>, fallback_url: Option<&str>) -> Vec<MediaI
         urls.push(url.to_string());
     }
 
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     urls.into_iter()
         .filter(|url| !url.is_empty() && seen.insert(url.clone()))
         .map(|url| MediaImage {
@@ -483,21 +654,20 @@ fn capabilities(playback: Option<&Tv4PlaybackResponse>) -> Tv4Capabilities {
     }
 }
 
-fn content_type_for_url(url: &str) -> String {
-    let lowered = url.to_lowercase();
-    if lowered.contains(".mpd") {
-        "application/dash+xml".to_string()
-    } else if lowered.contains(".m3u8") {
-        "application/x-mpegurl".to_string()
-    } else {
-        "video/mp4".to_string()
+fn map_refresh_error(error: Tv4Error) -> MediaResolveError {
+    const DETAIL: &str = "TV4_AUTH_REFRESH_FAILED";
+    if error.is_refresh_refused() {
+        tracing::warn!(%error, "TV4 login refused");
+        return MediaResolveError::new(MediaResolveCode::AuthRequired, DETAIL);
     }
+    map_tv4_error(error, DETAIL)
 }
 
 fn map_tv4_error(error: Tv4Error, detail: &str) -> MediaResolveError {
+    tracing::warn!(%error, detail, "TV4 request failed");
     match error {
         Tv4Error::NoManifestUrl => MediaResolveError::content_unavailable("NO_MANIFEST_URL"),
-        Tv4Error::NoAccessToken => {
+        Tv4Error::NoAccessToken | Tv4Error::AccessUrl | Tv4Error::BodyRead | Tv4Error::Decode => {
             MediaResolveError::new(MediaResolveCode::UpstreamFailure, detail)
         }
         Tv4Error::Http(error) => {
@@ -514,7 +684,7 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
 
     use serde_json::json;
-    use vibecast_sdk::{MediaInfo, PlayerState, ReceiverContext, SenderChannel};
+    use vibecast_sdk::{IdleReason, MediaInfo, PlayerState, ReceiverContext, SenderChannel};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     use crate::api::{Tv4ApiConfig, Tv4PlayApi};
@@ -563,13 +733,17 @@ mod tests {
             auth_url: format!("{}/auth/token", server.uri()),
             graphql_url: format!("{}/graphql", server.uri()),
             playback_base: server.uri(),
+            allow_loopback: true,
         };
         Tv4Session {
             api: Tv4PlayApi::with_config(reqwest::Client::new(), config),
-            state: Mutex::new(Tv4State {
+            login: Arc::new(Mutex::new(tokens.map(|tokens| Login {
+                known: vec![tokens.refresh_token.clone()],
                 tokens,
-                ..Default::default()
-            }),
+                profile_id: None,
+            }))),
+            state: Mutex::new(Tv4State::default()),
+            allow_loopback: true,
         }
     }
 
@@ -857,5 +1031,535 @@ mod tests {
                 "liveSeekableRange": {"start": 0.0, "end": 120.0},
             })
         );
+    }
+
+    /// A TV4 account whose refresh tokens are single-use: `valid` is the only
+    /// refresh token accepted, and each refresh rotates it. `access` is the
+    /// only access token the playback API accepts.
+    #[derive(Clone)]
+    struct Account {
+        base: String,
+        valid: Arc<StdMutex<u32>>,
+        access: Arc<StdMutex<String>>,
+        slow_metadata: bool,
+        refreshes: Arc<StdMutex<u32>>,
+        /// The profile id each accepted refresh carried.
+        profiles: Arc<StdMutex<Vec<Value>>>,
+        /// Answer the Yospace access URL with a manifest on a restricted address.
+        restricted_manifest: Arc<StdMutex<bool>>,
+        /// Answer refreshes with this status instead.
+        outage: Arc<StdMutex<Option<u16>>>,
+    }
+
+    impl Account {
+        async fn start(slow_metadata: bool) -> (MockServer, Self) {
+            let server = MockServer::start().await;
+            let account = Self {
+                base: server.uri(),
+                valid: Arc::new(StdMutex::new(1)),
+                access: Arc::new(StdMutex::new("access-1".into())),
+                slow_metadata,
+                refreshes: Arc::default(),
+                profiles: Arc::default(),
+                restricted_manifest: Arc::default(),
+                outage: Arc::default(),
+            };
+            Mock::given(wiremock::matchers::any())
+                .respond_with(account.clone())
+                .mount(&server)
+                .await;
+            (server, account)
+        }
+    }
+
+    impl Respond for Account {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let path = request.url.path();
+            if path == "/auth/token" {
+                *self.refreshes.lock().unwrap() += 1;
+                if let Some(status) = *self.outage.lock().unwrap() {
+                    return ResponseTemplate::new(status);
+                }
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let mut valid = self.valid.lock().unwrap();
+                if body["refresh_token"] != format!("refresh-{valid}") {
+                    return ResponseTemplate::new(400);
+                }
+                *valid += 1;
+                self.profiles
+                    .lock()
+                    .unwrap()
+                    .push(body["profile_id"].clone());
+                let access = format!("access-{valid}");
+                *self.access.lock().unwrap() = access.clone();
+                // Delayed, so a test can drop a LOAD between rotation and reply.
+                return ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "access_token": access,
+                        "refresh_token": format!("refresh-{valid}"),
+                    }))
+                    .set_delay(std::time::Duration::from_millis(50));
+            }
+            if path == "/graphql" && self.slow_metadata {
+                return ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(20));
+            }
+            if path == "/play/huge" {
+                return ResponseTemplate::new(200)
+                    .set_body_string(format!("{{}}{}", " ".repeat(5 * 1024 * 1024)));
+            }
+            if path == "/access" {
+                if *self.restricted_manifest.lock().unwrap() {
+                    return ResponseTemplate::new(200)
+                        .set_body_string("http://169.254.169.254/csm/builder/x.mpd");
+                }
+                return ResponseTemplate::new(401);
+            }
+            if path == "/play/missing" {
+                return ResponseTemplate::new(404);
+            }
+            if path.starts_with("/play/") {
+                let jwt = request.headers.get("x-jwt").and_then(|v| v.to_str().ok());
+                if jwt != Some(&format!("Bearer {}", self.access.lock().unwrap())) {
+                    return ResponseTemplate::new(401);
+                }
+                let yospace = path == "/play/yospace";
+                let mut payload = playback_payload(&self.base, false, "vod", yospace);
+                payload["capabilities"]["stream_switch"] = json!(true);
+                payload["capabilities"]["seek"] = Value::Null;
+                return ResponseTemplate::new(200).set_body_json(payload);
+            }
+            ResponseTemplate::new(404)
+        }
+    }
+
+    fn quiet_context() -> AppContext {
+        context(Arc::new(RecordingSender::default()))
+    }
+
+    fn sent(recorder: &RecordingSender, kind: &str) -> Vec<Value> {
+        let messages = recorder.messages.lock().unwrap();
+        let of_kind = messages.iter().filter(|(_, v)| v["type"] == kind);
+        of_kind.map(|(_, v)| v.clone()).collect()
+    }
+
+    fn playing(current_time: f64, duration: f64) -> PlaybackState {
+        PlaybackState {
+            content_id: None,
+            player_state: PlayerState::Playing,
+            current_time,
+            duration: Some(duration),
+            idle_reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sender_keeps_supplying_its_rotated_refresh_token() {
+        let (server, _account) = Account::start(false).await;
+        let session = session(&server, None);
+        let login = Some(json!({"refreshToken": "refresh-1", "accessToken": "stale"}));
+
+        // The first LOAD consumes refresh-1, then fails to resolve.
+        let failed = session
+            .resolve_media(&quiet_context(), &load("missing", login.clone()))
+            .await;
+        assert_eq!(failed.unwrap_err().reason(), "CONTENT_UNAVAILABLE");
+
+        let media = session
+            .resolve_media(&quiet_context(), &load("asset", login))
+            .await
+            .expect("the session continues from the rotated token");
+        assert_eq!(media.custom_data.unwrap()["refreshToken"], "refresh-2");
+
+        // One sender moving on to refresh-2 leaves another's refresh-1 usable.
+        for token in ["refresh-2", "refresh-1"] {
+            let login = Some(json!({"refreshToken": token}));
+            session
+                .resolve_media(&quiet_context(), &load("asset", login))
+                .await
+                .expect(token);
+        }
+    }
+
+    #[tokio::test]
+    async fn supplied_token_stays_known_through_many_refreshes() {
+        let (server, account) = Account::start(false).await;
+        let session = session(&server, None);
+        for refresh in 0..=MAX_KNOWN_TOKENS {
+            let login = json!({"refreshToken": "refresh-1", "profileId": refresh.to_string()});
+            session
+                .resolve_media(&quiet_context(), &load("asset", Some(login)))
+                .await
+                .unwrap_or_else(|error| panic!("refresh {refresh}: {error:?}"));
+        }
+        let login = session.login.lock().await;
+        assert_eq!(login.as_ref().unwrap().known.len(), MAX_KNOWN_TOKENS);
+        assert_eq!(account.profiles.lock().unwrap().len(), MAX_KNOWN_TOKENS + 1);
+    }
+
+    #[test]
+    fn null_capabilities_are_the_default() {
+        let playback: Tv4PlaybackResponse =
+            serde_json::from_value(json!({"capabilities": null})).unwrap();
+        assert!(playback.capabilities.pause);
+    }
+
+    #[tokio::test]
+    async fn refresh_survives_a_superseded_load() {
+        let (server, account) = Account::start(false).await;
+        let session = session(&server, None);
+        let login = Some(json!({"refreshToken": "refresh-1"}));
+        {
+            let ctx = quiet_context();
+            let request = load("asset", login.clone());
+            let mut superseded = session.resolve_media(&ctx, &request);
+            // Drive it until the server has rotated the token, then drop it.
+            while *account.valid.lock().unwrap() == 1 {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_micros(50), superseded.as_mut())
+                        .await;
+            }
+        }
+        for login in [None, login] {
+            session
+                .resolve_media(&quiet_context(), &load("asset", login))
+                .await
+                .expect("the rotated token must not be lost");
+        }
+    }
+
+    #[tokio::test]
+    async fn neither_an_outage_nor_another_senders_bad_token_loses_a_login() {
+        let (server, account) = Account::start(false).await;
+        let session = session(&server, None);
+        let mine = load("asset", Some(json!({"refreshToken": "refresh-1"})));
+        session
+            .resolve_media(&quiet_context(), &mine)
+            .await
+            .unwrap();
+
+        for status in [429, 503] {
+            *account.outage.lock().unwrap() = Some(status);
+            *account.access.lock().unwrap() = "a newer one".into();
+            let failed = session.resolve_media(&quiet_context(), &mine).await;
+            assert!(failed.is_err());
+        }
+        *account.outage.lock().unwrap() = None;
+        let theirs = load("asset", Some(json!({"refreshToken": "junk"})));
+        let failed = session.resolve_media(&quiet_context(), &theirs).await;
+        assert!(failed.is_err());
+
+        for request in [load("asset", None), mine] {
+            session
+                .resolve_media(&quiet_context(), &request)
+                .await
+                .expect("the login must survive");
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_loads_share_one_refresh() {
+        let (server, account) = Account::start(false).await;
+        let session = session(&server, None);
+        let ctx = quiet_context();
+        let request = load("asset", Some(json!({"refreshToken": "refresh-1"})));
+        let mut superseded = session.resolve_media(&ctx, &request);
+        while *account.refreshes.lock().unwrap() == 0 {
+            let step = std::time::Duration::from_millis(1);
+            let _ = tokio::time::timeout(step, superseded.as_mut()).await;
+        }
+        // Superseded while waiting for the refresh in flight: sends nothing.
+        for _ in 0..3 {
+            let step = std::time::Duration::from_millis(1);
+            let _ = tokio::time::timeout(step, session.resolve_media(&ctx, &request)).await;
+        }
+        session.resolve_media(&ctx, &request).await.unwrap();
+        assert_eq!(*account.refreshes.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn refused_refresh_token_asks_for_a_new_login() {
+        let (server, _account) = Account::start(false).await;
+        let request = load("asset", Some(json!({"refreshToken": "expired"})));
+        let error = session(&server, None)
+            .resolve_media(&quiet_context(), &request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "AUTH_REQUIRED");
+    }
+
+    #[tokio::test]
+    async fn supplied_access_token_serves_when_the_refresh_fails() {
+        let (server, account) = Account::start(false).await;
+        *account.outage.lock().unwrap() = Some(503);
+        let tokens = json!({"refreshToken": "refresh-1", "accessToken": "access-1"});
+        let session = session(&server, None);
+        session
+            .resolve_media(&quiet_context(), &load("asset", Some(tokens)))
+            .await
+            .expect("the access token is still valid");
+
+        // The same when the stored login is refused and cannot be renewed.
+        *account.outage.lock().unwrap() = None;
+        let login = json!({"refreshToken": "refresh-1"});
+        session
+            .resolve_media(&quiet_context(), &load("asset", Some(login)))
+            .await
+            .unwrap();
+        *account.outage.lock().unwrap() = Some(503);
+        *account.access.lock().unwrap() = "fresh".into();
+        let tokens = json!({"refreshToken": "refresh-1", "accessToken": "fresh"});
+        session
+            .resolve_media(&quiet_context(), &load("asset", Some(tokens)))
+            .await
+            .expect("the LOAD's own access token is valid");
+
+        // If neither works, the outage is reported, not a refused login.
+        let tokens = json!({"refreshToken": "refresh-1", "accessToken": "stale"});
+        let failed = session
+            .resolve_media(&quiet_context(), &load("asset", Some(tokens)))
+            .await;
+        assert_eq!(failed.unwrap_err().reason(), "UPSTREAM_FAILURE");
+    }
+
+    #[tokio::test]
+    async fn asset_id_cannot_redirect_the_authenticated_request() {
+        let (server, _account) = Account::start(false).await;
+        for id in ["../secret?x=y#", "a/../../secret", "x?y=1", "..", ".\t."] {
+            let request = load(id, Some(json!({"accessToken": "access-1"})));
+            let _ = session(&server, None)
+                .resolve_media(&quiet_context(), &request)
+                .await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        let playback: Vec<_> = requests
+            .iter()
+            .filter(|request| request.headers.contains_key("x-jwt"))
+            .collect();
+        assert_eq!(playback.len(), 3);
+        for request in playback {
+            let segments = request.url.path_segments().unwrap().count();
+            assert_eq!(
+                (segments, request.url.path().starts_with("/play/")),
+                (2, true)
+            );
+            assert!(request.url.query().unwrap().starts_with("preview=false"));
+        }
+    }
+
+    #[tokio::test]
+    async fn yospace_failure_falls_back_and_its_url_must_be_allowed() {
+        let (server, account) = Account::start(false).await;
+        let yospace = session(&server, None);
+        for restricted_manifest in [false, true] {
+            *account.restricted_manifest.lock().unwrap() = restricted_manifest;
+            let request = load("yospace", Some(json!({"refreshToken": "refresh-1"})));
+            let media = yospace
+                .resolve_media(&quiet_context(), &request)
+                .await
+                .expect("the plain manifest still plays");
+            let plain = Some("https://vod.streaming.a2d.tv/original.mpd");
+            assert_eq!(media.streams[0].source.as_url(), plain);
+        }
+        // The 401 came from Yospace, so the TV4 login was not renewed.
+        assert_eq!(*account.refreshes.lock().unwrap(), 1);
+
+        let mut strict = session(&server, None);
+        strict.api = Tv4PlayApi::with_config(
+            reqwest::Client::new(),
+            Tv4ApiConfig {
+                auth_url: format!("{}/auth/token", server.uri()),
+                graphql_url: format!("{}/graphql", server.uri()),
+                playback_base: server.uri(),
+                allow_loopback: false,
+            },
+        );
+        let request = load("yospace", Some(json!({"refreshToken": "refresh-2"})));
+        strict
+            .resolve_media(&quiet_context(), &request)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let fetched = requests.iter().filter(|r| r.url.path() == "/access");
+        assert_eq!(fetched.count(), 2, "a restricted URL must not be fetched");
+    }
+
+    #[tokio::test]
+    async fn supplied_access_token_wins_over_the_stored_one() {
+        let (server, _account) = Account::start(false).await;
+        let stored = Tv4AuthTokens {
+            access_token: "someone-else".into(),
+            refresh_token: String::new(),
+        };
+        session(&server, Some(stored))
+            .resolve_media(
+                &quiet_context(),
+                &load("asset", Some(json!({"accessToken": "access-1"}))),
+            )
+            .await
+            .expect("the LOAD's own token should be used");
+    }
+
+    #[tokio::test]
+    async fn expired_stored_access_token_is_renewed_once() {
+        let (server, account) = Account::start(false).await;
+        let stored = Tv4AuthTokens {
+            access_token: "expired".into(),
+            refresh_token: "refresh-1".into(),
+        };
+        let media = session(&server, Some(stored))
+            .resolve_media(
+                &quiet_context(),
+                &load("asset", Some(json!({"profileId": "someone-else"}))),
+            )
+            .await
+            .expect("the stored refresh token should renew the session");
+        assert_eq!(media.custom_data.unwrap()["refreshToken"], "refresh-2");
+        // The login's own profile (none here), not the one in this LOAD.
+        assert_eq!(*account.profiles.lock().unwrap(), [Value::Null]);
+    }
+
+    #[tokio::test]
+    async fn stalled_metadata_does_not_hold_up_playback() {
+        let (server, _account) = Account::start(true).await;
+        let started = std::time::Instant::now();
+        let media = session(&server, None)
+            .resolve_media(
+                &quiet_context(),
+                &load("asset", Some(json!({"accessToken": "access-1"}))),
+            )
+            .await
+            .expect("metadata is optional");
+        assert_eq!(media.title.as_deref(), Some("Playback title"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn oversized_response_is_rejected() {
+        let (server, _account) = Account::start(false).await;
+        let error = session(&server, None)
+            .resolve_media(
+                &quiet_context(),
+                &load("huge", Some(json!({"accessToken": "access-1"}))),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), "UPSTREAM_FAILURE");
+    }
+
+    #[tokio::test]
+    async fn new_asset_starts_from_its_own_progress_and_capabilities() {
+        let (server, _account) = Account::start(false).await;
+        let session = session(&server, None);
+        let previous = load("yospace", Some(json!({"accessToken": "access-1"})));
+        session
+            .resolve_media(&quiet_context(), &previous)
+            .await
+            .unwrap();
+        session
+            .on_playback_update(&quiet_context(), playing(2400.0, 99.0))
+            .await;
+
+        let recorder = RecordingSender::default();
+        session
+            .resolve_media(
+                &context(Arc::new(recorder.clone())),
+                &load("asset", Some(json!({"accessToken": "access-1"}))),
+            )
+            .await
+            .unwrap();
+        let progress = &sent(&recorder, "progressData")[0];
+        assert_eq!(progress["currentTime"], 0.0);
+        assert_eq!(progress["duration"], 3019.0);
+        let capabilities = &sent(&recorder, "playbackCapabilities")[0];
+        assert_eq!(capabilities["value"]["stream_switch"], true);
+    }
+
+    #[tokio::test]
+    async fn late_report_about_another_asset_is_ignored() {
+        let (server, _account) = Account::start(false).await;
+        let session = session(&server, None);
+        let request = load("asset", Some(json!({"accessToken": "access-1"})));
+        session
+            .resolve_media(&quiet_context(), &request)
+            .await
+            .unwrap();
+        let recorder = RecordingSender::default();
+        let ctx = context(Arc::new(recorder.clone()));
+        for (id, reports) in [("previous", 0), ("asset", 1)] {
+            let state = PlaybackState {
+                content_id: Some(id.into()),
+                ..playing(9.0, 99.0)
+            };
+            session.on_playback_update(&ctx, state).await;
+            assert_eq!(sent(&recorder, "progressData").len(), reports, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn joining_sender_hears_nothing_about_stopped_or_replaced_assets() {
+        let (server, _account) = Account::start(false).await;
+        let session = session(&server, None);
+        let asset = load("asset", Some(json!({"accessToken": "access-1"})));
+        let joined = |recorder: &RecordingSender| context(Arc::new(recorder.clone()));
+
+        session
+            .resolve_media(&quiet_context(), &asset)
+            .await
+            .unwrap();
+        let recorder = RecordingSender::default();
+        session.on_sender_connected(&joined(&recorder), "s").await;
+        assert_eq!(sent(&recorder, "assetId").len(), 1);
+
+        let stopped = PlaybackState {
+            player_state: PlayerState::Idle,
+            idle_reason: Some(IdleReason::Cancelled),
+            ..playing(0.0, 0.0)
+        };
+        session.on_playback_update(&quiet_context(), stopped).await;
+        let recorder = RecordingSender::default();
+        session.on_sender_connected(&joined(&recorder), "s").await;
+        assert!(sent(&recorder, "assetId").is_empty());
+
+        session
+            .resolve_media(&quiet_context(), &asset)
+            .await
+            .unwrap();
+        let direct = load("http://127.0.0.1/clip.mp4", None);
+        session
+            .resolve_media(&quiet_context(), &direct)
+            .await
+            .unwrap();
+        let recorder = RecordingSender::default();
+        session.on_sender_connected(&joined(&recorder), "s").await;
+        assert!(sent(&recorder, "assetId").is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_url_is_validated_and_typed_by_its_media_url() {
+        let server = MockServer::start().await;
+        let session = session(&server, None);
+        let mut request = load(
+            "https://tv4.example/asset/1",
+            Some(json!({"accessToken": "secret", "lang": "sv"})),
+        );
+        request.media.content_url = Some("http://127.0.0.1/master.m3u8".into());
+        let media = session
+            .resolve_media(&quiet_context(), &request)
+            .await
+            .unwrap();
+        assert_eq!(media.streams[0].content_type, "application/x-mpegURL");
+        assert_eq!(
+            media.custom_data,
+            Some(json!({"accessToken": "secret", "lang": "sv"}))
+        );
+
+        for hostile in ["plugin://addon/?run", "file:///etc/passwd", "smb://host/x"] {
+            request.media.content_url = Some(hostile.into());
+            let error = session
+                .resolve_media(&quiet_context(), &request)
+                .await
+                .unwrap_err();
+            assert_eq!(error.reason(), "INVALID_REQUEST", "{hostile}");
+        }
     }
 }

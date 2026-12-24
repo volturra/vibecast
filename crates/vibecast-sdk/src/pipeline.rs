@@ -177,6 +177,19 @@ fn starts_with_ascii_ignore_case(value: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+/// The MIME type that the path of an absolute URL names by its extension: `.mpd`,
+/// `.m3u8` or `.mp3`. Any other gives `None`.
+#[must_use]
+pub fn mime_from_url_path(url: &str) -> Option<&'static str> {
+    let path = reqwest::Url::parse(url).ok()?.path().to_ascii_lowercase();
+    match path.rsplit_once('.')?.1 {
+        "mpd" => Some("application/dash+xml"),
+        "m3u8" => Some("application/x-mpegURL"),
+        "mp3" => Some("audio/mpeg"),
+        _ => None,
+    }
+}
+
 /// Infer a short container/manifest token from a MIME `Content-Type`.
 #[must_use]
 pub fn infer_container(content_type: &str) -> Option<&'static str> {
@@ -263,6 +276,19 @@ impl MediaProcessor for ProfileNegotiator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mime_comes_from_the_url_path() {
+        for (url, expected) in [
+            ("https://x/a.m3u8", Some("application/x-mpegURL")),
+            ("https://x/a.MPD?next=b.m3u8", Some("application/dash+xml")),
+            ("https://x/a.mp3", Some("audio/mpeg")),
+            ("https://x/clip.mp4?next=a.m3u8", None),
+            ("https://x.mpd/clip", None),
+        ] {
+            assert_eq!(mime_from_url_path(url), expected, "{url}");
+        }
+    }
     use crate::{
         capabilities::Resolution, NoopSenderChannel, PlaybackStream, ReceiverContext, SinkKind,
         StreamType,

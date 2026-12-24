@@ -47,6 +47,15 @@ impl LicenseResponse {
             status: 200,
         }
     }
+
+    /// A failure with `status`, and `message` as its body.
+    #[must_use]
+    pub fn error(status: u16, message: &str) -> Self {
+        Self {
+            status,
+            ..Self::ok(message.as_bytes().to_vec())
+        }
+    }
 }
 
 /// The resolved upstream license target for one stream.
