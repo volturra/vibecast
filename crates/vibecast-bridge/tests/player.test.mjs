@@ -141,6 +141,9 @@ async function openPage({
     playerErrors: null,
     live: false,
     abrEnabled: true,
+    // Shaka's load() resolves before the first segment has arrived.
+    metadataIsLate: false,
+    liveEdge: 0,
     element,
   };
 
@@ -162,10 +165,33 @@ async function openPage({
     }
     load(url, startTime, mimeType) {
       this.interrupt();
-      // Attaching a new source resets the element's speed.
+      // Attaching a new source resets the element's speed and position.
       page.video.playbackRate = 1;
+      page.video.readyState = 0;
+      page.video.currentTime = 0;
+      page.metadata = () => {
+        page.video.readyState = 4;
+        page.video.dispatchEvent(new Event("loadedmetadata"));
+        // Shaka 4.16.3 `VideoWrapper.setStartTime_` keeps a position other than
+        // 0. `PlayheadMover` moves the element again if it is still where it was.
+        const origin = page.video.currentTime;
+        const target = origin || startTime || page.liveEdge;
+        page.video.currentTime = target;
+        page.moverTick = () => {
+          if (page.video.currentTime === origin) page.video.currentTime = target;
+        };
+      };
       return new Promise((resolve, reject) =>
-        page.loads.push({ url, startTime, mimeType, resolve, reject }),
+        page.loads.push({
+          url,
+          startTime,
+          mimeType,
+          reject,
+          resolve: () => {
+            if (!page.metadataIsLate) page.metadata();
+            resolve();
+          },
+        }),
       );
     }
     async unload() {
@@ -541,6 +567,155 @@ test("reports during a load describe the new item, not the previous one", async 
   assert.ok(!("duration" in buffering));
   await page.command({ type: "pause", sessionId: "s1" });
   assert.equal(page.reports("state").at(-1).currentTime, 12);
+});
+
+// The state and position of each report since the last load.
+const positions = (page) => {
+  const reports = page.reports("state");
+  const load = reports.findLastIndex((report, i) => i === 0 || report.loadId !== reports[i - 1].loadId);
+  return reports.slice(load).map((report) => report.playerState + "@" + report.currentTime);
+};
+
+// Loads an item over one that plays, up to where Shaka's load() has resolved but
+// the element has no metadata.
+async function openWithoutMetadata(media) {
+  const page = await openPage();
+  await page.playing("s1");
+  page.video.currentTime = 95;
+  page.metadataIsLate = true;
+  await page.load("s1", ["https://b/1"], media, 2);
+  page.loads.at(-1).resolve();
+  await settle();
+  return page;
+}
+
+const finishSeek = async (page) => {
+  page.video.emit("seeked");
+  await settle();
+};
+
+test("an item is reported at its start until the element has its position", async () => {
+  const paused = await openWithoutMetadata({ startTime: 60, autoplay: false });
+  paused.tick();
+  assert.deepEqual(positions(paused), ["BUFFERING@60", "PAUSED@60"]);
+  assert.ok(paused.reports("state").slice(-2).every((report) => !("duration" in report)));
+  paused.metadata();
+  await finishSeek(paused);
+  assert.deepEqual(positions(paused).at(-1), "PAUSED@60");
+  assert.equal(paused.reports("state").at(-1).duration, 100);
+
+  const playing = await openWithoutMetadata({ startTime: 60 });
+  playing.video.emit("waiting");
+  await settle();
+  playing.tick();
+  assert.deepEqual(new Set(positions(playing)), new Set(["BUFFERING@60"]));
+});
+
+for (const [when, seek] of [
+  ["while Shaka loads", async (page, position) => {
+    await page.load("s1", ["https://b/1"], { startTime: 60, autoplay: false }, 3);
+    await page.command({ type: "seek", sessionId: "s1", position });
+    page.loads.at(-1).resolve();
+    await settle();
+  }],
+  ["before the element has metadata", async (page, position) => {
+    await page.command({ type: "seek", sessionId: "s1", position: 30 });
+    assert.equal(positions(page).at(-1), "PAUSED@30");
+    await page.command({ type: "seek", sessionId: "s1", position });
+  }],
+]) {
+  test("a seek " + when + " is reported and wins over the start", async () => {
+    for (const position of [0, 42]) {
+      const page = await openWithoutMetadata({ startTime: 60, autoplay: false });
+      await seek(page, position);
+      page.tick();
+      assert.equal(positions(page).at(-1), "PAUSED@" + position);
+      page.metadata();
+      page.moverTick();
+      await finishSeek(page);
+      assert.ok(Math.abs(page.video.currentTime - position) < 0.01, page.video.currentTime);
+      assert.ok(Math.abs(page.reports("state").at(-1).currentTime - position) < 0.01);
+      // It is applied once.
+      page.video.currentTime = 80;
+      page.video.dispatchEvent(new Event("loadedmetadata"));
+      assert.equal(page.video.currentTime, 80);
+    }
+  });
+}
+
+test("a seek to 0 just after the metadata is not undone", async () => {
+  const page = await openWithoutMetadata({ startTime: 60, autoplay: false });
+  page.metadata();
+  await page.command({ type: "seek", sessionId: "s1", position: 0 });
+  page.moverTick();
+  assert.ok(page.video.currentTime < 0.01, page.video.currentTime);
+});
+
+test("a live stream without a start position is left at the live edge", async () => {
+  for (const [startTime, expected] of [[0, 3600], [undefined, 3600], [30, 30]]) {
+    const page = await openWithoutMetadata({ streamType: "LIVE", startTime, autoplay: false });
+    page.live = true;
+    page.liveEdge = 3600;
+    page.metadata();
+    page.moverTick();
+    await finishSeek(page);
+    assert.equal(page.video.currentTime, expected);
+    assert.equal(positions(page).at(-1), "PAUSED@" + expected);
+  }
+});
+
+test("a seek carries over to the next stream candidate", async () => {
+  const page = await openPage();
+  page.metadataIsLate = true;
+  await page.load("s1", ["https://a/1", "https://a/2"], { startTime: 60, autoplay: false });
+  await page.command({ type: "seek", sessionId: "s1", position: 0 });
+  // The first candidate got as far as its metadata.
+  page.metadata();
+  page.loads[0].reject({ severity: CRITICAL, category: 1, code: 1001, data: [] });
+  await settle();
+  page.loads[1].resolve();
+  await settle();
+  assert.equal(positions(page).at(-1), "PAUSED@0");
+  page.metadata();
+  page.moverTick();
+  assert.ok(page.video.currentTime < 0.01, page.video.currentTime);
+});
+
+test("a superseded or stopped item leaves no position behind", async () => {
+  const page = await openWithoutMetadata({ startTime: 60, autoplay: false });
+  await page.command({ type: "seek", sessionId: "s1", position: 30 });
+  // The old item's metadata arrives while it is unloaded.
+  page.whileUnloading = () => page.video.dispatchEvent(new Event("loadedmetadata"));
+  await page.load("s1", ["https://c/1"], { startTime: 7, autoplay: false }, 3);
+  page.whileUnloading = () => {};
+  page.loads.at(-1).resolve();
+  await settle();
+  assert.deepEqual(positions(page), ["BUFFERING@7", "PAUSED@7"]);
+  page.metadata();
+  assert.equal(page.video.currentTime, 7);
+
+  await page.load("s1", ["https://d/1"], { startTime: 60, autoplay: false }, 4);
+  page.loads.at(-1).resolve();
+  await settle();
+  await page.command({ type: "seek", sessionId: "s1", position: 30 });
+  await page.command({ type: "stop", sessionId: "s1" });
+  const idle = page.reports("state").at(-1);
+  assert.deepEqual([idle.playerState, idle.currentTime], ["IDLE", 0]);
+  await page.load("s2", ["https://e/1"], { autoplay: false }, 1);
+  page.loads.at(-1).resolve();
+  await settle();
+  assert.equal(page.reports("state").at(-1).currentTime, 0);
+});
+
+test("an item that fails before its metadata reports no position", async () => {
+  const page = await openWithoutMetadata({ startTime: 60, autoplay: false });
+  const reported = page.reports("state").length;
+  await page.shakaError({ severity: CRITICAL, category: 1, code: 1001, data: [] });
+  assert.equal(page.reports("error").length, 1);
+  await page.command({ type: "seek", sessionId: "s1", position: 5 });
+  await page.command({ type: "pause", sessionId: "s1" });
+  page.tick();
+  assert.equal(page.reports("state").length, reported);
 });
 
 test("a manual quality choice does not outlive its item", async () => {

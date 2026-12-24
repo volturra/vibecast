@@ -20,8 +20,12 @@
     mediaReady: false,
     // What the session last asked for, so that a late retry does not undo a pause.
     shouldPlay: false,
-    // The start position the running load asked for.
+    // Whether the element has the position of the media. Shaka's load() resolves
+    // before that: it moves the element to the start once there is metadata.
+    positionKnown: false,
+    // The start position the latest load asked for.
     startTime: 0,
+    // Where a seek went that the element cannot take yet.
     seekWhenLoaded: null,
     // The speed the session asked for; loading a stream resets the element's.
     playbackRate: 1,
@@ -331,6 +335,23 @@
     stateEl.textContent = "IDLE (ERROR)";
   }
 
+  // Whether the element cannot tell or change the position of the media yet.
+  function isOpening() {
+    return app.loading || !app.positionKnown;
+  }
+
+  // Shaka takes an element at 0 for one that nobody has moved, and moves it to
+  // the start.
+  function seekElement(position) {
+    videoEl.currentTime = Math.max(position, 0.001);
+  }
+
+  function applyHeldSeek() {
+    if (isOpening() || app.seekWhenLoaded === null) return;
+    seekElement(app.seekWhenLoaded);
+    app.seekWhenLoaded = null;
+  }
+
   function sendStateReport(
     sessionId,
     playerState,
@@ -344,8 +365,8 @@
     // Shaka gives a live stream's element a finite placeholder duration.
     const isLive = app.player !== null && app.player.isLive();
     let duration = Number.isFinite(videoEl.duration) && !isLive ? videoEl.duration : null;
-    if (app.loading && sessionId === app.activeSessionId) {
-      // The element still holds the previous item.
+    if (isOpening() && sessionId === app.activeSessionId) {
+      // The element still holds the previous item, or nothing.
       currentTime = app.seekWhenLoaded ?? app.startTime;
       duration = null;
     }
@@ -1208,6 +1229,7 @@
         // give them the headers of this one.
         await player.unload();
         if (superseded()) return;
+        app.positionKnown = false;
         await loadStream(player, stream, bridgeUrl(stream.url, command.sessionId), startTime);
         if (superseded()) return;
         pushLog("info", "Stream " + (i + 1) + " loaded OK");
@@ -1233,7 +1255,7 @@
     app.liveFailure = null;
     refreshTrackControls();
     videoEl.playbackRate = app.playbackRate;
-    if (app.seekWhenLoaded !== null) videoEl.currentTime = app.seekWhenLoaded;
+    applyHeldSeek();
 
     const started = app.shouldPlay && (await safePlay(command.sessionId));
     if (superseded() || !app.mediaReady) return;
@@ -1316,8 +1338,8 @@
         pushLog("ws-recv", "<< seek position=" + command.position, command);
         if (command.sessionId !== app.activeSessionId) return;
         if (Number.isFinite(command.position)) {
-          if (app.loading) app.seekWhenLoaded = command.position;
-          else videoEl.currentTime = command.position;
+          if (isOpening()) app.seekWhenLoaded = command.position;
+          else seekElement(command.position);
         }
         sendCurrentState(true);
         break;
@@ -1432,6 +1454,10 @@
   // ---------------------------------------------------------------------------
 
   function bindVideoEvents() {
+    videoEl.addEventListener("loadedmetadata", () => {
+      app.positionKnown = true;
+      applyHeldSeek();
+    });
     videoEl.addEventListener("playing", () => sendCurrentState(true));
     videoEl.addEventListener("volumechange", () => {
       if (!videoEl.muted) app.autoplayMuted = false;
