@@ -23,7 +23,7 @@ pub mod proxy;
 pub use manifest::{
     append_segment_query, default_manifest_content_type, infer_manifest_kind,
     manifest_route_suffix, normalize_dash_with_query, normalize_manifest_bytes, proxy_hls_children,
-    with_missing_query, xml_within_limits, ManifestKind, NormalizedManifest,
+    xml_within_limits, ManifestKind, NormalizedManifest,
 };
 pub use player::Player;
 pub use protocol::{
@@ -38,3 +38,4 @@ pub use proxy::{
     ManifestProxyResponse, MediaHandler, MediaProxyMeta, MediaProxyRequest, MediaProxyResponse,
     ProxyError, ProxyRegistrar, ProxyResult, RouteId, RouteIdParseError, RouteKind,
 };
+pub use vibecast_net::with_missing_query;

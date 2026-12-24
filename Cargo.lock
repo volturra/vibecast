@@ -3485,6 +3485,7 @@ version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",
@@ -3515,6 +3516,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
@@ -3833,6 +3835,7 @@ dependencies = [
  "tracing",
  "url",
  "vibecast-messages",
+ "vibecast-net",
  "vibecast-settings",
  "xmlparser",
  "xot",

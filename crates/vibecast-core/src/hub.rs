@@ -52,7 +52,7 @@ use vibecast_settings::PlayerSettings;
 
 use crate::coordinator::{loading_media_info, media_info, Coordinator};
 use crate::identity::DeviceIdentity;
-use crate::jobs::AppJob;
+use crate::jobs::{AppJob, MessageTicket};
 use crate::media_urls::check_media_urls;
 use crate::outbox::PlayerOutbox;
 use crate::pipeline::{MediaPipeline, ProcessingContext};
@@ -80,6 +80,9 @@ const VOLUME_EPSILON: f64 = 1e-3;
 /// A report within this of a pending volume command confirms it: a player with
 /// whole-percent steps reports 0.337 as 0.34.
 const VOLUME_CONFIRM_TOLERANCE: f64 = 0.005 + VOLUME_EPSILON;
+/// How long a `LOAD` waits until the app has handled the messages before it. A
+/// slow message handler must not hold up playback for longer.
+const LOAD_MESSAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// How long after a volume command the hub holds back player volume reports
 /// that disagree with it. Such a report may have been in flight when the
 /// command went out, so the hub keeps only the latest one and applies it when
@@ -408,6 +411,7 @@ async fn run_app_session(
                 ctx,
                 namespace,
                 data,
+                ticket: _ticket,
             } => {
                 if app.on_message(&ctx, &namespace, &data).await == MessageDisposition::Unhandled {
                     tracing::debug!(namespace = %namespace, "app left message unhandled");
@@ -464,6 +468,10 @@ struct Session {
     /// Ordered mailbox for this session's app callbacks other than volume
     /// (run off the hub task).
     jobs: Arc<Queue<AppJob>>,
+    /// How many messages arrived for the app, and how many of them are done
+    /// (see [`MessageTicket`]).
+    messages_received: u64,
+    messages_done: watch::Sender<u64>,
     /// Connections subscribed to this session's transport, shared with every
     /// [`HubSender`]; see [`DeviceHub::refresh_subscribers`].
     subscribers: watch::Sender<Vec<ConnectionHandle>>,
@@ -948,6 +956,7 @@ impl DeviceHub {
             },
             Arc::new(NoopSenderChannel),
         )
+        .with_connection_id(Some(conn_id))
         .with_settings(settings)
         .with_http_timeout(self.http_timeout)
         .with_playback_controller(self.playback_controller(&session_id, 0));
@@ -1021,6 +1030,8 @@ impl DeviceHub {
             loaded_run: None,
             proxy_key: None,
             jobs,
+            messages_received: 0,
+            messages_done: watch::channel(0).0,
             subscribers: watch::channel(Vec::new()).0,
             volume_slot,
             volume_reported: false,
@@ -1228,10 +1239,14 @@ impl DeviceHub {
                     .await
             }
             other => {
-                let (ctx, jobs) = match self.sessions.get(&transport) {
+                if let Some(session) = self.sessions.get_mut(&transport) {
+                    session.messages_received += 1;
+                }
+                let (ctx, jobs, ticket) = match self.sessions.get(&transport) {
                     Some(session) => (
                         self.callback_context(session, Some((handle.clone(), source.clone()))),
                         session.jobs.clone(),
+                        MessageTicket(session.messages_done.clone()),
                     ),
                     None => return,
                 };
@@ -1239,6 +1254,7 @@ impl DeviceHub {
                     ctx,
                     namespace: other.to_string(),
                     data: payload,
+                    ticket,
                 });
             }
         }
@@ -1736,8 +1752,11 @@ impl DeviceHub {
         };
         let app = session.app.clone();
         let resolving = session.resolving.clone();
+        let received = session.messages_received;
+        let mut messages_done = session.messages_done.subscribe();
         let ctx = self
             .callback_context(session, None)
+            .with_connection_id(Some(conn_id))
             .with_playback_controller(self.playback_controller(transport, session.next_load_id()));
         let sender = SenderLoad {
             connection_id: conn_id,
@@ -1746,6 +1765,9 @@ impl DeviceHub {
             media_category: load.media.media_category,
         };
         self.start_load(transport, Some(sender), async move {
+            // The load may build on what the sender told the app just before.
+            let earlier = messages_done.wait_for(|done| *done >= received);
+            let _ = tokio::time::timeout(LOAD_MESSAGE_WAIT, earlier).await;
             let _resolving = resolving.lock().await;
             let mut media = app.resolve_media(&ctx, &load).await?;
             if media.streams.is_empty() {
@@ -2472,6 +2494,7 @@ impl DeviceHub {
             .ctx
             .clone()
             .with_playback_controller(controller)
+            .with_connection_id(bound.as_ref().map(|(handle, _)| handle.id()))
             .with_sender(Arc::new(HubSender {
                 transport_id: session.ctx.transport_id.clone(),
                 bound,

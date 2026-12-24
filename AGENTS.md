@@ -81,8 +81,8 @@ advertising that player's real capabilities. When the player disconnects, the
 orchestrator tears its receiver down. All per-player receivers share one harvested
 device certificate (varying only the identity strings). A player's capabilities
 reach app sessions via `ctx.receiver.capabilities`, so apps make conditional
-decisions per selected player (e.g. Prime Video derives its whole device profile
-from them).
+decisions per selected player (e.g. Prime Video derives its codec, HDR, HDCP, and
+resolution profile from them).
 
 Apps declare typed runtime settings in their `AppManifest`. The shared
 `vibecast-settings` service persists overrides in `{data_dir}/settings.json` and
@@ -93,12 +93,12 @@ app-specific settings branches outside the owning app crate.
 
 The compose/orchestration logic — assemble certs + shared bridge + the
 per-player orchestrator, then start/observe/stop — lives in `vibecast-platform`,
-shared by two platform bindings: `vibecast-cli` (binary name `vibecast`; the
-desktop Linux/macOS server, mDNS discovery, TOML config, Ctrl-C lifecycle) and
-`vibecast-ffi` (a `cdylib` + UniFFI facade generating Kotlin/Swift/… bindings
-for native Android/iOS frontends; per-player discovery is delegated to the
-frontend via `PlayerObserver`, e.g. Android `NsdManager`). See `android/` for
-the Android TV frontend.
+shared by three platform bindings: `vibecast-cli` (binary name `vibecast`; the
+desktop Linux/macOS server, mDNS discovery, TOML config, Ctrl-C lifecycle),
+`vibecast-audio-daemon` (headless audio receiver) and `vibecast-ffi` (a `cdylib` +
+UniFFI facade generating Kotlin/Swift/… bindings for native Android/iOS frontends;
+per-player discovery is delegated to the frontend via `PlayerObserver`, e.g.
+Android `NsdManager`). See `android/` for the Android TV frontend.
 
 ## Workspace layout
 
@@ -112,14 +112,19 @@ vibecast-cast         CastV2 TLS transport: connection actor             (proto,
 vibecast-discovery    Cast identity/TXT + eureka HTTP/HTTPS; mDNS (feat) (security, net)
 vibecast-messages     Cast JSON message models (serde)                   (leaf)
 vibecast-settings     Typed app schemas + persisted live settings         (leaf)
-vibecast-player-api   Player/proxy seams + wire protocol + manifest utils (messages, settings)
+vibecast-player-api   Player/proxy seams + wire protocol + manifest utils (messages, net, settings)
 vibecast-sdk          Stable app-author SDK (+ capabilities/settings)     (messages, net, settings)
-vibecast-apps-*       Bundled apps (SVT Play, TV4 Play, Viaplay, Prime, DAZN) (sdk ONLY)
+vibecast-apps-*       Bundled apps (SVT Play, TV4 Play, Viaplay, Prime, DAZN, …) (sdk ONLY)
 vibecast-bridge       Player bridge: registration + routing + proxy      (player-api, sdk, settings)
 vibecast-core         Receiver runtime: device hub + coordinator         (proto, cast, messages, player-api, sdk, settings)
 vibecast-receiver     Generic per-receiver composition (reusable)        (cast, core, discovery, security, messages, player-api, sdk, settings)
 vibecast-platform     Compose + per-player orchestrator + Config         (receiver, bridge, core, apps, …)
 vibecast-cli          Desktop binding: args + Ctrl-C lifecycle           (platform)
+vibecast-signer       Device-auth signing service                        (net, proto, security)
+vibecast-audio-common SSRF-hardened proxy + helpers for audio            (sdk)
+vibecast-sinks-audio  Audio output sinks                                 (audio-common, messages, player-api, sdk)
+vibecast-processor-ffmpeg  ffmpeg media processor                         (audio-common, player-api, sdk)
+vibecast-audio-daemon Headless audio receiver                            (platform, player-api, processor-ffmpeg, sdk, sinks-audio)
 vibecast-ffi          cdylib + UniFFI facade for the receiver (Kotlin/Swift/…) (platform)
 vibecast-primitives-ffi  cdylib + UniFFI facade for the Cast building blocks (proto, security, discovery)
 uniffi-bindgen        Version-locked uniffi-bindgen CLI (dev tool)       (uniffi[cli])
@@ -151,7 +156,7 @@ injected via `PlatformInputs.local_ip` (`None` = derive from the routed interfac
 **App crates depend ONLY on `vibecast-sdk`.** No transport, TLS, or bridge
 types leak into app code. To add an app, model it on `vibecast-apps-svtplay`
 (the reference app) and register it in
-`crates/vibecast-platform/src/lib.rs::build_app_providers` (both bindings then
+`crates/vibecast-platform/src/lib.rs::build_app_providers` (all three bindings then
 pick it up automatically).
 
 ## Build, run, test
@@ -176,7 +181,8 @@ actionlint .github/workflows/*.yml                # lint GitHub Actions (brew in
 ```
 
 CLI flags (override `config.toml`): `--certs`, `--data-dir`, `--model`,
-`--bind-host`, `--player-port`, `--log-level`. Data dir defaults to
+`--bind-host`, `--player-port`, `--log-level`, and the `--auth-*` flags of the
+remote signer (see `--help`). Data dir defaults to
 `$HOME/.vibecast`; config lives at `{data_dir}/config.toml`; certs at
 `{data_dir}/certs.json`. The shared player bridge defaults to `:8010`; each
 per-player receiver binds **OS-assigned** CastV2/eureka ports (advertised via
@@ -193,7 +199,7 @@ See `android/README.md` for cert provisioning and on-device validation over adb.
 
 ## CI/CD
 
-Two workflows (details in `docs/ci-cd.md`):
+The two main workflows (all of them in `docs/ci-cd.md`):
 
 - **`ci.yml`** — PR + push-to-main. Path-filtered (`rust`/`android`/`docker`) so
   unrelated changes skip; a single always-run `ci-success` job is the required
@@ -225,7 +231,8 @@ Third-party actions are SHA-pinned; don't unpin. Linux binaries need glibc ≥
   for dynamic-message errors, but prefer `thiserror` where the message is static.
 - **Errors are useful and typed.** No stringly-typed errors; use the crate's error
   enum (`vibecast-platform` exposes `PlatformError`; `vibecast-ffi` maps it to the
-  UniFFI `ReceiverError`). `anyhow` is confined to the `vibecast-cli` binary.
+  UniFFI `ReceiverError`). `anyhow` is confined to the binaries (`vibecast-cli`,
+  `vibecast-audio-daemon`).
 - **Tests validate real behavior** — protocol round-trips, state transitions, error
   paths, regressions. Do not write tests that assert log output or that a specific
   private helper was called.
@@ -293,5 +300,5 @@ mitmproxy CA must be trusted in the device's **system** store, and the tunnel's
   (poison = panic). Deliberate for a server; revisit only if poison-panic becomes
   undesirable.
 - CI matrix is ubuntu + macos (no Windows).
-- `cargo-deny` ignores one build-time-only advisory (see above); the shipped
+- `cargo-deny` ignores two build-time-only advisories (see `deny.toml`); the shipped
   binary has no ignored vulnerabilities.

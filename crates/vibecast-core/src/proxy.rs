@@ -184,7 +184,8 @@ fn http_scheme_len(text: &str) -> Option<usize> {
 pub(crate) fn redact_url(url: &str) -> String {
     let url = url.trim();
     let Some(scheme_len) = http_scheme_len(url) else {
-        return redact_urls(url);
+        // A malformed URL can carry a token too.
+        return redact_urls(url.split('?').next().unwrap_or_default());
     };
     let (scheme, rest) = url.split_at(scheme_len);
     let host_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
@@ -1189,6 +1190,7 @@ mod tests {
             "https:/cdn.example/..."
         );
         assert_eq!(redact_url("spotify:track:1"), "spotify:track:1");
+        assert_eq!(redact_url("/license?token=abc"), "/license");
     }
 
     #[tokio::test]

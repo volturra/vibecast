@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 
 use serde_json::Value;
+use tokio::sync::watch;
 use vibecast_sdk::{AppContext, PlaybackState};
 
 use crate::queue::Enqueue;
@@ -10,6 +11,16 @@ use crate::queue::Enqueue;
 /// Jobs one session may have waiting before new ones are shed. Senders control
 /// how many arrive, so the queue must stay bounded.
 pub(crate) const MAX_QUEUED_APP_JOBS: usize = 256;
+
+/// Counts a message as done when dropped, whether the app has handled it or the
+/// queue had no room for it.
+pub(crate) struct MessageTicket(pub watch::Sender<u64>);
+
+impl Drop for MessageTicket {
+    fn drop(&mut self) {
+        self.0.send_modify(|done| *done += 1);
+    }
+}
 
 /// A unit of app-callback work run on a session's dedicated, ordered task so a
 /// slow app (HTTP auth, token exchange, ...) never blocks the hub mailbox. Jobs
@@ -22,6 +33,7 @@ pub(crate) enum AppJob {
         ctx: AppContext,
         namespace: String,
         data: Value,
+        ticket: MessageTicket,
     },
     /// Canonical playback state changed.
     PlaybackUpdate {
@@ -104,7 +116,12 @@ mod tests {
     }
 
     fn message(index: usize) -> AppJob {
+        ticketed_message(index, &watch::channel(0).0)
+    }
+
+    fn ticketed_message(index: usize, done: &watch::Sender<u64>) -> AppJob {
         AppJob::Message {
+            ticket: MessageTicket(done.clone()),
             ctx: ctx(),
             namespace: "ns".into(),
             data: index.into(),
@@ -127,6 +144,18 @@ mod tests {
         }
         assert!(matches!(jobs.next().await, AppJob::Stop { .. }));
         assert!(jobs.try_next().is_none());
+    }
+
+    #[test]
+    fn dropped_and_taken_messages_both_count_as_done() {
+        let done = watch::channel(0).0;
+        let jobs = Queue::default();
+        for index in 0..MAX_QUEUED_APP_JOBS + 5 {
+            jobs.push(ticketed_message(index, &done));
+        }
+        assert_eq!(*done.borrow(), 5);
+        drop(jobs.try_next());
+        assert_eq!(*done.borrow(), 6);
     }
 
     fn update(current_time: f64, idle_reason: Option<IdleReason>) -> AppJob {

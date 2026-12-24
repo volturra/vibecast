@@ -595,6 +595,19 @@ pub struct AppSettingsReader {
 }
 
 impl AppSettingsReader {
+    /// A reader whose snapshot never changes, for contexts without a settings
+    /// service, such as app unit tests.
+    pub fn fixed(app_id: impl Into<String>, values: BTreeMap<String, SettingValue>) -> Self {
+        let snapshot = Arc::new(SettingsSnapshot {
+            app_id: app_id.into(),
+            player_id: None,
+            revision: 0,
+            values,
+        });
+        let (_sender, receiver) = watch::channel(snapshot);
+        Self { receiver }
+    }
+
     pub fn snapshot(&self) -> Arc<SettingsSnapshot> {
         self.receiver.borrow().clone()
     }
@@ -701,14 +714,7 @@ impl SettingsService {
     /// Build a reader with an empty snapshot for contexts that do not have a
     /// settings service, such as app unit tests.
     pub fn empty_reader(app_id: impl Into<String>) -> AppSettingsReader {
-        let snapshot = Arc::new(SettingsSnapshot {
-            app_id: app_id.into(),
-            player_id: None,
-            revision: 0,
-            values: BTreeMap::new(),
-        });
-        let (_sender, receiver) = watch::channel(snapshot);
-        AppSettingsReader { receiver }
+        AppSettingsReader::fixed(app_id, BTreeMap::new())
     }
 
     /// Load the stored settings and reconcile them with `catalog`: overrides for

@@ -19,11 +19,13 @@ pub enum DaznRequest {
     Play,
     /// Pause playback.
     Pause,
-    /// Seek to a position (seconds, relative to the seekable window start).
+    /// Seek to a position in seconds. DAZN's receiver counts it from the start
+    /// of the seekable window. Players do not report that window, so it is used
+    /// as a player position, which differs when a live window starts after 0.
     Seek(f64),
-    /// Stop the current asset but keep the session.
+    /// Stop the current asset.
     KillPlayback,
-    /// End the session.
+    /// Stop the current asset and tell all senders. The session stays usable.
     Disconnect,
     /// Audio track preference changed (the player picks tracks itself).
     SetAudioTrack(#[serde(default)] IgnoredData),
@@ -63,11 +65,11 @@ impl InitSession {
 
     /// The sender's DAZN device guid.
     pub fn device_guid(&self) -> Option<&str> {
-        self.device
-            .as_ref()
-            .or(self.marco_polo.as_ref())
-            .and_then(|device| device.guid.as_deref())
-            .filter(|guid| !guid.is_empty())
+        [&self.device, &self.marco_polo]
+            .into_iter()
+            .flatten()
+            .filter_map(|device| device.guid.as_deref())
+            .find(|guid| !guid.is_empty())
     }
 }
 
@@ -123,7 +125,7 @@ pub enum DaznMessage {
     /// A playback or API error occurred (sic: DAZN's own spelling).
     #[serde(rename = "ErrorOccured")]
     ErrorOccurred(DaznErrorPayload),
-    /// The receiver is ending the session.
+    /// Answers a sender's `Disconnect`.
     Disconnect(Option<Value>),
 }
 

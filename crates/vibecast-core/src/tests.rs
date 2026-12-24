@@ -1,7 +1,7 @@
 //! End-to-end tests: a real Cast connection + hub driving a fake app,
 //! fake player, and fake proxy registrar over an in-memory duplex stream.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -166,6 +166,7 @@ impl AppProvider for FakeApp {
             hold: self.hold.clone(),
             stopped: self.stopped.clone(),
             playback: self.playback.clone(),
+            messages: AtomicUsize::new(0),
         }))
     }
 }
@@ -183,6 +184,8 @@ struct FakeSession {
     stopped: Arc<AtomicBool>,
     /// See [`FakeApp::playback`].
     playback: SharedPlayback,
+    /// How many messages the app has handled.
+    messages: AtomicUsize,
 }
 
 #[async_trait]
@@ -245,6 +248,12 @@ impl AppSession for FakeSession {
         media.duration = Some(120.0);
         media.start_time = request.current_time;
         media.custom_data = request.media.custom_data.clone();
+        if request.media.content_id == "messages" {
+            media.title = Some(self.messages.load(Ordering::SeqCst).to_string());
+        }
+        if request.media.content_id == "connection" {
+            media.title = Some(format!("{:?}", ctx.connection_id()));
+        }
         Ok(media)
     }
 
@@ -319,11 +328,16 @@ impl AppSession for FakeSession {
                 message_type => {
                     ctx.send_custom(
                         namespace,
-                        serde_json::json!({"type": "PONG", "echo": message_type}),
+                        serde_json::json!({
+                            "type": "PONG",
+                            "echo": message_type,
+                            "connection": ctx.connection_id(),
+                        }),
                     )
                     .await;
                 }
             }
+            self.messages.fetch_add(1, Ordering::SeqCst);
             vibecast_sdk::MessageDisposition::Handled
         } else {
             vibecast_sdk::MessageDisposition::Unhandled
@@ -879,6 +893,78 @@ async fn custom_namespace_message_is_handled_and_replies() {
     assert_eq!(reply["echo"], "PING");
 }
 
+/// A load must see what the sender told the app before it.
+#[tokio::test]
+async fn a_load_waits_until_the_app_has_handled_earlier_messages() {
+    let mut h = setup().await;
+    let transport = launch(&mut h.client).await;
+    let connect = r#"{"type":"CONNECT"}"#;
+    send(&mut h.client, ns::CONNECTION, &transport, connect).await;
+    send(&mut h.client, FAKE_NS, &transport, r#"{"type":"APP_HOLD"}"#).await;
+    let load = r#"{"type":"LOAD","requestId":3,"media":{"contentId":"messages"}}"#;
+    send(&mut h.client, ns::MEDIA, &transport, load).await;
+    // Time for the load to be resolved too early.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    h.app_hold.notify_one();
+    loop {
+        let status = next_json(&mut h.client).await;
+        let title = &status["status"][0]["media"]["metadata"]["title"];
+        if title.is_string() {
+            assert_eq!(*title, "1");
+            break;
+        }
+    }
+}
+
+/// A message handler that hangs must not keep the sender from playing.
+#[tokio::test]
+async fn a_load_stops_waiting_for_a_stuck_message() {
+    let mut h = setup().await;
+    let transport = launch(&mut h.client).await;
+    let connect = r#"{"type":"CONNECT"}"#;
+    send(&mut h.client, ns::CONNECTION, &transport, connect).await;
+    send(&mut h.client, FAKE_NS, &transport, r#"{"type":"APP_HOLD"}"#).await;
+    let load = r#"{"type":"LOAD","requestId":3,"media":{"contentId":"messages"}}"#;
+    send(&mut h.client, ns::MEDIA, &transport, load).await;
+    let loaded = async {
+        loop {
+            let status = next_json(&mut h.client).await;
+            let title = &status["status"][0]["media"]["metadata"]["title"];
+            if title.is_string() {
+                break title.clone();
+            }
+        }
+    };
+    let title = tokio::time::timeout(std::time::Duration::from_secs(10), loaded)
+        .await
+        .expect("the load must go on without the handler");
+    assert_eq!(title, "0");
+}
+
+/// Apps tell senders apart by the connection their message or load came from.
+#[tokio::test]
+async fn apps_learn_the_connection_of_messages_and_loads() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await; // connect status
+    send(client, FAKE_NS, &transport, r#"{"type":"PING"}"#).await;
+    let connection = next_json(client).await["connection"].as_u64();
+    assert!(connection.is_some());
+
+    let load = r#"{"type":"LOAD","requestId":3,"media":{"contentId":"connection"}}"#;
+    send(client, ns::MEDIA, &transport, load).await;
+    loop {
+        let status = next_json(client).await;
+        let title = &status["status"][0]["media"]["metadata"]["title"];
+        if title.is_string() {
+            assert_eq!(*title, format!("{connection:?}"));
+            break;
+        }
+    }
+}
+
 #[tokio::test]
 async fn app_driven_playback_uses_canonical_media_path() {
     let mut harness = setup().await;
@@ -1019,6 +1105,7 @@ async fn app_set_volume_ignores_non_finite_level() {
                 hold: Arc::new(tokio::sync::Notify::new()),
                 stopped: Arc::default(),
                 playback: SharedPlayback::default(),
+                messages: AtomicUsize::new(0),
             }))
         }
     }

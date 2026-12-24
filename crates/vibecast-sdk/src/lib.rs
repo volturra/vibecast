@@ -87,6 +87,8 @@ mod license;
 pub mod net;
 mod nulls;
 pub mod pipeline;
+mod quality;
+mod refresh;
 mod types;
 
 pub use capabilities::{
@@ -103,13 +105,15 @@ pub use net::{
     filter_resolved_addrs, format_url_host, hardened_client_builder, is_loopback_host_str,
     is_loopback_ip, is_restricted_ip, is_wildcard_host_str, parse_byte_range, read_body_bounded,
     try_read_body_bounded, validate_outbound_dns, validate_outbound_parsed_url,
-    validate_outbound_url, BodyError, OutboundDnsError, SsrfSafeResolver,
+    validate_outbound_url, with_missing_query, BodyError, OutboundDnsError, SsrfSafeResolver,
 };
 pub use nulls::null_as_default;
 pub use pipeline::{
     base_mime, infer_container, is_audio_mime, is_opus_mime, is_video_mime, mime_from_url_path,
     MediaPipeline, MediaProcessError, MediaProcessor, ProcessingContext, ProfileNegotiator,
 };
+pub use quality::StreamQuality;
+pub use refresh::{BoxFuture, Refreshable, EARLY_REFRESH_TIMEOUT};
 pub use types::{
     DrmInfo, DrmSystem, LaunchCredentials, MediaByteError, MediaByteSource, PlaybackMedia,
     PlaybackState, PlaybackStream, StreamSource, VolumeState,
@@ -265,10 +269,10 @@ pub trait AppProvider: Send + Sync {
 pub trait AppSession: Send + Sync {
     /// Translate a Cast `LOAD` request into canonical playback media.
     ///
-    /// Runs beside the other callbacks, so it can overtake messages that arrived
-    /// before the `LOAD`. When another load or a stop makes it pointless, its
-    /// future is dropped at an `.await`; the call for a newer `LOAD` starts after
-    /// that.
+    /// Runs beside the other callbacks, but starts only once the app has handled
+    /// the messages that arrived before the `LOAD`, or after 3 seconds. When
+    /// another load or a stop makes it pointless, its future is dropped at an
+    /// `.await`; the call for a newer `LOAD` starts after that.
     async fn resolve_media(
         &self,
         ctx: &AppContext,

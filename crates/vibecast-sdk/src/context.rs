@@ -173,6 +173,7 @@ pub struct AppContext {
     pub settings: AppSettingsReader,
     http_timeout: std::time::Duration,
     sender: Arc<dyn SenderChannel>,
+    connection_id: Option<u64>,
     playback: Arc<dyn PlaybackController>,
 }
 
@@ -201,6 +202,7 @@ impl AppContext {
             receiver,
             http_timeout: Self::DEFAULT_HTTP_TIMEOUT,
             sender,
+            connection_id: None,
             playback: Arc::new(NoopPlaybackController),
         }
     }
@@ -248,6 +250,25 @@ impl AppContext {
     pub fn same_sender(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.sender, &other.sender)
             || (self.sender.sender().is_some() && self.sender.sender() == other.sender.sender())
+    }
+
+    /// Record the connection of the sender this callback is for.
+    #[must_use]
+    pub fn with_connection_id(mut self, connection_id: Option<u64>) -> Self {
+        self.connection_id = connection_id;
+        self
+    }
+
+    /// The connection of the sender this callback is for, so that an app can
+    /// tell apart sender devices that share its session. A device that
+    /// reconnects gets a new id. `None` if no sender caused the callback.
+    ///
+    /// An id does not mean that [`send_custom`](Self::send_custom) reaches only
+    /// that sender: in `resolve_media` it broadcasts, and in `launch` it sends
+    /// nothing.
+    #[must_use]
+    pub fn connection_id(&self) -> Option<u64> {
+        self.connection_id
     }
 
     /// Bind this context to the app's live effective settings.

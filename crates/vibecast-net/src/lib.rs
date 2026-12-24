@@ -1,4 +1,4 @@
-//! Zero-dependency IP classification, loopback checks, URL host formatting, and
+//! Zero-dependency IP classification, loopback checks, URL host and query, and
 //! connection eviction helpers shared across vibecast crates.
 
 #![forbid(unsafe_code)]
@@ -131,6 +131,25 @@ fn is_valid_dns_label(label: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
+/// Append the parameters of `query` that `url` does not already carry, so a URL
+/// the CDN tokenized itself keeps its own token.
+#[must_use]
+pub fn with_missing_query(url: &str, query: &str) -> String {
+    let (path, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let present = path.split_once('?').map_or("", |(_, present)| present);
+    let name = |pair: &str| pair.split('=').next().unwrap_or(pair).to_owned();
+    let present: Vec<String> = present.split('&').map(name).collect();
+    let missing: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !present.contains(&name(pair)))
+        .collect();
+    if missing.is_empty() {
+        return url.to_owned();
+    }
+    let separator = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{separator}{}{fragment}", missing.join("&"))
+}
+
 /// Format a host literal for interpolation into `http://{host}:{port}/...`
 /// URLs, bracketing IPv6 addresses when unbracketed. An IPv6 zone id (`%eth0`) is
 /// dropped: it names an interface of this host, and URLs cannot carry it.
@@ -196,6 +215,18 @@ pub fn admit(open: &[OpenConnection], ip: IpAddr) -> Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_goes_before_a_fragment_and_after_an_existing_query() {
+        assert_eq!(
+            with_missing_query("https://c/m.mpd#t=1", "a=b"),
+            "https://c/m.mpd?a=b#t=1"
+        );
+        assert_eq!(
+            with_missing_query("https://c/m.mpd?x=1", "a=b"),
+            "https://c/m.mpd?x=1&a=b"
+        );
+    }
 
     #[test]
     fn loopback_ip_classification() {
