@@ -243,10 +243,6 @@ fn needs_relay_with_platforms<S: AsRef<str>>(
         &capabilities.platform,
         Platform::Other(label) if label.eq_ignore_ascii_case("dlna")
     );
-    let is_command = matches!(
-        &capabilities.platform,
-        Platform::Other(label) if label.eq_ignore_ascii_case("command")
-    );
 
     if let Ok(parsed) = url::Url::parse(url) {
         if is_remote_pull {
@@ -256,8 +252,6 @@ fn needs_relay_with_platforms<S: AsRef<str>>(
             if is_dlna && parsed.scheme() == "https" {
                 return true;
             }
-        } else if is_command && has_request_headers {
-            return true;
         }
     }
 
@@ -1172,8 +1166,7 @@ impl MediaProcessor for FfmpegAudioProcessor {
 
         // 3. If any non-DRM audio stream plays directly without relay, filter out
         // relay-requiring streams (and, for remote-pull sinks, manifest-extracted
-        // URLs) so the sink, which plays the first stream, never gets an
-        // unplayable URL.
+        // URLs) so that the sink does not try URLs it cannot play.
         let remote_pull = self.is_remote_pull(&ctx.capabilities);
         let is_live = media.stream_type == StreamType::Live;
         let is_compatible = |s: &PlaybackStream| {
@@ -1403,6 +1396,17 @@ mod tests {
             "audio/mp4",
             true,
             &sonos
+        ));
+        // Its loopback proxy adds the headers.
+        let command = PlayerCapabilities {
+            platform: Platform::Other("command".into()),
+            ..sonos.clone()
+        };
+        assert!(!needs_relay(
+            "https://cdn.example/song.m4a",
+            "audio/mp4",
+            true,
+            &command
         ));
 
         assert!(matches!(

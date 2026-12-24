@@ -4,13 +4,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Context};
+use anyhow::{anyhow, bail, Context};
 use serde::Deserialize;
 use vibecast_platform::{
     AuthConfig, CastConfig, Config, DeviceConfig, NetworkConfig, VolumeConfig,
 };
+use vibecast_player_api::protocol::{MAX_PLAYER_ID_LEN, MAX_PLAYER_LABEL_LEN};
 use vibecast_processor_ffmpeg::FfmpegProcessorConfig;
-use vibecast_sinks_audio::{split_argv, validate_target_host, AirPlayProtocol};
+use vibecast_sinks_audio::{validate_target_host, AirPlayProtocol, CommandSink};
 
 fn default_true() -> bool {
     true
@@ -28,18 +29,6 @@ fn default_cliairplay_bin() -> String {
     "cliairplay".to_string()
 }
 
-fn default_bind_host() -> String {
-    "0.0.0.0".to_string()
-}
-
-fn default_max_media_bytes() -> u64 {
-    64 * 1024 * 1024
-}
-
-fn default_prepare_timeout_secs() -> u64 {
-    90
-}
-
 fn default_airplay_port() -> u16 {
     7000
 }
@@ -49,23 +38,19 @@ fn default_airplay_port() -> u16 {
 #[serde(default, deny_unknown_fields)]
 pub struct ProcessorConfig {
     /// Enable the FFmpeg audio processor stage + internal HTTP relay (default `true`).
-    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Path or binary name of `ffmpeg` (default `"ffmpeg"`).
-    #[serde(default = "default_ffmpeg_bin")]
     pub ffmpeg_bin: String,
     /// Host/interface the HTTP relay binds to (default `"0.0.0.0"`).
-    #[serde(default = "default_bind_host")]
     pub bind_host: String,
     /// Explicit LAN IP or hostname advertised in relay URLs (optional).
     pub public_host: Option<String>,
     /// Fixed HTTP relay TCP port (`0` selects an ephemeral port).
     pub relay_port: u16,
-    /// Maximum finite prepared audio file size in bytes (default 64 MiB).
-    #[serde(default = "default_max_media_bytes")]
+    /// Maximum finite prepared audio file size in bytes (default 64 MiB, at
+    /// least 1024). A larger track is refused.
     pub max_media_bytes: u64,
-    /// Preparation timeout in seconds (default 90).
-    #[serde(default = "default_prepare_timeout_secs")]
+    /// Preparation timeout in seconds (default 90, at least 5).
     pub prepare_timeout_secs: u64,
     /// Allow loopback URLs in media (default `false`): `ffmpeg` preparation, the
     /// receiver's own check, its manifest and license proxies, and the local sinks.
@@ -75,15 +60,16 @@ pub struct ProcessorConfig {
 
 impl Default for ProcessorConfig {
     fn default() -> Self {
+        let defaults = FfmpegProcessorConfig::default();
         Self {
             enabled: true,
-            ffmpeg_bin: default_ffmpeg_bin(),
-            bind_host: default_bind_host(),
-            public_host: None,
-            relay_port: 0,
-            max_media_bytes: default_max_media_bytes(),
-            prepare_timeout_secs: default_prepare_timeout_secs(),
-            allow_loopback_sources: false,
+            ffmpeg_bin: defaults.ffmpeg_bin,
+            bind_host: defaults.bind_host,
+            public_host: defaults.public_host,
+            relay_port: defaults.relay_port,
+            max_media_bytes: defaults.max_media_bytes,
+            prepare_timeout_secs: defaults.prepare_timeout.as_secs(),
+            allow_loopback_sources: defaults.allow_loopback_sources,
         }
     }
 }
@@ -117,7 +103,7 @@ impl ProcessorConfig {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)] // parsed once from config; size doesn't matter
 pub enum SinkEntry {
-    /// Local or networked `mpv` JSON-IPC player.
+    /// `mpv` on this machine, controlled over its JSON IPC socket.
     Mpv {
         id: String,
         name: String,
@@ -323,6 +309,8 @@ impl AudioDaemonConfig {
     /// Load explicit `--config <path>` (fails if missing), or probe
     /// `{data_dir}/config.audio.toml` then `{data_dir}/config.toml` asynchronously,
     /// propagating permission/I/O errors instead of falling back silently.
+    /// Without any of these files, all settings have their defaults and there
+    /// are no sinks.
     pub async fn load_async(explicit_path: Option<&Path>, data_dir: &Path) -> anyhow::Result<Self> {
         let (path, raw) = match explicit_path {
             Some(p) => {
@@ -356,7 +344,13 @@ impl AudioDaemonConfig {
                 found
             }
         };
-        toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))
+        toml::from_str(&raw).map_err(|err| {
+            anyhow!(
+                "parsing config {}: {}",
+                path.display(),
+                describe(&err, &raw)
+            )
+        })
     }
 
     /// Extract the core [`vibecast_platform::Config`] subset.
@@ -377,17 +371,17 @@ impl AudioDaemonConfig {
         for sink in &self.sinks {
             let id = sink.id().trim();
             let name = sink.name().trim();
-            if id.is_empty() || id.len() > 128 || has_control_chars(id) {
+            if id.is_empty() || id.len() > MAX_PLAYER_ID_LEN || has_control_chars(id) {
                 bail!(
-                    "invalid sink id {:?}: must be 1..=128 bytes without control characters",
+                    "invalid sink id {:?}: must be 1..={MAX_PLAYER_ID_LEN} bytes without control characters",
                     sink.id()
                 );
             }
-            if name.is_empty() || name.len() > 200 || has_control_chars(name) {
+            if name.is_empty() || name.len() > MAX_PLAYER_LABEL_LEN || has_control_chars(name) {
                 bail!("invalid sink name for id {id:?}");
             }
             if let Some(m) = sink.model() {
-                if m.trim().len() > 200 || has_control_chars(m) {
+                if m.trim().len() > MAX_PLAYER_LABEL_LEN || has_control_chars(m) {
                     bail!("invalid sink model for id {id:?}");
                 }
             }
@@ -400,11 +394,8 @@ impl AudioDaemonConfig {
 
             match sink {
                 SinkEntry::Command { command, .. } => {
-                    let tokens = split_argv(command)
+                    CommandSink::new(command)
                         .map_err(|e| anyhow::anyhow!("command sink {id:?}: {e}"))?;
-                    if !tokens.iter().any(|t| t.contains("{url}")) {
-                        bail!("command sink {id:?} must include a {{url}} placeholder");
-                    }
                 }
                 SinkEntry::Sonos { host, .. } => {
                     validate_target_host(host)
@@ -457,6 +448,25 @@ impl AudioDaemonConfig {
             }
         }
         Ok(())
+    }
+}
+
+/// Describe a TOML error without quoting the file, which may hold inline
+/// secrets: the error's own text shows the source line, and some messages
+/// repeat the value.
+fn describe(err: &toml::de::Error, raw: &str) -> String {
+    let line = err
+        .span()
+        .and_then(|span| raw.get(..span.start))
+        .map_or(0, |before| before.matches('\n').count() + 1);
+    let names_keys_only = ["missing field", "unknown field", "duplicate key"]
+        .iter()
+        .any(|prefix| err.message().starts_with(prefix));
+    match (line, names_keys_only) {
+        (0, true) => err.message().to_string(),
+        (0, false) => "invalid TOML or value".to_string(),
+        (line, true) => format!("line {line}: {}", err.message()),
+        (line, false) => format!("line {line}: invalid TOML or value"),
     }
 }
 
@@ -642,5 +652,40 @@ credentials_file = "creds.txt"
             .await
             .unwrap();
         assert_eq!(val.as_deref(), Some("deadbeefcafe"));
+    }
+
+    #[tokio::test]
+    async fn parse_errors_name_the_line_but_never_quote_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.audio.toml");
+        for (raw, expected) in [
+            (
+                "[device]\npassword = hunter2\n",
+                "line 2: invalid TOML or value",
+            ),
+            (
+                "[processor]\nrelay_port = \"hunter2\"\n",
+                "line 2: invalid TOML or value",
+            ),
+            ("[processor]\nport = 1\n", "line 2: unknown field `port`"),
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let err = AudioDaemonConfig::load_async(None, dir.path())
+                .await
+                .unwrap_err();
+            let shown = format!("{err:?}");
+            assert!(shown.contains(expected), "{shown}");
+            assert!(!shown.contains("hunter2"), "secret shown for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn the_shipped_example_config_is_valid_with_every_sink_enabled() {
+        let raw = include_str!("../../../config.audio.example.toml")
+            .replace("enabled = false", "enabled = true");
+        let cfg: AudioDaemonConfig = toml::from_str(&raw).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.sinks.len(), 5);
+        assert!(cfg.sinks.iter().all(SinkEntry::enabled));
     }
 }

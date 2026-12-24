@@ -1,15 +1,16 @@
-//! `vibecast-audio-daemon` — single-binary Rust audio receiver daemon.
+//! `vibecast-audio-daemon` — audio receiver daemon.
 //!
 //! Wires [`vibecast_platform::run`] together with
 //! [`vibecast_processor_ffmpeg::FfmpegAudioProcessor`] and configured audio
 //! sinks (`sonos`, `dlna`, `airplay`, `mpv`, `command`), plus a `discover` CLI
-//! subcommand that emits ready-to-paste `[[sinks]]` TOML entries.
+//! subcommand that emits `[[sinks]]` TOML entries.
 
 #![forbid(unsafe_code)]
 
 mod config;
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,17 +18,21 @@ use std::time::Duration;
 use anyhow::Context;
 use async_trait::async_trait;
 use clap::{Parser, Subcommand, ValueEnum};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
-use vibecast_platform::{AuthProviderKind, PlatformInputs, RunningReceiver, SinkHandle};
+use vibecast_platform::{
+    AuthProviderKind, ConfigOverrides, PlatformInputs, RunningReceiver, SinkHandle,
+};
+use vibecast_player_api::protocol::MAX_PLAYER_LABEL_LEN;
 use vibecast_player_api::Player;
 use vibecast_processor_ffmpeg::FfmpegAudioProcessor;
 use vibecast_sdk::MediaProcessor;
 use vibecast_sinks_audio::{
-    discover_airplay, discover_dlna, discover_sonos, AirPlayOptions, AirPlaySink, AirPlayTarget,
-    AudioBackend, CommandSink, DiscoveredAirPlayDevice, DiscoveredDlnaDevice,
-    DiscoveredSonosDevice, DlnaSink, MpvSink, SinkDriver, SonosSink,
+    discover_airplay, discover_dlna, discover_sonos, validate_target_host, AirPlayOptions,
+    AirPlaySink, AirPlayTarget, AudioBackend, CommandSink, DiscoveredAirPlayDevice,
+    DiscoveredDlnaDevice, DiscoveredSonosDevice, DlnaSink, MpvSink, SinkDriver, SonosSink,
 };
 
 use crate::config::{resolve_secret, AudioDaemonConfig, SinkEntry};
@@ -70,11 +75,13 @@ struct Args {
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 
-    /// Certificate manifest path (overrides `[device].certs`).
+    /// Certificate manifest path (overrides `[device].certs`; relative paths
+    /// resolve from the data dir).
     #[arg(long, global = true)]
     certs: Option<PathBuf>,
 
-    /// Override configured device model reported to Cast senders.
+    /// Override `[device].model`, reported for external players that send no
+    /// model of their own. Sinks use the `model` in their `[[sinks]]` entry.
     #[arg(long, global = true)]
     model: Option<String>,
 
@@ -94,19 +101,21 @@ struct Args {
     #[arg(long, global = true)]
     auth_url: Option<String>,
 
-    /// PEM private key path when using `--auth-provider external`.
+    /// PEM private key path when using `--auth-provider external` (relative
+    /// paths resolve from the data dir).
     #[arg(long, global = true)]
-    auth_tls_key: Option<PathBuf>,
+    auth_tls_key: Option<String>,
 
-    /// Bearer token file path when using `--auth-provider external`.
+    /// Bearer token file path when using `--auth-provider external` (relative
+    /// paths resolve from the data dir).
     #[arg(long, global = true)]
-    auth_token_file: Option<PathBuf>,
+    auth_token_file: Option<String>,
 
     /// Allow signing even when local TLS peer cert differs from signer's cert.
     #[arg(long, global = true)]
     auth_allow_cert_mismatch: bool,
 
-    /// Disable Rust mDNS Cast advertisement.
+    /// Do not advertise receivers over mDNS.
     #[arg(long, global = true)]
     no_mdns: bool,
 
@@ -130,7 +139,7 @@ struct DiscoverArgs {
     #[arg(long, value_enum, default_value_t = DiscoverKind::All)]
     kind: DiscoverKind,
 
-    /// Discovery window in seconds.
+    /// Discovery window in seconds (0.5 to 30; other values are brought into that range).
     #[arg(long, default_value_t = 4.0)]
     timeout: f64,
 
@@ -161,18 +170,29 @@ struct RegisteredSink {
     driver: Arc<dyn ManagedSink>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     init_tracing(args.log_level.as_deref());
     vibecast_platform::install_default_crypto_provider();
     #[cfg(unix)]
     vibecast_platform::raise_open_file_limit();
 
-    match args.command {
-        Some(Subcmd::Discover(ref disc)) => run_discover(disc).await,
-        None => run_daemon(&args).await,
-    }
+    block_on_bounded(async {
+        match args.command {
+            Some(Subcmd::Discover(ref disc)) => run_discover(disc).await,
+            None => run_daemon(&args).await,
+        }
+    })
+}
+
+/// Run `fut` to completion, then wait at most [`vibecast_platform::BLOCKING_GRACE`] for
+/// leftover blocking work. A DNS lookup cannot be cancelled, and dropping the runtime
+/// would wait for it.
+fn block_on_bounded<T>(fut: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let runtime = tokio::runtime::Runtime::new().context("starting the runtime")?;
+    let result = runtime.block_on(fut);
+    runtime.shutdown_timeout(vibecast_platform::BLOCKING_GRACE);
+    result
 }
 
 #[must_use]
@@ -185,66 +205,58 @@ fn clamp_discovery_timeout(raw: f64) -> Duration {
     Duration::from_secs_f64(secs)
 }
 
+/// The devices found, or none and a note in `failed`.
+fn found_or_note<T>(kind: &str, res: Result<Vec<T>, String>, failed: &mut Vec<String>) -> Vec<T> {
+    res.unwrap_or_else(|err| {
+        failed.push(format!("{kind}: {err}"));
+        Vec::new()
+    })
+}
+
 async fn run_discover(disc: &DiscoverArgs) -> anyhow::Result<()> {
     let duration = clamp_discovery_timeout(disc.timeout);
 
-    let sonos = match disc.kind {
-        DiscoverKind::All | DiscoverKind::Sonos => Some(discover_sonos(duration)),
-        _ => None,
-    };
-    let dlna = match disc.kind {
-        DiscoverKind::All | DiscoverKind::Dlna => Some(discover_dlna(duration)),
-        _ => None,
-    };
-    let airplay = match disc.kind {
-        DiscoverKind::All | DiscoverKind::Airplay => {
-            Some(discover_airplay(duration, disc.include_virtual))
-        }
-        _ => None,
-    };
-
+    let wanted = |kind| disc.kind == DiscoverKind::All || disc.kind == kind;
+    let kinds = [
+        DiscoverKind::Sonos,
+        DiscoverKind::Dlna,
+        DiscoverKind::Airplay,
+    ];
+    let requested = kinds.into_iter().filter(|kind| wanted(*kind)).count();
     let (sonos_res, dlna_res, airplay_res) = tokio::join!(
         async {
-            match sonos {
-                Some(f) => f.await,
-                None => Ok(Vec::new()),
+            if wanted(DiscoverKind::Sonos) {
+                discover_sonos(duration).await
+            } else {
+                Ok(Vec::new())
             }
         },
         async {
-            match dlna {
-                Some(f) => f.await,
-                None => Ok(Vec::new()),
+            if wanted(DiscoverKind::Dlna) {
+                discover_dlna(duration).await
+            } else {
+                Ok(Vec::new())
             }
         },
         async {
-            match airplay {
-                Some(f) => f.await,
-                None => Ok(Vec::new()),
+            if wanted(DiscoverKind::Airplay) {
+                discover_airplay(duration, disc.include_virtual).await
+            } else {
+                Ok(Vec::new())
             }
         },
     );
 
-    let sonos_devs = match sonos_res {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(%err, "Sonos SSDP discovery failed");
-            Vec::new()
-        }
-    };
-    let dlna_devs = match dlna_res {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(%err, "DLNA SSDP discovery failed");
-            Vec::new()
-        }
-    };
-    let airplay_devs = match airplay_res {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(%err, "AirPlay mDNS discovery failed");
-            Vec::new()
-        }
-    };
+    let mut failed = Vec::new();
+    let sonos_devs = found_or_note("Sonos", sonos_res, &mut failed);
+    let dlna_devs = found_or_note("DLNA", dlna_res, &mut failed);
+    let airplay_devs = found_or_note("AirPlay", airplay_res, &mut failed);
+    if failed.len() == requested {
+        anyhow::bail!("discovery failed: {}", failed.join("; "));
+    }
+    for err in failed {
+        tracing::warn!("discovery failed: {err}");
+    }
 
     if disc.json {
         let payload = serde_json::json!({
@@ -265,16 +277,21 @@ async fn run_discover(disc: &DiscoverArgs) -> anyhow::Result<()> {
 }
 
 async fn run_daemon(args: &Args) -> anyhow::Result<()> {
-    let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+    let data_dir = args
+        .data_dir
+        .clone()
+        .or_else(vibecast_platform::default_data_dir)
+        .context("HOME is not set; pass --data-dir")?;
     tokio::fs::create_dir_all(&data_dir)
         .await
         .with_context(|| format!("creating data dir {}", data_dir.display()))?;
 
-    let mut cfg = AudioDaemonConfig::load_async(args.config.as_deref(), &data_dir).await?;
-    apply_cli_overrides(args, &mut cfg)?;
+    let cfg = AudioDaemonConfig::load_async(args.config.as_deref(), &data_dir).await?;
     cfg.validate()?;
 
-    let platform_cfg = cfg.to_platform_config();
+    let mut platform_cfg = cfg.to_platform_config();
+    args.overrides().apply(&mut platform_cfg);
+    let bind_host = platform_cfg.network.bind_host.clone();
     let certs_raw = args
         .certs
         .as_deref()
@@ -313,12 +330,8 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
     // Share the routed LAN IP discovered by vibecast-platform with MediaRelayServer
     // when `[processor].bind_host` was wildcarded and `[processor].public_host` unset.
     if let Some(ref proc) = processor {
-        let local = receiver.local_ip.trim();
-        if !local.is_empty()
-            && local != "0.0.0.0"
-            && local != "::"
-            && !vibecast_sdk::is_loopback_host_str(local)
-        {
+        let local = specific_host(&receiver.local_ip);
+        if let Some(local) = local.filter(|ip| !vibecast_sdk::is_loopback_host_str(ip)) {
             proc.relay().set_public_host_if_auto(local.to_string());
         }
     }
@@ -328,11 +341,10 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
         ("::1".into(), receiver.player_port),
         ("localhost".into(), receiver.player_port),
     ];
-    if !receiver.local_ip.trim().is_empty()
-        && receiver.local_ip != "0.0.0.0"
-        && receiver.local_ip != "::"
-    {
-        trusted_origins.push((receiver.local_ip.clone(), receiver.player_port));
+    for host in [&receiver.local_ip, &bind_host] {
+        if let Some(host) = specific_host(host) {
+            trusted_origins.push((host.to_string(), receiver.player_port));
+        }
     }
     if let Some(ref proc) = processor {
         let (relay_host, relay_port) = proc.relay().public_origin();
@@ -342,30 +354,52 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
         trusted_origins.push(("localhost".into(), relay_port));
     }
 
-    let mut registered = Vec::new();
+    // From here on sinks may start players, which only the teardown ends, so a
+    // signal that arrives during registration must wait for it.
+    let mut signals = ShutdownSignals::install()?;
+
+    // Register concurrently: a speaker that is offline takes seconds to probe
+    // and must not hold up the others, nor a shutdown.
+    let loopback = cfg.processor.allows_loopback();
+    let mut registering = FuturesUnordered::new();
     for entry in &cfg.sinks {
-        if !entry.enabled() {
+        if entry.enabled() {
+            let (receiver, data_dir, origins) = (&receiver, &data_dir, &trusted_origins);
+            registering.push(register_configured_sink(
+                receiver, entry, data_dir, origins, loopback,
+            ));
+        } else {
             tracing::info!(sink_id = %entry.id(), "skipping disabled sink");
-            continue;
         }
-        match register_configured_sink(
-            &receiver,
-            entry,
-            &data_dir,
-            &trusted_origins,
-            cfg.processor.allows_loopback(),
-        )
-        .await
-        {
-            Ok(reg) => {
-                tracing::info!(sink_id = %reg.id, name = %entry.name(), "registered audio sink");
-                registered.push(reg);
-            }
-            Err(err) => {
-                teardown_daemon(registered, receiver, processor).await;
-                return Err(err);
+    }
+    let mut registered = Vec::new();
+    let mut failed = None;
+    let mut stopped = false;
+    loop {
+        tokio::select! {
+            res = registering.next() => match res {
+                Some(Ok(sink)) => {
+                    tracing::info!(sink_id = %sink.id, "registered audio sink");
+                    registered.push(sink);
+                }
+                Some(Err(err)) => {
+                    // `main` reports the last one.
+                    if let Some(earlier) = failed.replace(err) {
+                        tracing::error!("{earlier:#}");
+                    }
+                }
+                None => break,
+            },
+            () = signals.recv() => {
+                stopped = true;
+                break;
             }
         }
+    }
+    drop(registering);
+    if stopped || failed.is_some() {
+        teardown_daemon(registered, receiver, processor).await;
+        return failed.map_or(Ok(()), Err);
     }
 
     let url_host = vibecast_platform::format_url_host(&receiver.local_ip);
@@ -377,14 +411,20 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
     );
     if registered.is_empty() {
         tracing::warn!(
-            "no [[sinks]] configured; external players may still connect to /player, or run `vibecast-audio-daemon discover`"
+            "no [[sinks]] enabled; external players may still connect to /player, or run `vibecast-audio-daemon discover`"
         );
     }
 
-    wait_for_shutdown_signal().await?;
+    signals.recv().await;
     tracing::info!("shutdown signal received; tearing down sinks");
     teardown_daemon(registered, receiver, processor).await;
     Ok(())
+}
+
+/// `host` unless it is empty or stands for every address.
+fn specific_host(host: &str) -> Option<&str> {
+    let host = host.trim();
+    (!matches!(host, "" | "0.0.0.0" | "::")).then_some(host)
 }
 
 async fn teardown_daemon(
@@ -495,7 +535,7 @@ async fn register_configured_sink(
             persistent_stream,
             ..
         } => {
-            let resolved = resolve_secret_fields(
+            let [credentials, legacy_secret, password] = resolve_secret_fields(
                 id,
                 data_dir,
                 [
@@ -520,9 +560,9 @@ async fn register_configured_sink(
                 protocol: *protocol,
                 device_id: device_id.clone().unwrap_or_else(|| id.clone()),
                 name: name.clone(),
-                credentials: resolved[0].clone(),
-                legacy_secret: resolved[1].clone(),
-                password: resolved[2].clone(),
+                credentials,
+                legacy_secret,
+                password,
                 interface: interface.clone(),
                 ..AirPlayTarget::default()
             };
@@ -582,57 +622,67 @@ async fn spawn_and_register<B: AudioBackend + 'static>(
     }
 }
 
-async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
+/// SIGINT, SIGTERM and a terminal hangup, kept from [`Self::install`] on until
+/// [`Self::recv`].
+struct ShutdownSignals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    /// `None` when SIGHUP is ignored (`nohup`): the daemon must then outlive
+    /// its terminal, and a handler would undo that.
+    hangup: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn install() -> anyhow::Result<Self> {
+        use std::io::IsTerminal;
         use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
-        tokio::select! {
-            res = tokio::signal::ctrl_c() => {
-                res.context("waiting for SIGINT")?;
-            }
-            _ = sigterm.recv() => {}
-        }
-        Ok(())
+        let proc_status = std::fs::read_to_string("/proc/self/status").ok();
+        let on_terminal = std::io::stdout().is_terminal() || std::io::stderr().is_terminal();
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt()).context("installing SIGINT handler")?,
+            terminate: signal(SignalKind::terminate()).context("installing SIGTERM handler")?,
+            hangup: (!hangup_ignored(proc_status.as_deref(), on_terminal))
+                .then(|| signal(SignalKind::hangup()))
+                .transpose()
+                .context("installing SIGHUP handler")?,
+        })
     }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await.context("waiting for Ctrl-C")
+
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+            _ = async { self.hangup.as_mut().unwrap().recv().await }, if self.hangup.is_some() => {}
+        }
     }
 }
 
-fn apply_cli_overrides(args: &Args, cfg: &mut AudioDaemonConfig) -> anyhow::Result<()> {
-    if let Some(model) = args.model.clone() {
-        cfg.device.model = model;
+/// Whether this process was started with SIGHUP ignored: `proc_status` says so
+/// on Linux. Elsewhere it counts as ignored when no output is a terminal, which
+/// is how `nohup` starts a program. A daemon that runs in a terminal with both
+/// outputs redirected cannot be told from that, and is not torn down either.
+fn hangup_ignored(proc_status: Option<&str>, on_terminal: bool) -> bool {
+    proc_status
+        .and_then(|status| {
+            let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
+            u64::from_str_radix(mask.trim(), 16).ok()
+        })
+        .map_or(!on_terminal, |ignored| ignored & 1 == 1) // SIGHUP is signal 1
+}
+
+impl Args {
+    fn overrides(&self) -> ConfigOverrides {
+        ConfigOverrides {
+            model: self.model.clone(),
+            bind_host: self.bind_host.clone(),
+            player_port: self.player_port,
+            auth_provider: self.auth_provider.map(Into::into),
+            auth_url: self.auth_url.clone(),
+            auth_tls_key: self.auth_tls_key.clone(),
+            auth_token_file: self.auth_token_file.clone(),
+            auth_allow_cert_mismatch: self.auth_allow_cert_mismatch,
+        }
     }
-    if let Some(bind_host) = args.bind_host.clone() {
-        cfg.network.bind_host = bind_host;
-    }
-    if let Some(player_port) = args.player_port {
-        cfg.network.player_port = player_port;
-    }
-    if let Some(provider) = args.auth_provider {
-        cfg.auth.provider = provider.into();
-    }
-    if let Some(url) = args.auth_url.clone() {
-        cfg.auth.url = Some(url);
-    }
-    if let Some(tls_key) = args.auth_tls_key.as_ref() {
-        let utf8 = tls_key
-            .to_str()
-            .context("--auth-tls-key must be valid UTF-8")?;
-        cfg.auth.tls_key = Some(utf8.to_owned());
-    }
-    if let Some(token_file) = args.auth_token_file.as_ref() {
-        let utf8 = token_file
-            .to_str()
-            .context("--auth-token-file must be valid UTF-8")?;
-        cfg.auth.token_file = Some(utf8.to_owned());
-    }
-    if args.auth_allow_cert_mismatch {
-        cfg.auth.allow_cert_mismatch = true;
-    }
-    Ok(())
 }
 
 fn next_unique_id(prefix: &str, name: &str, fallback: &str, used: &mut HashSet<String>) -> String {
@@ -654,18 +704,33 @@ fn next_unique_id(prefix: &str, name: &str, fallback: &str, used: &mut HashSet<S
     unreachable!()
 }
 
+/// Fit a device-supplied label into what [`AudioDaemonConfig::validate`] accepts.
+fn clean_label(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if out.len() + ch.len_utf8() > MAX_PLAYER_LABEL_LEN {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
 fn push_sink_header(out: &mut String, kind: &str, id: &str, name: &str, model: Option<&str>) {
+    let name = clean_label(name);
+    let name = if name.is_empty() { id } else { &name };
+    let model = model.map(clean_label).filter(|m| !m.is_empty());
     out.push_str("[[sinks]]\n");
     out.push_str(&format!("type = {}\n", toml_quote(kind)));
     out.push_str(&format!("id = {}\n", toml_quote(id)));
     out.push_str(&format!("name = {}\n", toml_quote(name)));
     if let Some(m) = model {
-        out.push_str(&format!("model = {}\n", toml_quote(m)));
+        out.push_str(&format!("model = {}\n", toml_quote(&m)));
     }
 }
 
-/// Format discovered devices as copy-pasteable `[[sinks]]` TOML entries with
-/// guaranteed-unique `id`s.
+/// Format discovered devices as `[[sinks]]` TOML entries with unique `id`s.
 #[must_use]
 pub fn render_discovery_toml(
     sonos: &[DiscoveredSonosDevice],
@@ -675,11 +740,19 @@ pub fn render_discovery_toml(
     let mut out = String::new();
     let mut used = HashSet::new();
     for dev in sonos {
+        if let Err(err) = validate_target_host(&dev.host) {
+            tracing::warn!(%err, name = %dev.name, "skipping Sonos speaker with an unusable address");
+            continue;
+        }
         let id = next_unique_id("sonos", &dev.name, "sonos-speaker", &mut used);
         push_sink_header(&mut out, "sonos", &id, &dev.name, dev.model_name.as_deref());
         out.push_str(&format!("host = {}\n\n", toml_quote(&dev.host)));
     }
     for dev in dlna {
+        if let Err(err) = vibecast_sdk::validate_outbound_url(&dev.description_url, false) {
+            tracing::warn!(%err, name = %dev.name, "skipping DLNA renderer with an unusable address");
+            continue;
+        }
         let id = next_unique_id("dlna", &dev.name, "dlna-renderer", &mut used);
         push_sink_header(&mut out, "dlna", &id, &dev.name, dev.model_name.as_deref());
         out.push_str(&format!(
@@ -706,10 +779,16 @@ pub fn render_discovery_toml(
     out
 }
 
+/// Leaves room for the prefix and number of an id within `MAX_PLAYER_ID_LEN`.
+const MAX_SLUG_BYTES: usize = 80;
+
 fn slugify(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = true;
     for ch in raw.chars() {
+        if out.len() >= MAX_SLUG_BYTES {
+            break;
+        }
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
             prev_dash = false;
@@ -722,9 +801,18 @@ fn slugify(raw: &str) -> String {
 }
 
 fn toml_quote(s: &str) -> String {
-    serde_json::to_string(s)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace('\x7f', "\\u007f")
+    let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    let mut out = String::with_capacity(quoted.len());
+    for ch in quoted.chars() {
+        // JSON leaves these as they are. Terminals act on them, and TOML does not
+        // allow the first.
+        if ch.is_control() {
+            out.push_str(&format!("\\u{:04x}", u32::from(ch)));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn init_tracing(log_level: Option<&str>) {
@@ -740,13 +828,13 @@ fn init_tracing(log_level: Option<&str>) {
             )
         }
     };
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-}
-
-fn default_data_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".vibecast"))
-        .unwrap_or_else(|| PathBuf::from(".vibecast"))
+    // `discover` prints its result on stdout, so logs must not go there.
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        // Reporting a failed log write would panic once the terminal is gone.
+        .log_internal_errors(false)
+        .init();
 }
 
 #[cfg(test)]
@@ -808,5 +896,108 @@ mod tests {
         assert_eq!(parsed.sinks[0].id(), "sonos-office");
         assert_eq!(parsed.sinks[1].id(), "sonos-office-2");
         parsed.validate().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_terminal_hangup_starts_the_shutdown() {
+        let mut signals = ShutdownSignals::install().unwrap();
+        if signals.hangup.is_none() {
+            return; // the test run itself ignores SIGHUP
+        }
+        let pid = std::process::id().to_string();
+        std::process::Command::new("kill")
+            .args(["-HUP", &pid])
+            .status()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), signals.recv())
+            .await
+            .expect("SIGHUP is a shutdown signal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hangup_is_left_alone_only_when_it_is_ignored() {
+        let status = |mask: &str| format!("Name:\tx\nSigIgn:\t{mask}\nSigCgt:\t0\n");
+        assert!(hangup_ignored(Some(&status("0000000000001001")), true));
+        assert!(!hangup_ignored(Some(&status("0000000000001000")), false));
+        assert!(!hangup_ignored(None, true));
+        assert!(hangup_ignored(None, false));
+    }
+
+    #[test]
+    fn discovered_labels_always_make_a_valid_config() {
+        let device = |name: String, model: &str| DiscoveredSonosDevice {
+            name,
+            model_name: Some(model.to_string()),
+            host: "192.168.1.50".into(),
+            room_name: None,
+            udn: String::new(),
+        };
+        let toml = render_discovery_toml(
+            &[
+                device("a".repeat(300), "One\nTwo\u{85}"),
+                device("\u{1F50A}".repeat(80), &"m".repeat(300)),
+                device("\n".into(), "\t"),
+            ],
+            &[],
+            &[],
+        );
+        let parsed: AudioDaemonConfig = toml::from_str(&toml).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.sinks.len(), 3);
+    }
+
+    #[test]
+    fn devices_the_daemon_would_reject_are_not_printed() {
+        let sonos = |host: &str| DiscoveredSonosDevice {
+            name: "S".into(),
+            model_name: None,
+            host: host.into(),
+            room_name: None,
+            udn: String::new(),
+        };
+        let dlna = |host: &str| DiscoveredDlnaDevice {
+            name: "D".into(),
+            description_url: format!("http://{host}/desc.xml"),
+            model_name: None,
+            device_id: "d".into(),
+            manufacturer: None,
+        };
+        let toml = render_discovery_toml(
+            &[sonos("169.254.3.4"), sonos("192.168.1.50")],
+            &[dlna("169.254.3.4"), dlna("192.168.1.51")],
+            &[],
+        );
+        let parsed: AudioDaemonConfig = toml::from_str(&toml).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.sinks.len(), 2);
+    }
+
+    #[test]
+    fn quoted_values_hold_no_raw_control_characters() {
+        let raw = "a\u{1b}\u{7f}\u{9b}31m\u{e5}\"";
+        let quoted = toml_quote(raw);
+        assert!(!quoted.chars().any(char::is_control), "{quoted:?}");
+        let parsed: BTreeMap<String, String> = toml::from_str(&format!("v = {quoted}")).unwrap();
+        assert_eq!(parsed["v"], raw);
+    }
+
+    #[test]
+    fn a_stuck_blocking_call_does_not_hold_up_the_exit() {
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        block_on_bounded(async {
+            let (running, runs) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = running.send(());
+                let _ = stuck.recv_timeout(Duration::from_secs(30));
+            });
+            runs.await?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        drop(release);
     }
 }

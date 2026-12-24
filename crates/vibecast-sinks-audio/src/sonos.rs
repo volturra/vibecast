@@ -1,4 +1,4 @@
-//! Direct Sonos UPnP SOAP audio sink (parity with `cast_audio_lab/sonos.py`).
+//! Direct Sonos UPnP SOAP audio sink.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -10,8 +10,8 @@ use tokio::task::JoinHandle;
 use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload};
 
 use crate::state::{
-    validate_sink_media_url, validate_target_host, AudioBackend, PlaybackSnapshot, SinkMetadata,
-    StatusCallback,
+    validate_sink_media_url, validate_target_host, AudioBackend, PlaybackSnapshot, SinkError,
+    SinkMetadata, StatusCallback,
 };
 use crate::upnp::{
     cancel_upnp_polling, current_upnp_snapshot, read_upnp_volume, set_upnp_volume,
@@ -113,12 +113,12 @@ impl AudioBackend for SonosSink {
         self.state.lock().unwrap().callback = Some(cb);
     }
 
-    async fn read_volume(&self) -> Result<Option<(f64, bool)>, String> {
-        read_upnp_volume(&self.http, &self.rc_url()).await.map(Some)
+    async fn read_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
+        Ok(Some(read_upnp_volume(&self.http, &self.rc_url()).await?))
     }
 
-    async fn set_volume(&self, level: f64, muted: bool) -> Result<(), String> {
-        set_upnp_volume(&self.http, &self.rc_url(), level, muted).await
+    async fn set_volume(&self, level: f64, muted: bool) -> Result<(), SinkError> {
+        Ok(set_upnp_volume(&self.http, &self.rc_url(), level, muted).await?)
     }
 
     async fn load(
@@ -129,7 +129,7 @@ impl AudioBackend for SonosSink {
         autoplay: bool,
         start_time: f64,
         metadata: SinkMetadata,
-    ) -> Result<(), String> {
+    ) -> Result<(), SinkError> {
         let valid_url = validate_sink_media_url(url, self.allow_loopback)?;
         let _guard = self.cmd_lock.lock().await;
         cancel_upnp_polling(&self.poll_task).await;
@@ -167,7 +167,7 @@ impl AudioBackend for SonosSink {
         Ok(())
     }
 
-    async fn play(&self) -> Result<(), String> {
+    async fn play(&self) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
         upnp_play_common(
             &self.http,
@@ -176,15 +176,16 @@ impl AudioBackend for SonosSink {
             &self.poll_task,
             SONOS_PROFILE,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
-    async fn pause(&self) -> Result<(), String> {
+    async fn pause(&self) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
-        upnp_pause_common(&self.http, &self.av_url(), &self.state).await
+        Ok(upnp_pause_common(&self.http, &self.av_url(), &self.state).await?)
     }
 
-    async fn seek(&self, position: f64) -> Result<(), String> {
+    async fn seek(&self, position: f64) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
         upnp_seek_common(
             &self.http,
@@ -193,10 +194,11 @@ impl AudioBackend for SonosSink {
             position,
             &self.state,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
-    async fn stop(&self) -> Result<(), String> {
+    async fn stop(&self) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
         upnp_stop_common(
             &self.http,
@@ -204,7 +206,8 @@ impl AudioBackend for SonosSink {
             &self.state,
             &self.poll_task,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     async fn shutdown(&self) {
@@ -317,6 +320,7 @@ mod tests {
                 album: "Album".into(),
                 artwork_url: String::new(),
                 duration: Some(180.0),
+                live: false,
             },
         )
         .await

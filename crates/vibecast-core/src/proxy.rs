@@ -2430,4 +2430,14 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, bytes::Bytes::from_static(b"2345"));
     }
+
+    #[test]
+    fn to_payload_carries_the_artist_and_album() {
+        let mut media = PlaybackMedia::new("s", Vec::new(), StreamType::Buffered);
+        media.artist = Some("Artist".into());
+        media.album_name = Some("Album".into());
+        let payload = serde_json::to_value(to_payload(&media)).unwrap();
+        assert_eq!(payload["artist"], "Artist");
+        assert_eq!(payload["albumName"], "Album");
+    }
 }

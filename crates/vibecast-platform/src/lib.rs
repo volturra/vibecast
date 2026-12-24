@@ -17,6 +17,7 @@
 mod auth;
 mod config;
 mod manager;
+mod overrides;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -65,6 +66,7 @@ pub use config::{
     DeviceConfig, NetworkConfig, VolumeConfig,
 };
 pub use manager::{PlayerObserver, PlayerStarted};
+pub use overrides::{default_data_dir, ConfigOverrides};
 pub use vibecast_core::{
     base_mime, infer_container, is_audio_mime, is_video_mime, MediaPipeline, MediaProcessError,
     MediaProcessor, ProcessingContext, ProfileNegotiator,
