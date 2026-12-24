@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import json
 import os
 import re
-import stat
 import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 _CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+
+DEFAULT_MODEL = "SHIELD Android TV"
 
 DEFAULT_WG_ADDRESS = "10.0.0.1/32"
 DEFAULT_WG_CLIENT_IP = DEFAULT_WG_ADDRESS.split("/", 1)[0]
@@ -23,7 +25,29 @@ LISTEN_HOST = "0.0.0.0"
 CONNECTION_NAMESPACE = "urn:x-cast:com.google.cast.tp.connection"
 DEVICE_AUTH_NAMESPACE = "urn:x-cast:com.google.cast.tp.deviceauth"
 DISCOVERY_NAMESPACE = "urn:x-cast:com.google.cast.receiver.discovery"
+MULTIZONE_NAMESPACE = "urn:x-cast:com.google.cast.multizone"
 RECEIVER_NAMESPACE = "urn:x-cast:com.google.cast.receiver"
+
+# Lone surrogates too: the console cannot encode them.
+_CONSOLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
+def sanitize_console(text: str) -> str:
+    """Escape what captured text could do to the terminal it is printed on."""
+    return _CONSOLE_CONTROL_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
+
+
+def json_text(value: Any, *, indent: int | None = None) -> str:
+    """Serialize captured data to JSON that UTF-8 can encode.
+
+    Captured strings can hold lone surrogates; those texts come out ASCII-escaped.
+    """
+    text = json.dumps(value, ensure_ascii=False, default=str, indent=indent)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(value, default=str, indent=indent)
+    return text
 
 
 def validate_upstream(upstream: str, upstream_port: int) -> tuple[str, int]:
@@ -91,21 +115,28 @@ def parse_upstream_spec(spec: str, default_port: int = 8009) -> tuple[str, int]:
     return parse_host_port(spec, require_port=False, default_port=default_port)
 
 
-def _harden_dir_fd(target: Path, *, check_owner: bool) -> None:
-    """Verify ``target`` is a real directory (no symlink race) and ``fchmod(0o700)``."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+def normalize_device_id(device_id: str) -> str:
+    """``device_id`` without dashes, as mDNS advertises it."""
+    return device_id.replace("-", "")
+
+
+def _open_dir(target: Path) -> int:
+    """Open the directory ``target`` without following a symlink."""
     try:
-        fd = os.open(target, flags)
+        return os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise OSError(f"refusing to use symlink directory: {target}") from exc
         if exc.errno == errno.ENOTDIR:
             raise NotADirectoryError(f"expected directory at {target}") from exc
         raise
+
+
+def _harden_dir_fd(target: Path, *, check_owner: bool) -> None:
+    """Verify ``target`` is a real directory (no symlink race) and ``fchmod(0o700)``."""
+    fd = _open_dir(target)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise NotADirectoryError(f"expected directory at {target}")
         if check_owner and st.st_uid != os.geteuid():
             raise PermissionError(f"directory {target} is not owned by uid {os.geteuid()}")
         os.fchmod(fd, 0o700)
@@ -122,46 +153,25 @@ def ensure_private_dir(path: Path, *, chmod_existing: bool = False) -> None:
     its mode to ``0700``.
     """
     target = Path(path)
-    use_dirfd = hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
     if target.is_symlink():
         raise OSError(f"refusing to use symlink directory: {target}")
     if target.exists():
         if not target.is_dir():
             raise NotADirectoryError(f"expected directory at {target}")
         if chmod_existing:
-            if use_dirfd:
-                _harden_dir_fd(target, check_owner=True)
-            else:
-                st = target.stat()
-                if st.st_uid != os.geteuid():
-                    raise PermissionError(f"directory {target} is not owned by uid {os.geteuid()}")
-                os.chmod(target, 0o700)
-        elif use_dirfd:
+            _harden_dir_fd(target, check_owner=True)
+        else:
             # Verify via dirfd without changing mode of existing shared dirs.
-            try:
-                fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise OSError(f"refusing to use symlink directory: {target}") from exc
-                if exc.errno == errno.ENOTDIR:
-                    raise NotADirectoryError(f"expected directory at {target}") from exc
-                raise
-            os.close(fd)
+            os.close(_open_dir(target))
         return
     target.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if use_dirfd:
-        _harden_dir_fd(target, check_owner=False)
-    else:
-        os.chmod(target, 0o700)
+    _harden_dir_fd(target, check_owner=False)
 
 
 def open_private_append(path: Path) -> TextIO:
     """Open ``path`` for line-buffered UTF-8 append with mode ``0600`` (no symlinks)."""
     target = Path(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(target, flags, 0o600)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     try:
         os.fchmod(fd, 0o600)
     except Exception:

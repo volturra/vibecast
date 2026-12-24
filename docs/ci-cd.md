@@ -8,7 +8,7 @@ in separate workflows so they never entangle.
 
 | Workflow | File | Triggers | Purpose |
 | --- | --- | --- | --- |
-| **CI** | `.github/workflows/ci.yml` | `pull_request`; `push` to `main` | Format, lint, test, MSRV, supply chain, Android, Docker recipe. Path-filtered. |
+| **CI** | `.github/workflows/ci.yml` | `pull_request`; `push` to `main` | Format, lint, test, MSRV, supply chain, Android, Kodi add-on, dev tools, Docker recipe. Path-filtered. |
 | **Release** | `.github/workflows/release.yml` | `push` to `main` (via release-please) | Build + publish binaries, APK, container images, and the Homebrew formula. |
 | **Security audit** | `.github/workflows/audit.yml` | weekly `schedule`; `workflow_dispatch` | Re-run `cargo deny check advisories bans` independent of code changes. |
 
@@ -17,7 +17,7 @@ current by Dependabot (`.github/dependabot.yml`: cargo, github-actions, gradle).
 
 ### CI details
 
-A `changes` job (`dorny/paths-filter`) computes three booleans that gate the
+A `changes` job (`dorny/paths-filter`) computes the booleans that gate the
 rest, so unrelated edits skip irrelevant work:
 
 - **rust** — `crates/**`, `vendor/**`, `Cargo.*`, `deny.toml`, `rustfmt.toml`,
@@ -27,13 +27,17 @@ rest, so unrelated edits skip irrelevant work:
   it. Docs-only, Kodi-only, and other non-code changes skip Android. (We can't
   cleanly exclude `vibecast-cli` here: dorny/paths-filter ORs its patterns, so a
   `!exclude` would match nearly everything.)
+- **kodi** — `kodi/**`. `service.py` and `protocol.py` also count as **rust**, because
+  a bridge test compares them with the wire protocol.
+- **tools** — `tools/**`, `vendor/**`, `Cargo.toml`, `Cargo.lock`,
+  `rust-toolchain.toml` and the crates behind the Python bindings of `tools/capture`.
 - **docker** — `Dockerfile`, `docker/**`, `.dockerignore` only (the release
   image is built from prebuilt binaries; the Rust jobs already prove the code
   compiles).
 
 Jobs: `fmt-clippy`, `test` (matrix: ubuntu + macos; nextest + doctests, JUnit
 artifact), `msrv` (build on 1.87), `deny`, `android` (Gradle assemble + Android
-Lint + ktlint + detekt), `docker-build` (from-source image, amd64, no push).
+Lint + ktlint + detekt), `kodi` and `tools` (Python unit tests), `docker-build` (from-source image, amd64, no push).
 
 `ci-success` is an always-run aggregate gate that fails if any needed job
 failed/was cancelled (a legitimately *skipped* job counts as success).

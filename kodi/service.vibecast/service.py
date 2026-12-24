@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import math
+import mimetypes
 import os
 import queue
 import re
@@ -10,7 +13,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode, urlparse, urlunparse
+from urllib.parse import unquote, urlparse, urlsplit, urlunparse
 
 import websocket
 import xbmc
@@ -19,13 +22,15 @@ import xbmcgui
 import xbmcvfs
 
 from protocol import (
-    PLAYBACK_MESSAGE_TYPES,
     SETTINGS_SNAPSHOT,
     SETTINGS_UPDATE_RESULT,
     ProtocolError,
     decode_server_message,
+    error_message,
     registration_message,
-    stream_request_headers,
+    request_headers,
+    state_message,
+    volume_message,
 )
 from settings_model import SettingsCatalog
 from settings_ui import AppSettingsDialog
@@ -58,35 +63,82 @@ BRIDGE_PROXY_PATHS = ("/license/", "/manifest/")
 BRIDGE_MEDIA_PATH = re.compile(r"/media/[0-9a-f]{32}/b[0-9]+")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
+UNKNOWN_MIME_TYPE = "application/octet-stream"
+# Kodi expands these audio and video types, and files with these endings. For disc
+# images, it opens what they contain.
+PLAYLIST_MIME_TYPES = {
+    "audio/x-pn-realaudio",
+    "audio/scpls",
+    "audio/x-scpls",
+    "video/x-ms-asf",
+    "video/x-ms-asx",
+    "video/x-ms-wax",
+    "video/x-ms-wfs",
+    "video/x-ms-wma",
+    "video/x-ms-wmv",
+    "video/x-ms-wvx",
+}
+PLAYLIST_ENDINGS = (
+    ".asx",
+    ".b4s",
+    ".bdmv",
+    ".cue",
+    ".ifo",
+    ".img",
+    ".iso",
+    ".m3u",
+    ".nrg",
+    ".pls",
+    ".pxml",
+    ".ram",
+    ".strm",
+    ".udf",
+    ".url",
+    ".wax",
+    ".wpl",
+    ".wvx",
+    ".xsp",
+    ".xspf",
+)
+
+
+def _kodi_url(url: str) -> str | None:
+    """`url` in the form to give to Kodi, or None if it is not an HTTP URL. Kodi
+    would open any protocol it knows, such as plugin:// or smb://, and takes what
+    follows a "|" for options of its request."""
+    if not url.lower().startswith(("http://", "https://")):
+        return None
+    return url.replace("|", "%7C")
+
+
+def _url_host(host: str) -> str:
+    """`host` as a URL needs it: an IPv6 address in brackets."""
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+def _is_kodi_playlist(url: str) -> bool:
+    # Kodi ends the file name at any ";" too.
+    parts = urlsplit(url).path.split(";")
+    return any(unquote(part).lower().endswith(PLAYLIST_ENDINGS) for part in parts)
+
+
 COMMAND_TICK_SECONDS = 0.1
+# Shorter than the wait for the websocket thread in stop().
+CONNECT_TIMEOUT_SECONDS = 4.0
 STATE_REPORT_INTERVAL_SECONDS = 1.0
 SEEK_COMMAND_DEBOUNCE_SECONDS = 0.25
 SEEK_SETTLE_REPORT_SECONDS = 0.4
 NEWEST_ITEM_TIMEOUT_SECONDS = 30.0
+MAX_SETTING_SECONDS = 3600.0
 
 
 def log(message: str, level: int = xbmc.LOGINFO) -> None:
     xbmc.log(f"[{ADDON_ID}] {message}", level)
 
 
-def _setting_string(addon: xbmcaddon.Addon, key: str, default: str) -> str:
-    getter = getattr(addon, "getSettingString", None)
-    value_raw = getter(key) if callable(getter) else addon.getSetting(key)
-    value = str(value_raw).strip()
-    return value if value else default
-
-
-def _setting_bool(addon: xbmcaddon.Addon, key: str, default: bool) -> bool:
-    getter = getattr(addon, "getSettingBool", None)
-    if callable(getter):
-        return bool(getter(key))
-
-    value = addon.getSetting(key).strip().lower()
-    if value in {"true", "1", "yes", "on"}:
-        return True
-    if value in {"false", "0", "no", "off"}:
-        return False
-    return default
+def _setting_text(addon: xbmcaddon.Addon, key: str, default: str) -> str:
+    """A setting that the user types, or `default` if it was emptied."""
+    return addon.getSettingString(key).strip() or default
 
 
 def _resolve_hdcp_level(value: str, platform: str) -> str | None:
@@ -95,17 +147,9 @@ def _resolve_hdcp_level(value: str, platform: str) -> str | None:
     link, so `auto` assumes the platform's typical link: Android TV devices
     (Shield, CCwGTV) negotiate HDCP 2.2 on essentially every modern TV, and
     other platforms default to the safer 1.4."""
-    if value in ("", "auto"):
+    if value == "auto":
         return "2.2" if platform == "android" else "1.4"
-    if value in ("none", "off", "disabled", "0"):
-        return None
-    normalized = value.strip().lower().removeprefix("v")
-    if normalized in ("1", "1.4"):
-        return "1.4"
-    if normalized in ("2", "2.2", "2_2"):
-        return "2.2"
-    log(f"unknown hdcp_level {value!r}; reporting no HDCP", xbmc.LOGWARNING)
-    return None
+    return None if value == "none" else value
 
 
 #: Resolution presets offered by the max_resolution setting.
@@ -126,40 +170,34 @@ def _resolve_max_resolution(
 
 
 def _enabled_codecs(
-    addon: xbmcaddon.Addon, entries: tuple[tuple[str, str, bool], ...]
+    addon: xbmcaddon.Addon, entries: tuple[tuple[str, str], ...]
 ) -> list[str]:
     """Collect the codec tokens whose toggle is enabled; if everything is
     switched off, fall back to the first (safest) codec."""
     codecs = [
-        token for token, setting_id, default in entries
-        if _setting_bool(addon, setting_id, default)
+        token for token, setting_id in entries if addon.getSettingBool(setting_id)
     ]
     return codecs or [entries[0][0]]
 
 
-VIDEO_CODEC_SETTINGS: tuple[tuple[str, str, bool], ...] = (
-    ("h264", "video_h264", True),
-    ("hevc", "video_hevc", True),
-    ("vp9", "video_vp9", False),
-    ("av1", "video_av1", False),
+VIDEO_CODEC_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("h264", "video_h264"),
+    ("hevc", "video_hevc"),
+    ("vp9", "video_vp9"),
+    ("av1", "video_av1"),
 )
 
-AUDIO_CODEC_SETTINGS: tuple[tuple[str, str, bool], ...] = (
-    ("aac", "audio_aac", True),
-    ("ac3", "audio_ac3", True),
-    ("eac3", "audio_eac3", True),
-    ("opus", "audio_opus", False),
+AUDIO_CODEC_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("aac", "audio_aac"),
+    ("ac3", "audio_ac3"),
+    ("eac3", "audio_eac3"),
+    ("opus", "audio_opus"),
 )
 
 
 def _parse_float(value: str, default: float, *, minimum: float) -> float:
-    try:
-        parsed = float(value)
-    except ValueError:
-        return default
-    if parsed < minimum:
-        return minimum
-    return parsed
+    parsed = _coerce_float(value, default=default)
+    return min(max(parsed, minimum), MAX_SETTING_SECONDS)
 
 
 def _parse_port(value: str, default: int) -> int:
@@ -202,19 +240,13 @@ def _detect_resolution() -> tuple[int, int]:
 
 
 def _coerce_float(value: Any, *, default: float | None = None) -> float | None:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return default
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return default
-        try:
-            return float(stripped)
-        except ValueError:
-            return default
-    return default
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
 
 
 def _coerce_str(value: Any) -> str | None:
@@ -224,6 +256,17 @@ def _coerce_str(value: Any) -> str | None:
     if not stripped:
         return None
     return stripped
+
+
+def _coerce_url(value: Any) -> str | None:
+    url = _coerce_str(value)
+    if url is None:
+        return None
+    try:
+        _ = urlparse(url).port
+    except ValueError:
+        return None
+    return url
 
 
 @dataclass(slots=True, frozen=True)
@@ -248,22 +291,24 @@ class ServiceConfig:
     hdcp_level: str | None
 
     @classmethod
-    def from_addon(cls, addon: xbmcaddon.Addon) -> ServiceConfig:
-        host = _setting_string(addon, "server_host", "127.0.0.1")
-        port = _parse_port(_setting_string(addon, "server_port", "8010"), 8010)
-        use_tls = _setting_bool(addon, "use_tls", False)
+    def from_addon(
+        cls, addon: xbmcaddon.Addon, screen: tuple[int, int]
+    ) -> ServiceConfig:
+        host = _setting_text(addon, "server_host", "127.0.0.1")
+        port = _parse_port(_setting_text(addon, "server_port", "8010"), 8010)
+        use_tls = addon.getSettingBool("use_tls")
         reconnect_seconds = _parse_float(
-            _setting_string(addon, "reconnect_seconds", "2.0"),
+            addon.getSettingString("reconnect_seconds"),
             2.0,
             minimum=0.2,
         )
         ping_timeout = _parse_float(
-            _setting_string(addon, "ping_timeout", "10.0"),
+            addon.getSettingString("ping_timeout"),
             10.0,
             minimum=1.0,
         )
         ping_interval = _parse_float(
-            _setting_string(addon, "ping_interval", "20.0"),
+            addon.getSettingString("ping_interval"),
             20.0,
             minimum=1.0,
         )
@@ -271,22 +316,20 @@ class ServiceConfig:
             ping_interval = ping_timeout + 1.0
 
         # Player identity + capabilities: auto-detect, overridable in settings.
-        detected_width, detected_height = _detect_resolution()
-        platform = _setting_string(addon, "platform", "auto")
-        if platform in ("", "auto"):
+        platform = addon.getSettingString("platform")
+        if platform == "auto":
             platform = _detect_platform()
         max_width, max_height = _resolve_max_resolution(
-            _setting_string(addon, "max_resolution", "auto"),
-            detected_width,
-            detected_height,
+            addon.getSettingString("max_resolution"),
+            *screen,
         )
         video_codecs = _enabled_codecs(addon, VIDEO_CODEC_SETTINGS)
         audio_codecs = _enabled_codecs(addon, AUDIO_CODEC_SETTINGS)
-        widevine_level = _setting_string(addon, "widevine_level", "auto")
-        if widevine_level in ("", "auto"):
+        widevine_level = addon.getSettingString("widevine_level")
+        if widevine_level == "auto":
             widevine_level = "L1" if platform == "android" else "L3"
         hdcp_level = _resolve_hdcp_level(
-            _setting_string(addon, "hdcp_level", "auto"), platform
+            addon.getSettingString("hdcp_level"), platform
         )
 
         return cls(
@@ -296,20 +339,16 @@ class ServiceConfig:
             reconnect_seconds=reconnect_seconds,
             ping_interval=ping_interval,
             ping_timeout=ping_timeout,
-            rewrite_loopback_urls=_setting_bool(
-                addon,
-                "rewrite_loopback_urls",
-                True,
-            ),
-            show_notifications=_setting_bool(addon, "show_notifications", True),
-            debug_logging=_setting_bool(addon, "debug_logging", False),
-            player_name=_setting_string(addon, "player_name", "Kodi"),
+            rewrite_loopback_urls=addon.getSettingBool("rewrite_loopback_urls"),
+            show_notifications=addon.getSettingBool("show_notifications"),
+            debug_logging=addon.getSettingBool("debug_logging"),
+            player_name=_setting_text(addon, "player_name", "Kodi"),
             platform=platform,
             max_width=max_width or 1920,
             max_height=max_height or 1080,
-            video_codecs=video_codecs or ["h264"],
-            audio_codecs=audio_codecs or ["aac"],
-            hdr_enabled=_setting_bool(addon, "hdr", False),
+            video_codecs=video_codecs,
+            audio_codecs=audio_codecs,
+            hdr_enabled=addon.getSettingBool("hdr"),
             widevine_level=widevine_level,
             hdcp_level=hdcp_level,
         )
@@ -317,7 +356,7 @@ class ServiceConfig:
     @property
     def ws_url(self) -> str:
         scheme = "wss" if self.use_tls else "ws"
-        return f"{scheme}://{self.host}:{self.port}/player"
+        return f"{scheme}://{_url_host(self.host)}:{self.port}/player"
 
 
 class VibecastPlayer(xbmc.Player):
@@ -359,6 +398,9 @@ class VibecastMonitor(xbmc.Monitor):
         super().__init__()
         self._service = service
 
+    def onSettingsChanged(self) -> None:  # noqa: N802
+        self._service.enqueue_settings_changed()
+
     def onNotification(self, sender: str, method: str, _data: str) -> None:  # noqa: N802
         if method == "Application.OnVolumeChanged":
             self._service.enqueue_volume_changed()
@@ -371,7 +413,10 @@ class VibecastMonitor(xbmc.Monitor):
 class VibecastService:
     def __init__(self) -> None:
         self._addon = xbmcaddon.Addon(id=ADDON_ID)
-        self._config = ServiceConfig.from_addon(self._addon)
+        # Detected once: playback can switch the display mode, which must not look
+        # like a changed setting.
+        self._screen = _detect_resolution()
+        self._config = ServiceConfig.from_addon(self._addon, self._screen)
         self._player_id = self._ensure_player_id()
         self._settings_catalog = SettingsCatalog()
         self._settings_dialog: AppSettingsDialog | None = None
@@ -388,7 +433,11 @@ class VibecastService:
         self._ws: websocket.WebSocketApp | None = None
         self._ws_connected = False
         self._ws_thread: threading.Thread | None = None
+        # Host and port of the latest connection attempt.
+        self._ws_endpoint = ""
         self._last_ws_error: str | None = None
+        # So that attempts that fail in the same way are logged once.
+        self._logged_ws_error: str | None = None
         self._connection_state = CONNECTION_STATE_STARTING
 
         self._active_session_id: str | None = None
@@ -413,6 +462,11 @@ class VibecastService:
         self._newest_due_at: float | None = None
         # Whether the newest item plays, so that pause() toggles it.
         self._newest_started = False
+        # Identifies the check for inputstream.adaptive that the newest load waits for.
+        self._inputstream_check: object | None = None
+        self._inputstream_lock = threading.Lock()
+        # Kodi opened an item that this add-on did not start.
+        self._other_item_opened = False
         self._active_media: dict[str, Any] | None = None
         self._stream_queue: deque[dict[str, Any]] = deque()
         self._command_queue: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -429,6 +483,8 @@ class VibecastService:
         self._last_known_time = 0.0
         self._last_known_duration: float | None = None
         self._next_state_report_at = 0.0
+        # The latest volume report that this connection sent.
+        self._last_volume_report: dict[str, Any] | None = None
 
         self._deferred_seek_session_id: str | None = None
         self._deferred_seek_position: float | None = None
@@ -449,6 +505,10 @@ class VibecastService:
 
     def stop(self) -> None:
         self._stop_event.set()
+        # Without this add-on, no sender could stop the item.
+        self._handle_stop({"sessionId": self._active_session_id})
+        if self._opening_items and not self._player.isPlaying():
+            self._player.stop()
         if self._settings_dialog is not None:
             self._settings_dialog.close()
         self._close_websocket()
@@ -466,9 +526,13 @@ class VibecastService:
         self._ws_thread.start()
 
     def _ws_loop(self) -> None:
+        # Closing the socket does not interrupt a connection attempt.
+        websocket.setdefaulttimeout(CONNECT_TIMEOUT_SECONDS)
         while not self._stop_event.is_set():
+            ws_url = self._config.ws_url
+            self._ws_endpoint = ws_url.split("/")[2]
             ws = websocket.WebSocketApp(
-                self._config.ws_url,
+                ws_url,
                 on_open=self._on_ws_open,
                 on_message=self._on_ws_message,
                 on_error=self._on_ws_error,
@@ -487,8 +551,9 @@ class VibecastService:
                     # refuse a server named by a plain host name.
                     suppress_origin=True,
                 )
-            except (OSError, websocket.WebSocketException) as exc:
-                log(f"websocket loop failed: {exc}", xbmc.LOGWARNING)
+            except (OSError, ValueError, websocket.WebSocketException) as exc:
+                # ValueError: the configured host is not valid in a URL.
+                self._log_ws_error(str(exc))
             finally:
                 with self._ws_lock:
                     if self._ws is ws:
@@ -512,9 +577,10 @@ class VibecastService:
         try:
             with open(path, "r", encoding="utf-8") as handle:
                 existing = handle.read().strip()
-            if existing:
+            # A power loss can leave a file of the right size without its content.
+            if existing and existing.isprintable():
                 return existing
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             pass
         new_id = str(uuid.uuid4())
         try:
@@ -546,7 +612,7 @@ class VibecastService:
             capabilities["hdcpLevel"] = cfg.hdcp_level
         return registration_message(
             self._player_id,
-            cfg.player_name or "Kodi",
+            cfg.player_name,
             capabilities,
         )
 
@@ -556,9 +622,11 @@ class VibecastService:
         # socket whose first frame isn't a valid `register`, so a failed send
         # means the connection is unusable: close it and let the loop reconnect
         # rather than marking it connected and sending reports into the void.
+        ws.sock.settimeout(None)
         try:
             ws.send(json.dumps(self._build_register_frame(), separators=(",", ":")))
-        except (OSError, websocket.WebSocketException) as exc:
+        except (AttributeError, OSError, websocket.WebSocketException) as exc:
+            # AttributeError: the socket closed during the call.
             log(f"failed to send register frame: {exc}", xbmc.LOGWARNING)
             with self._ws_lock:
                 self._last_ws_error = str(exc)
@@ -567,11 +635,12 @@ class VibecastService:
         with self._ws_lock:
             self._ws_connected = True
             self._last_ws_error = None
+        self._logged_ws_error = None
         self._enqueue_internal_event("ws_open")
         if self._config.debug_logging:
             log(
                 f"websocket connected; registered as "
-                f"{self._config.player_name or 'Kodi'} ({self._player_id})",
+                f"{self._config.player_name} ({self._player_id})",
                 xbmc.LOGDEBUG,
             )
 
@@ -580,19 +649,26 @@ class VibecastService:
             return
 
         try:
-            server_message = decode_server_message(message)
+            payload = decode_server_message(message)
         except ProtocolError:
             log("ignoring malformed websocket payload", xbmc.LOGWARNING)
             return
 
-        self._command_queue.put(server_message.payload)
+        # Only this add-on may queue its internal events.
+        if payload["type"].strip() != INTERNAL_EVENT_TYPE:
+            self._command_queue.put(payload)
 
     def _on_ws_error(self, _ws: websocket.WebSocketApp, error: Any) -> None:
         error_text = str(error)
         with self._ws_lock:
             self._last_ws_error = error_text
         self._enqueue_internal_event("ws_error", error=error_text)
-        log(f"websocket error: {error_text}", xbmc.LOGWARNING)
+        self._log_ws_error(error_text)
+
+    def _log_ws_error(self, error_text: str) -> None:
+        if error_text != self._logged_ws_error:
+            self._logged_ws_error = error_text
+            log(f"websocket error: {error_text}", xbmc.LOGWARNING)
 
     def _on_ws_close(
         self,
@@ -610,6 +686,7 @@ class VibecastService:
             "ws_close",
             statusCode=status_code,
             closeMessage=close_message,
+            endpoint=self._ws_endpoint,
         )
         if self._config.debug_logging:
             log(
@@ -638,8 +715,14 @@ class VibecastService:
     def enqueue_open_app_settings(self) -> None:
         self._enqueue_internal_event("open_app_settings")
 
+    def enqueue_settings_changed(self) -> None:
+        self._enqueue_internal_event("settings_changed")
+
     def enqueue_volume_changed(self) -> None:
         self._enqueue_internal_event("volume_changed")
+
+    def enqueue_volume_report(self) -> None:
+        self._enqueue_internal_event("volume_report")
 
     def _handle_command(self, payload: dict[str, Any]) -> None:
         command_type = _coerce_str(payload.get("type"))
@@ -660,8 +743,6 @@ class VibecastService:
         if self._config.debug_logging:
             log(f"command: {command_type}", xbmc.LOGDEBUG)
 
-        if command_type not in PLAYBACK_MESSAGE_TYPES:
-            return
         if command_type == "load":
             self._handle_load(payload)
             return
@@ -691,12 +772,28 @@ class VibecastService:
         if event_name == "ws_close":
             status_code = payload.get("statusCode")
             close_message = payload.get("closeMessage")
-            self._handle_ws_close_event(status_code, close_message)
+            self._handle_ws_close_event(
+                status_code, close_message, payload["endpoint"]
+            )
             return
         if event_name == "open_app_settings":
             self._open_app_settings()
             return
+        if event_name == "app_setting_edited":
+            self._submit_settings_change(
+                payload["appKey"], payload["settingKey"], payload["value"]
+            )
+            return
+        if event_name == "inputstream_checked":
+            self._handle_inputstream_checked(payload)
+            return
+        if event_name == "settings_changed":
+            self._reload_config()
+            return
         if event_name == "volume_changed":
+            self._report_current_volume(only_if_changed=True)
+            return
+        if event_name == "volume_report":
             self._report_current_volume()
             return
         if event_name == "ws_error" and self._config.debug_logging:
@@ -704,22 +801,46 @@ class VibecastService:
             if error_text is not None:
                 log(f"websocket transient error: {error_text}", xbmc.LOGDEBUG)
 
+    def _reload_config(self) -> None:
+        """Apply changed add-on settings. The server learns the address and the
+        capabilities of a player only when it connects, so those need a new
+        connection."""
+        previous = (self._config.ws_url, self._build_register_frame())
+        self._config = ServiceConfig.from_addon(
+            xbmcaddon.Addon(id=ADDON_ID), self._screen
+        )
+        if (self._config.ws_url, self._build_register_frame()) == previous:
+            return
+        if self._superseded and self._config.ws_url == previous[0]:
+            # Reconnecting would evict the other player with this id.
+            return
+        log(f"settings changed; reconnecting to {self._config.ws_url}")
+        if self._superseded:
+            # The websocket thread ended when the other player took over.
+            self._ws_thread.join()
+            self._superseded = False
+            self._start_ws_thread()
+        else:
+            self._close_websocket()
+
     def _handle_ws_open_event(self) -> None:
+        self._last_volume_report = None
         if self._connection_state == CONNECTION_STATE_CONNECTED:
             return
 
         self._connection_state = CONNECTION_STATE_CONNECTED
         self._settings_catalog.set_connected(False)
         self._refresh_settings_dialog()
-        endpoint = f"{self._config.host}:{self._config.port}"
+        endpoint = self._ws_endpoint
         log(f"connected to vibecast player endpoint {endpoint}")
         self._notify(
             f"Connected to vibecast ({endpoint})",
             xbmcgui.NOTIFICATION_INFO,
         )
 
-    def _handle_ws_close_event(self, status_code: Any, close_message: Any) -> None:
-        endpoint = f"{self._config.host}:{self._config.port}"
+    def _handle_ws_close_event(
+        self, status_code: Any, close_message: Any, endpoint: str
+    ) -> None:
         self._settings_catalog.set_connected(False)
         self._refresh_settings_dialog()
         last_error: str | None
@@ -727,10 +848,11 @@ class VibecastService:
             last_error = self._last_ws_error
             self._last_ws_error = None
 
+        # The receiver that owned the session is gone, so no sender could stop it.
+        self._handle_stop({"sessionId": self._active_session_id})
+
         if status_code == CLOSE_CODE_SUPERSEDED:
             self._connection_state = CONNECTION_STATE_DISCONNECTED
-            # No sender can reach this player any more, so nobody could stop it.
-            self._handle_stop({"sessionId": self._active_session_id})
             log(
                 "another player registered this player id; not reconnecting. "
                 "If this add-on profile was copied, delete its player_id file "
@@ -798,7 +920,7 @@ class VibecastService:
                 "Default",
                 "1080i",
             )
-            dialog.bind(self._settings_catalog, self._submit_settings_change)
+            dialog.bind(self._settings_catalog, self._enqueue_app_setting)
             self._settings_dialog = dialog
 
         self._settings_dialog.show()
@@ -807,6 +929,11 @@ class VibecastService:
     def _refresh_settings_dialog(self) -> None:
         if self._settings_dialog is not None:
             self._settings_dialog.refresh()
+
+    def _enqueue_app_setting(self, app_key: str, setting_key: str, value: Any) -> None:
+        self._enqueue_internal_event(
+            "app_setting_edited", appKey=app_key, settingKey=setting_key, value=value
+        )
 
     def _submit_settings_change(
         self,
@@ -880,7 +1007,12 @@ class VibecastService:
 
         with self._state_lock:
             previous_session_id = self._active_session_id
-            if (
+            # The load that this one replaces never reached Kodi, so Kodi reports
+            # no end for it. What that load replaced has been counted.
+            never_opened = self._inputstream_check is not None
+            if never_opened:
+                pass
+            elif (
                 self._player.isPlaying()
                 or previous_session_id is not None
                 or self._expected_stop_session_id is not None
@@ -896,14 +1028,17 @@ class VibecastService:
             else:
                 self._opening_items = 0
             # Load ids restart with each session; 0 matches no load.
-            self._replaced_load_id = (
-                self._active_load_id if previous_session_id == session_id else 0
-            )
+            if previous_session_id != session_id:
+                self._replaced_load_id = 0
+            elif not never_opened:
+                self._replaced_load_id = self._active_load_id
             if previous_session_id is not None and previous_session_id != session_id:
-                self._interrupt_session(previous_session_id)
+                self._interrupt_session(previous_session_id, never_opened=never_opened)
 
             self._active_session_id = session_id
             self._active_load_id = load_id
+            self._inputstream_check = None
+            self._newest_started = False
             self._newest_due_at = None
             self._active_media = media
             self._stream_queue = stream_queue
@@ -926,9 +1061,28 @@ class VibecastService:
         # A sender may change the volume before playback starts, and the
         # receiver must know the level that change is relative to.
         self._report_current_volume()
-        if self._play_next_stream_candidate(session_id):
-            return
+        if not self._play_next_stream_candidate(session_id):
+            self._fail_load(session_id)
 
+    def _handle_inputstream_checked(self, payload: dict[str, Any]) -> None:
+        session_id = payload["sessionId"]
+        with self._state_lock:
+            if self._inputstream_check is not payload["check"]:
+                # A stop or a newer load came first.
+                return
+            self._inputstream_check = None
+
+        if payload["ready"]:
+            started, reason = self._start_stream(
+                session_id, payload["stream"], inputstream_ready=True
+            )
+            if started:
+                return
+            self._log_rejected_stream(reason)
+        if not self._play_next_stream_candidate(session_id):
+            self._fail_load(session_id)
+
+    def _fail_load(self, session_id: str) -> None:
         with self._state_lock:
             self._forget_replaced_items_locked()
         self._report_error(
@@ -964,11 +1118,11 @@ class VibecastService:
             # For an item that is still opening.
             self._autoplay_enabled = True
             pending_seek = self._take_deferred_seek_for_playback_locked(
-                session_id, is_playing
+                session_id, is_playing and self._newest_started
             )
 
         if pending_seek is not None:
-            self._player.seekTime(pending_seek)
+            self._seek_player(pending_seek)
         if should_toggle:
             self._player.pause()
         if pending_seek is None:
@@ -989,11 +1143,11 @@ class VibecastService:
             # For an item that is still opening.
             self._autoplay_enabled = False
             pending_seek = self._take_deferred_seek_for_playback_locked(
-                session_id, is_playing
+                session_id, is_playing and self._newest_started
             )
 
         if pending_seek is not None:
-            self._player.seekTime(pending_seek)
+            self._seek_player(pending_seek)
         if should_toggle:
             self._player.pause()
         if pending_seek is None:
@@ -1034,15 +1188,32 @@ class VibecastService:
             return
 
         with self._state_lock:
-            self._expected_stop_session_id = session_id
-            self._expected_stop_reason = IDLE_REASON_CANCELLED
+            preparing = (
+                self._inputstream_check is not None and self._opening_items == 0
+            )
+            # Kodi is still ending an item of the session that this one interrupted.
+            other_ends = preparing and self._expected_stop_session_id not in (
+                None,
+                session_id,
+            )
+            self._inputstream_check = None
+            if not other_ends:
+                self._expected_stop_session_id = session_id
+                self._expected_stop_reason = IDLE_REASON_CANCELLED
             self._forget_replaced_items_locked()
             self._clear_deferred_seek_locked()
 
         if self._player.isPlaying():
+            # Also if it is the item that ends: Kodi may have opened it only now.
             self._player.stop()
-            return
+            if not other_ends:
+                return
 
+        if preparing and not other_ends:
+            # Kodi has no item whose end it could report.
+            with self._state_lock:
+                self._expected_stop_session_id = None
+                self._expected_stop_reason = None
         self._report_state(
             session_id,
             PLAYER_STATE_IDLE,
@@ -1066,11 +1237,11 @@ class VibecastService:
             if level > 1:
                 level = 1.0
             volume_percent = int(round(level * 100))
-            self._execute_json_rpc("Application.SetVolume", {"volume": volume_percent})
+            self._json_rpc("Application.SetVolume", {"volume": volume_percent})
 
         muted = payload.get("muted")
         if isinstance(muted, bool):
-            self._execute_json_rpc("Application.SetMute", {"mute": muted})
+            self._json_rpc("Application.SetMute", {"mute": muted})
 
         # Confirm the command with the level Kodi reached.
         self._report_current_volume()
@@ -1088,43 +1259,55 @@ class VibecastService:
             if ok:
                 return True
 
-            if self._config.debug_logging:
-                log(f"stream candidate rejected: {error_message}", xbmc.LOGDEBUG)
+            self._log_rejected_stream(error_message)
+
+    def _log_rejected_stream(self, reason: str) -> None:
+        if self._config.debug_logging:
+            log(f"stream candidate rejected: {reason}", xbmc.LOGDEBUG)
 
     def _start_stream(
-        self, session_id: str, stream: dict[str, Any]
+        self,
+        session_id: str,
+        stream: dict[str, Any],
+        *,
+        inputstream_ready: bool = False,
     ) -> tuple[bool, str]:
-        stream_url = _coerce_str(stream.get("url"))
+        """Start `stream`, or first the check that inputstream.adaptive can play it."""
+        stream_url = _coerce_url(stream.get("url"))
         if stream_url is None:
-            return False, "missing stream URL"
+            return False, "missing or malformed stream URL"
 
-        # Kodi takes what follows a "|" for options of its request.
-        stream_url = self._rebase_bridge_url(stream_url, session_id).replace("|", "%7C")
+        stream_url = _kodi_url(self._rebase_bridge_url(stream_url, session_id))
+        if stream_url is None:
+            return False, "not an HTTP URL"
 
         content_type = _coerce_str(stream.get("contentType"))
         protocol, mime_type = self._infer_protocol(stream_url, content_type)
+        if _is_kodi_playlist(stream_url):
+            return False, "playlist files are not supported"
 
         drm = stream.get("drm")
         if protocol is None and isinstance(drm, dict):
-            if mime_type:
+            if content_type and mime_type != UNKNOWN_MIME_TYPE:
                 return False, f"no DRM support for {mime_type}"
             # Kodi cannot play a protected file by itself, so assume DASH.
             protocol, mime_type = "mpd", "application/dash+xml"
-        if protocol is not None and not self._ensure_inputstream(protocol, drm):
-            return False, "inputstream setup failed"
+        if protocol is not None and not inputstream_ready:
+            self._check_inputstream(session_id, stream, protocol, drm)
+            return True, ""
 
         # Headers the stream's CDN requires (e.g. a User-Agent its token is
         # bound to).
-        request_headers = stream_request_headers(stream)
+        headers = request_headers(stream)
         item_url = stream_url
-        if protocol is None and request_headers:
-            item_url = f"{stream_url}|{request_headers}"
+        if protocol is None and headers:
+            item_url = f"{stream_url}|{headers}"
 
         list_item = xbmcgui.ListItem(path=item_url, offscreen=True)
-        if mime_type:
-            list_item.setMimeType(mime_type)
-        # Kodi may look for itself only when the receiver names no type.
-        list_item.setContentLookup(not mime_type)
+        # Kodi would ask the stream's server for a missing type, and open the
+        # entries of a playlist, which can have any protocol it knows.
+        list_item.setMimeType(mime_type)
+        list_item.setContentLookup(False)
         if protocol is not None:
             list_item.setProperty("inputstream", "inputstream.adaptive")
 
@@ -1134,9 +1317,9 @@ class VibecastService:
         self._populate_metadata(list_item, media)
 
         # Kodi 21+ splits manifest and segment headers.
-        if protocol is not None and request_headers:
-            list_item.setProperty("inputstream.adaptive.manifest_headers", request_headers)
-            list_item.setProperty("inputstream.adaptive.stream_headers", request_headers)
+        if protocol is not None and headers:
+            list_item.setProperty("inputstream.adaptive.manifest_headers", headers)
+            list_item.setProperty("inputstream.adaptive.stream_headers", headers)
 
         if isinstance(drm, dict):
             success, reason = self._configure_drm(list_item, drm, session_id)
@@ -1160,6 +1343,44 @@ class VibecastService:
                 self._newest_due_at = time.monotonic() + NEWEST_ITEM_TIMEOUT_SECONDS
         self._player.play(item=item_url, listitem=list_item)
         return True, ""
+
+    def _check_inputstream(
+        self, session_id: str, stream: dict[str, Any], protocol: str, drm: Any
+    ) -> None:
+        # In its own thread: it can ask the user and download the Widevine module,
+        # and the service must go on handling commands.
+        check = object()
+        with self._state_lock:
+            self._inputstream_check = check
+            self._newest_started = False
+        # One at a time, so that Kodi shows one Widevine prompt. A stream without DRM
+        # does not wait for the user's answer to it.
+        lock = self._inputstream_lock if drm else contextlib.nullcontext()
+
+        def run() -> None:
+            try:
+                with lock:
+                    if self._inputstream_check is not check:
+                        # Do not ask the user for a load that has ended.
+                        return
+                    ready = self._ensure_inputstream(protocol, drm)
+            except Exception as exc:  # noqa: BLE001 - errors of another add-on
+                log(f"inputstream check failed: {exc}", xbmc.LOGERROR)
+                ready = False
+            if not ready:
+                log("inputstream.adaptive cannot play this stream", xbmc.LOGWARNING)
+            self._command_queue.put(
+                {
+                    "type": INTERNAL_EVENT_TYPE,
+                    "event": "inputstream_checked",
+                    "check": check,
+                    "sessionId": session_id,
+                    "stream": stream,
+                    "ready": ready,
+                }
+            )
+
+        threading.Thread(target=run, name="vibecast-inputstream", daemon=True).start()
 
     def _ensure_inputstream(self, protocol: str, drm: Any) -> bool:
         try:
@@ -1214,22 +1435,15 @@ class VibecastService:
         if drm_system is None:
             return False, "missing DRM system"
 
-        license_url = _coerce_str(drm.get("licenseUrl"))
+        license_url = _coerce_url(drm.get("licenseUrl"))
         if license_url is None:
-            return False, "missing DRM license URL"
+            return False, "missing or malformed DRM license URL"
 
-        license_url = self._rebase_bridge_url(license_url, session_id or "")
+        license_url = _kodi_url(self._rebase_bridge_url(license_url, session_id or ""))
+        if license_url is None:
+            return False, "the DRM license URL is not an HTTP URL"
 
-        headers_value = ""
-        raw_headers = drm.get("headers")
-        if isinstance(raw_headers, dict):
-            clean_headers = {
-                str(key): str(value)
-                for key, value in raw_headers.items()
-                if _coerce_str(key) is not None and _coerce_str(value) is not None
-            }
-            if clean_headers:
-                headers_value = urlencode(clean_headers)
+        headers_value = request_headers(drm)
 
         server_certificate = _coerce_str(drm.get("serverCertificate"))
         audio_robustness = drm.get("audioRobustness")
@@ -1297,11 +1511,9 @@ class VibecastService:
         for image in images:
             if not isinstance(image, dict):
                 continue
-            image_url = _coerce_str(image.get("url"))
+            image_url = _kodi_url(_coerce_str(image.get("url")) or "")
             if image_url is None:
                 continue
-            # As for the stream, Kodi would read request options after a "|".
-            image_url = image_url.replace("|", "%7C")
             list_item.setArt(
                 {
                     "thumb": image_url,
@@ -1316,17 +1528,31 @@ class VibecastService:
     ) -> tuple[str | None, str]:
         """The inputstream.adaptive protocol, or None for a single media file
         that Kodi plays by itself, and the MIME type."""
-        lowered_type = (content_type or "").lower()
+        lowered_type = (content_type or "").partition(";")[0].strip().lower()
         lowered_url = urlparse(stream_url).path.lower()
 
         if "mpegurl" in lowered_type or lowered_url.endswith(".m3u8"):
             return "hls", "application/vnd.apple.mpegurl"
-        if "ms-sstr" in lowered_type or ".ism" in lowered_url:
-            return "ism", "application/vnd.ms-sstr+xml"
         if "dash" in lowered_type or lowered_url.endswith(".mpd"):
             return "mpd", "application/dash+xml"
-        if lowered_type == "application/octet-stream":
-            lowered_type = ""
+        # Servers of Smooth Streaming also have single files below an .ism path.
+        if "ms-sstr" in lowered_type or (
+            re.search(r"\.isml?(/|$)", lowered_url)
+            and (
+                lowered_url.endswith("/manifest")
+                or not lowered_type.startswith(("audio/", "video/"))
+            )
+        ):
+            return "ism", "application/vnd.ms-sstr+xml"
+        if not lowered_type:
+            # Only the file name: guess_type fails on some paths, such as "//[x".
+            file_name = lowered_url.rpartition("/")[2]
+            lowered_type = mimetypes.guess_type(file_name)[0] or ""
+        if (
+            not lowered_type.startswith(("audio/", "video/"))
+            or lowered_type in PLAYLIST_MIME_TYPES
+        ):
+            return None, UNKNOWN_MIME_TYPE
         return None, lowered_type
 
     def _is_active_session(self, session_id: str | None) -> bool:
@@ -1335,11 +1561,20 @@ class VibecastService:
         with self._state_lock:
             return session_id == self._active_session_id
 
-    def _interrupt_session(self, previous_session_id: str) -> None:
-        self._expected_stop_session_id = previous_session_id
-        self._expected_stop_reason = IDLE_REASON_INTERRUPTED
+    def _interrupt_session(
+        self, previous_session_id: str, *, never_opened: bool
+    ) -> None:
+        playing = self._player.isPlaying()
+        if never_opened and (
+            not playing or self._expected_stop_session_id is not None
+        ):
+            # Kodi has no item of this session, or is ending an older session's.
+            playing = False
+        else:
+            self._expected_stop_session_id = previous_session_id
+            self._expected_stop_reason = IDLE_REASON_INTERRUPTED
 
-        if self._player.isPlaying():
+        if playing:
             self._player.stop()
         else:
             self._report_state(
@@ -1355,6 +1590,7 @@ class VibecastService:
                 return
 
             self._active_session_id = None
+            self._inputstream_check = None
             self._forget_replaced_items_locked()
             self._active_media = None
             self._stream_queue.clear()
@@ -1374,53 +1610,54 @@ class VibecastService:
     def _report_error(
         self, session_id: str, code: str, message: str, *, load_id: Any = None
     ) -> None:
-        payload = {
-            "type": "error",
-            "sessionId": session_id,
-            "loadId": self._reported_load_id() if load_id is None else load_id,
-            "code": code,
-            "message": message,
-        }
-        self._send_payload(payload)
+        if load_id is None:
+            load_id = self._reported_load_id()
+        self._send_payload(error_message(session_id, load_id, code, message))
 
-    def _report_current_volume(self) -> None:
-        """Report Kodi's volume for the active session, so the receiver
-        shows the real level and forwards receiver-level volume changes
-        (phone keys, device slider) here."""
+    def _report_current_volume(self, *, only_if_changed: bool = False) -> None:
+        """Report Kodi's volume, so the receiver shows the real level and
+        forwards receiver-level volume changes (phone keys, device slider)
+        here. Also without a session: the receiver keeps sending the volume
+        after a session's media ended."""
         with self._state_lock:
             session_id = self._active_session_id
-        if session_id is None:
-            return
-        result = self._query_json_rpc(
+        result = self._json_rpc(
             "Application.GetProperties", {"properties": ["volume", "muted"]}
         )
-        if result is None:
+        if not isinstance(result, dict):
             return
         volume = _coerce_float(result.get("volume"), default=None)
         muted = result.get("muted")
         if volume is None or not isinstance(muted, bool):
             return
-        self._send_payload(
-            {
-                "type": "volume",
-                "sessionId": session_id,
-                "level": min(max(volume / 100.0, 0.0), 1.0),
-                "muted": muted,
-            }
-        )
+        report = volume_message(session_id, min(max(volume / 100.0, 0.0), 1.0), muted)
+        if only_if_changed and report == self._last_volume_report:
+            return
+        if self._send_payload(report):
+            self._last_volume_report = report
 
     def _report_current_state(self, *, force: bool) -> None:
         with self._state_lock:
             session_id = self._active_session_id
-            state = self._state_hint
-            is_paused = self._is_paused
 
         if session_id is None:
             return
 
-        if self._player.isPlaying():
-            state = PLAYER_STATE_PAUSED if is_paused else PLAYER_STATE_PLAYING
+        state = self._current_player_state()
         self._report_state(session_id, state, force=force)
+
+    def _current_player_state(self) -> str:
+        with self._state_lock:
+            state = self._state_hint
+            is_paused = self._is_paused
+            started = self._newest_started
+
+        if not started:
+            # Kodi can say that it plays an item that it is still opening.
+            return PLAYER_STATE_BUFFERING if state == PLAYER_STATE_PLAYING else state
+        if self._player.isPlaying():
+            return PLAYER_STATE_PAUSED if is_paused else PLAYER_STATE_PLAYING
+        return state
 
     def _report_state(
         self,
@@ -1449,23 +1686,23 @@ class VibecastService:
                 return
             self._last_state_key = state_key
 
-        payload: dict[str, Any] = {
-            "type": "state",
-            "sessionId": session_id,
-            "loadId": self._reported_load_id() if load_id is None else load_id,
-            "playerState": player_state,
-            "currentTime": current_time,
-        }
-        if duration is not None:
-            payload["duration"] = duration
-        if idle_reason is not None:
-            payload["idleReason"] = idle_reason
-
-        self._send_payload(payload)
+        if load_id is None:
+            load_id = self._reported_load_id()
+        self._send_payload(
+            state_message(
+                session_id, load_id, player_state, current_time, duration, idle_reason
+            )
+        )
 
     def _player_metrics(self, player_state: str) -> tuple[float, float | None]:
-        # While an item is being replaced, the player still describes that item.
-        if player_state == PLAYER_STATE_IDLE or self._replaced_items:
+        # While an item is being replaced or opened, the player does not describe it.
+        # Until a seek settles, the player can still be at the old position.
+        if (
+            player_state == PLAYER_STATE_IDLE
+            or self._replaced_items
+            or not self._newest_started
+            or self._deferred_seek_report_at is not None
+        ):
             return self._last_known_time, self._last_known_duration
 
         if not self._player.isPlaying():
@@ -1506,22 +1743,13 @@ class VibecastService:
 
         try:
             ws.send(message)
-        except (OSError, websocket.WebSocketException):
+        except (AttributeError, OSError, websocket.WebSocketException):
+            # AttributeError: the socket closed during the call.
             return False
         return True
 
-    def _execute_json_rpc(self, method: str, params: dict[str, Any]) -> None:
-        payload = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        }
-        xbmc.executeJSONRPC(json.dumps(payload))
-
-    def _query_json_rpc(
-        self, method: str, params: dict[str, Any]
-    ) -> dict[str, Any] | None:
+    def _json_rpc(self, method: str, params: dict[str, Any]) -> Any:
+        """Call Kodi and return its result, or None if it refused the call."""
         payload = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -1531,13 +1759,16 @@ class VibecastService:
         try:
             response = json.loads(xbmc.executeJSONRPC(json.dumps(payload)))
         except (TypeError, ValueError):
+            response = None
+        if not isinstance(response, dict) or "result" not in response:
+            log(f"Kodi refused {method}", xbmc.LOGWARNING)
             return None
-        result = response.get("result") if isinstance(response, dict) else None
-        return result if isinstance(result, dict) else None
+        return response["result"]
 
     def _rebase_bridge_url(self, url: str, session_id: str) -> str:
         """Replace the bridge's own address, which it takes from its bind
-        address, with the one this add-on reaches it at."""
+        address, with the one this add-on reaches it at. In other URLs, replace
+        only a loopback host."""
         if not self._config.rewrite_loopback_urls:
             return url
 
@@ -1554,9 +1785,7 @@ class VibecastService:
         if not replacement_host:
             return url
 
-        netloc_host = replacement_host
-        if ":" in replacement_host and not replacement_host.startswith("["):
-            netloc_host = f"[{replacement_host}]"
+        netloc_host = _url_host(replacement_host)
         scheme = parsed.scheme
         port = parsed.port
         if is_proxied:
@@ -1568,13 +1797,14 @@ class VibecastService:
         rewritten = parsed._replace(scheme=scheme, netloc=netloc_host)
         return urlunparse(rewritten)
 
-    def _coalesce_seek_commands(
+    def _coalesce_commands(
         self, commands: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
+        """Keep only the last one of successive seek or volume commands."""
         reduced: list[dict[str, Any]] = []
         for command in commands:
             command_type = _coerce_str(command.get("type"))
-            if command_type != "seek":
+            if command_type not in ("seek", "volume"):
                 reduced.append(command)
                 continue
 
@@ -1586,12 +1816,19 @@ class VibecastService:
             previous = reduced[-1]
             previous_type = _coerce_str(previous.get("type"))
             previous_session = _coerce_str(previous.get("sessionId"))
-            if previous_type == "seek" and previous_session == session_id:
+            if previous_type == command_type and previous_session == session_id:
                 reduced[-1] = command
                 continue
 
             reduced.append(command)
         return reduced
+
+    def _seek_player(self, position: float) -> None:
+        # Playback can end after the caller checked it; Kodi then raises.
+        try:
+            self._player.seekTime(position)
+        except RuntimeError as exc:
+            log(f"seek failed: {exc}", xbmc.LOGDEBUG)
 
     def _process_deferred_seek(self) -> None:
         now = time.monotonic()
@@ -1609,8 +1846,9 @@ class VibecastService:
                 self._clear_deferred_seek_locked()
             return
 
-        if self._player.isPlaying():
-            self._player.seekTime(position)
+        # An item that is still opening starts at _pending_seek.
+        if self._newest_started and self._player.isPlaying():
+            self._seek_player(position)
 
         with self._state_lock:
             self._deferred_seek_position = None
@@ -1621,8 +1859,6 @@ class VibecastService:
         with self._state_lock:
             report_at = self._deferred_seek_report_at
             session_id = self._active_session_id
-            is_paused = self._is_paused
-            state_hint = self._state_hint
 
         if report_at is None or now < report_at:
             return
@@ -1632,13 +1868,9 @@ class VibecastService:
                 self._deferred_seek_report_at = None
             return
 
-        report_state = state_hint
-        if self._player.isPlaying():
-            report_state = PLAYER_STATE_PAUSED if is_paused else PLAYER_STATE_PLAYING
-
         with self._state_lock:
             self._deferred_seek_report_at = None
-        self._report_state(session_id, report_state, force=True)
+        self._report_state(session_id, self._current_player_state(), force=True)
 
     def _take_deferred_seek_for_playback_locked(
         self, session_id: str | None, is_playing: bool
@@ -1674,7 +1906,7 @@ class VibecastService:
             except queue.Empty:
                 break
 
-        for command in self._coalesce_seek_commands(queued_commands):
+        for command in self._coalesce_commands(queued_commands):
             self._handle_command(command)
 
         self._process_deferred_seek()
@@ -1701,10 +1933,13 @@ class VibecastService:
         self._report_current_state(force=False)
 
     def on_item_opened(self) -> None:
-        """Once Kodi opens the newest item, later callbacks are about it."""
+        """Track whether Kodi opened the newest item, or one started elsewhere."""
         with self._state_lock:
+            self._other_item_opened = self._opening_items == 0
+            if self._other_item_opened:
+                self._newest_started = False
             self._opening_items = max(self._opening_items - 1, 0)
-            if self._opening_items == 0:
+            if self._opening_items == 0 and self._inputstream_check is None:
                 self._forget_older_items_locked()
             elif (
                 self._replaced_items
@@ -1712,23 +1947,39 @@ class VibecastService:
             ):
                 self._opened_replaced_items += 1
 
-    def _plays_newest_item(self) -> bool:
-        """Whether Kodi plays the item last passed to play()."""
+    def _playing_file(self) -> str | None:
         try:
-            return self._player.getPlayingFile() == self._newest_url
+            return self._player.getPlayingFile()
         except RuntimeError:  # nothing is playing
-            return False
+            return None
 
     def on_av_started(self) -> None:
-        plays_newest = self._plays_newest_item()
+        playing_file = self._playing_file()
+        plays_newest = playing_file is not None and playing_file == self._newest_url
+        # This add-on starts only HTTP URLs. Kodi may have opened the user's item
+        # before ours, which then counted as ours.
+        not_cast = playing_file is not None and _kodi_url(playing_file) is None
         with self._state_lock:
             ambiguous_direct_url = (
                 self._opening_items > 0 and self._newest_url in self._replaced_urls
             )
-            if self._opening_items and (not plays_newest or ambiguous_direct_url):
-                # Late, from an item that a newer load is replacing.
+            preparing = self._inputstream_check is not None
+            if (self._opening_items and (not plays_newest or ambiguous_direct_url)) or (
+                preparing and not self._other_item_opened
+            ):
+                # Late, from an item that a newer load is replacing. An item that
+                # the user started ends the cast, also while the load waits.
                 return
             self._forget_older_items_locked()
+            other_item = not_cast or (self._other_item_opened and not plays_newest)
+            self._other_item_opened = False
+
+        if other_item:
+            # The user started it, and Kodi need not report the end of ours.
+            self.on_playback_stopped()
+            return
+
+        with self._state_lock:
             session_id = self._active_session_id
             pending_seek = self._pending_seek
             autoplay_enabled = self._autoplay_enabled
@@ -1745,7 +1996,11 @@ class VibecastService:
             return
 
         if pending_seek > 0 and self._player.isPlaying():
-            self._player.seekTime(pending_seek)
+            self._seek_player(pending_seek)
+            with self._state_lock:
+                self._deferred_seek_report_at = (
+                    time.monotonic() + SEEK_SETTLE_REPORT_SECONDS
+                )
 
         if not autoplay_enabled and self._player.isPlaying():
             self._player.pause()
@@ -1753,19 +2008,18 @@ class VibecastService:
                 self._state_hint = PLAYER_STATE_PAUSED
                 self._is_paused = True
             self._report_state(session_id, PLAYER_STATE_PAUSED, force=True)
-            self.enqueue_volume_changed()
+            self.enqueue_volume_report()
             return
 
         self._report_state(session_id, PLAYER_STATE_PLAYING, force=True)
         # Queued so it is ordered with volume commands, not raced against them.
-        self.enqueue_volume_changed()
+        self.enqueue_volume_report()
 
     def on_playback_paused(self) -> None:
         with self._state_lock:
             session_id = self._active_session_id
             self._state_hint = PLAYER_STATE_PAUSED
             self._is_paused = True
-            self._clear_deferred_seek_locked()
         if session_id is not None:
             self._report_state(session_id, PLAYER_STATE_PAUSED, force=True)
 
@@ -1774,7 +2028,6 @@ class VibecastService:
             session_id = self._active_session_id
             self._state_hint = PLAYER_STATE_PLAYING
             self._is_paused = False
-            self._clear_deferred_seek_locked()
         if session_id is not None:
             self._report_state(session_id, PLAYER_STATE_PLAYING, force=True)
 
@@ -1807,7 +2060,7 @@ class VibecastService:
             self._clear_active_session(session_id)
 
     def _finish_replacement(self, *, opened: bool = False) -> bool:
-        """Count off an ended item; whether it was one that a newer load replaced."""
+        """Count off an ended item. Return whether a newer load had replaced it."""
         with self._state_lock:
             if self._replaced_items == 0:
                 return False
@@ -1834,9 +2087,12 @@ class VibecastService:
     def _fail_missing_newest_item(self) -> None:
         """Fail the load if nothing plays by `_newest_due_at`. Kodi need not report
         the end of every replaced item, so the newest one's may have been counted
-        as an older one's."""
+        as an older one's. A load that waits for its inputstream check does not fail
+        here: the time allowed starts when Kodi gets its item."""
         with self._state_lock:
             due_at = self._newest_due_at
+            if self._inputstream_check is not None:
+                return
             if due_at is None or time.monotonic() < due_at or self._player.isPlaying():
                 return
             self._forget_older_items_locked()
@@ -1877,7 +2133,17 @@ class VibecastService:
             if session_id is None:
                 # The item was stopped before it opened; this ends it.
                 self._forget_older_items_locked()
+            stopped = (
+                self._expected_stop_session_id == session_id
+                and self._replaced_items == 0
+            )
+            if stopped:
+                self._opening_items = 0
         if session_id is None:
+            return
+        if stopped:
+            # Stopping an item that is still opening ends it with an error.
+            self.on_playback_stopped()
             return
 
         # Kodi reports an error for the item it was opening, or an already-opened
@@ -1887,6 +2153,11 @@ class VibecastService:
                 self._opened_replaced_items -= 1
                 if self._finish_replacement():
                     return
+            if self._inputstream_check is not None:
+                # The newest item has not been passed to Kodi yet.
+                self._opening_items = max(self._opening_items - 1, 0)
+                self._finish_replacement()
+                return
             # It opens items in order, so the error is about the older one.
             if self._opening_items > 1 and self._finish_replacement():
                 self._opening_items -= 1

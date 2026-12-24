@@ -44,7 +44,7 @@ msgid "Use secure WebSocket (wss)"
 msgstr ""
 
 msgctxt "#30006"
-msgid "Rewrite localhost media/license URLs to vibecast host"
+msgid "Use the vibecast host instead of localhost and in vibecast URLs"
 msgstr ""
 
 msgctxt "#30007"
@@ -76,23 +76,7 @@ msgid "Player name (vibecast appends [vibecast])"
 msgstr ""
 
 msgctxt "#30021"
-msgid "Platform (auto, android, linux, macos, windows)"
-msgstr ""
-
-msgctxt "#30022"
-msgid "Max video width (0 = auto-detect)"
-msgstr ""
-
-msgctxt "#30023"
-msgid "Max video height (0 = auto-detect)"
-msgstr ""
-
-msgctxt "#30024"
-msgid "Video codecs (comma separated)"
-msgstr ""
-
-msgctxt "#30025"
-msgid "Audio codecs (comma separated)"
+msgid "Platform"
 msgstr ""
 
 msgctxt "#30026"
@@ -242,4 +226,8 @@ msgstr ""
 
 msgctxt "#30087"
 msgid "HDMI HDCP level"
+msgstr ""
+
+msgctxt "#30088"
+msgid "Auto (assumed from the platform)"
 msgstr ""
