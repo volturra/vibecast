@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::header::{
     ACCEPT_RANGES, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
@@ -568,7 +568,7 @@ impl SsrfSafeProxy {
 /// The path ends in the target's file extension because `ffmpeg` refuses HLS playlists
 /// and segments whose URL lacks a known one. The whole URL ends in `end` instead, because
 /// `mpv` reads any text as a playlist if its URL ends in `.m3u8`, even where the proxy
-/// sees none. `query` ends in `&`, or is empty for the URL of the grant itself.
+/// sees none. `query` ends in a comma, or is empty for the URL of the grant itself.
 fn format_proxy_url(port: u16, token: &str, stream_id: &str, target: &str, query: &str) -> String {
     let extension = url::Url::parse(target.trim())
         .ok()
@@ -587,7 +587,8 @@ fn format_proxy_url(port: u16, token: &str, stream_id: &str, target: &str, query
     format!("http://127.0.0.1:{port}/p/{token}/{stream_id}/media{extension}?{query}end")
 }
 
-/// The query of a proxy URL for `target`.
+/// The query of a proxy URL for `target`, for [`parse_query`]. Commas separate the parameters,
+/// because `ffmpeg` 7.1 and older lose a DASH `BaseURL` that has a `&`, even an escaped one.
 fn target_query(
     rendition: Option<Rendition>,
     representation_id: Option<&str>,
@@ -600,9 +601,17 @@ fn target_query(
         } else {
             CLOSED_RENDITION
         };
-        format!("{name}={}&", r.id)
+        format!("{name}={},", r.id)
     });
-    format!("{}u={encoded}&", rendition.unwrap_or_default())
+    format!("{}u={encoded},", rendition.unwrap_or_default())
+}
+
+/// The decoded parameters of a proxy URL. A comma in a value is escaped.
+fn parse_query(query: &str) -> HashMap<String, String> {
+    query
+        .split(',')
+        .flat_map(|parameter| url::form_urlencoded::parse(parameter.as_bytes()).into_owned())
+        .collect()
 }
 
 /// Percent-encode a target URL for query parameter `u`. DASH template tokens (see
@@ -651,7 +660,7 @@ fn is_dash_template_token(inner: &str) -> bool {
 async fn handle_proxy(
     method: Method,
     Path((token, stream_id, _file)): Path<(String, String, String)>,
-    Query(query): Query<HashMap<String, String>>,
+    RawQuery(query): RawQuery,
     req_headers: HeaderMap,
     State(state): State<Arc<ProxyState>>,
 ) -> Response {
@@ -668,6 +677,7 @@ async fn handle_proxy(
     let Some(grant) = grant else {
         return (StatusCode::FORBIDDEN, "unknown proxy stream grant").into_response();
     };
+    let query = parse_query(query.as_deref().unwrap_or_default());
     let target = query.get("u").unwrap_or(&grant.url);
     if let Err(err) = check_url(target, grant.allow_loopback, &grant.scoped_origins) {
         return (StatusCode::FORBIDDEN, err).into_response();
@@ -3248,7 +3258,7 @@ mod tests {
         let (_proxy, _guard, url) = proxied(routes, Some("sig=x")).await;
         let body = String::from_utf8(fetch(&url).await.1).unwrap();
         assert!(
-            body.contains("%2Fs$Number$.m4s%3Fa%3D1%26b%3D2%26sig%3Dx&amp;end"),
+            body.contains("%2Fs$Number$.m4s%3Fa%3D1%26b%3D2%26sig%3Dx,end"),
             "{body}"
         );
     }
@@ -3382,11 +3392,7 @@ mod tests {
         String::from_utf8_lossy(manifest)
             .split(['"', '\n', '<', '>'])
             .filter_map(|part| url::Url::parse(part).ok())
-            .filter_map(|u| {
-                u.query_pairs()
-                    .find(|(k, _)| k == "u")
-                    .map(|(_, v)| v.to_string())
-            })
+            .filter_map(|u| parse_query(u.query()?).remove("u"))
             .map(|target| url::Url::parse(&target).unwrap())
             .collect()
     }
@@ -3562,7 +3568,7 @@ mod tests {
         // A label of more than 63 characters cannot be looked up.
         let (path, _) = segments[1].split_once('?').unwrap();
         let target = format!("http://{}.test/x.ts", "a".repeat(64));
-        fetch(&format!("{path}?t=1&u={target}&end")).await;
+        fetch(&format!("{path}?t=1,u={target},end")).await;
         assert!(guard.take_lost_segments(), "failed lookup");
         assert!(!guard.take_lost_segments());
     }
@@ -3978,7 +3984,7 @@ mod tests {
         let (header, entry) = body.split_once('\n').unwrap();
         assert_eq!(header, "#EXTM3U");
         assert!(
-            entry.contains("/media?u=") && entry.ends_with("&end"),
+            entry.contains("/media?u=") && entry.ends_with(",end"),
             "{entry}"
         );
     }
@@ -4256,7 +4262,7 @@ mod tests {
             .unwrap();
         // Also the last one of a rendition that may ask for one too many.
         for rendition in ["r=1", "t=1"] {
-            let segment = url.replace("?end", &format!("?{rendition}&end"));
+            let segment = url.replace("?end", &format!("?{rendition},end"));
             assert!(client.get(segment).send().await.is_err());
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(guard.take_lost_segments(), "{rendition}");
@@ -4375,6 +4381,28 @@ mod tests {
             assert!(encoded.starts_with("%24"), "{encoded}");
             assert!(!encoded.contains(['\'', '"']), "{encoded}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_base_url_is_rewritten_without_ampersands() {
+        let mpd = "<MPD><Period><AdaptationSet mimeType=\"audio/mp4\"><Representation id=\"1\">\
+            <BaseURL>a,b.mp4?x=1&amp;y=2,3</BaseURL></Representation></AdaptationSet></Period></MPD>";
+        let routes = vec![
+            ("/m.mpd", "application/dash+xml", mpd.into()),
+            ("/a,b.mp4", "audio/mp4", b"audio".to_vec()),
+        ];
+        let (_proxy, _guard, url) = proxied(routes, None).await;
+        let manifest = fetch(&url).await.1;
+        assert!(!manifest.contains(&b'&'));
+        let target = targets(&manifest).remove(0);
+        assert_eq!(target.path(), "/a,b.mp4");
+        assert_eq!(target.query(), Some("x=1&y=2,3"));
+        let manifest = String::from_utf8(manifest).unwrap();
+        let base = manifest
+            .split(['<', '>'])
+            .find(|part| part.starts_with("http"))
+            .unwrap();
+        assert_eq!(fetch(base).await, (StatusCode::OK, b"audio".to_vec()));
     }
 
     #[test]
