@@ -183,7 +183,11 @@ impl Coordinator {
             repeat_mode: Some(RepeatMode::RepeatOff),
             extended_status: Some(ExtendedStatus {
                 player_state: LOADING_PLAYER_STATE.to_string(),
-                media: Some(media.clone()),
+                // The app's data can be large, and `status.media` has it already.
+                media: Some(MediaInfo {
+                    custom_data: None,
+                    ..media.clone()
+                }),
                 media_session_id: Some(self.media_session_id),
             }),
         }

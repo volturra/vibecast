@@ -37,22 +37,11 @@ pub struct DeviceInfoResponse {
 }
 
 impl DeviceInfoResponse {
-    /// Build a DEVICE_INFO response with Cast-default fields (video output enabled).
-    #[must_use]
-    pub fn new(
-        request_id: i64,
-        device_id: String,
-        device_model: String,
-        friendly_name: String,
-    ) -> Self {
-        Self::with_video_support(request_id, device_id, device_model, friendly_name, true)
-    }
-
     /// Build a DEVICE_INFO response honoring whether the sink supports video out.
     ///
-    /// Keeps parity with `CAP_CAST_CONNECT` and
-    /// `DeviceCapabilities::default().cast_connect_supported`: neither `4101` nor
-    /// `4100` sets the Cast Connect bit (`0x40000`).
+    /// The capability bits are among those of the mDNS `ca` value; a test in
+    /// `vibecast-receiver` compares them. Neither has the Cast Connect bit
+    /// (`0x40000`), and `[device.capabilities]` applies to eureka only.
     #[must_use]
     pub fn with_video_support(
         request_id: i64,

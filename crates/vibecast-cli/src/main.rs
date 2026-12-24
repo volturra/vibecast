@@ -88,6 +88,8 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     init_tracing(args.log_level.as_deref());
     vibecast_platform::install_default_crypto_provider();
+    #[cfg(unix)]
+    vibecast_platform::raise_open_file_limit();
 
     run(args).await
 }

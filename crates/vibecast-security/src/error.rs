@@ -1,14 +1,29 @@
 //! Error type for certificate loading and TLS setup.
 
+impl From<serde_json::Error> for SecurityError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json {
+            line: error.line(),
+            column: error.column(),
+        }
+    }
+}
+
 /// Errors raised while loading certificate material or configuring TLS.
 #[derive(Debug, thiserror::Error)]
 pub enum SecurityError {
     /// Reading the manifest file failed.
     #[error("manifest i/o error: {0}")]
     Io(#[from] std::io::Error),
-    /// The manifest was not valid JSON.
-    #[error("manifest json error: {0}")]
-    Json(#[from] serde_json::Error),
+    /// The manifest was not valid JSON of the expected shape. Only the position
+    /// is kept: `serde_json` quotes the offending value, which may be a key.
+    #[error("manifest JSON is invalid at line {line}, column {column}")]
+    Json {
+        /// Line of the error, starting at 1.
+        line: usize,
+        /// Column of the error.
+        column: usize,
+    },
     /// A manifest field was missing, empty, or otherwise invalid.
     #[error("manifest field `{field}` invalid: {reason}")]
     Manifest {
@@ -26,12 +41,12 @@ pub enum SecurityError {
         #[source]
         source: base64::DecodeError,
     },
-    /// A PEM/DER certificate in the manifest could not be parsed.
-    #[error("certificate parse error in `{field}`: {reason}")]
+    /// A certificate could not be parsed, or is outside its validity window.
+    #[error("invalid certificate in `{field}`: {reason}")]
     Cert {
         /// The offending field name.
         field: &'static str,
-        /// The parse failure detail.
+        /// Why it was rejected.
         reason: String,
     },
     /// The manifest contains no certificate valid at the current time.

@@ -31,12 +31,16 @@ use vibecast_receiver::{
 use vibecast_sdk::{
     DrmCapability, DrmSecurityLevel, DrmSystem, Platform, PlayerCapabilities, Resolution, SinkKind,
 };
-use vibecast_security::{server_config_for_bundle, CertResolver, CertificateBundle};
+use vibecast_security::{
+    server_config_for_bundle, CertResolver, CertificateBundle, ROTATE_BEFORE_EXPIRY_SECS,
+};
 use vibecast_settings::PlayerSettings;
 
 use crate::{CastDeviceCapabilities, IdentityProvider, PlatformError};
 
-const MAX_ROTATION_POLL_SECS: f64 = 86_400.0;
+/// `CertificateStore` replaces a certificate this long before it expires, so checks
+/// must be closer together than that.
+const MAX_ROTATION_POLL_SECS: f64 = ROTATE_BEFORE_EXPIRY_SECS as f64 / 2.0;
 
 /// Facts about a player's receiver, reported to a frontend that owns discovery
 /// (e.g. Android `NsdManager`) so it can advertise the service per player.
@@ -53,6 +57,8 @@ pub struct PlayerStarted {
     pub eureka_http_port: u16,
     /// Cast TXT record key/value pairs.
     pub txt: Vec<(String, String)>,
+    /// App-ID labels to register as DNS-SD subtypes (`_<label>._sub`).
+    pub mdns_subtypes: Vec<String>,
 }
 
 /// Per-player lifecycle callbacks for a frontend that owns discovery
@@ -188,6 +194,26 @@ impl Drop for SpawnPanicGuard {
 }
 
 type RefreshOutput = Result<Option<CertificateBundle>, PlatformError>;
+
+/// The time between rotation checks for the configured seconds.
+fn rotation_poll(configured_secs: f64) -> Duration {
+    if !configured_secs.is_finite() || configured_secs < 1.0 {
+        tracing::warn!(
+            configured_secs,
+            default_secs = 60.0,
+            "invalid network.cert_rotation_poll; using default"
+        );
+        return Duration::from_secs(60);
+    }
+    if configured_secs > MAX_ROTATION_POLL_SECS {
+        tracing::warn!(
+            configured_secs,
+            max_secs = MAX_ROTATION_POLL_SECS,
+            "clamping network.cert_rotation_poll to its maximum"
+        );
+    }
+    Duration::from_secs_f64(configured_secs.min(MAX_ROTATION_POLL_SECS))
+}
 
 struct RotationState {
     retry_backoff_secs: Option<u64>,
@@ -416,27 +442,7 @@ impl PlayerManager {
         mut inproc: mpsc::UnboundedReceiver<InProcControl>,
         shutdown: CancellationToken,
     ) {
-        let raw_poll = self.config.cert_rotation_poll;
-        let secs = if raw_poll.is_finite() && raw_poll >= 1.0 {
-            if raw_poll > MAX_ROTATION_POLL_SECS {
-                tracing::warn!(
-                    configured_secs = raw_poll,
-                    max_secs = MAX_ROTATION_POLL_SECS,
-                    "clamping network.cert_rotation_poll to 24h maximum"
-                );
-                MAX_ROTATION_POLL_SECS
-            } else {
-                raw_poll
-            }
-        } else {
-            tracing::warn!(
-                configured_secs = raw_poll,
-                default_secs = 60.0,
-                "invalid network.cert_rotation_poll; using default"
-            );
-            60.0
-        };
-        let period = Duration::from_secs_f64(secs);
+        let period = rotation_poll(self.config.cert_rotation_poll);
         let mut ticker = tokio::time::interval(period);
         ticker.tick().await; // consume the immediate first tick
         let rotation_notify = self.config.identity_provider.rotation_notify();
@@ -906,6 +912,7 @@ impl PlayerManager {
                 cast_port: receiver.cast_port,
                 eureka_http_port: receiver.eureka_http_port,
                 txt: receiver.txt.clone(),
+                mdns_subtypes: receiver.mdns_subtypes.clone(),
             });
         }
 
@@ -1149,6 +1156,16 @@ fn player_device_id(installation_id: &uuid::Uuid, player_id: &str) -> String {
 mod tests {
     use super::*;
     use vibecast_player_api::{DrmCapabilityPayload, ResolutionPayload};
+
+    #[test]
+    fn rotation_checks_run_more_often_than_certificates_need() {
+        let hour = Duration::from_secs(3600);
+        assert_eq!(rotation_poll(86_400.0), hour / 2);
+        assert_eq!(rotation_poll(300.0), Duration::from_secs(300));
+        for invalid in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(rotation_poll(invalid), Duration::from_secs(60));
+        }
+    }
 
     #[test]
     fn player_device_ids_are_stable_and_installation_scoped() {

@@ -29,15 +29,17 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use vibecast_cast::{namespace as ns, ConnectionHandle, SendStatus, ServerEvent};
+use vibecast_cast::{
+    message::build_string, namespace as ns, ConnectionHandle, SendStatus, ServerEvent,
+};
 use vibecast_messages::{
     extract_request_id, ApplicationStatus, CastNamespace, CloseMessage, ConnectionMessage,
     DeviceInfoResponse, GetDeviceInfoRequest, IdleReason, InvalidRequestResponse,
     LaunchErrorResponse, LaunchRequest, LoadCancelledResponse, LoadFailedResponse, LoadRequest,
-    MediaCategory, MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse, MediaRequest,
-    MediaStatusResponse, MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState,
-    QueueItemIdsResponse, QueueItemsResponse, ReceiverRequest, ReceiverStatus,
-    ReceiverStatusResponse, SetupRequest, SetupResponse, Volume,
+    MediaCategory, MediaInvalidPlayerStateResponse, MediaRequest, MediaStatusResponse,
+    MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState, QueueItemIdsResponse,
+    QueueItemsResponse, ReceiverRequest, ReceiverStatus, ReceiverStatusResponse, SetupRequest,
+    SetupResponse, Volume,
 };
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
 use vibecast_proto::CastMessage;
@@ -61,7 +63,13 @@ use crate::queue::Queue;
 use crate::registry::AppRegistry;
 use vibecast_player_api::ProxyRegistrar;
 
-const RECEIVER_0: &str = "receiver-0";
+const RECEIVER_0: &str = vibecast_cast::PLATFORM_RECEIVER_ID;
+/// Limit for a status that goes to the virtual senders of one connection one by one.
+/// Above it, those that did not ask for it get a single wildcard frame. A LOAD sends
+/// three statuses in quick succession, which must fit into the outbound queue.
+const MAX_SIBLING_BYTES: usize = vibecast_cast::MAX_QUEUED_BYTES / 4;
+/// How long an app's message waits for room in a sender's outbound queue.
+const APP_SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Maximum distinct virtual senders (`source_id`s) accepted from one Cast
 /// connection on a single transport, bounding per-connection status fanout.
 pub(crate) const MAX_SENDERS_PER_CONN_TRANSPORT: usize = 32;
@@ -103,13 +111,26 @@ struct HubSender {
     subscribers: watch::Receiver<Vec<ConnectionHandle>>,
 }
 
+impl HubSender {
+    /// Send `json`, waiting a moment for room, as an app may send more at once
+    /// than the outbound queue holds. A peer that makes none is disconnected, so
+    /// that it cannot hold up the app's callbacks for long.
+    async fn deliver(&self, handle: &ConnectionHandle, dest: &str, namespace: &str, json: &str) {
+        let message = build_string(&self.transport_id, dest, namespace, json.to_owned());
+        let sent = tokio::time::timeout(APP_SEND_WAIT, handle.send(message)).await;
+        if sent.is_err() {
+            tracing::warn!(conn_id = handle.id(), "disconnecting slow peer of an app");
+            handle.disconnect();
+        }
+    }
+}
+
 #[async_trait]
 impl SenderChannel for HubSender {
     async fn send_custom(&self, namespace: &str, data: Value) {
         match &self.bound {
             Some((handle, sender_id)) => {
-                let _ = handle
-                    .send_json(&self.transport_id, sender_id, namespace, &data)
+                self.deliver(handle, sender_id, namespace, &data.to_string())
                     .await;
             }
             None => self.broadcast_custom(namespace, data).await,
@@ -117,11 +138,12 @@ impl SenderChannel for HubSender {
     }
 
     async fn broadcast_custom(&self, namespace: &str, data: Value) {
+        let json = data.to_string();
         let subscribers = self.subscribers.borrow().clone();
         // Together, so one that does not read cannot keep it from the others.
         let sends = subscribers
             .iter()
-            .map(|handle| handle.send_json(&self.transport_id, "*", namespace, &data));
+            .map(|handle| self.deliver(handle, "*", namespace, &json));
         join_all(sends).await;
     }
 
@@ -681,16 +703,19 @@ impl DeviceHub {
             self.handle_platform(handle, message).await;
         } else if self.sessions.contains_key(&destination) {
             self.handle_session_message(handle, message).await;
+        } else if destination == "*" {
+            // Not for one endpoint, so there is no transport to report as closed.
+            tracing::debug!(namespace = ?message.namespace, "ignoring message to every endpoint");
         } else {
             let is_close = message.namespace == ns::CONNECTION
                 && parse_payload(&message)
                     .and_then(|payload| serde_json::from_value::<ConnectionMessage>(payload).ok())
-                    .is_some_and(|msg| matches!(msg, ConnectionMessage::Close(_)));
+                    .is_some_and(|msg| matches!(msg, ConnectionMessage::Close));
             if is_close {
-                tracing::debug!(dest = %destination, "CLOSE for unknown transport");
+                tracing::debug!(dest = ?destination, "CLOSE for unknown transport");
                 return;
             }
-            tracing::debug!(dest = %destination, "message for unknown transport; sending CLOSE");
+            tracing::debug!(dest = ?destination, "message for unknown transport; sending CLOSE");
             let close = CloseMessage::new();
             self.send_to(
                 handle.id(),
@@ -713,10 +738,10 @@ impl DeviceHub {
         let source = message.source_id.clone();
         match message.namespace.as_str() {
             ns::CONNECTION => match serde_json::from_value::<ConnectionMessage>(payload) {
-                Ok(ConnectionMessage::Connect(_)) => {
+                Ok(ConnectionMessage::Connect) => {
                     self.subscribe(conn_id, source, RECEIVER_0.to_string());
                 }
-                Ok(ConnectionMessage::Close(_)) => {
+                Ok(ConnectionMessage::Close) => {
                     self.unsubscribe(|(conn, sender, transport)| {
                         *conn == conn_id && *sender == source && transport == RECEIVER_0
                     });
@@ -728,7 +753,8 @@ impl DeviceHub {
                 if let Ok(request) = serde_json::from_value::<GetDeviceInfoRequest>(payload) {
                     let response = DeviceInfoResponse::with_video_support(
                         request.request_id,
-                        self.identity.device_id.clone(),
+                        // As in the mDNS `id`, and as a real device sends it.
+                        self.identity.device_id.replace('-', ""),
                         self.identity.device_model.clone(),
                         self.identity.friendly_name.clone(),
                         !self.capabilities.is_audio_only(),
@@ -745,9 +771,10 @@ impl DeviceHub {
                 }
             }
             ns::SETUP => {
-                if let Ok(request) = serde_json::from_value::<SetupRequest>(payload) {
+                let request_id = extract_request_id(&payload);
+                if let Ok(SetupRequest::EurekaInfo) = serde_json::from_value(payload) {
                     let response = SetupResponse::ok(
-                        request.request_id,
+                        request_id,
                         self.identity.friendly_name.clone(),
                         self.identity.ssdp_udn.clone(),
                     );
@@ -756,7 +783,7 @@ impl DeviceHub {
                 }
             }
             // At debug: a sender chooses the name and how many it sends.
-            other => tracing::debug!(namespace = %other, "unhandled platform namespace"),
+            other => tracing::debug!(namespace = ?other, "unhandled platform namespace"),
         }
     }
 
@@ -1156,7 +1183,7 @@ impl DeviceHub {
 
         match message.namespace.as_str() {
             ns::CONNECTION => match serde_json::from_value::<ConnectionMessage>(payload) {
-                Ok(ConnectionMessage::Connect(_)) => {
+                Ok(ConnectionMessage::Connect) => {
                     if !self.subscribe(conn_id, source.clone(), transport.clone()) {
                         return;
                     }
@@ -1188,7 +1215,7 @@ impl DeviceHub {
                         sender_id: source,
                     });
                 }
-                Ok(ConnectionMessage::Close(_)) => {
+                Ok(ConnectionMessage::Close) => {
                     let closed = (conn_id, source, transport);
                     self.unsubscribe(|subscription| *subscription == closed);
                 }
@@ -1225,7 +1252,7 @@ impl DeviceHub {
         let request = match MediaRequest::deserialize(&payload) {
             Ok(request) => request,
             Err(_) => {
-                let response = MediaInvalidRequestResponse::new(
+                let response = InvalidRequestResponse::new(
                     extract_request_id(&payload),
                     "Invalid media request",
                 );
@@ -1291,10 +1318,21 @@ impl DeviceHub {
                 tracing::debug!(
                     session_id = %transport,
                     request_id = r.request_id,
-                    position,
+                    ?position,
                     resume_state = ?r.resume_state,
                     "SEEK"
                 );
+                // Without a position a live stream would seek to its live edge,
+                // which no player reports.
+                if position.is_none() && r.resume_state.is_none() {
+                    let response = InvalidRequestResponse::new(
+                        r.request_id,
+                        "SEEK needs currentTime or resumeState",
+                    );
+                    self.send_to(conn_id, transport, source, ns::MEDIA, &response)
+                        .await;
+                    return;
+                }
                 self.seek(
                     transport,
                     Some((conn_id, source)),
@@ -1425,7 +1463,8 @@ impl DeviceHub {
                     {
                         return;
                     }
-                    self.seek(transport, Some((conn_id, source)), r.request_id, pos, None)
+                    let requester = Some((conn_id, source));
+                    self.seek(transport, requester, r.request_id, Some(pos), None)
                         .await;
                 } else {
                     let response = session.coordinator.status_response(r.request_id);
@@ -1456,7 +1495,7 @@ impl DeviceHub {
             return false;
         }
         if media_session_id != session.coordinator.media_session_id {
-            let response = MediaInvalidRequestResponse::new(request_id, "INVALID_MEDIA_SESSION_ID");
+            let response = InvalidRequestResponse::new(request_id, "INVALID_MEDIA_SESSION_ID");
             self.send_to(conn_id, transport, source, ns::MEDIA, &response)
                 .await;
             return false;
@@ -1538,7 +1577,7 @@ impl DeviceHub {
         session_id: &str,
         requester: Option<(u64, &str)>,
         request_id: i64,
-        position: f64,
+        position: Option<f64>,
         resume_state: Option<&str>,
     ) {
         let target_state = match resume_state {
@@ -1547,19 +1586,23 @@ impl DeviceHub {
             // PLAYBACK_UNCHANGED, omitted, and unknown values are seek-only.
             _ => None,
         };
-        let position = position.max(0.0);
+        let position = position.map(|position| position.max(0.0));
         self.transition(session_id, requester, request_id, |coordinator| {
-            coordinator.current_time = position;
+            if let Some(position) = position {
+                coordinator.current_time = position;
+            }
             coordinator.idle_reason = None;
             if let Some(state) = target_state {
                 coordinator.player_state = state;
             }
         })
         .await;
-        self.outbox.send(PlayerCommand::Seek {
-            session_id: session_id.to_string(),
-            position,
-        });
+        if let Some(position) = position {
+            self.outbox.send(PlayerCommand::Seek {
+                session_id: session_id.to_string(),
+                position,
+            });
+        }
         match target_state {
             Some(PlayerState::Playing) => {
                 self.hold_playing(session_id, true);
@@ -1836,7 +1879,7 @@ impl DeviceHub {
                 AppControl::Play => self.play(session_id, None, 0).await,
                 AppControl::Pause => self.pause(session_id, None, 0).await,
                 AppControl::Seek(position) => {
-                    self.seek(session_id, None, 0, position, None).await;
+                    self.seek(session_id, None, 0, Some(position), None).await;
                 }
             }
         } else if session.coordinator.player_load.is_some() {
@@ -2521,20 +2564,20 @@ impl DeviceHub {
         let Some(handle) = self.connections.get(&conn_id) else {
             return;
         };
-        let Some(value) = to_json(source, namespace, message) else {
+        let Some(json) = to_json(source, namespace, message) else {
             return;
         };
-        if !try_send(handle, source, dest, namespace, &value) {
+        if !try_send(handle, source, dest, namespace, &json) {
             self.drop_connection(conn_id);
         }
     }
 
     async fn broadcast<T: Serialize>(&mut self, transport: &str, namespace: &str, message: &T) {
-        let Some(value) = to_json(transport, namespace, message) else {
+        let Some(json) = to_json(transport, namespace, message) else {
             return;
         };
         for handle in self.subscriber_handles(transport) {
-            if !try_send(&handle, transport, "*", namespace, &value) {
+            if !try_send(&handle, transport, "*", namespace, &json) {
                 self.drop_connection(handle.id());
             }
         }
@@ -2573,7 +2616,7 @@ impl DeviceHub {
     /// reply directly. Other connections receive a single wildcard (`"*"`)
     /// frame per connection; sibling senders sharing `requester`'s connection
     /// are addressed individually (bounded by
-    /// [`MAX_SENDERS_PER_CONN_TRANSPORT`]).
+    /// [`MAX_SENDERS_PER_CONN_TRANSPORT`]) up to [`MAX_SIBLING_BYTES`].
     async fn broadcast_with_request_id<T: Serialize>(
         &mut self,
         transport: &str,
@@ -2596,8 +2639,8 @@ impl DeviceHub {
         let other_payload = to_json(transport, namespace, &build(self, 0));
 
         let mut drop_ids = Vec::new();
-        let mut try_send = |handle: &ConnectionHandle, dest: &str, value: &Value| -> bool {
-            let open = try_send(handle, transport, dest, namespace, value);
+        let mut try_send = |handle: &ConnectionHandle, dest: &str, json: &str| -> bool {
+            let open = try_send(handle, transport, dest, namespace, json);
             if !open {
                 drop_ids.push(handle.id());
             }
@@ -2627,6 +2670,9 @@ impl DeviceHub {
         if let Some(value) = other_payload.as_ref() {
             if req_ok {
                 if let Some(handle) = req_handle {
+                    if (same_conn_others.len() + 1) * value.len() > MAX_SIBLING_BYTES {
+                        same_conn_others = vec!["*"];
+                    }
                     for sender in same_conn_others {
                         if !try_send(handle, sender, value) {
                             break;
@@ -2656,10 +2702,10 @@ fn load_key(session_id: &str, load_id: u64) -> String {
     format!("{session_id}-{load_id}")
 }
 
-fn to_json<T: Serialize>(source: &str, namespace: &str, message: &T) -> Option<Value> {
-    serde_json::to_value(message)
+fn to_json<T: Serialize>(source: &str, namespace: &str, message: &T) -> Option<String> {
+    serde_json::to_string(message)
         .inspect_err(|error| {
-            tracing::warn!(%error, %source, %namespace, "failed to serialize outbound message");
+            tracing::warn!(%error, ?source, %namespace, "failed to serialize outbound message");
         })
         .ok()
 }
@@ -2671,29 +2717,21 @@ fn try_send(
     source: &str,
     dest: &str,
     namespace: &str,
-    value: &Value,
+    json: &str,
 ) -> bool {
-    match handle.try_send_json(source, dest, namespace, value) {
-        SendStatus::Sent => true,
+    match handle.try_send_json(source, dest, namespace, json) {
+        // The handle has logged a message that is too large.
+        SendStatus::Sent | SendStatus::TooLarge => true,
         SendStatus::Full => {
             tracing::warn!(
                 conn_id = handle.id(),
-                %source,
+                ?source,
                 %namespace,
                 "disconnecting slow peer (outbound queue full)"
             );
             false
         }
         SendStatus::Closed => false,
-        SendStatus::SerializeFailed => {
-            tracing::warn!(
-                conn_id = handle.id(),
-                %source,
-                %namespace,
-                "failed to serialize outbound message"
-            );
-            true
-        }
     }
 }
 

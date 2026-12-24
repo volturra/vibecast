@@ -94,12 +94,11 @@ pub struct PlatformInputs {
     /// `true`; Android sets `false` and registers via `NsdManager` per player,
     /// consuming the facts delivered to [`PlayerObserver::on_player_started`].
     pub advertise_mdns: bool,
-    /// LAN IP the receiver reports to senders (eureka `ip_address`). When
-    /// `None`, it is derived from the routed interface via [`detect_local_ip`]
-    /// — a desktop-oriented heuristic. Frontends that resolve their own LAN
-    /// address (e.g. Android, by enumerating `NetworkInterface`s for the first
-    /// site-local IPv4) should supply it explicitly rather than relying on the
-    /// heuristic.
+    /// LAN IP of the receiver. Eureka reports it as `ip_address` when the sender's
+    /// connection does not tell a better one. `None` derives it from the routed
+    /// interface via [`detect_local_ip`], a desktop heuristic. Frontends that resolve
+    /// their own LAN address (e.g. Android, from the first site-local IPv4 of its
+    /// `NetworkInterface`s) should supply it.
     pub local_ip: Option<String>,
     /// Optional explicit identity/device-auth provider overriding `config.auth`.
     pub auth_provider: Option<Arc<dyn IdentityProvider>>,
@@ -250,7 +249,8 @@ pub struct RunningReceiver {
     next_inproc_epoch: Arc<AtomicU64>,
     /// Player-bridge port actually serving (players connect here to register).
     pub player_port: u16,
-    /// Best-effort LAN IP the receiver reports to senders.
+    /// Best-effort LAN IP, found at the start. Senders are told the address they used
+    /// instead, where the connection has a usable one.
     pub local_ip: String,
 }
 
@@ -1078,6 +1078,28 @@ async fn resolve_crl(http: &reqwest::Client, manifest_crl: Option<Vec<u8>>) -> O
 async fn fetch_crl(http: &reqwest::Client) -> Result<Vec<u8>, reqwest::Error> {
     let response = http.get(CRL_URL).send().await?.error_for_status()?;
     Ok(response.bytes().await?.to_vec())
+}
+
+/// Allow this process more open files than the usual default of 1024, or 256 on
+/// macOS: under attack, each listener of each receiver holds up to
+/// `vibecast_net::MAX_CONNECTIONS`, and the eureka ones a copy of each.
+#[cfg(unix)]
+pub fn raise_open_file_limit() {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+
+    // macOS accepts no more than this by default.
+    const WANTED: u64 = 10_240;
+    let Rlimit { current, maximum } = getrlimit(Resource::Nofile);
+    let wanted = maximum.map_or(WANTED, |max| max.min(WANTED));
+    if current.is_some_and(|current| current < wanted) {
+        let limit = Rlimit {
+            current: Some(wanted),
+            maximum,
+        };
+        if let Err(error) = setrlimit(Resource::Nofile, limit) {
+            tracing::warn!(%error, "could not raise the open file limit");
+        }
+    }
 }
 
 /// Best-effort LAN IP: use an explicit bind IP if given, else the address the

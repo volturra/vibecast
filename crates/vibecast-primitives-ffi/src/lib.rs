@@ -3,20 +3,18 @@
 //! This crate is a thin, language-neutral view over the *extractable* Cast
 //! implementation layer (`vibecast-proto`, `vibecast-security`,
 //! `vibecast-discovery`): device authentication, length-prefixed framing,
-//! payload decoding, and mDNS advertisement. It deliberately depends on nothing
+//! payload decoding, and mDNS advertisement. It depends on nothing
 //! above that layer (no platform/receiver/apps/bridge), so it can move with the
 //! Cast layer if that is ever split into a standalone crate.
 //!
 //! Consumers (e.g. the `tools/capture/` Python dev tool) assemble these
 //! primitives into higher-level tools such as a Cast MITM proxy. There is no
-//! transport or proxy logic here — only building blocks, framed in generic
-//! Google Cast vocabulary.
+//! transport or proxy logic here.
 //!
-//! `#![forbid(unsafe_code)]` is intentionally **not** applied: the whole point
-//! of the crate is the FFI boundary, and `uniffi::setup_scaffolding!()` emits
-//! `unsafe extern "C"` scaffolding. No hand-written `unsafe` appears here;
-//! `#![deny(unsafe_code)]` still forbids that (UniFFI's generated code carries
-//! its own `#[allow(unsafe_code)]`).
+//! `#![forbid(unsafe_code)]` is not applied because `uniffi::setup_scaffolding!()`
+//! emits `unsafe extern "C"` scaffolding. `#![deny(unsafe_code)]` still rejects
+//! hand-written `unsafe` (UniFFI's generated code carries its own
+//! `#[allow(unsafe_code)]`).
 #![deny(unsafe_code)]
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,12 +25,10 @@ use serde_json::{json, Value};
 use vibecast_discovery::{CastAdvertisement, MdnsResponder};
 use vibecast_proto::cast_channel::cast_message::PayloadType as ProtoPayloadType;
 use vibecast_proto::{
-    decode_frame, encode_frame, CastMessage as ProtoCastMessage, DeviceAuthMessage, FramingError,
-    HashAlgorithm, SignatureAlgorithm, DEVICE_AUTH_NAMESPACE as DEVICE_AUTH,
+    encode_frame, parse_frame, CastMessage as ProtoCastMessage, DeviceAuthMessage, HashAlgorithm,
+    SignatureAlgorithm, DEVICE_AUTH_NAMESPACE as DEVICE_AUTH,
 };
-use vibecast_security::{
-    build_auth_error, build_auth_response, AuthErrorType, CertificateBundle, CertificateStore,
-};
+use vibecast_security::{answer_challenge, CertificateBundle, CertificateStore};
 
 uniffi::setup_scaffolding!();
 
@@ -55,7 +51,7 @@ pub enum PrimitivesError {
         /// Human-readable cause.
         reason: String,
     },
-    /// Starting the mDNS responder failed.
+    /// The bind address is not an IP address, or the mDNS responder failed to start.
     #[error("mdns: {reason}")]
     Mdns {
         /// Human-readable cause.
@@ -153,23 +149,14 @@ pub struct ParsedFrame {
 /// after the first frame are left untouched.
 #[uniffi::export]
 pub fn try_parse_frame(buffer: Vec<u8>) -> Result<Option<ParsedFrame>, PrimitivesError> {
-    match decode_frame(&buffer) {
-        Ok(message) => {
-            // `decode_frame` succeeded, so at least the 4-byte length prefix is
-            // present; `consumed` = prefix + declared payload length.
-            let payload_len =
-                u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as u64;
-            let consumed = (payload_len + 4).min(u64::from(u32::MAX)) as u32;
-            Ok(Some(ParsedFrame {
-                message: message.into(),
-                consumed,
-            }))
-        }
-        Err(FramingError::Truncated) => Ok(None),
-        Err(error) => Err(PrimitivesError::Framing {
-            reason: error.to_string(),
-        }),
-    }
+    let parsed = parse_frame(&buffer).map_err(|error| PrimitivesError::Framing {
+        reason: error.to_string(),
+    })?;
+    Ok(parsed.map(|(message, consumed)| ParsedFrame {
+        message: message.into(),
+        // At most the frame size limit plus the prefix.
+        consumed: consumed as u32,
+    }))
 }
 
 /// Serialize a `CastMessage` into a single length-prefixed frame.
@@ -301,16 +288,11 @@ impl CertBundle {
         self.bundle.peer_key_pem.clone()
     }
 
-    /// MD5 hex digest of the peer certificate, for the mDNS `cd` field.
+    /// MD5 hex digest of the peer certificate, to identify it in logs. This is
+    /// not the mDNS `cd` value, which [`CastAdvertiser`] derives from the device id.
     #[must_use]
     pub fn cert_digest_md5(&self) -> String {
         self.bundle.cert_digest_md5()
-    }
-
-    /// Whether the bundle carries a CRL (included in auth responses).
-    #[must_use]
-    pub fn has_crl(&self) -> bool {
-        self.bundle.crl.is_some()
     }
 
     /// Answer a sender's `deviceauth` challenge, producing the reply message.
@@ -318,12 +300,13 @@ impl CertBundle {
     /// The response is signed with the bundle's *pre-computed* signature for the
     /// requested hash algorithm (no runtime signing); source/destination ids are
     /// swapped so it can be sent straight back to the sender. Unsupported
-    /// signature/hash algorithms yield a `DeviceAuthMessage.error` reply.
+    /// signature/hash algorithms yield a `DeviceAuthMessage.error` reply. A payload
+    /// that cannot be decoded gets no reply (`None`), as from the receiver.
     #[must_use]
-    pub fn device_auth_reply(&self, challenge: CastMessage) -> CastMessage {
+    pub fn device_auth_reply(&self, challenge: CastMessage) -> Option<CastMessage> {
         let payload = challenge.payload_binary.as_deref().unwrap_or_default();
-        let reply_payload = device_auth_payload(&self.bundle, payload);
-        CastMessage {
+        let reply_payload = answer_challenge(&self.bundle, payload, None)?;
+        Some(CastMessage {
             protocol_version: challenge.protocol_version,
             source_id: challenge.destination_id,
             destination_id: challenge.source_id,
@@ -331,35 +314,7 @@ impl CertBundle {
             payload_type: PayloadType::Binary,
             payload_utf8: None,
             payload_binary: Some(reply_payload),
-        }
-    }
-}
-
-/// Build the `deviceauth` reply payload for a challenge (proto2 defaults:
-/// hash=SHA1, signature=RSASSA_PKCS1v15 when unset).
-fn device_auth_payload(bundle: &CertificateBundle, payload: &[u8]) -> Vec<u8> {
-    let (hash, sig) = match DeviceAuthMessage::decode(payload) {
-        Ok(DeviceAuthMessage {
-            challenge: Some(ch),
-            ..
-        }) => (
-            ch.hash_algorithm.unwrap_or(HashAlgorithm::Sha1 as i32),
-            ch.signature_algorithm
-                .unwrap_or(SignatureAlgorithm::RsassaPkcs1v15 as i32),
-        ),
-        _ => (
-            HashAlgorithm::Sha1 as i32,
-            SignatureAlgorithm::RsassaPkcs1v15 as i32,
-        ),
-    };
-
-    if sig != SignatureAlgorithm::RsassaPkcs1v15 as i32 {
-        return build_auth_error(AuthErrorType::SignatureAlgorithmUnavailable);
-    }
-    match HashAlgorithm::try_from(hash) {
-        // `None` crl override => the bundle's embedded CRL is used.
-        Ok(hash) => build_auth_response(bundle, hash, None),
-        Err(_) => build_auth_error(AuthErrorType::SignatureAlgorithmUnavailable),
+        })
     }
 }
 
@@ -376,15 +331,22 @@ pub struct CastAdvertiser {
 
 #[uniffi::export]
 impl CastAdvertiser {
-    /// Start advertising a Cast device with the given identity.
+    /// Start advertising a Cast device with the given identity. `bind_ip` is the
+    /// address its listener is bound to, such as `0.0.0.0`: only addresses that
+    /// reach the listener are announced.
     #[uniffi::constructor]
     pub fn start(
         friendly_name: String,
         model: String,
         device_id: String,
+        bind_ip: String,
         port: u16,
     ) -> Result<Arc<Self>, PrimitivesError> {
-        let advertisement = CastAdvertisement::new(&friendly_name, &model, &device_id, port);
+        let bind_ip = bind_ip.parse().map_err(|_| PrimitivesError::Mdns {
+            reason: format!("`{bind_ip}` is not an IP address"),
+        })?;
+        let advertisement =
+            CastAdvertisement::new(&friendly_name, &model, &device_id, port).with_bind_ip(bind_ip);
         let responder =
             MdnsResponder::start(&advertisement).map_err(|error| PrimitivesError::Mdns {
                 reason: error.to_string(),
@@ -456,7 +418,9 @@ mod tests {
         let bundle = CertBundle {
             bundle: test_bundle(),
         };
-        let reply = bundle.device_auth_reply(challenge_message(HashAlgorithm::Sha256));
+        let reply = bundle
+            .device_auth_reply(challenge_message(HashAlgorithm::Sha256))
+            .unwrap();
 
         assert_eq!(reply.namespace, DEVICE_AUTH);
         assert_eq!(reply.source_id, "receiver-0");
@@ -495,10 +459,32 @@ mod tests {
         let bundle = CertBundle {
             bundle: test_bundle(),
         };
-        let reply = bundle.device_auth_reply(challenge);
+        let reply = bundle.device_auth_reply(challenge).unwrap();
         let decoded = DeviceAuthMessage::decode(reply.payload_binary.as_deref().unwrap()).unwrap();
         assert!(decoded.response.is_none());
         assert!(decoded.error.is_some());
+    }
+
+    #[test]
+    fn an_undecodable_challenge_gets_no_reply() {
+        let bundle = CertBundle {
+            bundle: test_bundle(),
+        };
+        let mut challenge = challenge_message(HashAlgorithm::Sha256);
+        challenge.payload_binary = Some(vec![0xFF]);
+        assert_eq!(bundle.device_auth_reply(challenge), None);
+    }
+
+    #[test]
+    fn advertiser_rejects_a_bind_address_that_is_not_an_ip() {
+        let started = CastAdvertiser::start(
+            "Name".into(),
+            "Chromecast".into(),
+            "device-1".into(),
+            "localhost".into(),
+            8009,
+        );
+        assert!(matches!(started, Err(PrimitivesError::Mdns { .. })));
     }
 
     #[test]
@@ -538,6 +524,27 @@ mod tests {
         assert!(try_parse_frame(frame[..5].to_vec()).unwrap().is_none());
         // Fewer than the 4-byte prefix: also incomplete.
         assert!(try_parse_frame(vec![0, 0]).unwrap().is_none());
+    }
+
+    #[test]
+    fn decode_payload_json_shows_no_bytes_of_a_response() {
+        let bundle = CertBundle {
+            bundle: test_bundle(),
+        };
+        let reply = bundle.device_auth_reply(challenge_message(HashAlgorithm::Sha256));
+        let json: Value = serde_json::from_str(&decode_payload_json(reply.unwrap())).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "_decoded": "DeviceAuthMessage.response",
+                "signature_len": 8,
+                "client_auth_certificate_len": 3,
+                "intermediate_certificate_count": 1,
+                "crl_len": null,
+                "hash_algorithm": "SHA256",
+                "signature_algorithm": "RSASSA_PKCS1v15",
+            })
+        );
     }
 
     #[test]

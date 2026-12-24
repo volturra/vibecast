@@ -51,6 +51,7 @@ from mitmproxy.tools.dump import DumpMaster  # noqa: E402
 
 from mitm_addon import HttpJsonl  # noqa: E402
 
+LISTEN_HOST = "0.0.0.0"
 DEVICE_AUTH = "urn:x-cast:com.google.cast.tp.deviceauth"
 DISCOVERY = "urn:x-cast:com.google.cast.receiver.discovery"
 RECEIVER = "urn:x-cast:com.google.cast.receiver"
@@ -261,6 +262,8 @@ class CastProxy:
                 # real receiver's response binds *its* cert and can't be relayed.
                 self._log.cast(conn_id, "sender_to_proxy", msg)
                 reply = self._bundle.device_auth_reply(msg)
+                if reply is None:
+                    continue
                 self._log.cast(conn_id, "proxy_to_sender", reply)
                 writer.write(vc.serialize_frame(reply))
                 await writer.drain()
@@ -544,7 +547,7 @@ async def amain(args: argparse.Namespace) -> None:
     )
 
     advertiser = vc.CastAdvertiser.start(
-        friendly_name, args.model, device_id, args.listen_port
+        friendly_name, args.model, device_id, LISTEN_HOST, args.listen_port
     )
     print(f'mDNS: advertising "{friendly_name}" (model {args.model})')
 
@@ -568,7 +571,7 @@ async def amain(args: argparse.Namespace) -> None:
         args.all_available,
     )
     server = await asyncio.start_server(
-        proxy.handle_sender, host="0.0.0.0", port=args.listen_port, ssl=build_server_ctx(bundle)
+        proxy.handle_sender, host=LISTEN_HOST, port=args.listen_port, ssl=build_server_ctx(bundle)
     )
 
     master: DumpMaster | None = None

@@ -1,17 +1,19 @@
-//! Zero-dependency IP classification, loopback checks, and URL host formatting
-//! helpers shared across vibecast crates.
+//! Zero-dependency IP classification, loopback checks, URL host formatting, and
+//! connection eviction helpers shared across vibecast crates.
 
 #![forbid(unsafe_code)]
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::cmp::Reverse;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Returns `true` when `ip` targets an unspecified, `0.0.0.0/8` "this"
 /// network, broadcast (`255.255.255.255`), link-local/metadata
 /// (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`, including Alibaba
 /// metadata `100.100.100.200`), IPv6 Unique Local (`fc00::/7`, including AWS
 /// IMDSv2 IPv6 `fd00:ec2::254`), multicast, or (unless `allow_loopback`)
-/// loopback destination. Unwraps IPv4-mapped IPv6 addresses (`::ffff:0:0/96`)
-/// and checks them against the IPv4 rules.
+/// loopback destination. Unwraps the IPv4 address in an IPv4-mapped
+/// (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`) or 6to4 (`2002::/16`) IPv6 address
+/// and checks it against the IPv4 rules.
 #[must_use]
 pub fn is_restricted_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
@@ -28,8 +30,8 @@ pub fn is_restricted_ip(ip: IpAddr, allow_loopback: bool) -> bool {
                 || (!allow_loopback && v4.is_loopback())
         }
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_restricted_ip(IpAddr::V4(mapped), allow_loopback);
+            if let Some(embedded) = embedded_ipv4(v6) {
+                return is_restricted_ip(IpAddr::V4(embedded), allow_loopback);
             }
             let seg0 = v6.segments()[0];
             let unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
@@ -40,6 +42,17 @@ pub fn is_restricted_ip(ip: IpAddr, allow_loopback: bool) -> bool {
                 || v6.is_multicast()
                 || (!allow_loopback && v6.is_loopback())
         }
+    }
+}
+
+/// The IPv4 address that a gateway or the OS delivers packets for `v6` to.
+fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let bytes = v6.octets();
+    let ipv4_at = |i: usize| Ipv4Addr::new(bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+    match v6.segments() {
+        [0x64, 0xff9b, 0, 0, 0, 0, _, _] => Some(ipv4_at(12)),
+        [0x2002, ..] => Some(ipv4_at(2)),
+        _ => v6.to_ipv4_mapped(),
     }
 }
 
@@ -119,15 +132,65 @@ fn is_valid_dns_label(label: &str) -> bool {
 }
 
 /// Format a host literal for interpolation into `http://{host}:{port}/...`
-/// URLs, bracketing IPv6 addresses when unbracketed.
+/// URLs, bracketing IPv6 addresses when unbracketed. An IPv6 zone id (`%eth0`) is
+/// dropped: it names an interface of this host, and URLs cannot carry it.
 #[must_use]
 pub fn format_url_host(host: &str) -> String {
-    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if bare.parse::<Ipv6Addr>().is_ok() {
-        format!("[{bare}]")
+    let host = host.trim();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let address = bare
+        .split_once('%')
+        .map_or(bare, |(address, _zone)| address);
+    if address.parse::<Ipv6Addr>().is_ok() {
+        format!("[{address}]")
     } else {
         host.to_string()
     }
+}
+
+/// Connections a listener keeps open at once.
+pub const MAX_CONNECTIONS: usize = 64;
+/// Share of [`MAX_CONNECTIONS`] that one address may hold.
+pub const MAX_CONNECTIONS_PER_IP: usize = 16;
+
+/// An open connection, as [`admit`] sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenConnection {
+    /// The peer's address.
+    pub ip: IpAddr,
+    /// Whether the peer has completed its handshake.
+    pub established: bool,
+}
+
+/// What a listener does with a new connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// Take it.
+    Accept,
+    /// Close it: its address already holds its share.
+    Refuse,
+    /// Take it, and close the open connection with this index to make room.
+    Replace(usize),
+}
+
+/// Decide about a new connection from `ip`, given the `open` ones, oldest first.
+///
+/// When every slot is taken, a connection of the address that holds the most makes
+/// room, so a host with several addresses cannot lock other peers out. Among equals,
+/// one without a handshake goes first, then the oldest.
+#[must_use]
+pub fn admit(open: &[OpenConnection], ip: IpAddr) -> Admission {
+    let held = |ip| open.iter().filter(|other| other.ip == ip).count();
+    if held(ip) >= MAX_CONNECTIONS_PER_IP {
+        return Admission::Refuse;
+    }
+    if open.len() < MAX_CONNECTIONS {
+        return Admission::Accept;
+    }
+    let victim = (0..open.len())
+        .max_by_key(|&i| (held(open[i].ip), !open[i].established, Reverse(i)))
+        .unwrap_or_default();
+    Admission::Replace(victim)
 }
 
 #[cfg(test)]
@@ -228,6 +291,8 @@ mod tests {
         assert_eq!(format_url_host("::1"), "[::1]");
         assert_eq!(format_url_host("[::1]"), "[::1]");
         assert_eq!(format_url_host("fe80::1"), "[fe80::1]");
+        assert_eq!(format_url_host("fe80::1%eth0"), "[fe80::1]");
+        assert_eq!(format_url_host(" 192.168.1.10 "), "192.168.1.10");
         assert_eq!(format_url_host("127.0.0.1"), "127.0.0.1");
         assert_eq!(format_url_host("localhost"), "localhost");
     }
@@ -277,7 +342,33 @@ mod tests {
         assert!(!is_restricted_ip("127.0.0.1".parse().unwrap(), true));
         assert!(!is_restricted_ip("::1".parse().unwrap(), true));
         assert!(!is_restricted_ip("::ffff:127.0.0.1".parse().unwrap(), true));
+        for embedded in ["64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1"] {
+            assert!(is_restricted_ip(embedded.parse().unwrap(), true));
+        }
+        assert!(!is_restricted_ip("64:ff9b::808:808".parse().unwrap(), true));
         assert!(is_restricted_ip("fd00:ec2::254".parse().unwrap(), true));
         assert!(is_restricted_ip("100.100.100.200".parse().unwrap(), true));
+    }
+
+    #[test]
+    fn a_full_listener_replaces_a_connection_of_the_largest_holder() {
+        let [a, b, new]: [IpAddr; 3] =
+            ["10.0.0.1", "10.0.0.2", "10.0.0.3"].map(|ip| ip.parse().unwrap());
+        let peer = |ip, established| OpenConnection { ip, established };
+        // `a` holds as many as `b`, and each of the others holds one.
+        let mut open = vec![peer(a, true), peer(b, true), peer(b, false), peer(a, true)];
+        assert_eq!(admit(&open, new), Admission::Accept);
+        for i in 0..60 {
+            open.push(peer(IpAddr::from([10, 0, 1, i]), false));
+        }
+        assert_eq!(admit(&open, new), Admission::Replace(2), "no handshake yet");
+        open[2].established = true;
+        assert_eq!(admit(&open, new), Admission::Replace(0), "the oldest");
+        open[63].ip = b;
+        assert_eq!(admit(&open, new), Admission::Replace(63), "`b` holds more");
+
+        let share = vec![peer(a, true); MAX_CONNECTIONS_PER_IP];
+        assert_eq!(admit(&share, a), Admission::Refuse);
+        assert_eq!(admit(&share, b), Admission::Accept);
     }
 }

@@ -2,6 +2,7 @@
 
 use bytes::{BufMut, BytesMut};
 use proptest::prelude::*;
+use prost::Message;
 use tokio_util::codec::Decoder;
 
 use vibecast_proto::cast_channel::cast_message::{PayloadType, ProtocolVersion};
@@ -112,6 +113,18 @@ fn oversized_message_fails_to_encode() {
         encode_frame(&big),
         Err(FramingError::TooLarge { .. })
     ));
+}
+
+#[test]
+fn message_of_exactly_the_maximum_size_round_trips() {
+    let overhead = string_message("").encoded_len();
+    // The length of a long payload takes two more bytes than that of an empty one.
+    let largest = string_message(&"x".repeat(MAX_MESSAGE_SIZE - overhead - 2));
+    assert_eq!(largest.encoded_len(), MAX_MESSAGE_SIZE);
+    assert_eq!(
+        decode_frame(&encode_frame(&largest).unwrap()).unwrap(),
+        largest
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Compile `cast_channel.proto` into Rust at build time.
 //!
 //! Uses `protox` (a pure-Rust protobuf compiler) so no external `protoc` binary
-//! is required on build machines, CI, or the future Android target.
+//! is required on build machines, in CI, or for Android builds.
 
 use std::io::Result;
 

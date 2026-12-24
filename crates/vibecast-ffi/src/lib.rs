@@ -54,7 +54,8 @@ pub struct ServerConfig {
     pub bind_host: String,
     /// Player-bridge port where players connect to register (e.g. 8010).
     pub player_port: u16,
-    /// LAN IP the receiver reports to senders (eureka `ip_address`). Supply
+    /// LAN IP of the receiver, which eureka reports as `ip_address` when the
+    /// sender's connection does not tell a better one. Supply
     /// the frontend's LAN address (Android: first site-local IPv4 resolved
     /// from `NetworkInterface` enumeration); `None` falls back to the
     /// routed-interface heuristic.
@@ -99,6 +100,8 @@ pub struct PlayerStartedInfo {
     pub eureka_http_port: u16,
     /// Cast TXT record entries.
     pub txt: Vec<TxtEntry>,
+    /// App-ID labels to register as DNS-SD subtypes (`_<label>._sub`).
+    pub mdns_subtypes: Vec<String>,
 }
 
 /// Errors starting the receiver, surfaced as typed exceptions to the frontend.
@@ -177,6 +180,7 @@ impl PlayerObserver for ForeignObserver {
             cast_port: started.cast_port,
             eureka_http_port: started.eureka_http_port,
             txt: to_txt_entries(started.txt),
+            mdns_subtypes: started.mdns_subtypes,
         };
         if let Err(error) = self.inner.on_player_started(started) {
             tracing::warn!(%error, "observer.on_player_started failed");

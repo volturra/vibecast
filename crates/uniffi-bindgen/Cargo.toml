@@ -1,6 +1,6 @@
 [package]
 name = "uniffi-bindgen"
-description = "Version-locked uniffi-bindgen CLI for generating vibecast-ffi bindings"
+description = "Version-locked uniffi-bindgen CLI for generating vibecast-ffi and vibecast-primitives-ffi bindings"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
