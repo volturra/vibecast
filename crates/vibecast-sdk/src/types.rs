@@ -8,6 +8,16 @@ use bytes::Bytes;
 use serde_json::Value;
 use vibecast_messages::{IdleReason, MediaImage, PlayerState, StreamType};
 
+/// Maximum accepted playback rate multiplier shared across the hub and apps
+/// (matches `MAX_PLAYBACK_RATE` in `crates/vibecast-bridge/assets/player.js`).
+pub const MAX_PLAYBACK_RATE: f64 = 4.0;
+
+/// Return `true` if `rate` is a finite playback rate multiplier in (0.0, [`MAX_PLAYBACK_RATE`]].
+#[must_use]
+pub fn is_valid_playback_rate(rate: f64) -> bool {
+    rate.is_finite() && rate > 0.0 && rate <= MAX_PLAYBACK_RATE
+}
+
 /// Supported DRM key systems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrmSystem {
@@ -30,6 +40,10 @@ pub struct DrmInfo {
     pub license_url: String,
     /// Extra headers required for license acquisition.
     pub headers: std::collections::HashMap<String, String>,
+    /// Optional base64-encoded DRM server certificate (e.g. Widevine service cert).
+    pub server_certificate: Option<String>,
+    /// Optional audio robustness preference list (e.g. `["HW_SECURE_CRYPTO", "SW_SECURE_CRYPTO"]`).
+    pub audio_robustness: Vec<String>,
 }
 
 impl DrmInfo {
@@ -40,7 +54,23 @@ impl DrmInfo {
             system,
             license_url: license_url.into(),
             headers: std::collections::HashMap::new(),
+            server_certificate: None,
+            audio_robustness: Vec::new(),
         }
+    }
+
+    /// Attach a base64-encoded DRM server certificate.
+    #[must_use]
+    pub fn with_server_certificate(mut self, cert: impl Into<String>) -> Self {
+        self.server_certificate = Some(cert.into());
+        self
+    }
+
+    /// Attach audio robustness preferences (ordered from strongest to fallback).
+    #[must_use]
+    pub fn with_audio_robustness(mut self, levels: Vec<String>) -> Self {
+        self.audio_robustness = levels;
+        self
     }
 }
 
@@ -282,6 +312,14 @@ pub struct PlaybackMedia {
     /// Resume position in seconds. 0 starts at the beginning, or at the live
     /// edge of a live stream.
     pub start_time: f64,
+    /// Optional initial playback rate multiplier.
+    ///
+    /// When [`PlayerCapabilities::playback_rate`](crate::PlayerCapabilities::playback_rate)
+    /// is `false`, the hub ignores this field and uses `1.0`. Otherwise an in-flight
+    /// `SET_PLAYBACK_RATE` overrides this field; failing that, the hub uses a value in
+    /// `(0.0,` [`MAX_PLAYBACK_RATE`]`]`, falling back to a valid
+    /// `LoadRequest::playback_rate`, or to `1.0` when neither is valid.
+    pub playback_rate: Option<f64>,
     /// App-specific data echoed to senders (`None` = omit). Any device on the
     /// network can read it, so it is no place for credentials.
     pub custom_data: Option<Value>,
@@ -311,6 +349,7 @@ impl PlaybackMedia {
             duration: None,
             autoplay: true,
             start_time: 0.0,
+            playback_rate: None,
             custom_data: None,
         }
     }
@@ -334,6 +373,13 @@ pub struct PlaybackState {
     pub duration: Option<f64>,
     /// Reason for entering IDLE, if applicable.
     pub idle_reason: Option<IdleReason>,
+    /// Current playback rate multiplier (0.0 when not actively playing).
+    pub playback_rate: f64,
+    /// Whether the receiver has just dropped this media, after a `STOP` or a
+    /// failed load, and now holds none. It keeps media that ended by itself or
+    /// was stopped at the player. The ending of media that such a load had
+    /// interrupted comes just before, with this `false` and at position 0.
+    pub media_dropped: bool,
 }
 
 /// The receiver's output volume, reported to apps via `on_volume_update`.

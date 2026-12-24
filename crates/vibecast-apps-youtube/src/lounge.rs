@@ -780,6 +780,8 @@ impl CurrentMedia {
             current_time: start_time,
             duration: None,
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         });
     }
 
@@ -1407,6 +1409,15 @@ impl LoungeConnection {
     ) -> ControlFlow<()> {
         match event {
             PlaybackEvent::Report(state) => {
+                // After a Cast LOAD failed, the hub first reports the end of the
+                // video which that LOAD had interrupted.
+                if state.idle_reason == Some(IdleReason::Cancelled)
+                    && state.content_id.is_some()
+                    && self.current.video_id.is_none()
+                    && self.current.loading.is_none()
+                {
+                    return ControlFlow::Continue(());
+                }
                 if let Some(command) = self.command_for_stop(&state) {
                     self.dispatch(Incoming::Command(command), command_tx)
                         .await?;
@@ -1449,7 +1460,7 @@ impl LoungeConnection {
 
     /// Ends the loading of the selected video. Without a `failure`, later
     /// reports are about it. Otherwise withdraws it here, because the hub's
-    /// report of the failure names no video.
+    /// report of the failure reaches this without its video.
     fn finish_loading(&mut self, failure: Option<IdleReason>) {
         self.current.loading = None;
         if failure.is_none() {
@@ -1461,6 +1472,8 @@ impl LoungeConnection {
             current_time: 0.0,
             duration: None,
             idle_reason: failure,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         if let PlaybackAction::Post(outbound) = self.handle_playback(failed) {
             self.enqueue(&outbound);
@@ -1468,8 +1481,8 @@ impl LoungeConnection {
     }
 
     /// The command for the player if `state` reports that something other than
-    /// this app stopped playback. The hub reports a stop by a sender or this app
-    /// without a video, and the player confirms it with another such report. A
+    /// this app stopped playback. A stop by a sender or this app is reported
+    /// without a video (the session removes it), and the player confirms it with another such report. A
     /// stop made at the player itself names the video.
     fn command_for_stop(&mut self, state: &PlaybackState) -> Option<LoungeCommand> {
         let hub_stop = state.content_id.is_none();
@@ -1577,6 +1590,8 @@ impl LoungeConnection {
             current_time: state.current_time,
             duration: state.duration,
             idle_reason: state.idle_reason,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let previous = self.current.state.replace(snapshot);
         let finished_transition = state.player_state == PlayerState::Idle
@@ -2848,6 +2863,8 @@ mod tests {
                 current_time: 42.5,
                 duration: Some(120.0),
                 idle_reason: None,
+                playback_rate: 1.0,
+                media_dropped: false,
             })],
             3,
             &current,
@@ -2878,6 +2895,8 @@ mod tests {
                 current_time: 0.129,
                 duration: Some(225.715),
                 idle_reason: None,
+                playback_rate: 1.0,
+                media_dropped: false,
             })],
             0,
             &CurrentMedia::default(),
@@ -2901,6 +2920,8 @@ mod tests {
             current_time,
             duration,
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         assert_eq!(loaded_time(&state(12.0, None)), 12.0);
         assert_eq!(loaded_time(&state(12.0, Some(200.0))), 200.0);
@@ -2972,6 +2993,8 @@ mod tests {
             current_time: 10.0,
             duration: Some(100.0),
             idle_reason,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
 
         connection.current.reported_active = true;
@@ -3017,6 +3040,8 @@ mod tests {
             current_time,
             duration,
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let mut post = |state: PlaybackState| -> Vec<&'static str> {
             let PlaybackAction::Post(outbound) = connection.handle_playback(state) else {
@@ -4145,6 +4170,8 @@ mod tests {
             current_time: 180.0,
             duration: Some(180.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         });
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -4154,6 +4181,8 @@ mod tests {
             current_time: 180.0,
             duration: Some(180.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let flow = connection
             .play_and_post(finished, &command_tx)
@@ -4197,6 +4226,8 @@ mod tests {
             current_time: 180.0,
             duration: Some(180.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let flow = connection.play_and_post(dup, &command_tx).await.unwrap();
         assert!(flow.is_continue());
@@ -4229,6 +4260,8 @@ mod tests {
             current_time: 120.0,
             duration: Some(120.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         });
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -4238,6 +4271,8 @@ mod tests {
             current_time: 120.0,
             duration: Some(120.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let flow = connection
             .play_and_post(finished.clone(), &command_tx)
@@ -4294,6 +4329,8 @@ mod tests {
             current_time: 95.0,
             duration: Some(180.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let stale_finished = PlaybackState {
             content_id: Some("vid-1".into()),
@@ -4301,6 +4338,8 @@ mod tests {
             current_time: 180.0,
             duration: Some(180.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
+            media_dropped: false,
         };
 
         let flow = connection
@@ -4350,6 +4389,8 @@ mod tests {
                 current_time: 12.0,
                 duration: Some(100.0),
                 idle_reason: None,
+                playback_rate: 1.0,
+                media_dropped: false,
             });
 
             let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -4361,6 +4402,8 @@ mod tests {
                         current_time: 12.0,
                         duration: Some(100.0),
                         idle_reason: Some(reason),
+                        playback_rate: 1.0,
+                        media_dropped: false,
                     },
                     &command_tx,
                 )
@@ -4412,6 +4455,8 @@ mod tests {
                 current_time: 100.0,
                 duration: Some(100.0),
                 idle_reason: None,
+                playback_rate: 1.0,
+                media_dropped: false,
             });
 
             let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -4423,6 +4468,8 @@ mod tests {
                         current_time: 100.0,
                         duration: Some(100.0),
                         idle_reason: Some(IdleReason::Finished),
+                        playback_rate: 1.0,
+                        media_dropped: false,
                     },
                     &command_tx,
                 )
@@ -4530,6 +4577,8 @@ mod tests {
             current_time: 100.0,
             duration: Some(100.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         });
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -4546,6 +4595,8 @@ mod tests {
                     current_time: 100.0,
                     duration: Some(100.0),
                     idle_reason: Some(IdleReason::Finished),
+                    playback_rate: 1.0,
+                    media_dropped: false,
                 },
                 &command_tx,
             )
@@ -4607,6 +4658,8 @@ mod tests {
             current_time: t,
             duration: Some(10.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let idle = |t: f64, reason: Option<IdleReason>| PlaybackState {
             content_id: Some("vid-1".into()),
@@ -4614,6 +4667,8 @@ mod tests {
             current_time: t,
             duration: Some(10.0),
             idle_reason: reason,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let mut finished = idle(10.0, Some(IdleReason::Finished));
 
@@ -4682,6 +4737,8 @@ mod tests {
             current_time: 60.0,
             duration: Some(60.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         });
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -4691,6 +4748,8 @@ mod tests {
             current_time: 60.0,
             duration: Some(60.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let flow = connection
             .play_and_post(finished.clone(), &command_tx)
@@ -4755,6 +4814,8 @@ mod tests {
             current_time: 60.0,
             duration: Some(60.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         });
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -4764,6 +4825,8 @@ mod tests {
             current_time: 60.0,
             duration: Some(60.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let flow = connection
             .play_and_post(finished.clone(), &command_tx)
@@ -4787,6 +4850,8 @@ mod tests {
                     current_time: 0.0,
                     duration: Some(60.0),
                     idle_reason: None,
+                    playback_rate: 1.0,
+                    media_dropped: false,
                 },
                 &command_tx,
             )
@@ -4814,6 +4879,8 @@ mod tests {
                     current_time: 1.0,
                     duration: Some(60.0),
                     idle_reason: None,
+                    playback_rate: 1.0,
+                    media_dropped: false,
                 },
                 &command_tx,
             )
@@ -4902,6 +4969,8 @@ mod tests {
             current_time: 10.0,
             duration: Some(100.0),
             idle_reason,
+            playback_rate: 1.0,
+            media_dropped: false,
         }
     }
 
@@ -5728,6 +5797,38 @@ mod tests {
         assert_eq!(connection.current.video_id.as_deref(), Some("c"));
         assert_eq!(commands.try_recv(), Ok(LoungeCommand::Next));
         assert_eq!(commands.try_recv(), Ok(add));
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_video_a_failed_cast_load_interrupted_is_no_stop() {
+        let (mut connection, command_tx, _commands) = resolving_after_a(&["a"]).await;
+        for event in [
+            commands_done(2, false),
+            PlaybackEvent::Report(report(Some("a"), PlayerState::Playing, None)),
+            PlaybackEvent::Loaded {
+                load: 1,
+                video_id: "b".into(),
+                start_time: 0.0,
+            },
+        ] {
+            let _ = connection.process_event(event, &command_tx).await;
+        }
+        let next = Incoming::Command(LoungeCommand::Next);
+        let _ = connection.dispatch(next, &command_tx).await;
+        assert!(connection.current.queue.next_pending);
+        for event in [
+            PlaybackEvent::LoadEnded {
+                load: 1,
+                failure: Some(IdleReason::Error),
+            },
+            idle(Some("a"), IdleReason::Cancelled),
+            idle(None, IdleReason::Error),
+        ] {
+            let _ = connection.process_event(event, &command_tx).await;
+            let shown = connection.current.state.as_ref().unwrap();
+            assert_eq!(shown.idle_reason, Some(IdleReason::Error));
+        }
+        assert!(connection.current.queue.next_pending);
     }
 
     #[tokio::test]

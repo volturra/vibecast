@@ -453,7 +453,11 @@ impl AppSession for DaznSession {
         }
     }
 
-    async fn on_playback_update(&self, ctx: &AppContext, state: PlaybackState) {
+    async fn on_playback_update(&self, ctx: &AppContext, mut state: PlaybackState) {
+        if state.media_dropped {
+            // A stop also covers an asset that is about to replace this one.
+            state.content_id = None;
+        }
         let player_state = dazn_state(&state);
         let idle = state.player_state == PlayerState::Idle;
         let mut stopped = false;
@@ -1188,6 +1192,16 @@ mod tests {
             current_time: 12.7,
             duration: Some(5400.2),
             idle_reason,
+            playback_rate: 1.0,
+            media_dropped: false,
+        }
+    }
+
+    /// The hub's update after a media STOP or a failed load.
+    fn dropped(content_id: &str, reason: IdleReason) -> PlaybackState {
+        PlaybackState {
+            media_dropped: true,
+            ..update(Some(content_id), PlayerState::Idle, Some(reason))
         }
     }
 
@@ -1711,7 +1725,7 @@ mod tests {
     async fn late_updates_from_a_previous_asset_do_not_affect_the_current_one() {
         for late in [
             update(Some("a"), PlayerState::Idle, Some(IdleReason::Finished)),
-            update(None, PlayerState::Idle, Some(IdleReason::Cancelled)),
+            dropped("a", IdleReason::Cancelled),
         ] {
             let server = MockServer::start().await;
             mount_playback(&server, "a", playable()).await;
@@ -1841,7 +1855,7 @@ mod tests {
         session
             .on_message(&harness.ctx, NS_DAZN, &init_playback("b", json!(0)))
             .await;
-        let failed = update(None, PlayerState::Idle, Some(IdleReason::Error));
+        let failed = dropped("a", IdleReason::Error);
         session.on_playback_update(&harness.ctx, failed).await;
         assert!(session.start.lock().await.is_some());
 
@@ -1864,7 +1878,7 @@ mod tests {
         session
             .on_message(&harness.ctx, NS_DAZN, &init_playback("b", json!(0)))
             .await;
-        let stop = update(None, PlayerState::Idle, Some(IdleReason::Cancelled));
+        let stop = dropped("a", IdleReason::Cancelled);
         session.on_playback_update(&harness.ctx, stop.clone()).await;
         assert!(session.start.lock().await.is_none());
         assert_eq!(harness.loaded().len(), 1);
@@ -2225,7 +2239,7 @@ mod tests {
         assert!(harness.playback.commands.lock().unwrap().is_empty());
 
         send(&session, &harness, init_playback("a", json!(0))).await;
-        let stop = update(None, PlayerState::Idle, Some(IdleReason::Cancelled));
+        let stop = dropped("a", IdleReason::Cancelled);
         session.on_playback_update(&harness.ctx, stop).await;
         for message in transport {
             send(&session, &harness, message).await;

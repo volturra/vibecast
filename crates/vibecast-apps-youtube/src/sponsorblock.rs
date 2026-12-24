@@ -562,6 +562,8 @@ mod tests {
             current_time,
             duration: Some(100.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         }
     }
 

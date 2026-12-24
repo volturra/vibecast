@@ -410,6 +410,10 @@ impl AppSession for YouTubeSession {
     }
 
     async fn on_playback_update(&self, _ctx: &AppContext, mut state: PlaybackState) {
+        if state.media_dropped {
+            // The remote control treats this as a stop of whatever is selected.
+            state.content_id = None;
+        }
         if !self.playback_tx.send(&mut state) {
             return;
         }
@@ -2240,6 +2244,8 @@ mod tests {
             current_time,
             duration: None,
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         }
     }
 
@@ -2936,6 +2942,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_that_names_its_video_counts_for_the_selected_one() {
+        let (session, mut playback_rx, ctx) =
+            load_session(Resolver::new(reqwest::Client::new(), Arc::default()));
+        // The remote control has already moved on to another video.
+        session.playback_tx.expect_start(0.0);
+        let mut stopped = report_at(PlayerState::Idle, 0.0);
+        stopped.idle_reason = Some(IdleReason::Cancelled);
+        session.on_playback_update(&ctx, stopped.clone()).await;
+        assert!(playback_rx.try_recv().is_none(), "about the old video");
+
+        stopped.media_dropped = true;
+        session.on_playback_update(&ctx, stopped.clone()).await;
+        stopped.content_id = None;
+        assert_eq!(
+            playback_rx.try_recv().unwrap(),
+            PlaybackEvent::Report(stopped)
+        );
+    }
+
+    #[tokio::test]
     async fn playback_updates_skip_each_continuous_crossing() {
         let playback = Arc::new(RecordingPlayback::default());
         let sponsorblock = SponsorBlock::new(reqwest::Client::new());
@@ -2952,6 +2978,8 @@ mod tests {
             current_time: 12.0,
             duration: Some(100.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
 
         session.on_playback_update(&ctx, paused.clone()).await;
@@ -2967,6 +2995,8 @@ mod tests {
             current_time: 9.9,
             duration: Some(100.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let playing_inside = PlaybackState {
             current_time: 10.1,

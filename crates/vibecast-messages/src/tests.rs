@@ -263,6 +263,29 @@ fn extract_request_id_handles_both_casings() {
 }
 
 #[test]
+fn media_metadata_preserves_book_title_and_parses_set_playback_rate() {
+    let meta: MediaMetadata =
+        serde_json::from_value(json!({"metadataType": 3, "bookTitle": "Dune"})).unwrap();
+    assert_eq!(meta.book_title.as_deref(), Some("Dune"));
+
+    let req: MediaRequest = serde_json::from_value(json!({
+        "type": "SET_PLAYBACK_RATE",
+        "requestId": 77,
+        "mediaSessionId": 1,
+        "playbackRate": 1.25
+    }))
+    .unwrap();
+    match req {
+        MediaRequest::SetPlaybackRate(r) => {
+            assert_eq!(r.request_id, 77);
+            assert_eq!(r.media_session_id, Some(1));
+            assert_eq!(r.playback_rate, 1.25);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+}
+
+#[test]
 fn media_metadata_music_track_round_trips_camel_case() {
     let input = json!({
         "metadataType": 3,
@@ -405,6 +428,14 @@ fn load_from_vlc_parses() {
     assert_eq!(metadata.track_number, Some(7));
     assert_eq!(metadata.disc_number, None);
 
+    let queued: LoadRequest = serde_json::from_value(json!({
+        "requestId": 6,
+        "autoplay": null,
+        "queueData": {"items": [{"autoplay": "false", "media": {"contentId": "a"}}]}
+    }))
+    .unwrap();
+    assert!(queued.autoplay);
+
     assert!(load(json!(null), "", "").autoplay);
     assert!(!load(json!(false), "", "").autoplay);
 }
@@ -423,4 +454,22 @@ fn unusable_metadata_numbers_are_dropped() {
     assert_eq!(metadata.episode, Some(4));
     assert_eq!(metadata.images[0].width, None);
     assert_eq!(metadata.images[0].height, Some(10));
+}
+
+#[test]
+fn set_playback_rate_accepts_missing_media_session_id() {
+    let req: MediaRequest = serde_json::from_value(json!({
+        "type": "SET_PLAYBACK_RATE",
+        "requestId": 11,
+        "playbackRate": 1.5
+    }))
+    .unwrap();
+    match req {
+        MediaRequest::SetPlaybackRate(r) => {
+            assert_eq!(r.request_id, 11);
+            assert_eq!(r.media_session_id, None);
+            assert_eq!(r.playback_rate, 1.5);
+        }
+        _ => panic!("expected SET_PLAYBACK_RATE"),
+    }
 }

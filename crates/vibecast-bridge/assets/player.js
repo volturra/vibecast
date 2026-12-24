@@ -23,6 +23,8 @@
     // The start position the running load asked for.
     startTime: 0,
     seekWhenLoaded: null,
+    // The speed the session asked for; loading a stream resets the element's.
+    playbackRate: 1,
     rejectLoad: null,
     // Where and since when a live stream stands still with failing segments.
     liveFailure: null,
@@ -34,6 +36,12 @@
     pendingSettings: new Map(),
     settingsRequestSequence: 0,
   };
+
+  // Matches `MAX_PLAYBACK_RATE` in `crates/vibecast-sdk/src/types.rs`.
+  const MAX_PLAYBACK_RATE = 4.0;
+  function isValidPlaybackRate(rate) {
+    return typeof rate === "number" && Number.isFinite(rate) && rate > 0 && rate <= MAX_PLAYBACK_RATE;
+  }
 
   const connectionEl = document.getElementById("connection");
   const sessionEl = document.getElementById("session");
@@ -282,6 +290,7 @@
           hdrFormats: [],
           frameRates: [24, 25, 30, 50, 60],
           subtitleFormats: ["vtt", "ttml"],
+          playbackRate: true,
         },
       },
     };
@@ -882,7 +891,7 @@
     // configure() merges, so an empty object would keep the previous stream's
     // servers; `undefined` restores the default.
     player.configure({
-      drm: { servers: undefined },
+      drm: { servers: undefined, advanced: undefined },
       manifest: { dash: { keySystemsByURI: undefined } },
     });
 
@@ -902,8 +911,35 @@
       keySystemsByURI["urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e"] = "org.w3.clearkey";
     }
 
+    const advanced = {};
+    const advConfig = {};
+    if (typeof drm.serverCertificate === "string" && drm.serverCertificate.trim()) {
+      try {
+        advConfig.serverCertificate = shaka.util.Uint8ArrayUtils.fromBase64(
+          drm.serverCertificate.trim()
+        );
+      } catch (shakaErr) {
+        const shakaMsg = shakaErr instanceof Error ? shakaErr.message : String(shakaErr);
+        pushLog("info", "  drm: Shaka base64 decode failed, trying atob: " + shakaMsg);
+        try {
+          const bin = atob(drm.serverCertificate.trim());
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+          advConfig.serverCertificate = bytes;
+        } catch {
+          pushLog("warn", "  drm: ignoring invalid serverCertificate");
+        }
+      }
+    }
+    if (Array.isArray(drm.audioRobustness) && drm.audioRobustness.length > 0) {
+      advConfig.audioRobustness = drm.audioRobustness;
+    }
+    if (Object.keys(advConfig).length > 0) {
+      advanced[keySystem] = advConfig;
+    }
+
     player.configure({
-      drm: { servers },
+      drm: { servers, advanced },
       manifest: { dash: { keySystemsByURI } },
     });
   }
@@ -1088,6 +1124,10 @@
       command.media && Number.isFinite(command.media.startTime) ? command.media.startTime : 0;
     app.shouldPlay = !command.media || command.media.autoplay !== false;
     app.seekWhenLoaded = null;
+    app.playbackRate =
+      command.media && isValidPlaybackRate(command.media.playbackRate)
+        ? command.media.playbackRate
+        : 1;
     return runLifecycle(async (superseded) => {
       if (previousSessionId !== null && previousSessionId !== command.sessionId) {
         await stopPlayback(previousSessionId, previousLoadId, "INTERRUPTED");
@@ -1192,6 +1232,7 @@
     app.mediaReady = true;
     app.liveFailure = null;
     refreshTrackControls();
+    videoEl.playbackRate = app.playbackRate;
     if (app.seekWhenLoaded !== null) videoEl.currentTime = app.seekWhenLoaded;
 
     const started = app.shouldPlay && (await safePlay(command.sessionId));
@@ -1301,6 +1342,22 @@
         sendCurrentState(true);
         // Confirm the command, even if nothing changed.
         sendVolumeReport();
+        break;
+      case "playbackrate":
+        pushLog("ws-recv", "<< playbackrate rate=" + command.rate, command);
+        if (command.sessionId !== app.activeSessionId) return;
+        if (isValidPlaybackRate(command.rate)) {
+          app.playbackRate = command.rate;
+          if (app.mediaReady) videoEl.playbackRate = command.rate;
+        }
+        sendCurrentState(true);
+        break;
+      case "updatetitle":
+        pushLog("ws-recv", "<< updatetitle", command);
+        if (command.sessionId !== app.activeSessionId) return;
+        if (typeof command.title === "string" && command.title.trim()) {
+          titleEl.textContent = command.title.trim();
+        }
         break;
       default:
         pushLog("ws-recv", "<< " + command.type + " (unhandled)", command);

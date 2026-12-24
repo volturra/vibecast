@@ -12,7 +12,7 @@ use crate::queue::Enqueue;
 /// how many arrive, so the queue must stay bounded.
 pub(crate) const MAX_QUEUED_APP_JOBS: usize = 256;
 
-/// Counts a message as done when dropped, whether the app has handled it or the
+/// Counts a message or playback rate as done when dropped, whether the app has handled it or the
 /// queue had no room for it.
 pub(crate) struct MessageTicket(pub watch::Sender<u64>);
 
@@ -28,6 +28,14 @@ impl Drop for MessageTicket {
 pub(crate) enum AppJob {
     /// A sender connected to the app transport.
     SenderConnected { ctx: AppContext, sender_id: String },
+    /// The last sender disconnected from the app transport.
+    SenderDisconnected { ctx: AppContext, sender_id: String },
+    /// A sender chose a playback rate, for the current media or a later `LOAD`.
+    PlaybackRateChanged {
+        ctx: AppContext,
+        rate: f64,
+        ticket: MessageTicket,
+    },
     /// A custom-namespace message arrived.
     Message {
         ctx: AppContext,
@@ -48,10 +56,11 @@ pub(crate) enum AppJob {
 
 impl Enqueue for AppJob {
     /// A playback update replaces the one queued just before it (the app still
-    /// hears the latest state), unless that one reports an ending the new one
-    /// does not repeat. Once [`MAX_QUEUED_APP_JOBS`] are waiting, an update
+    /// hears the latest state), unless one of them reports an ending that the
+    /// other does not: an ending may lack the position last played. Once [`MAX_QUEUED_APP_JOBS`] are waiting, an update
     /// also replaces the newest waiting one, preferably one that reports no
-    /// ending; sender-driven jobs are dropped, and `Stop` is still queued.
+    /// ending. So does a disconnect or a playback rate, among its own kind. Other
+    /// sender-driven jobs are dropped, and `Stop` is still queued.
     fn enqueue(self, queue: &mut VecDeque<Self>) {
         let full = queue.len() >= MAX_QUEUED_APP_JOBS;
         match &self {
@@ -60,7 +69,7 @@ impl Enqueue for AppJob {
                 let replaces_last = matches!(
                     queue.back(),
                     Some(AppJob::PlaybackUpdate { state: last, .. })
-                        if last.idle_reason.is_none()
+                        if (last.idle_reason.is_none() && new.idle_reason.is_none())
                             || (last.idle_reason, &last.content_id)
                                 == (new.idle_reason, &new.content_id)
                 );
@@ -76,6 +85,13 @@ impl Enqueue for AppJob {
                     if let Some(index) = newest(false).or_else(|| newest(true)) {
                         queue.remove(index);
                     }
+                }
+            }
+            AppJob::SenderDisconnected { .. } | AppJob::PlaybackRateChanged { .. } => {
+                let same_kind =
+                    |job: &AppJob| std::mem::discriminant(job) == std::mem::discriminant(&self);
+                if let Some(index) = queue.iter().rposition(same_kind).filter(|_| full) {
+                    queue.remove(index);
                 }
             }
             AppJob::SenderConnected { .. } | AppJob::Message { .. } => {
@@ -167,6 +183,8 @@ mod tests {
                 current_time,
                 duration: None,
                 idle_reason,
+                playback_rate: 1.0,
+                media_dropped: false,
             },
             load_id: 1,
         }
@@ -190,7 +208,43 @@ mod tests {
         jobs.push(update(3.0, Some(IdleReason::Finished)));
         jobs.push(update(4.0, None));
         jobs.push(update(5.0, None));
-        assert_eq!(update_times(&jobs), [3.0, 5.0]);
+        assert_eq!(update_times(&jobs), [2.0, 3.0, 5.0]);
+    }
+
+    #[test]
+    fn a_full_queue_keeps_the_latest_rate_and_disconnect_and_stays_bounded() {
+        let done = watch::channel(0).0;
+        let jobs = Queue::default();
+        let push_both = |index: u32| {
+            jobs.push(AppJob::PlaybackRateChanged {
+                ctx: ctx(),
+                rate: index.into(),
+                ticket: MessageTicket(done.clone()),
+            });
+            jobs.push(AppJob::SenderDisconnected {
+                ctx: ctx(),
+                sender_id: index.to_string(),
+            });
+        };
+        push_both(0);
+        for index in 0..MAX_QUEUED_APP_JOBS {
+            jobs.push(message(index));
+        }
+        push_both(1);
+        push_both(2);
+        assert_eq!(
+            *done.borrow(),
+            2,
+            "a LOAD does not wait for a replaced rate"
+        );
+        let left: Vec<_> = std::iter::from_fn(|| jobs.try_next()).collect();
+        assert_eq!(left.len(), MAX_QUEUED_APP_JOBS);
+        let [.., AppJob::PlaybackRateChanged { rate, .. }, AppJob::SenderDisconnected { sender_id, .. }] =
+            left.as_slice()
+        else {
+            panic!("the latest rate and disconnect are gone");
+        };
+        assert_eq!((*rate, sender_id.as_str()), (2.0, "2"));
     }
 
     #[test]

@@ -1375,6 +1375,20 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
                 );
             }
         }
+        PlayerCommand::PlaybackRate { session_id, rate } => {
+            tracing::debug!(
+                session_id = %session_id,
+                rate,
+                "ignoring playback rate change on audio sink"
+            );
+        }
+        PlayerCommand::UpdateTitle { session_id, title } => {
+            tracing::debug!(
+                session_id = %session_id,
+                title = %title,
+                "ignoring title update on audio sink"
+            );
+        }
     }
 }
 
@@ -2019,6 +2033,7 @@ mod tests {
             stream_type: vibecast_messages::StreamType::Buffered,
             start_time: 0.0,
             autoplay: true,
+            playback_rate: None,
             custom_data: serde_json::Value::Object(serde_json::Map::new()),
             streams: vec![PlaybackStreamPayload {
                 url: url.into(),

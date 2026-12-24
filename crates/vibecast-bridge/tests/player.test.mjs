@@ -67,6 +67,7 @@ class FakeVideo extends FakeElement {
       currentTime: 0,
       duration: 100,
       volume: 1,
+      playbackRate: 1,
       pendingPlays: [],
       autoplayBlocked: false,
     });
@@ -103,6 +104,7 @@ class FakeVideo extends FakeElement {
   load() {
     this.ended = false;
     this.currentTime = 0;
+    this.playbackRate = 1;
   }
 }
 
@@ -160,6 +162,8 @@ async function openPage({
     }
     load(url, startTime, mimeType) {
       this.interrupt();
+      // Attaching a new source resets the element's speed.
+      page.video.playbackRate = 1;
       return new Promise((resolve, reject) =>
         page.loads.push({ url, startTime, mimeType, resolve, reject }),
       );
@@ -179,6 +183,10 @@ async function openPage({
       if (config.drm && "servers" in config.drm) {
         const { servers } = config.drm;
         page.drmServers = servers === undefined ? {} : { ...page.drmServers, ...servers };
+      }
+      if (config.drm && "advanced" in config.drm) {
+        const { advanced } = config.drm;
+        page.drmAdvanced = advanced === undefined ? {} : { ...page.drmAdvanced, ...advanced };
       }
       if (config.streaming) page.failureCallback = config.streaming.failureCallback;
       if (config.abr) page.abrEnabled = config.abr.enabled;
@@ -245,7 +253,12 @@ async function openPage({
       polyfill: { installAll() {} },
       Player: FakePlayer,
       net: { NetworkingEngine: { RequestType: { MANIFEST: 0, SEGMENT: 1, LICENSE: 2 } } },
-      util: { Error: { Severity: { RECOVERABLE, CRITICAL }, Category: CATEGORY, Code: CODE } },
+      util: {
+        Error: { Severity: { RECOVERABLE, CRITICAL }, Category: CATEGORY, Code: CODE },
+        Uint8ArrayUtils: {
+          fromBase64: (text) => new Uint8Array(Buffer.from(text, "base64")),
+        },
+      },
     },
     URL,
     setTimeout,
@@ -901,4 +914,74 @@ test("every closed connection stops playback; only a superseded tab stays closed
     assert.equal(page.video.paused, true);
     assert.equal(page.title.textContent, "Player active in another tab");
   }
+});
+
+test("each load plays at its own speed", async () => {
+  const page = await openPage();
+  const load = async (sessionId, media) => {
+    await page.load(sessionId, ["https://cdn.example/a.mpd"], media);
+    page.loads.at(-1).resolve();
+    await settle();
+    return page.video.playbackRate;
+  };
+  assert.equal(await load("s1", { playbackRate: 1.5 }), 1.5);
+  for (const playbackRate of [undefined, null, 0, -1, 4.5, "2"]) {
+    assert.equal(await load("s1", { playbackRate: 2 }), 2);
+    assert.equal(await load("s1", { playbackRate }), 1, `rate ${playbackRate}`);
+  }
+});
+
+test("a speed set during a load applies to what is being loaded", async () => {
+  const page = await openPage();
+  await page.playing("s1");
+  await page.load("s1", ["https://cdn.example/b.mpd"], { playbackRate: 2 }, 2);
+  await page.command({ type: "playbackrate", sessionId: "s1", rate: 1.25 });
+  page.loads.at(-1).resolve();
+  await settle();
+  assert.equal(page.video.playbackRate, 1.25);
+});
+
+test("a speed that is invalid or for another session is ignored", async () => {
+  const page = await openPage();
+  await page.playing("s1");
+  await page.command({ type: "playbackrate", sessionId: "s1", rate: 1.5 });
+  assert.equal(page.video.playbackRate, 1.5);
+  for (const command of [
+    { sessionId: "s2", rate: 2 },
+    { sessionId: "s1", rate: 0 },
+    { sessionId: "s1", rate: 5 },
+    { sessionId: "s1" },
+  ]) {
+    await page.command({ type: "playbackrate", ...command });
+    assert.equal(page.video.playbackRate, 1.5);
+  }
+});
+
+test("a title update changes only the active session's title", async () => {
+  const page = await openPage();
+  await page.playing("s1");
+  await page.command({ type: "updatetitle", sessionId: "s1", title: " Chapter 2 " });
+  await page.command({ type: "updatetitle", sessionId: "s2", title: "Other" });
+  await page.command({ type: "updatetitle", sessionId: "s1", title: " " });
+  assert.equal(page.title.textContent, "Chapter 2");
+});
+
+test("a stream's DRM certificate and robustness do not reach the next stream", async () => {
+  const page = await openPage();
+  const system = "com.widevine.alpha";
+  const load = (drm) =>
+    page.command({
+      type: "load",
+      sessionId: "s1",
+      loadId: 1,
+      media: { streams: [{ url: "https://cdn.example/a.mpd", drm }] },
+    });
+  const licenseUrl = "/proxy/s1/license";
+  await load({ system, licenseUrl, serverCertificate: "AQID", audioRobustness: ["SW_SECURE_CRYPTO"] });
+  const { serverCertificate, audioRobustness } = page.drmAdvanced[system];
+  assert.deepEqual([...serverCertificate], [1, 2, 3]);
+  assert.deepEqual([...audioRobustness], ["SW_SECURE_CRYPTO"]);
+
+  await load({ system, licenseUrl });
+  assert.deepEqual(Object.keys(page.drmAdvanced), []);
 });

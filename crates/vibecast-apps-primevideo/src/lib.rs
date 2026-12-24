@@ -1704,6 +1704,7 @@ mod tests {
             media: media(title_id, stream_type, None),
             autoplay: true,
             current_time: 0.0,
+            playback_rate: None,
             custom_data,
         }
     }
@@ -2798,6 +2799,7 @@ mod tests {
             },
             autoplay: true,
             current_time: 0.0,
+            playback_rate: None,
             custom_data: Some(json!({"deviceId": "cast-device-1"})),
         };
 
@@ -2887,6 +2889,7 @@ mod tests {
             ),
             autoplay: true,
             current_time: 64092211200.0,
+            playback_rate: None,
             custom_data: Some(json!({
                 "deviceId": "cast-device-live",
                 "playbackEnvelope": {"envelope": "live-envelope-v1", "correlationId": "live-corr-1"},
@@ -2958,6 +2961,7 @@ mod tests {
             media: media("amzn1.dv.gti.linear-example", StreamType::Buffered, None),
             autoplay: true,
             current_time: 0.0,
+            playback_rate: None,
             custom_data: Some(json!({
                 "deviceId": "cast-device-live",
                 "playbackEnvelope": {
@@ -3022,6 +3026,7 @@ mod tests {
                 media: media("amzn1.dv.gti.sports", StreamType::Live, None),
                 autoplay: true,
                 current_time: 0.0,
+                playback_rate: None,
                 custom_data: Some(json!({
                     "deviceId": "cast-device-live",
                     "playbackEnvelope": {"envelope": "sports-envelope-v1"},
@@ -3097,6 +3102,7 @@ mod tests {
             media: media("amzn1.dv.gti.example", StreamType::Buffered, None),
             autoplay: true,
             current_time: 0.0,
+            playback_rate: None,
             custom_data: None,
         };
 
@@ -3150,6 +3156,7 @@ mod tests {
             media: media("amzn1.dv.gti.example", StreamType::Buffered, None),
             autoplay: true,
             current_time: 0.0,
+            playback_rate: None,
             custom_data: Some(json!({
                 "playbackEnvelope": {"envelope": "envelope-v1"},
             })),

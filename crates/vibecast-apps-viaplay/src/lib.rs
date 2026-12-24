@@ -385,6 +385,7 @@ impl AppSession for ViaplaySession {
             duration,
             autoplay: request.autoplay,
             start_time: request.current_time,
+            playback_rate: None,
             custom_data: Some(without_credentials(Value::Object(custom_data))),
         })
     }
@@ -1041,6 +1042,7 @@ mod tests {
             },
             autoplay: true,
             current_time: 12.5,
+            playback_rate: None,
             custom_data,
         }
     }
@@ -1236,6 +1238,8 @@ mod tests {
                     current_time: 260.9,
                     duration: Some(2535.48),
                     idle_reason: None,
+                    playback_rate: 1.0,
+                    media_dropped: false,
                 },
             )
             .await;
@@ -2090,6 +2094,8 @@ mod tests {
             current_time: 5.0,
             duration: Some(60.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         session.on_playback_update(&ctx, paused).await;
         setup(&session, &ctx, &server.uri(), "user-1").await;

@@ -1,5 +1,5 @@
-//! Zero-dependency IP classification, loopback checks, URL host and query, and
-//! connection eviction helpers shared across vibecast crates.
+//! Zero-dependency IP classification, loopback checks, URL host and query,
+//! connection eviction, and calendar date helpers shared across vibecast crates.
 
 #![forbid(unsafe_code)]
 
@@ -212,6 +212,24 @@ pub fn admit(open: &[OpenConnection], ip: IpAddr) -> Admission {
     Admission::Replace(victim)
 }
 
+/// Convert days since the Unix epoch (`1970-01-01`) to a proleptic Gregorian
+/// `(year, month, day)` triple using Howard Hinnant's `civil_from_days`
+/// algorithm.
+#[must_use]
+pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32; // [1, 12]
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +419,15 @@ mod tests {
         let share = vec![peer(a, true); MAX_CONNECTIONS_PER_IP];
         assert_eq!(admit(&share, a), Admission::Refuse);
         assert_eq!(admit(&share, b), Admission::Accept);
+    }
+
+    #[test]
+    fn civil_from_days_handles_epoch_leap_days_and_pre_epoch() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_810), (2026, 12, 23));
     }
 }

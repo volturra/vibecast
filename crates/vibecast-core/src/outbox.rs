@@ -21,13 +21,15 @@ enum Outgoing {
 
 /// Whether `newer` makes an undelivered `older` command pointless.
 fn supersedes(newer: &PlayerCommand, older: &PlayerCommand) -> bool {
-    use PlayerCommand::{Load, Pause, Play, Seek, Stop, Volume};
+    use PlayerCommand::{Load, Pause, Play, PlaybackRate, Seek, Stop, UpdateTitle, Volume};
     newer.session_id() == older.session_id()
         && match newer {
             // The volume outlives the media.
             Load { .. } | Stop { .. } => !matches!(older, Volume { .. }),
             Play { .. } | Pause { .. } => matches!(older, Play { .. } | Pause { .. }),
             Seek { .. } => matches!(older, Seek { .. }),
+            PlaybackRate { .. } => matches!(older, PlaybackRate { .. }),
+            UpdateTitle { .. } => matches!(older, UpdateTitle { .. }),
             Volume { .. } => matches!(older, Volume { .. }),
         }
 }
@@ -131,6 +133,32 @@ mod tests {
             });
         }
         assert_eq!(waiting(&outbox), ["seek:a", "play:a"]);
+    }
+
+    #[test]
+    fn a_waiting_rate_and_title_are_replaced_and_do_not_outlive_their_media() {
+        let outbox = PlayerOutbox::default();
+        let send_both = || {
+            outbox.send(PlayerCommand::PlaybackRate {
+                session_id: "a".into(),
+                rate: 1.5,
+            });
+            outbox.send(PlayerCommand::UpdateTitle {
+                session_id: "a".into(),
+                title: "Chapter".into(),
+            });
+        };
+        send_both();
+        send_both();
+        assert_eq!(waiting(&outbox), ["playbackrate:a", "updatetitle:a"]);
+
+        send_both();
+        outbox.send(PlayerCommand::Load {
+            session_id: "a".into(),
+            load_id: 1,
+            media: Default::default(),
+        });
+        assert_eq!(waiting(&outbox), ["load:a"]);
     }
 
     #[test]

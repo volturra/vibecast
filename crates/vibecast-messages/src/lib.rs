@@ -33,6 +33,7 @@ pub use media::{
     MediaStatus, MediaStatusResponse, MediaStopRequest, PauseRequest, PlayRequest,
     QueueGetItemIdsRequest, QueueGetItemsRequest, QueueItem, QueueItemIdsResponse,
     QueueItemsResponse, QueueLoadRequest, QueueUpdateRequest, RepeatMode, SeekRequest,
+    SetPlaybackRateRequest,
 };
 pub use multizone::{MultizoneGetStatusRequest, MultizoneStatus, MultizoneStatusResponse};
 pub use receiver::{

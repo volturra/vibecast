@@ -102,6 +102,7 @@ impl AppSession for SvtSession {
             duration: resolved.duration.or(media.duration),
             autoplay: request.autoplay,
             start_time: request.current_time,
+            playback_rate: None,
             custom_data: Some(resolved.custom_data),
             ..PlaybackMedia::new(ctx.session_id.clone(), streams, stream_type)
         })
@@ -221,6 +222,7 @@ mod tests {
             },
             autoplay: true,
             current_time: 12.5,
+            playback_rate: None,
             custom_data: Some(json!({"topLevelShouldBeIgnored": true})),
         }
     }

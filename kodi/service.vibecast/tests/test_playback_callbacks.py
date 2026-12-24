@@ -52,12 +52,20 @@ settings_ui.AppSettingsDialog = object
 sys.modules["settings_ui"] = settings_ui
 
 from service import VibecastPlayer, VibecastService
+import service
 
 for module_name, original in original_modules.items():
     if original is missing:
         sys.modules.pop(module_name, None)
     else:
         sys.modules[module_name] = original
+
+
+def setUpModule():
+    # Another test file may have imported `service` first, with its own stubs.
+    service.xbmc = xbmc
+    service.xbmcgui = xbmcgui
+    service.websocket = websocket
 
 
 class RecordingService:

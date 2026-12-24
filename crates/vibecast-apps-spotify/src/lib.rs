@@ -1023,6 +1023,8 @@ mod tests {
             duration: Some(180.0),
             idle_reason: None,
             content_id: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         let vol_state = VolumeState {
             level: 0.7,

@@ -1168,6 +1168,29 @@ class VibecastService:
         )
         return bool(helper.check_inputstream())
 
+    def _isa_supports_drm_json(self) -> bool:
+        try:
+            version = _coerce_str(
+                xbmcaddon.Addon("inputstream.adaptive").getAddonInfo("version")
+            )
+        except Exception:
+            return False
+        if version is None:
+            return False
+        parts = []
+        for token in version.split("."):
+            match = re.match(r"(\d+)", token)
+            if match is None:
+                break
+            parts.append(int(match.group(1)))
+            if len(parts) == 3:
+                break
+        if not parts:
+            return False
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts) >= (22, 1, 5)
+
     def _configure_drm(
         self, list_item: xbmcgui.ListItem, drm: dict[str, Any], session_id: str
     ) -> tuple[bool, str]:
@@ -1192,8 +1215,30 @@ class VibecastService:
             if clean_headers:
                 headers_value = urlencode(clean_headers)
 
-        # Kodi 21+ handles Widevine request formatting more reliably via
-        # drm_legacy than the older license_key placeholder path.
+        server_certificate = _coerce_str(drm.get("serverCertificate"))
+        audio_robustness = drm.get("audioRobustness")
+        if isinstance(audio_robustness, list) and audio_robustness:
+            log(
+                f"ignoring audioRobustness on Kodi InputStream Adaptive: {audio_robustness}",
+                xbmc.LOGDEBUG,
+            )
+
+        if server_certificate is not None and self._isa_supports_drm_json():
+            license_cfg: dict[str, Any] = {
+                "server_url": license_url,
+                "server_certificate": server_certificate,
+            }
+            if headers_value:
+                license_cfg["req_headers"] = headers_value
+            list_item.setProperty(
+                "inputstream.adaptive.drm",
+                json.dumps({drm_system: {"license": license_cfg}}),
+            )
+            return True, ""
+
+        # Kodi 21+ (InputStream Adaptive < 22.1.5) ignores `inputstream.adaptive.drm`;
+        # configure license URL/headers via `drm_legacy` and pass any server certificate
+        # through the legacy property.
         drm_legacy_parts = [drm_system, license_url]
         if headers_value:
             drm_legacy_parts.append(headers_value)
@@ -1201,6 +1246,11 @@ class VibecastService:
             "inputstream.adaptive.drm_legacy",
             "|".join(drm_legacy_parts),
         )
+        if server_certificate is not None:
+            list_item.setProperty(
+                "inputstream.adaptive.server_certificate",
+                server_certificate,
+            )
         return True, ""
 
     def _populate_metadata(
