@@ -408,8 +408,8 @@ impl ActiveVideo {
         let last = self.last_playback?;
         // `Idle` says nothing about the position. The hub also repeats the last
         // position when something else changed (e.g. the volume); timing the
-        // next one from the repeat would make it look like a seek. While a video
-        // loads, the browser player's position is not the start position yet.
+        // next one from the repeat would make it look like a seek. Where a video
+        // is moved while it buffers shows once it goes on.
         if player_state == PlayerState::Idle
             || (last.player_state == player_state
                 && (last.current_time == current_time || player_state == PlayerState::Buffering))
