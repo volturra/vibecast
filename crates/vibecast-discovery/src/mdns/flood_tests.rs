@@ -533,29 +533,27 @@ fn register(daemon: &LoopbackDaemon, services: &[(&str, &str)]) {
 #[cfg(target_os = "linux")]
 #[test]
 fn delayed_answers_are_limited() {
+    // A query for all service types. Its answer repeats the name as it was asked, so
+    // each spelling gets an answer of its own, and none joins one that waits.
+    const ALL_TYPES: &str = "_services._dns-sd._udp.local.";
     let daemon = LoopbackDaemon::start();
-    let hosts: Vec<_> = (0..12).map(|i| format!("host{i}")).collect();
-    let mut services = vec![(TYPE, "own")];
-    services.extend(
-        hosts
-            .iter()
-            .map(|host| ("_other._tcp.local.", host.as_str())),
-    );
-    register(&daemon, &services);
-    let hosts: Vec<_> = hosts.iter().map(|host| format!("{host}.local.")).collect();
-    // Each asks for the service and up to three other hosts, so all answers differ.
-    let queries: Vec<_> = (0..1u16 << hosts.len())
-        .filter(|hosts| hosts.count_ones() <= 3)
-        .map(|subset| {
-            let asked = (0..hosts.len()).filter(|i| subset >> i & 1 == 1);
-            let asked = asked.map(|i| (hosts[i].as_str(), A));
-            query(&[(TYPE, PTR)].into_iter().chain(asked).collect::<Vec<_>>())
-        })
-        .collect();
+    register(&daemon, &[(TYPE, "own")]);
     let socket = mdns_querier(daemon.port);
+    let mut spelling = 0u32;
     assert_queue_is_limited(&daemon, "delayed-responses", || {
-        for query in &queries {
-            let _ = socket.send(query);
+        // Fewer than the daemon's socket holds. It drops the rest.
+        for _ in 0..150 {
+            spelling += 1;
+            let mut bits = spelling;
+            let mut asked = ALL_TYPES.as_bytes().to_vec();
+            for letter in asked.iter_mut().filter(|c| c.is_ascii_alphabetic()) {
+                if bits & 1 == 1 {
+                    letter.make_ascii_uppercase();
+                }
+                bits >>= 1;
+            }
+            let asked = String::from_utf8(asked).unwrap();
+            let _ = socket.send(&query(&[(&asked, PTR)]));
         }
     });
 }
