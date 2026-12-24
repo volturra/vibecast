@@ -111,8 +111,8 @@ type SharedPlayback = Arc<Mutex<Option<Arc<dyn PlaybackController>>>>;
 
 struct FakeApp {
     launched_setting: Arc<Mutex<Option<String>>>,
-    /// The controller given to the latest launch, for playback the app starts
-    /// outside its callbacks.
+    /// The controller given to the latest launch or `resolve_media`, for playback
+    /// the app starts outside its callbacks.
     playback: SharedPlayback,
     volumes: mpsc::UnboundedSender<VolumeState>,
     playback_updates: mpsc::UnboundedSender<vibecast_sdk::PlaybackState>,
@@ -165,6 +165,7 @@ impl AppProvider for FakeApp {
             playback_updates: self.playback_updates.clone(),
             hold: self.hold.clone(),
             stopped: self.stopped.clone(),
+            playback: self.playback.clone(),
         }))
     }
 }
@@ -180,6 +181,8 @@ struct FakeSession {
     hold: Arc<tokio::sync::Notify>,
     /// Set once `on_stop` has finished.
     stopped: Arc<AtomicBool>,
+    /// See [`FakeApp::playback`].
+    playback: SharedPlayback,
 }
 
 #[async_trait]
@@ -200,6 +203,12 @@ impl AppSession for FakeSession {
             "fail-internal" => return Err(MediaResolveError::internal("BOOM")),
             _ => {}
         }
+        if request.media.content_id == "blocks" {
+            // Busy: a cancelled task still runs up to its next `.await`.
+            self.hold.notify_one();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        *self.playback.lock().unwrap() = Some(ctx.playback_controller());
         if request.media.content_id == "slow" {
             self.hold.notified().await;
         }
@@ -267,6 +276,9 @@ impl AppSession for FakeSession {
                 Some("APP_SEEK") => ctx.playback_controller().seek(33.0).await,
                 Some("APP_STOP") => ctx.playback_controller().stop().await,
                 Some("APP_STOP_CURRENT") => ctx.playback_controller().stop_current().await,
+                Some("APP_REPLACE_CURRENT") => {
+                    ctx.playback_controller().replace_current(app_media()).await;
+                }
                 Some("APP_SET_VOLUME") => {
                     let level = data.get("level").and_then(Value::as_f64).unwrap_or(0.0);
                     let muted = data.get("muted").and_then(Value::as_bool).unwrap_or(false);
@@ -954,6 +966,7 @@ async fn app_set_volume_ignores_non_finite_level() {
                 playback_updates: mpsc::unbounded_channel().0,
                 hold: Arc::new(tokio::sync::Notify::new()),
                 stopped: Arc::default(),
+                playback: SharedPlayback::default(),
             }))
         }
     }
@@ -3666,25 +3679,7 @@ async fn media_load_phase1_rejects_playback_commands_but_allows_stop() {
 
 #[tokio::test]
 async fn app_load_keeps_active_media_session_id_until_pipeline_completes() {
-    let started = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let mut harness = setup_with_pipeline(
-        PlayerCapabilities::default(),
-        MediaPipeline::new(vec![Arc::new(GatedPipelineProcessor {
-            started: started.clone(),
-            release: release.clone(),
-        })]),
-    )
-    .await;
-    let transport = launch(&mut harness.client).await;
-    send(
-        &mut harness.client,
-        ns::CONNECTION,
-        &transport,
-        r#"{"type":"CONNECT"}"#,
-    )
-    .await;
-    let _ = next_json(&mut harness.client).await;
+    let (mut harness, transport, _, started, release) = setup_gated().await;
 
     // First load completes to establish active session id 2.
     send(
@@ -3794,25 +3789,7 @@ async fn app_command(harness: &mut Harness, transport: &str, kind: &str, request
 
 #[tokio::test]
 async fn app_controls_during_a_load_apply_to_the_media_being_loaded() {
-    let started = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let mut harness = setup_with_pipeline(
-        PlayerCapabilities::default(),
-        MediaPipeline::new(vec![Arc::new(GatedPipelineProcessor {
-            started: started.clone(),
-            release: release.clone(),
-        })]),
-    )
-    .await;
-    let transport = launch(&mut harness.client).await;
-    send(
-        &mut harness.client,
-        ns::CONNECTION,
-        &transport,
-        r#"{"type":"CONNECT"}"#,
-    )
-    .await;
-    let _ = next_json(&mut harness.client).await;
+    let (mut harness, transport, _, started, release) = setup_gated().await;
 
     app_command(&mut harness, &transport, "PUSH_MEDIA", 70).await;
     started.notified().await;
@@ -3932,6 +3909,173 @@ async fn app_stop_current_spares_a_load_received_after_its_message() {
     media_state(client, "IDLE").await;
     hub_barrier(client, 7).await;
     assert_eq!(stopped(&harness.player), 2);
+}
+
+fn app_media() -> PlaybackMedia {
+    let stream = PlaybackStream::url("https://cdn.example/app.mp4", "video/mp4");
+    PlaybackMedia::new("", vec![stream], StreamType::Buffered)
+}
+
+/// A harness whose loads wait in the pipeline: each notifies the first `Notify`
+/// there and goes on after the second. Also returns the transport and the
+/// controller from the app's launch, which knows of no sender LOAD.
+async fn setup_gated() -> (
+    Harness,
+    String,
+    Arc<dyn PlaybackController>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut harness = setup_with_pipeline(
+        PlayerCapabilities::default(),
+        MediaPipeline::new(vec![Arc::new(GatedPipelineProcessor {
+            started: started.clone(),
+            release: release.clone(),
+        })]),
+    )
+    .await;
+    let transport = launch(&mut harness.client).await;
+    let client = &mut harness.client;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await;
+    let playback = harness.app_playback.lock().unwrap().clone().unwrap();
+    (harness, transport, playback, started, release)
+}
+
+/// Send a LOAD and return the `mediaSessionId` announced for it.
+async fn sender_load(harness: &mut Harness, transport: &str, request_id: i64) -> Value {
+    let load =
+        format!(r#"{{"type":"LOAD","requestId":{request_id},"media":{{"contentId":"abc"}}}}"#);
+    send(&mut harness.client, ns::MEDIA, transport, &load).await;
+    let loading = next_json(&mut harness.client).await;
+    assert_eq!(loading["requestId"], request_id);
+    loading["status"][0]["mediaSessionId"].clone()
+}
+
+#[tokio::test]
+async fn an_app_stop_ends_its_own_load_but_not_a_newer_sender_load() {
+    let (mut harness, transport, playback, started, release) = setup_gated().await;
+    playback.replace_current(app_media()).await;
+    started.notified().await;
+    playback.stop_current().await;
+    media_state(&mut harness.client, "IDLE").await;
+
+    sender_load(&mut harness, &transport, 10).await;
+    started.notified().await;
+    playback.stop_current().await;
+    // A LOAD_CANCELLED would come before this status.
+    hub_barrier(&mut harness.client, 11).await;
+    release.notify_one();
+    media_state(&mut harness.client, "BUFFERING").await;
+
+    // Nor does it once that LOAD plays.
+    playback.stop_current().await;
+    hub_barrier(&mut harness.client, 12).await;
+    assert_eq!(load_ids(&harness.player), [2]);
+}
+
+#[tokio::test]
+async fn an_app_load_does_not_replace_a_newer_sender_load() {
+    let (mut harness, transport, playback, started, release) = setup_gated().await;
+    sender_load(&mut harness, &transport, 10).await;
+    started.notified().await;
+    playback.replace_current(app_media()).await;
+    hub_barrier(&mut harness.client, 11).await;
+    release.notify_one();
+    media_state(&mut harness.client, "BUFFERING").await;
+    // Nor once that LOAD plays: the app's media would reach the pipeline.
+    playback.replace_current(app_media()).await;
+    hub_barrier(&mut harness.client, 12).await;
+    let entered = tokio::time::timeout(std::time::Duration::from_millis(50), started.notified());
+    assert!(entered.await.is_err());
+    assert_eq!(load_ids(&harness.player), [1]);
+}
+
+#[tokio::test]
+async fn an_app_that_knows_of_the_sender_load_can_stop_or_replace_it() {
+    let (mut harness, transport, _, started, _release) = setup_gated().await;
+    for (kind, request_id) in [("APP_STOP_CURRENT", 10), ("APP_REPLACE_CURRENT", 20)] {
+        sender_load(&mut harness, &transport, request_id).await;
+        started.notified().await;
+        let command = format!(r#"{{"type":"{kind}"}}"#);
+        send(&mut harness.client, FAKE_NS, &transport, &command).await;
+        let cancelled = next_json(&mut harness.client).await;
+        assert_eq!(cancelled["type"], "LOAD_CANCELLED", "{kind}");
+        assert_eq!(cancelled["requestId"], request_id);
+        if kind == "APP_STOP_CURRENT" {
+            let _stopped = next_json(&mut harness.client).await;
+        }
+    }
+    started.notified().await;
+}
+
+#[tokio::test]
+async fn a_plain_app_load_or_stop_ends_any_sender_load() {
+    let (mut harness, transport, playback, started, _release) = setup_gated().await;
+    for request_id in [10, 20] {
+        sender_load(&mut harness, &transport, request_id).await;
+        started.notified().await;
+        if request_id == 10 {
+            playback.stop().await;
+        } else {
+            playback.load(app_media()).await;
+        }
+        let cancelled = next_json(&mut harness.client).await;
+        assert_eq!(cancelled["type"], "LOAD_CANCELLED");
+        assert_eq!(cancelled["requestId"], request_id);
+        if request_id == 10 {
+            let _stopped = next_json(&mut harness.client).await;
+        }
+    }
+    started.notified().await;
+}
+
+/// An app may never hear of such a LOAD: its `resolve_media` can be dropped
+/// before it runs.
+#[tokio::test]
+async fn a_sender_load_that_ended_early_does_not_hold_up_the_app() {
+    let (mut harness, transport, playback, _started, release) = setup_gated().await;
+    let media_session_id = sender_load(&mut harness, &transport, 10).await;
+    let stop = format!(r#"{{"type":"STOP","requestId":11,"mediaSessionId":{media_session_id}}}"#);
+    send(&mut harness.client, ns::MEDIA, &transport, &stop).await;
+    assert_eq!(
+        next_json(&mut harness.client).await["type"],
+        "LOAD_CANCELLED"
+    );
+    assert_eq!(next_json(&mut harness.client).await["requestId"], 11);
+    playback.replace_current(app_media()).await;
+    // Only the app's load can go on to the player.
+    release.notify_one();
+    media_state(&mut harness.client, "BUFFERING").await;
+    assert_eq!(load_ids(&harness.player), [2]);
+
+    let load = r#"{"type":"LOAD","requestId":13,"media":{"contentId":"fail"}}"#;
+    send(&mut harness.client, ns::MEDIA, &transport, load).await;
+    while next_json(&mut harness.client).await["type"] != "LOAD_FAILED" {}
+    let _idle = next_json(&mut harness.client).await;
+    playback.stop_current().await;
+    media_state(&mut harness.client, "IDLE").await;
+}
+
+/// Otherwise the app could take the replaced LOAD for the newest, and the hub
+/// would drop its commands from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_is_resolved_only_after_the_replaced_one_has_ended() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+    let client = &mut harness.client;
+    let load = r#"{"type":"LOAD","requestId":3,"media":{"contentId":"blocks"}}"#;
+    send(client, ns::MEDIA, &transport, load).await;
+    harness.app_hold.notified().await;
+    let load = r#"{"type":"LOAD","requestId":4,"media":{"contentId":"next"}}"#;
+    send(client, ns::MEDIA, &transport, load).await;
+    media_state(client, "BUFFERING").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let playback = harness.app_playback.lock().unwrap().clone().unwrap();
+    playback.stop_current().await;
+    media_state(client, "IDLE").await;
 }
 
 #[tokio::test]
