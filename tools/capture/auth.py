@@ -1,4 +1,4 @@
-"""Stdlib-only loopback client for ``vibecast-signer`` (``GET /identity`` + ``POST /sign``)."""
+"""Device auth: a certificate manifest, or ``vibecast-signer`` on the loopback interface."""
 
 from __future__ import annotations
 
@@ -18,8 +18,9 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from common import DEVICE_AUTH_NAMESPACE
@@ -70,26 +71,19 @@ def normalize_loopback_base_url(raw: str) -> tuple[str, int, str]:
 
 def load_cert_chain_pem(ctx: ssl.SSLContext, cert_pem: bytes, key_pem: bytes) -> None:
     """Load an in-memory PEM certificate/key pair into ``ctx`` via mode-``0600`` temp files."""
-    cert_path = key_path = None
+    paths: list[str] = []
     try:
         for data, kind in ((cert_pem, "cert"), (key_pem, "key")):
             fd, tmp_name = tempfile.mkstemp(prefix=f"vc_{kind}_", suffix=".pem")
-            try:
+            paths.append(tmp_name)
+            with os.fdopen(fd, "wb") as fh:
                 os.fchmod(fd, 0o600)
-                os.write(fd, data)
-            finally:
-                os.close(fd)
-            if kind == "cert":
-                cert_path = tmp_name
-            else:
-                key_path = tmp_name
-        assert cert_path is not None and key_path is not None
-        ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+                fh.write(data)
+        ctx.load_cert_chain(certfile=paths[0], keyfile=paths[1])
     finally:
-        for path in (cert_path, key_path):
-            if path:
-                with contextlib.suppress(OSError):
-                    os.unlink(path)
+        for path in paths:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
 
 
 def build_tls_server_ctx(cert_pem: bytes, key_pem: bytes) -> ssl.SSLContext:
@@ -102,7 +96,21 @@ def build_tls_server_ctx(cert_pem: bytes, key_pem: bytes) -> ssl.SSLContext:
     return ctx
 
 
-def _warn_if_permissive(path: Path, label: str) -> None:
+def check_auth_options(
+    certs: Path | None,
+    auth_url: str | None,
+    auth_tls_key: Path | None,
+    auth_token_file: Path | None,
+) -> None:
+    """Raise ``ValueError`` if both ``certs`` and ``auth_url`` are given, or an option of
+    the signer without ``auth_url``."""
+    if auth_url is not None and certs is not None:
+        raise ValueError("cannot specify both --certs and --auth-url")
+    if auth_url is None and (auth_tls_key is not None or auth_token_file is not None):
+        raise ValueError("--auth-tls-key and --auth-token-file require --auth-url")
+
+
+def warn_if_permissive(path: Path, label: str) -> None:
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
     except OSError:
@@ -158,8 +166,77 @@ def _read_bounded_response(resp: http.client.HTTPResponse) -> bytes:
     return data
 
 
+class ManifestAuthBundle:
+    """Device auth from a ``certs.json`` manifest that keeps up with certificate expiry.
+
+    ``load`` reads the manifest and returns the certificate bundle to use now.
+    """
+
+    # The loader stops choosing a certificate an hour before it expires.
+    _RELOAD_SECONDS = 600.0
+
+    def __init__(self, load: Callable[[], Any]) -> None:
+        self._load = load
+        self._lock = threading.Lock()
+        current = self._activate(load())
+        # The certificate in use and the one before it: connections opened just before
+        # a switch still need their own signature. Replaced as a whole, so that readers
+        # need no lock.
+        self._identities = (current, current)
+        self._loaded_at = time.time()
+
+    @staticmethod
+    def _activate(bundle: Any) -> tuple[ssl.SSLContext, Any]:
+        return build_tls_server_ctx(bundle.peer_cert_pem(), bundle.peer_key_pem()), bundle
+
+    def server_ssl_ctx(self) -> ssl.SSLContext:
+        """Return the TLS context for a new connection. May read the manifest."""
+        with self._lock:
+            now = time.time()
+            if abs(now - self._loaded_at) >= self._RELOAD_SECONDS:
+                self._loaded_at = now
+                current = self._identities[0]
+                try:
+                    bundle = self._load()
+                    if bundle.peer_cert_pem() != current[1].peer_cert_pem():
+                        self._identities = (self._activate(bundle), current)
+                except Exception as exc:  # noqa: BLE001 — keep serving the certificate in use
+                    print(
+                        f"warning: could not reload the certificate manifest: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            return self._identities[0][0]
+
+    def cert_digest_md5(self) -> str:
+        return self._identities[0][1].cert_digest_md5()
+
+    async def device_auth_reply(
+        self, challenge: Any, ssl_ctx: ssl.SSLContext | None, _vc: Any
+    ) -> Any:
+        """Answer ``challenge`` with the signature for the certificate of ``ssl_ctx``."""
+        (_, bundle), (previous_ctx, previous) = self._identities
+        return (previous if previous_ctx is ssl_ctx else bundle).device_auth_reply(challenge)
+
+
+class _SignerIdentity(NamedTuple):
+    """The certificate from ``GET /identity``, its private key (from ``--auth-tls-key``, or
+    else from the same reply) and the TLS context made of them."""
+
+    ssl_ctx: ssl.SSLContext
+    cert_der: bytes
+    key_pem: bytes
+
+    @property
+    def cert_sha256(self) -> str:
+        return hashlib.sha256(self.cert_der).hexdigest()
+
+
 class ExternalAuthBundle:
     """TLS identity and Cast ``DEVICE_AUTH`` client backed by ``vibecast-signer``."""
+
+    # As often as vibecast itself asks its signer.
+    _CHECK_SECONDS = 60.0
 
     def __init__(
         self,
@@ -169,11 +246,7 @@ class ExternalAuthBundle:
         canonical_url: str,
         tls_key: Path | None,
         token_file: Path | None,
-        allow_cert_mismatch: bool,
         timeout: float,
-        cert_pem: bytes,
-        key_pem: bytes,
-        cert_der: bytes,
     ) -> None:
         self._host = host
         self._port = port
@@ -181,15 +254,12 @@ class ExternalAuthBundle:
         self._host_header = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         self._tls_key = tls_key
         self._token_file = token_file
-        self._allow_cert_mismatch = allow_cert_mismatch
         self._timeout = timeout
         self._lock = threading.Lock()
-        self._cert_pem = cert_pem
-        self._key_pem = key_pem
-        self._cert_der = cert_der
-        self._sha256_hex = hashlib.sha256(cert_der).hexdigest()
-        self._md5_hex = hashlib.md5(cert_der).hexdigest()
-        self._ssl_ctx: ssl.SSLContext | None = None
+        identity = self._fetch_identity_with_retry()
+        # As in ManifestAuthBundle.
+        self._identities = (identity, identity)
+        self._checked_at = time.time()
 
     @classmethod
     def connect(
@@ -198,39 +268,23 @@ class ExternalAuthBundle:
         *,
         tls_key: Path | None = None,
         token_file: Path | None = None,
-        allow_cert_mismatch: bool = False,
         timeout: float = 5.0,
     ) -> ExternalAuthBundle:
         host, port, canonical_url = normalize_loopback_base_url(url)
         key_path = Path(tls_key) if tls_key is not None else None
         tok_path = Path(token_file) if token_file is not None else None
         if key_path is not None:
-            _warn_if_permissive(key_path, "external auth TLS key")
+            warn_if_permissive(key_path, "external auth TLS key")
         if tok_path is not None:
-            _warn_if_permissive(tok_path, "external auth token file")
-        # Validate token_file eagerly so missing/malformed files fail startup.
-        _read_bearer_token(tok_path)
-
-        bundle = cls(
+            warn_if_permissive(tok_path, "external auth token file")
+        return cls(
             host=host,
             port=port,
             canonical_url=canonical_url,
             tls_key=key_path,
             token_file=tok_path,
-            allow_cert_mismatch=allow_cert_mismatch,
             timeout=timeout,
-            cert_pem=b"",
-            key_pem=b"",
-            cert_der=b"",
         )
-        cert_pem, key_pem, cert_der, ssl_ctx = bundle._fetch_identity_with_retry()
-        bundle._cert_pem = cert_pem
-        bundle._key_pem = key_pem
-        bundle._cert_der = cert_der
-        bundle._sha256_hex = hashlib.sha256(cert_der).hexdigest()
-        bundle._md5_hex = hashlib.md5(cert_der).hexdigest()
-        bundle._ssl_ctx = ssl_ctx
-        return bundle
 
     def _http_request(
         self,
@@ -263,7 +317,7 @@ class ExternalAuthBundle:
         finally:
             conn.close()
 
-    def _fetch_identity(self) -> tuple[bytes, bytes, bytes, ssl.SSLContext]:
+    def _fetch_identity(self) -> _SignerIdentity:
         status, raw = self._http_request("GET", "/identity")
         if status < 200 or status >= 300:
             raise RuntimeError(f"{self.canonical_url}/identity returned HTTP {status}")
@@ -290,10 +344,9 @@ class ExternalAuthBundle:
                 )
             key_pem = raw_key.encode("utf-8")
 
-        ssl_ctx = build_tls_server_ctx(cert_pem, key_pem)
-        return cert_pem, key_pem, cert_der, ssl_ctx
+        return _SignerIdentity(build_tls_server_ctx(cert_pem, key_pem), cert_der, key_pem)
 
-    def _fetch_identity_with_retry(self) -> tuple[bytes, bytes, bytes, ssl.SSLContext]:
+    def _fetch_identity_with_retry(self) -> _SignerIdentity:
         try:
             return self._fetch_identity()
         except ssl.SSLError:
@@ -304,51 +357,44 @@ class ExternalAuthBundle:
             return self._fetch_identity()
 
     def server_ssl_ctx(self) -> ssl.SSLContext:
-        """Return the active TLS server context (replaced atomically on cert rotation)."""
+        """Return the TLS context for a new connection. May ask the signer for its
+        certificate, which changes over time."""
         with self._lock:
-            if self._ssl_ctx is None:
-                raise RuntimeError("external auth TLS context is not initialized")
-            return self._ssl_ctx
-
-    def peer_cert_pem(self) -> bytes:
-        with self._lock:
-            return self._cert_pem
-
-    def peer_key_pem(self) -> bytes:
-        with self._lock:
-            return self._key_pem
+            now = time.time()
+            due = abs(now - self._checked_at) >= self._CHECK_SECONDS
+            if due:
+                self._checked_at = now
+        if due:
+            try:
+                self.refresh()
+            except Exception as exc:  # noqa: BLE001 — keep serving the certificate in use
+                print(
+                    f"warning: could not refresh the signer identity: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return self._identities[0].ssl_ctx
 
     def cert_digest_md5(self) -> str:
-        with self._lock:
-            return self._md5_hex
+        return hashlib.md5(self._identities[0].cert_der).hexdigest()
 
-    def cert_sha256(self) -> str:
-        with self._lock:
-            return self._sha256_hex
-
-    def refresh(self) -> bool:
+    def refresh(self) -> None:
         """Re-fetch ``/identity`` and swap in a fresh TLS context if changed."""
-        cert_pem, key_pem, cert_der, next_ctx = self._fetch_identity_with_retry()
+        identity = self._fetch_identity_with_retry()
         with self._lock:
-            if cert_der == self._cert_der and key_pem == self._key_pem:
-                return False
-            self._ssl_ctx = next_ctx
-            self._cert_pem = cert_pem
-            self._key_pem = key_pem
-            self._cert_der = cert_der
-            self._sha256_hex = hashlib.sha256(cert_der).hexdigest()
-            self._md5_hex = hashlib.md5(cert_der).hexdigest()
-            return True
+            current = self._identities[0]
+            if (identity.cert_der, identity.key_pem) != (current.cert_der, current.key_pem):
+                self._identities = (identity, current)
 
-    def sign_challenge(self, challenge_payload: bytes) -> bytes:
-        """Forward a Cast ``AuthChallenge`` payload to ``POST /sign``."""
-        with self._lock:
-            expected_sha = None if self._allow_cert_mismatch else self._sha256_hex
+    def sign_challenge(self, challenge_payload: bytes, ssl_ctx: ssl.SSLContext | None) -> bytes:
+        """Have ``POST /sign`` answer a Cast ``AuthChallenge`` payload for the certificate
+        of ``ssl_ctx``. The signer refuses if that is not its certificate any more."""
+        current, previous = self._identities
+        identity = previous if previous.ssl_ctx is ssl_ctx else current
         req_body: dict[str, str] = {
             "challenge_b64": base64.b64encode(challenge_payload).decode("ascii"),
+            "expected_tls_cert_sha256": identity.cert_sha256,
         }
-        if expected_sha is not None:
-            req_body["expected_tls_cert_sha256"] = expected_sha
         status, raw = self._http_request("POST", "/sign", json.dumps(req_body).encode("utf-8"))
         if status == 409:
             try:
@@ -377,10 +423,12 @@ class ExternalAuthBundle:
         except ValueError as exc:
             raise RuntimeError(f"invalid response_b64 from {self.canonical_url}/sign: {exc}") from exc
 
-    async def device_auth_reply_async(self, challenge: Any, vc: Any) -> Any:
-        """Async CastV2 ``DEVICE_AUTH`` reply via ``POST /sign`` (off the event loop)."""
+    async def device_auth_reply(
+        self, challenge: Any, ssl_ctx: ssl.SSLContext | None, vc: Any
+    ) -> Any:
+        """CastV2 ``DEVICE_AUTH`` reply via ``POST /sign`` (off the event loop)."""
         payload = bytes(challenge.payload_binary or b"")
-        reply_bytes = await asyncio.to_thread(self.sign_challenge, payload)
+        reply_bytes = await asyncio.to_thread(self.sign_challenge, payload, ssl_ctx)
         return vc.CastMessage(
             protocol_version=challenge.protocol_version,
             source_id=challenge.destination_id,

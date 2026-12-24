@@ -17,7 +17,7 @@ capture_*.jsonl
 tools/*/.venv/
 tools/capture/generated/
 tools/capture/dist/
-tools/capture/captures/
+captures/
 tools/capture/state/
 tools/capture/device-bundle/
 device-bundle/

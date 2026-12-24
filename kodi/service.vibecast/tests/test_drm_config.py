@@ -1,66 +1,9 @@
 import json
-import sys
 import types
 import unittest
-from pathlib import Path
 
-
-ADDON_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ADDON_ROOT))
-
-STUBBED_MODULES = ("xbmc", "xbmcaddon", "xbmcgui", "xbmcvfs", "websocket", "settings_ui")
-missing = object()
-original_modules = {name: sys.modules.get(name, missing) for name in STUBBED_MODULES}
-
-
-class Player:
-    def __init__(self):
-        pass
-
-
-class Monitor:
-    def __init__(self):
-        pass
-
-
-xbmc = types.ModuleType("xbmc")
-xbmc.LOGINFO = 1
-xbmc.LOGDEBUG = 0
-xbmc.LOGERROR = 3
-xbmc.Player = Player
-xbmc.Monitor = Monitor
-xbmc.log = lambda *_args, **_kwargs: None
-sys.modules["xbmc"] = xbmc
-
-xbmcaddon = types.ModuleType("xbmcaddon")
-xbmcaddon.Addon = object
-sys.modules["xbmcaddon"] = xbmcaddon
-
-xbmcgui = types.ModuleType("xbmcgui")
-xbmcgui.NOTIFICATION_INFO = 1
-xbmcgui.NOTIFICATION_WARNING = 2
-sys.modules["xbmcgui"] = xbmcgui
-
-xbmcvfs = types.ModuleType("xbmcvfs")
-sys.modules["xbmcvfs"] = xbmcvfs
-
-websocket = types.ModuleType("websocket")
-websocket.WebSocketApp = object
-websocket.WebSocketException = Exception
-sys.modules["websocket"] = websocket
-
-settings_ui = types.ModuleType("settings_ui")
-settings_ui.AppSettingsDialog = object
-sys.modules["settings_ui"] = settings_ui
-
+from kodi_stubs import xbmcaddon
 from service import VibecastService
-import service as service_mod
-
-for module_name, original in original_modules.items():
-    if original is missing:
-        sys.modules.pop(module_name, None)
-    else:
-        sys.modules[module_name] = original
 
 
 class FakeListItem:
@@ -110,8 +53,8 @@ class DrmConfigTests(unittest.TestCase):
                     raise version_or_exc
                 return version_or_exc
 
-        original_addon = service_mod.xbmcaddon.Addon
-        service_mod.xbmcaddon.Addon = FakeAddon
+        original_addon = xbmcaddon.Addon
+        xbmcaddon.Addon = FakeAddon
         return original_addon
 
     def test_uses_drm_json_with_server_certificate_on_isa_22_1_5(self):
@@ -131,7 +74,7 @@ class DrmConfigTests(unittest.TestCase):
                 "s1",
             )
         finally:
-            service_mod.xbmcaddon.Addon = original_addon
+            xbmcaddon.Addon = original_addon
         self.assertTrue(ok)
         self.assertEqual(err, "")
         self.assertNotIn("inputstream.adaptive.drm_legacy", item.properties)
@@ -168,7 +111,7 @@ class DrmConfigTests(unittest.TestCase):
                     "s1",
                 )
             finally:
-                service_mod.xbmcaddon.Addon = original_addon
+                xbmcaddon.Addon = original_addon
             self.assertTrue(ok)
             self.assertEqual(err, "")
             self.assertNotIn("inputstream.adaptive.drm", item.properties)

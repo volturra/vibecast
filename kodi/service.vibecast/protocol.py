@@ -1,28 +1,26 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
 
 
-PLAYBACK_MESSAGE_TYPES = frozenset({"load", "play", "pause", "seek", "stop", "volume"})
 SETTINGS_SNAPSHOT = "settingsSnapshot"
 SETTINGS_UPDATE_RESULT = "settingsUpdateResult"
+
+# The server refuses a player with a longer name, in UTF-8.
+MAX_NAME_BYTES = 200
 
 
 class ProtocolError(ValueError):
     pass
 
 
-@dataclass(slots=True, frozen=True)
-class ServerMessage:
-    message_type: str
-    payload: dict[str, Any]
+def decode_server_message(message: str) -> dict[str, Any]:
+    """Decode a server message.
 
-
-def decode_server_message(message: str) -> ServerMessage:
-    """Decode the current server envelope in one migration-friendly place."""
+    Raise `ProtocolError` if it is not a JSON object with a non-empty `type`.
+    """
     try:
         payload = json.loads(message)
     except (TypeError, json.JSONDecodeError) as exc:
@@ -35,16 +33,16 @@ def decode_server_message(message: str) -> ServerMessage:
     if not isinstance(message_type, str) or not message_type:
         raise ProtocolError("message type must be a non-empty string")
 
-    return ServerMessage(message_type=message_type, payload=payload)
+    return payload
 
 
-def stream_request_headers(stream: dict[str, Any]) -> str:
-    """Encode a load stream's required request headers for inputstream.adaptive.
+def request_headers(source: dict[str, Any]) -> str:
+    """Encode the request headers of a stream or its DRM for inputstream.adaptive.
 
     Returns the URL-encoded ``name=value&...`` form ISA expects for its
-    ``manifest_headers``/``stream_headers`` properties, or ``""`` when none.
+    properties, or ``""`` when none.
     """
-    raw = stream.get("headers")
+    raw = source.get("headers")
     if not isinstance(raw, dict):
         return ""
     headers = {
@@ -64,10 +62,46 @@ def registration_message(
         "type": "register",
         "player": {
             "playerId": player_id,
-            "name": name,
+            "name": name.encode()[:MAX_NAME_BYTES].decode(errors="ignore"),
             "capabilities": capabilities,
         },
     }
+
+
+def state_message(
+    session_id: str,
+    load_id: Any,
+    player_state: str,
+    current_time: float,
+    duration: float | None,
+    idle_reason: str | None,
+) -> dict[str, Any]:
+    message = {
+        "type": "state",
+        "sessionId": session_id,
+        "loadId": load_id,
+        "playerState": player_state,
+        "currentTime": current_time,
+    }
+    if duration is not None:
+        message["duration"] = duration
+    if idle_reason is not None:
+        message["idleReason"] = idle_reason
+    return message
+
+
+def error_message(session_id: str, load_id: Any, code: str, message: str) -> dict[str, Any]:
+    return {
+        "type": "error",
+        "sessionId": session_id,
+        "loadId": load_id,
+        "code": code,
+        "message": message,
+    }
+
+
+def volume_message(session_id: str | None, level: float, muted: bool) -> dict[str, Any]:
+    return {"type": "volume", "sessionId": session_id, "level": level, "muted": muted}
 
 
 def settings_update_message(

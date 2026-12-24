@@ -22,6 +22,8 @@ class AppSetting:
     value: Any
     writable: bool
     options: tuple[SettingOption, ...]
+    minimum: float | None = None
+    maximum: float | None = None
 
     @classmethod
     def from_wire(cls, raw: Any) -> AppSetting:
@@ -52,6 +54,8 @@ class AppSetting:
             value=raw.get("value"),
             writable=writable,
             options=options,
+            minimum=_optional_number(raw, "min"),
+            maximum=_optional_number(raw, "max"),
         )
 
 
@@ -184,6 +188,15 @@ def _required_string(raw: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ProtocolError(f"{key} must be a non-empty string")
     return value.strip()
+
+
+def _optional_number(raw: dict[str, Any], key: str) -> float | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ProtocolError(f"{key} must be a number")
+    return value
 
 
 def _option_from_wire(raw: Any, setting_key: str) -> SettingOption:
