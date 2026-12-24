@@ -5,6 +5,7 @@
 use aws_lc_rs::signature;
 use prost::Message;
 use serde::Serialize;
+use vibecast_net::civil_from_days;
 use vibecast_proto::{AuthChallenge, DeviceAuthMessage, HashAlgorithm, SignatureAlgorithm};
 use vibecast_security::{now_unix, sha256_hex};
 use x509_parser::certificate::X509Certificate;
@@ -354,19 +355,7 @@ pub fn format_unix_iso8601_utc(secs: i64) -> String {
     let minute = (secs_of_day % 3_600) / 60;
     let second = secs_of_day % 60;
 
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let mut y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    if m <= 2 {
-        y += 1;
-    }
-
+    let (y, m, d) = civil_from_days(days);
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}+00:00")
 }
 

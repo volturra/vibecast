@@ -39,6 +39,19 @@ pub struct DrmPayload {
     /// Extra headers the player should attach to license requests.
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    /// Optional base64-encoded DRM server certificate (e.g. Widevine service cert).
+    ///
+    /// Used by the browser Shaka player. The Kodi add-on forwards it via
+    /// `inputstream.adaptive.drm` on InputStream Adaptive >= 22.1.5 (Kodi 22+)
+    /// and via `inputstream.adaptive.drm_legacy` plus
+    /// `inputstream.adaptive.server_certificate` on Kodi 21.x.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_certificate: Option<String>,
+    /// Optional audio robustness preference list (e.g. `["HW_SECURE_CRYPTO", "SW_SECURE_CRYPTO"]`).
+    ///
+    /// Applied by the browser Shaka player via EME; other players may ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_robustness: Vec<String>,
 }
 
 /// One playable stream candidate.
@@ -85,6 +98,9 @@ pub struct PlaybackMediaPayload {
     /// Resume position in seconds.
     #[serde(default)]
     pub start_time: f64,
+    /// Optional initial playback rate multiplier (`None` or values outside `(0.0, 4.0]` default to `1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_rate: Option<f64>,
     /// App-specific opaque data.
     #[serde(default = "empty_object")]
     pub custom_data: Value,
@@ -101,6 +117,7 @@ impl Default for PlaybackMediaPayload {
             duration: None,
             autoplay: true,
             start_time: 0.0,
+            playback_rate: None,
             custom_data: empty_object(),
         }
     }
@@ -160,6 +177,20 @@ pub enum PlayerCommand {
         /// Mute state.
         muted: bool,
     },
+    /// Update playback rate multiplier.
+    PlaybackRate {
+        /// Owning session id.
+        session_id: String,
+        /// Finite playback rate multiplier in `(0.0, 4.0]`.
+        rate: f64,
+    },
+    /// Update active display title (e.g. dynamic chapter title updates).
+    UpdateTitle {
+        /// Owning session id.
+        session_id: String,
+        /// New display title.
+        title: String,
+    },
 }
 
 impl PlayerCommand {
@@ -172,7 +203,9 @@ impl PlayerCommand {
             | PlayerCommand::Pause { session_id }
             | PlayerCommand::Seek { session_id, .. }
             | PlayerCommand::Stop { session_id }
-            | PlayerCommand::Volume { session_id, .. } => session_id,
+            | PlayerCommand::Volume { session_id, .. }
+            | PlayerCommand::PlaybackRate { session_id, .. }
+            | PlayerCommand::UpdateTitle { session_id, .. } => session_id,
         }
     }
 }
@@ -397,6 +430,7 @@ pub struct PlayerCapabilitiesPayload {
     pub frame_rates: Vec<u32>,
     pub subtitle_formats: Vec<String>,
     pub hdcp_level: Option<String>,
+    pub playback_rate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -638,10 +672,27 @@ mod tests {
             system: DrmSystem::Widevine,
             license_url: "https://lic".into(),
             headers: HashMap::new(),
+            server_certificate: Some("Y2VydA==".into()),
+            audio_robustness: vec!["HW_SECURE_CRYPTO".into(), "SW_SECURE_CRYPTO".into()],
         })
         .unwrap();
         assert_eq!(value["system"], "com.widevine.alpha");
         assert_eq!(value["licenseUrl"], "https://lic");
+        assert_eq!(value["serverCertificate"], "Y2VydA==");
+        assert_eq!(
+            value["audioRobustness"],
+            json!(["HW_SECURE_CRYPTO", "SW_SECURE_CRYPTO"])
+        );
+
+        let rate = serde_json::to_value(PlayerCommand::PlaybackRate {
+            session_id: "s1".into(),
+            rate: 1.5,
+        })
+        .unwrap();
+        assert_eq!(
+            rate,
+            json!({"type": "playbackrate", "sessionId": "s1", "rate": 1.5})
+        );
     }
 
     #[test]
@@ -802,5 +853,33 @@ mod tests {
         let mut huge_containers = reg;
         huge_containers.capabilities.containers = vec!["mp3".into(); MAX_CAPABILITY_LIST_LEN + 1];
         assert!(normalize_and_validate_registration(&mut huge_containers).is_err());
+    }
+
+    #[test]
+    fn update_title_command_serializes_lowercase_tag() {
+        let cmd = PlayerCommand::UpdateTitle {
+            session_id: "sess-1".into(),
+            title: "Chapter 2".into(),
+        };
+        assert_eq!(cmd.session_id(), "sess-1");
+        let value = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "type": "updatetitle",
+                "sessionId": "sess-1",
+                "title": "Chapter 2",
+            })
+        );
+    }
+
+    #[test]
+    fn capabilities_payload_parses_playback_rate_and_defaults_false() {
+        let omitted: PlayerCapabilitiesPayload = serde_json::from_value(json!({})).unwrap();
+        assert!(!omitted.playback_rate);
+
+        let enabled: PlayerCapabilitiesPayload =
+            serde_json::from_value(json!({"playbackRate": true})).unwrap();
+        assert!(enabled.playback_rate);
     }
 }

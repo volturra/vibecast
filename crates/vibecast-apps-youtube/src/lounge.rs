@@ -397,6 +397,7 @@ impl CurrentMedia {
             current_time,
             duration: None,
             idle_reason: None,
+            playback_rate: 1.0,
         });
     }
 
@@ -981,6 +982,7 @@ impl LoungeConnection {
             current_time: state.current_time,
             duration: state.duration,
             idle_reason: state.idle_reason,
+            playback_rate: 1.0,
         };
         let previous = self.current.state.replace(snapshot);
         let finished_transition = state.player_state == PlayerState::Idle
@@ -2105,6 +2107,7 @@ mod tests {
                 current_time: 42.5,
                 duration: Some(120.0),
                 idle_reason: None,
+                playback_rate: 1.0,
             })],
             3,
             &current,
@@ -2135,6 +2138,7 @@ mod tests {
                 current_time: 0.129,
                 duration: Some(225.715),
                 idle_reason: None,
+                playback_rate: 1.0,
             })],
             0,
             &CurrentMedia::default(),
@@ -2158,6 +2162,7 @@ mod tests {
             current_time,
             duration,
             idle_reason: None,
+            playback_rate: 1.0,
         };
         assert_eq!(loaded_time(&state(12.0, None)), 12.0);
         assert_eq!(loaded_time(&state(12.0, Some(200.0))), 200.0);
@@ -2223,6 +2228,7 @@ mod tests {
             current_time: 10.0,
             duration: Some(100.0),
             idle_reason,
+            playback_rate: 1.0,
         };
 
         connection.current.reported_active = true;
@@ -2269,6 +2275,7 @@ mod tests {
             current_time,
             duration,
             idle_reason: None,
+            playback_rate: 1.0,
         };
         let names = |action: PlaybackAction| -> Vec<&'static str> {
             match action {
@@ -3340,6 +3347,7 @@ mod tests {
             current_time: 180.0,
             duration: Some(180.0),
             idle_reason: None,
+            playback_rate: 1.0,
         });
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -3349,6 +3357,7 @@ mod tests {
             current_time: 180.0,
             duration: Some(180.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
         };
         let flow = connection
             .process_playback(finished, &command_tx)
@@ -3392,6 +3401,7 @@ mod tests {
             current_time: 180.0,
             duration: Some(180.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
         };
         let flow = connection.process_playback(dup, &command_tx).await.unwrap();
         assert!(flow.is_continue());
@@ -3424,6 +3434,7 @@ mod tests {
             current_time: 120.0,
             duration: Some(120.0),
             idle_reason: None,
+            playback_rate: 1.0,
         });
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -3433,6 +3444,7 @@ mod tests {
             current_time: 120.0,
             duration: Some(120.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
         };
         let flow = connection
             .process_playback(finished.clone(), &command_tx)
@@ -3489,6 +3501,7 @@ mod tests {
             current_time: 95.0,
             duration: Some(180.0),
             idle_reason: None,
+            playback_rate: 1.0,
         };
         let stale_finished = PlaybackState {
             content_id: Some("vid-1".into()),
@@ -3496,6 +3509,7 @@ mod tests {
             current_time: 180.0,
             duration: Some(180.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
         };
 
         let flow = connection
@@ -3545,6 +3559,7 @@ mod tests {
                 current_time: 12.0,
                 duration: Some(100.0),
                 idle_reason: None,
+                playback_rate: 1.0,
             });
 
             let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -3556,6 +3571,7 @@ mod tests {
                         current_time: 12.0,
                         duration: Some(100.0),
                         idle_reason: Some(reason),
+                        playback_rate: 1.0,
                     },
                     &command_tx,
                 )
@@ -3607,6 +3623,7 @@ mod tests {
                 current_time: 100.0,
                 duration: Some(100.0),
                 idle_reason: None,
+                playback_rate: 1.0,
             });
 
             let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -3618,6 +3635,7 @@ mod tests {
                         current_time: 100.0,
                         duration: Some(100.0),
                         idle_reason: Some(IdleReason::Finished),
+                        playback_rate: 1.0,
                     },
                     &command_tx,
                 )
@@ -3719,6 +3737,7 @@ mod tests {
             current_time: 100.0,
             duration: Some(100.0),
             idle_reason: None,
+            playback_rate: 1.0,
         });
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -3735,6 +3754,7 @@ mod tests {
                     current_time: 100.0,
                     duration: Some(100.0),
                     idle_reason: Some(IdleReason::Finished),
+                    playback_rate: 1.0,
                 },
                 &command_tx,
             )
@@ -3790,6 +3810,7 @@ mod tests {
             current_time: t,
             duration: Some(10.0),
             idle_reason: None,
+            playback_rate: 1.0,
         };
         let idle = |t: f64, reason: Option<IdleReason>| PlaybackState {
             content_id: Some("vid-1".into()),
@@ -3797,6 +3818,7 @@ mod tests {
             current_time: t,
             duration: Some(10.0),
             idle_reason: reason,
+            playback_rate: 1.0,
         };
         let finished = idle(10.0, Some(IdleReason::Finished));
 
@@ -3865,6 +3887,7 @@ mod tests {
             current_time: 60.0,
             duration: Some(60.0),
             idle_reason: None,
+            playback_rate: 1.0,
         });
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -3874,6 +3897,7 @@ mod tests {
             current_time: 60.0,
             duration: Some(60.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
         };
         let flow = connection
             .process_playback(finished.clone(), &command_tx)
@@ -3938,6 +3962,7 @@ mod tests {
             current_time: 60.0,
             duration: Some(60.0),
             idle_reason: None,
+            playback_rate: 1.0,
         });
 
         let (command_tx, mut command_rx) = mpsc::channel(4);
@@ -3947,6 +3972,7 @@ mod tests {
             current_time: 60.0,
             duration: Some(60.0),
             idle_reason: Some(IdleReason::Finished),
+            playback_rate: 1.0,
         };
         let flow = connection
             .process_playback(finished.clone(), &command_tx)
@@ -3965,6 +3991,7 @@ mod tests {
                     current_time: 0.0,
                     duration: Some(60.0),
                     idle_reason: None,
+                    playback_rate: 1.0,
                 },
                 &command_tx,
             )
@@ -3992,6 +4019,7 @@ mod tests {
                     current_time: 1.0,
                     duration: Some(60.0),
                     idle_reason: None,
+                    playback_rate: 1.0,
                 },
                 &command_tx,
             )

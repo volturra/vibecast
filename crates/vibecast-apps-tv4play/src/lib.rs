@@ -301,6 +301,7 @@ fn direct_media(ctx: &AppContext, request: &LoadRequest, content_id: &str) -> Pl
         duration: media.duration,
         autoplay: request.autoplay,
         start_time: request.current_time,
+        playback_rate: None,
         custom_data: Some(Value::Object(custom_data)),
     }
 }
@@ -367,6 +368,7 @@ fn playback_media_from_resolved(
         duration,
         autoplay: request.autoplay,
         start_time: request.current_time,
+        playback_rate: None,
         custom_data: Some(Value::Object(custom_payload)),
     }
 }
@@ -588,6 +590,7 @@ mod tests {
             },
             autoplay: true,
             current_time: 0.0,
+            playback_rate: None,
             custom_data,
         }
     }
@@ -836,6 +839,7 @@ mod tests {
                     current_time: 42.0,
                     duration: Some(120.0),
                     idle_reason: None,
+                    playback_rate: 1.0,
                 },
             )
             .await;

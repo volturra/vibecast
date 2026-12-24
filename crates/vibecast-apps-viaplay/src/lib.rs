@@ -312,6 +312,7 @@ impl AppSession for ViaplaySession {
             duration,
             autoplay: request.autoplay,
             start_time: request.current_time,
+            playback_rate: None,
             custom_data: Some(Value::Object(custom_data)),
         })
     }
@@ -934,6 +935,7 @@ mod tests {
             },
             autoplay: true,
             current_time: 12.5,
+            playback_rate: None,
             custom_data,
         }
     }
@@ -1133,6 +1135,7 @@ mod tests {
                     current_time: 260.9,
                     duration: Some(2535.48),
                     idle_reason: None,
+                    playback_rate: 1.0,
                 },
             )
             .await;

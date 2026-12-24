@@ -49,6 +49,8 @@ pub trait PlaybackController: Send + Sync {
     async fn stop(&self);
     /// Set the receiver output volume (`level` in `0.0..=1.0`) and mute state.
     async fn set_volume(&self, _level: f64, _muted: bool) {}
+    /// Update the active media metadata title (e.g. chapter title updates).
+    async fn update_title(&self, _title: String) {}
 }
 
 struct NoopPlaybackController;
