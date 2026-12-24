@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Write as _;
 use std::ops::ControlFlow;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -150,7 +151,8 @@ struct NextVideo {
     duration: Option<f64>,
     /// The position that the player reported for it, but that is not its own.
     misplaced: Option<f64>,
-    /// Whether the player has reported a position of its own after that.
+    /// Whether the player has reported a position of its own after that, or
+    /// the video was moved while paused.
     placed: bool,
 }
 
@@ -190,7 +192,9 @@ impl Handover {
                     next.misplaced = Some(position);
                     report.current_time = next.start;
                 } else {
-                    next.placed = next.misplaced.is_some();
+                    // A seek while paused shows as `Paused` away from the start.
+                    next.placed |= next.misplaced.is_some()
+                        || (report.player_state == PlayerState::Paused && position != next.start);
                 }
             } else {
                 // The hub reports a start as `Buffering`, at the start position
@@ -735,6 +739,9 @@ pub(crate) struct LoungeConnection {
     hub_has_media: bool,
 }
 
+/// The field of `nowPlaying` with the ids of the whole queue.
+const QUEUE_LIST_FIELD: &str = "mdxExpandedReceiverVideoIdList";
+
 /// One encoded batch waiting to reach the server.
 struct PendingPost {
     url: Url,
@@ -742,6 +749,8 @@ struct PendingPost {
     count: usize,
     /// The messages' form fields.
     fields: String,
+    /// Where `fields` lists the whole queue.
+    queue_list: Option<Range<usize>>,
     has_previous_next: bool,
     volume: bool,
 }
@@ -1718,6 +1727,7 @@ impl LoungeConnection {
                 ofs: self.bound.ofs,
                 count: 0,
                 fields: String::new(),
+                queue_list: None,
                 has_previous_next: false,
                 volume: false,
             });
@@ -1798,6 +1808,14 @@ impl PendingPost {
         discovery_id: &str,
         lounge_device_id: &str,
     ) {
+        // Only the newest `nowPlaying` lists the queue, so a batch that waits
+        // does not grow by a whole queue per message.
+        if matches!(outbound, Outbound::NowPlaying) {
+            if let Some(superseded) = self.queue_list.take() {
+                self.fields.replace_range(superseded, "");
+            }
+        }
+        let start = self.fields.len();
         let mut form = url::form_urlencoded::Serializer::new(std::mem::take(&mut self.fields));
         outbound.append(
             &mut form,
@@ -1807,6 +1825,11 @@ impl PendingPost {
             lounge_device_id,
         );
         self.fields = form.finish();
+        // The list is the last field of its message.
+        let list = format!("&req{}_{QUEUE_LIST_FIELD}=", self.count);
+        if let Some(at) = self.fields[start..].find(&list) {
+            self.queue_list = Some(start + at..self.fields.len());
+        }
         self.count += 1;
         self.has_previous_next |= matches!(outbound, Outbound::HasPreviousNext);
         self.volume |= matches!(outbound, Outbound::Volume(_));
@@ -1942,7 +1965,7 @@ impl Outbound {
                     .as_deref()
                     .is_some_and(|id| !id.is_empty());
                 if video_ids.len() > 1 || (in_list && !video_ids.is_empty()) {
-                    form.append_pair(&key("mdxExpandedReceiverVideoIdList"), &video_ids.join(","));
+                    form.append_pair(&key(QUEUE_LIST_FIELD), &video_ids.join(","));
                 }
             }
             Self::State(state) => append_state_fields(form, prefix, state, &current.cpn),
@@ -2834,6 +2857,7 @@ mod tests {
             ofs,
             count: 0,
             fields: String::new(),
+            queue_list: None,
             has_previous_next: false,
             volume: false,
         };
@@ -3460,12 +3484,14 @@ mod tests {
         assert_eq!(again.screen_id, identity.screen_id);
         assert_eq!(again.device_id, identity.device_id);
         let requests = server.received_requests().await.unwrap();
-        let binds = requests
+        let mut binds = requests
             .iter()
             .filter(|request| request.url.path().ends_with("bc/bind"));
-        for bind in binds {
+        for bind in binds.clone() {
             assert_eq!(bind.headers["cast-app-device-id"], "cloud-1");
         }
+        let last = binds.next_back().unwrap();
+        assert_eq!(last.headers["cast-app-id"], crate::APP_IDS[0]);
         let generated = requests
             .iter()
             .filter(|request| request.url.path().ends_with("generate_screen_id"))
@@ -5342,6 +5368,10 @@ mod tests {
             parse(r#"["updatePlaylist",{"listId":"L"}]"#),
             Incoming::Ignored
         ));
+        assert!(matches!(
+            parse(r#"["updatePlaylist",{"videoIds":"a","listId":""}]"#),
+            Incoming::Command(LoungeCommand::UpdatePlaylist { list_id: None, .. })
+        ));
 
         let connection = after_commands(&[set_playlist(&["a", "b"], 0), update_playlist(&[])]);
         assert!(!connection.current.has_next());
@@ -6316,6 +6346,37 @@ mod tests {
         assert!(!connection.pending_has_previous_next);
         connection.enqueue(&[Outbound::NowPlaying]);
         assert_eq!(connection.outbox[0].ofs, 5);
+    }
+
+    #[test]
+    fn a_waiting_batch_lists_the_queue_once() {
+        let mut connection = after_commands(&[set_playlist(&["a", "b", "c"], 0)]);
+        connection.outbox.clear();
+        for _ in 0..4 {
+            connection.enqueue(&[Outbound::NowPlaying]);
+        }
+        connection.enqueue(&[Outbound::HasPreviousNext]);
+        let lists: Vec<Vec<_>> = (connection.outbox.iter())
+            .map(|post| {
+                let mut lists: Vec<_> = form(&post.body())
+                    .into_iter()
+                    .filter(|(key, _)| key.ends_with("_mdxExpandedReceiverVideoIdList"))
+                    .collect();
+                lists.sort();
+                lists
+            })
+            .collect();
+        let list = |key: &str| vec![(key.to_owned(), "a,b,c".to_owned())];
+        assert_eq!(
+            lists,
+            [
+                list("req0_mdxExpandedReceiverVideoIdList"),
+                list("req2_mdxExpandedReceiverVideoIdList")
+            ]
+        );
+        let waiting = form(&connection.outbox[1].body());
+        assert_eq!(waiting["req1_currentIndex"], "0");
+        assert_eq!(waiting["req3__sc"], "onHasPreviousNextChanged");
     }
 
     #[test]

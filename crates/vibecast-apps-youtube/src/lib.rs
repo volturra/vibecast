@@ -2557,6 +2557,18 @@ mod tests {
         ] {
             assert_eq!(send(state, position), own, "{state:?} at {position}");
         }
+        // So it is when the hub reports a seek of a video that started paused.
+        tx.expect_start(60.0);
+        for (state, position) in [
+            (Buffering, 60.0),
+            (Paused, 60.0),
+            (Paused, 0.0),
+            (Buffering, 0.0),
+            (Paused, 0.0),
+            (Buffering, 0.0),
+        ] {
+            assert!(send(state, position), "{state:?} at {position}");
+        }
     }
 
     #[tokio::test]
