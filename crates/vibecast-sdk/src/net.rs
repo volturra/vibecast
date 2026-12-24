@@ -181,7 +181,8 @@ impl reqwest::dns::Resolve for SsrfSafeResolver {
 /// Construct an outbound HTTP client with SSRF protections: system proxies
 /// disabled, [`SsrfSafeResolver`] attached, redirect hops capped and validated
 /// via [`validate_outbound_parsed_url`], no shared cookie jar, and a bounded
-/// request timeout. Fails closed (`Err`) rather than falling back to defaults.
+/// request timeout. A chain of `max_redirects` redirects fails: only fewer are
+/// followed. Fails closed (`Err`) rather than falling back to defaults.
 pub fn build_hardened_http_client(
     user_agent: Option<&str>,
     allow_loopback: bool,
@@ -231,10 +232,24 @@ fn build_client(
         }
         attempt.follow()
     });
+    hardened_client_builder(user_agent, allow_loopback, timeout)
+        .redirect(policy)
+        .build()
+}
+
+/// The base of [`build_hardened_http_client`], for a client that differs from it,
+/// for example by keeping cookies. It follows no redirects: a caller that does must
+/// check every hop. The resolver never sees IP-literal hosts, so the caller also
+/// validates each URL, with [`validate_outbound_url`].
+pub fn hardened_client_builder(
+    user_agent: Option<&str>,
+    allow_loopback: bool,
+    timeout: Duration,
+) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .dns_resolver(Arc::new(SsrfSafeResolver { allow_loopback }))
-        .redirect(policy)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout);
     if let Some(ua) = user_agent.filter(|ua| !ua.is_empty()) {
         if HeaderValue::from_str(ua).is_ok() {
@@ -243,7 +258,7 @@ fn build_client(
             tracing::warn!("ignoring invalid User-Agent header value in hardened HTTP client");
         }
     }
-    builder.build()
+    builder
 }
 
 /// Why [`try_read_body_bounded`] failed.

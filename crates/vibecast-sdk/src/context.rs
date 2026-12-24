@@ -56,6 +56,13 @@ pub trait PlaybackController: Send + Sync {
     async fn seek(&self, position: f64);
     /// Stop playback and clear the current media.
     async fn stop(&self);
+    /// [`Self::stop`], unless media was loaded after the hub made the callback
+    /// this controller came from. A controller from
+    /// [`AppSession::resolve_media`](crate::AppSession::resolve_media) is about
+    /// the load being resolved. The default stops whatever is current.
+    async fn stop_current(&self) {
+        self.stop().await;
+    }
     /// Set the receiver output volume (`level` in `0.0..=1.0`) and mute state.
     async fn set_volume(&self, _level: f64, _muted: bool) {}
 }

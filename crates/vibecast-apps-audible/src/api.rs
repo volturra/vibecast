@@ -2,7 +2,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use reqwest::header::{HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::de::DeserializeOwned;
 use url::Url;
 use vibecast_sdk::read_body_bounded;
@@ -39,11 +39,8 @@ pub enum AudibleError {
 
 impl From<reqwest::Error> for AudibleError {
     fn from(error: reqwest::Error) -> Self {
-        match error.status() {
-            Some(status) => AudibleError::Status(status.as_u16()),
-            // Drop the URL so no query parameters or sensitive paths leak.
-            None => AudibleError::Http(error.without_url()),
-        }
+        // Drop the URL so no query parameters or sensitive paths leak.
+        AudibleError::Http(error.without_url())
     }
 }
 
@@ -61,15 +58,11 @@ impl AudibleError {
     }
 }
 
-/// Whether `token` can be safely encoded into an HTTP `Authorization: Bearer`
-/// header value (non-empty graphic ASCII `0x21..=0x7E` only: rejects empty
-/// strings, control characters including HTAB/CRLF, whitespace, and non-ASCII
-/// bytes).
+/// Whether `token` is non-empty graphic ASCII (`0x21..=0x7E`), and so safe in an
+/// `Authorization: Bearer` header.
 #[must_use]
 pub fn is_valid_access_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.bytes().all(|b| b.is_ascii_graphic())
-        && HeaderValue::from_str(&format!("Bearer {token}")).is_ok()
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Async client for Audible's Content License and Widevine DRM endpoints.
@@ -105,10 +98,7 @@ impl AudibleApi {
         license_id: Option<&str>,
         challenge: &[u8],
     ) -> Result<Vec<u8>, AudibleError> {
-        let url = Url::parse(license_url).map_err(|_| AudibleError::InvalidUrl)?;
-        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-            return Err(AudibleError::InvalidUrl);
-        }
+        let url = parse_http_url(license_url)?;
         let body = DrmLicenseRequest {
             consumption_type: "Streaming",
             drm_type: "Widevine",
@@ -142,7 +132,7 @@ impl AudibleApi {
             .header("Accept-Charset", "utf-8")
             .header(CONTENT_TYPE, "application/json")
             .json(body);
-        if let Some(token) = access_token.map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(token) = access_token {
             request = request.bearer_auth(token);
         }
         let response = request.send().await?;
@@ -157,13 +147,17 @@ impl AudibleApi {
     }
 }
 
+fn parse_http_url(raw: &str) -> Result<Url, AudibleError> {
+    Url::parse(raw)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .ok_or(AudibleError::InvalidUrl)
+}
+
 /// Build `{api_base}/content/{asin}/{suffix}` with `asin` safely encoded as a
 /// single path segment.
 pub fn content_endpoint_url(api_base: &str, asin: &str, suffix: &str) -> Result<Url, AudibleError> {
-    let mut url = Url::parse(api_base).map_err(|_| AudibleError::InvalidUrl)?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(AudibleError::InvalidUrl);
-    }
+    let mut url = parse_http_url(api_base)?;
     url.path_segments_mut()
         .map_err(|()| AudibleError::InvalidUrl)?
         .pop_if_empty()

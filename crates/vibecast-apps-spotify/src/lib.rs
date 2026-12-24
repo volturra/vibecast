@@ -82,9 +82,13 @@ impl AppProvider for SpotifyApp {
         _credentials: LaunchCredentials,
     ) -> Result<Arc<dyn AppSession>, LaunchError> {
         Ok(Arc::new(SpotifySession {
-            backend: Arc::clone(&self.backend),
-            active: Mutex::new(None),
-            stopped: AtomicBool::new(false),
+            connect: Arc::new(Connect {
+                backend: Arc::clone(&self.backend),
+                active: Mutex::new(None),
+                volume: Mutex::new(None),
+                stopped: AtomicBool::new(false),
+            }),
+            login: Mutex::new(None),
         }))
     }
 }
@@ -96,22 +100,81 @@ struct ActiveConnectSession {
 }
 
 struct SpotifySession {
-    backend: Arc<dyn SpotifyConnectBackend>,
-    active: Mutex<Option<ActiveConnectSession>>,
-    stopped: AtomicBool,
+    connect: Arc<Connect>,
+    /// The latest `addUser`, which runs on its own task so that a slow login
+    /// never blocks the session's other callbacks.
+    login: Mutex<Option<Login>>,
+}
+
+struct Login {
+    cancel_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Login {
+    async fn cancel(self) {
+        let _ = self.cancel_tx.send(true);
+        let _ = self.task.await;
+    }
 }
 
 impl SpotifySession {
+    /// Start logging in `req`, superseding a login still in progress.
+    async fn start_login(&self, ctx: &AppContext, req: SpotifyAddUserRequest) {
+        let mut login = self.login.lock().await;
+        let previous = login.take();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let connect = Arc::clone(&self.connect);
+        let ctx = ctx.clone();
+        let task = tokio::spawn(async move {
+            if let Some(previous) = previous {
+                previous.cancel().await;
+            }
+            connect.handle_add_user(&ctx, req, cancel_rx).await;
+        });
+        *login = Some(Login { cancel_tx, task });
+    }
+}
+
+/// The Connect side of a session, shared with its login task.
+struct Connect {
+    backend: Arc<dyn SpotifyConnectBackend>,
+    active: Mutex<Option<ActiveConnectSession>>,
+    /// The latest output volume, for Connect sessions that start after it.
+    volume: Mutex<Option<VolumeState>>,
+    stopped: AtomicBool,
+}
+
+impl Connect {
     async fn shutdown_active(active: ActiveConnectSession) {
         let _ = active.cancel_tx.send(true);
         active.session.on_stop().await;
         let _ = active.pump_task.await;
     }
 
-    async fn handle_add_user(&self, ctx: &AppContext, req: SpotifyAddUserRequest) {
+    async fn active_session(&self) -> Option<Arc<dyn SpotifyConnectSession>> {
+        let active = self.active.lock().await;
+        active.as_ref().map(|active| Arc::clone(&active.session))
+    }
+
+    /// `cancel_rx` interrupts only the backend login: once a Connect session
+    /// exists it must be either installed or stopped.
+    async fn handle_add_user(
+        &self,
+        ctx: &AppContext,
+        req: SpotifyAddUserRequest,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
         let interaction_ids = req.interaction_ids.clone();
         let (event_tx, event_rx) = mpsc::channel(32);
-        match self.backend.add_user(req, event_tx).await {
+        let result = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|&cancelled| cancelled) => {
+                Err(SpotifyConnectError::Session("login superseded".into()))
+            }
+            result = self.backend.add_user(&ctx.receiver, req, event_tx) => result,
+        };
+        match result {
             Ok(connect_session) => {
                 // Stop any previously active session BEFORE spawning the new
                 // pump so two backend pumps can never interleave commands.
@@ -142,10 +205,17 @@ impl SpotifySession {
                         session_id, event_rx, playback, cancel_rx,
                     ));
                     *guard = Some(ActiveConnectSession {
-                        session: connect_session,
+                        session: Arc::clone(&connect_session),
                         cancel_tx,
                         pump_task,
                     });
+                }
+                {
+                    // Held while sending, so a newer level cannot arrive first.
+                    let volume = self.volume.lock().await;
+                    if let Some(volume) = *volume {
+                        connect_session.on_volume_update(volume).await;
+                    }
                 }
                 ctx.send_custom(
                     SPOTIFY_NAMESPACE,
@@ -189,24 +259,34 @@ async fn pump_backend_events(
     playback: Arc<dyn PlaybackController>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    loop {
-        let event = tokio::select! {
-            biased;
-            _ = cancel_rx.wait_for(|&stopped| stopped) => break,
-            event = event_rx.recv() => event,
-        };
-        let Some(event) = event else { break };
-        match event {
-            SpotifyBackendEvent::Load(track) => {
-                playback.load(track.into_playback_media(&session_id)).await;
+    // Cancellation also interrupts a playback command in progress: it can be
+    // waiting on a full hub mailbox while the hub waits on this session.
+    tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|&stopped| stopped) => {}
+        () = async {
+            while let Some(event) = event_rx.recv().await {
+                apply_backend_event(&session_id, event, playback.as_ref()).await;
             }
-            SpotifyBackendEvent::Play => playback.play().await,
-            SpotifyBackendEvent::Pause => playback.pause().await,
-            SpotifyBackendEvent::Seek(position) => playback.seek(position).await,
-            SpotifyBackendEvent::Stop => playback.stop().await,
-            SpotifyBackendEvent::SetVolume { level, muted } => {
-                playback.set_volume(level.clamp(0.0, 1.0), muted).await;
-            }
+        } => {}
+    }
+}
+
+async fn apply_backend_event(
+    session_id: &str,
+    event: SpotifyBackendEvent,
+    playback: &dyn PlaybackController,
+) {
+    match event {
+        SpotifyBackendEvent::Load(track) => {
+            playback.load(track.into_playback_media(session_id)).await;
+        }
+        SpotifyBackendEvent::Play => playback.play().await,
+        SpotifyBackendEvent::Pause => playback.pause().await,
+        SpotifyBackendEvent::Seek(position) => playback.seek(position).await,
+        SpotifyBackendEvent::Stop => playback.stop().await,
+        SpotifyBackendEvent::SetVolume { level, muted } => {
+            playback.set_volume(level.clamp(0.0, 1.0), muted).await;
         }
     }
 }
@@ -235,7 +315,7 @@ impl AppSession for SpotifySession {
         }
         match protocol::parse_inbound(data) {
             Ok(protocol::InboundMessage::GetInfo { interaction_ids }) => {
-                let info = self.backend.info(&ctx.receiver);
+                let info = self.connect.backend.info(&ctx.receiver);
                 ctx.send_custom(
                     SPOTIFY_NAMESPACE,
                     protocol::get_info_response(&info, &interaction_ids),
@@ -244,7 +324,7 @@ impl AppSession for SpotifySession {
                 MessageDisposition::Handled
             }
             Ok(protocol::InboundMessage::AddUser(request)) => {
-                self.handle_add_user(ctx, request).await;
+                self.start_login(ctx, request).await;
                 MessageDisposition::Handled
             }
             Ok(protocol::InboundMessage::Unknown { message_type }) => {
@@ -268,34 +348,27 @@ impl AppSession for SpotifySession {
     }
 
     async fn on_playback_update(&self, _ctx: &AppContext, state: PlaybackState) {
-        let session = self
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .map(|active| Arc::clone(&active.session));
-        if let Some(session) = session {
+        if let Some(session) = self.connect.active_session().await {
             session.on_playback_update(state).await;
         }
     }
 
     async fn on_volume_update(&self, _ctx: &AppContext, volume: VolumeState) {
-        let session = self
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .map(|active| Arc::clone(&active.session));
-        if let Some(session) = session {
+        let mut latest = self.connect.volume.lock().await;
+        *latest = Some(volume);
+        if let Some(session) = self.connect.active_session().await {
             session.on_volume_update(volume).await;
         }
     }
 
     async fn on_stop(&self, _ctx: &AppContext) {
-        self.stopped.store(true, Ordering::SeqCst);
-        let active = self.active.lock().await.take();
+        self.connect.stopped.store(true, Ordering::SeqCst);
+        if let Some(login) = self.login.lock().await.take() {
+            login.cancel().await;
+        }
+        let active = self.connect.active.lock().await.take();
         if let Some(active) = active {
-            Self::shutdown_active(active).await;
+            Connect::shutdown_active(active).await;
         }
     }
 }
@@ -384,6 +457,8 @@ mod tests {
         playback_updates: Mutex<Vec<PlaybackState>>,
         volume_updates: Mutex<Vec<VolumeState>>,
         stopped: AtomicBool,
+        /// How long `on_stop` takes.
+        stop_takes: Duration,
     }
 
     #[async_trait]
@@ -395,6 +470,7 @@ mod tests {
             self.volume_updates.lock().await.push(volume);
         }
         async fn on_stop(&self) {
+            tokio::time::sleep(self.stop_takes).await;
             self.stopped.store(true, Ordering::SeqCst);
         }
     }
@@ -417,9 +493,11 @@ mod tests {
 
         async fn add_user(
             &self,
+            receiver: &ReceiverContext,
             request: SpotifyAddUserRequest,
             events: mpsc::Sender<SpotifyBackendEvent>,
         ) -> Result<Arc<dyn SpotifyConnectSession>, SpotifyConnectError> {
+            assert_eq!(receiver.device_id, "device-abc");
             *self.last_request.lock().await = Some(request);
             if let Some(err) = self.fail_with.lock().await.take() {
                 return Err(err);
@@ -427,6 +505,220 @@ mod tests {
             *self.events_out.lock().await = Some(events);
             Ok(Arc::clone(&self.session) as Arc<dyn SpotifyConnectSession>)
         }
+    }
+
+    impl CapturingSender {
+        /// Wait for `count` messages: `addUser` replies come from a login task.
+        async fn wait_for(&self, count: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while self.sent.lock().await.len() < count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("expected messages were not sent");
+        }
+    }
+
+    fn mock_session() -> Arc<MockConnectSession> {
+        Arc::new(MockConnectSession {
+            playback_updates: Mutex::default(),
+            volume_updates: Mutex::default(),
+            stopped: AtomicBool::new(false),
+            stop_takes: Duration::ZERO,
+        })
+    }
+
+    fn add_user(id: &str) -> Value {
+        json!({"type": "addUser", "payload": {"blob": "b", "interactionIDs": [id]}})
+    }
+
+    /// Hands out the queued sessions in order; `None` is a login that hangs.
+    struct ScriptedBackend(Mutex<std::collections::VecDeque<Option<Arc<MockConnectSession>>>>);
+
+    #[async_trait]
+    impl SpotifyConnectBackend for ScriptedBackend {
+        fn info(&self, receiver: &ReceiverContext) -> SpotifyConnectInfo {
+            SpotifyConnectInfo::from_receiver(receiver)
+        }
+
+        async fn add_user(
+            &self,
+            _receiver: &ReceiverContext,
+            _request: SpotifyAddUserRequest,
+            _events: mpsc::Sender<SpotifyBackendEvent>,
+        ) -> Result<Arc<dyn SpotifyConnectSession>, SpotifyConnectError> {
+            let next = self.0.lock().await.pop_front().flatten();
+            match next {
+                Some(session) => Ok(session),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    async fn launch_scripted(
+        script: Vec<Option<Arc<MockConnectSession>>>,
+    ) -> (Arc<dyn AppSession>, AppContext, Arc<CapturingSender>) {
+        let app = SpotifyApp::with_backend(Arc::new(ScriptedBackend(Mutex::new(script.into()))));
+        let sender = Arc::new(CapturingSender::default());
+        let ctx = make_ctx(sender.clone(), Arc::new(CapturingPlayback::default()));
+        let session = app
+            .launch(&ctx, LaunchCredentials::default())
+            .await
+            .unwrap();
+        (session, ctx, sender)
+    }
+
+    const PROMPT: Duration = Duration::from_secs(2);
+
+    #[tokio::test]
+    async fn hanging_login_blocks_neither_other_callbacks_nor_stop() {
+        let first = mock_session();
+        let (session, ctx, sender) = launch_scripted(vec![Some(first.clone()), None]).await;
+        session
+            .on_message(&ctx, SPOTIFY_NAMESPACE, &add_user("a"))
+            .await;
+        sender.wait_for(2).await;
+
+        tokio::time::timeout(PROMPT, async {
+            session
+                .on_message(&ctx, SPOTIFY_NAMESPACE, &add_user("b"))
+                .await;
+            session.on_stop(&ctx).await;
+        })
+        .await
+        .expect("a hanging login must not block callbacks");
+        assert!(first.stopped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn new_login_supersedes_a_hanging_one_and_replaces_the_active_session() {
+        let (first, second) = (mock_session(), mock_session());
+        let (session, ctx, sender) =
+            launch_scripted(vec![Some(first.clone()), None, Some(second.clone())]).await;
+        session
+            .on_message(&ctx, SPOTIFY_NAMESPACE, &add_user("a"))
+            .await;
+        sender.wait_for(2).await;
+        tokio::time::timeout(PROMPT, async {
+            session
+                .on_message(&ctx, SPOTIFY_NAMESPACE, &add_user("b"))
+                .await;
+            // Let the second login reach the backend before superseding it.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            session
+                .on_message(&ctx, SPOTIFY_NAMESPACE, &add_user("c"))
+                .await;
+        })
+        .await
+        .expect("logins must not block callbacks");
+        sender.wait_for(5).await;
+
+        let sent = sender.sent.lock().await;
+        assert_eq!(sent[2].1["type"], "addUserError");
+        assert_eq!(sent[2].1["payload"]["interactionIDs"], json!(["b"]));
+        assert_eq!(sent[4].1["type"], "transferSuccess");
+        assert_eq!(sent[4].1["payload"]["interactionIDs"], json!(["c"]));
+        assert!(first.stopped.load(Ordering::SeqCst));
+        assert!(!second.stopped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn login_that_finishes_while_the_app_stops_is_stopped_too() {
+        let slow = Arc::new(MockConnectSession {
+            playback_updates: Mutex::default(),
+            volume_updates: Mutex::default(),
+            stopped: AtomicBool::new(false),
+            stop_takes: Duration::from_millis(200),
+        });
+        let second = mock_session();
+        let (session, ctx, sender) =
+            launch_scripted(vec![Some(slow.clone()), Some(second.clone())]).await;
+        for id in ["a", "b"] {
+            session
+                .on_message(&ctx, SPOTIFY_NAMESPACE, &add_user(id))
+                .await;
+            sender.wait_for(2).await;
+        }
+        // The second login is now waiting for the first session to stop.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.on_stop(&ctx).await;
+        assert!(slow.stopped.load(Ordering::SeqCst));
+        assert!(second.stopped.load(Ordering::SeqCst));
+        assert_eq!(sender.sent.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn errors_never_carry_the_ok_status() {
+        for error in [
+            SpotifyConnectError::Unconfigured,
+            SpotifyConnectError::AuthFailed(String::new()),
+            SpotifyConnectError::TransferFailed(String::new()),
+            SpotifyConnectError::Session(String::new()),
+        ] {
+            assert_ne!(error.wire_code(), backend::STATUS_OK, "{error}");
+        }
+        let (session, ctx, sender) = launch_scripted(vec![None, None]).await;
+        for payload in [json!({"blob": "b"}), json!({"blob": "b"}), json!("text")] {
+            let message = json!({"type": "addUser", "payload": payload});
+            session.on_message(&ctx, SPOTIFY_NAMESPACE, &message).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let sent = sender.sent.lock().await;
+        assert_eq!(sent.len(), 2, "one superseded login, one malformed payload");
+        for (_, message) in sent.iter() {
+            assert_eq!(message["type"], "addUserError");
+            assert_ne!(message["payload"]["status"], backend::STATUS_OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn new_connect_session_is_told_the_volume_known_before_it() {
+        let connect = mock_session();
+        let (session, ctx, sender) = launch_scripted(vec![Some(connect.clone())]).await;
+        let volume = VolumeState {
+            level: 0.3,
+            muted: false,
+        };
+        session.on_volume_update(&ctx, volume).await;
+        session
+            .on_message(&ctx, SPOTIFY_NAMESPACE, &add_user("a"))
+            .await;
+        sender.wait_for(2).await;
+        assert_eq!(*connect.volume_updates.lock().await, vec![volume]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_pump_interrupts_a_blocked_playback_command() {
+        struct BlockedPlayback;
+        #[async_trait]
+        impl PlaybackController for BlockedPlayback {
+            async fn load(&self, _media: PlaybackMedia) {}
+            async fn play(&self) {
+                std::future::pending().await
+            }
+            async fn pause(&self) {}
+            async fn seek(&self, _position: f64) {}
+            async fn stop(&self) {}
+        }
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        event_tx.send(SpotifyBackendEvent::Play).await.unwrap();
+        let pump = tokio::spawn(pump_backend_events(
+            "s".into(),
+            event_rx,
+            Arc::new(BlockedPlayback),
+            cancel_rx,
+        ));
+        // The event leaves the channel once the pump is inside `play`.
+        while event_tx.capacity() < 8 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel_tx.send(true).unwrap();
+        tokio::time::timeout(PROMPT, pump)
+            .await
+            .expect("cancel must interrupt the blocked command")
+            .unwrap();
     }
 
     fn make_ctx(
@@ -457,11 +749,7 @@ mod tests {
         assert!(unconfigured.mdns_subtypes.is_empty());
 
         let mock_backend = Arc::new(MockBackend {
-            session: Arc::new(MockConnectSession {
-                playback_updates: Mutex::new(Vec::new()),
-                volume_updates: Mutex::new(Vec::new()),
-                stopped: AtomicBool::new(false),
-            }),
+            session: mock_session(),
             events_out: Mutex::new(None),
             fail_with: Mutex::new(None),
             last_request: Mutex::new(None),
@@ -519,6 +807,7 @@ mod tests {
             .await;
         assert_eq!(disp, MessageDisposition::Handled);
 
+        sender.wait_for(2).await;
         let sent = sender.sent.lock().await;
         assert_eq!(sent.len(), 2);
 
@@ -616,11 +905,7 @@ mod tests {
 
     #[tokio::test]
     async fn mock_backend_add_user_streams_track_and_mirrors_state_and_stop() {
-        let connect_session = Arc::new(MockConnectSession {
-            playback_updates: Mutex::new(Vec::new()),
-            volume_updates: Mutex::new(Vec::new()),
-            stopped: AtomicBool::new(false),
-        });
+        let connect_session = mock_session();
         let backend = Arc::new(MockBackend {
             session: connect_session.clone(),
             events_out: Mutex::new(None),
@@ -652,6 +937,7 @@ mod tests {
             )
             .await;
 
+        sender.wait_for(2).await;
         {
             let sent = sender.sent.lock().await;
             assert_eq!(sent.len(), 2);
@@ -765,6 +1051,7 @@ mod tests {
                 }),
             )
             .await;
+        sender.wait_for(4).await;
         let sent = sender.sent.lock().await;
         assert_eq!(sent[2].1["type"], "addUserResponse");
         assert_eq!(sent[3].1["type"], "transferError");

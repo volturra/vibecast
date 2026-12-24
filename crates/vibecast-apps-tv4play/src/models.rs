@@ -4,14 +4,15 @@
 //! ignored by serde.
 
 use serde::{Deserialize, Serialize};
+use vibecast_sdk::null_as_default;
 
 /// Response from `auth.tv4.a2d.tv/v2/auth/token` (OAuth-style snake_case keys,
-/// unlike the camelCase GraphQL / playback APIs).
-#[derive(Debug, Clone, Deserialize)]
+/// unlike the camelCase GraphQL / playback APIs). Not `Debug`: it holds tokens.
+#[derive(Clone, Deserialize)]
 pub struct Tv4AuthTokenResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub access_token: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub refresh_token: String,
 }
 
@@ -93,14 +94,14 @@ pub struct Tv4PlaybackMetadata {
     pub media_type: Option<String>,
     #[serde(default)]
     pub duration: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_live: bool,
     #[serde(default)]
     pub image: Option<String>,
 }
 
-/// Widevine license info returned by `playback2`.
-#[derive(Debug, Clone, Deserialize)]
+/// Widevine license info returned by `playback2`. Not `Debug`: it holds a token.
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tv4PlaybackLicense {
     #[serde(default)]
@@ -138,7 +139,7 @@ pub struct Tv4Thumbnail {
 }
 
 /// Resolved playback item from `playback2`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tv4PlaybackItem {
     #[serde(default)]
@@ -151,11 +152,11 @@ pub struct Tv4PlaybackItem {
     pub access_url_type: Option<String>,
     #[serde(default)]
     pub license: Option<Tv4PlaybackLicense>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub subtitles: Vec<Tv4Subtitle>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub subs: Vec<Tv4Subtitle>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub thumbnails: Vec<Tv4Thumbnail>,
 }
 
@@ -163,11 +164,13 @@ pub struct Tv4PlaybackItem {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tv4PlaybackCapabilities {
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub pause: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub seek: bool,
-    #[serde(default)]
+    /// Accepts `streamSwitch` or `stream_switch`: we have not confirmed which
+    /// one TV4 sends.
+    #[serde(default, alias = "stream_switch", deserialize_with = "null_as_default")]
     pub stream_switch: bool,
 }
 
@@ -179,6 +182,10 @@ impl Default for Tv4PlaybackCapabilities {
             stream_switch: false,
         }
     }
+}
+
+fn null_as_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or(true))
 }
 
 fn default_true() -> bool {
@@ -277,13 +284,13 @@ pub struct Tv4SeekableRange {
 }
 
 /// Top-level playback response from `playback2`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tv4PlaybackResponse {
     #[serde(default)]
     pub metadata: Option<Tv4PlaybackMetadata>,
     #[serde(default)]
     pub playback_item: Option<Tv4PlaybackItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub capabilities: Tv4PlaybackCapabilities,
 }

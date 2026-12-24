@@ -6,31 +6,37 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vibecast_sdk::null_as_default;
 
 // ---------------------------------------------------------------------------
 // Cast namespace — inbound messages (sender → receiver)
 // ---------------------------------------------------------------------------
+
+/// Who the sender is signed in as, and what to call this receiver.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupInfo {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub content_root: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub country_code: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub user_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub profile_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub receiver_name: String,
+    #[serde(default)]
+    pub receiver_language_code: Option<String>,
+}
 
 /// Discriminated union of inbound Viaplay Cast namespace messages.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 pub enum ViaplayRequest {
     /// Sender provides receiver setup context after connecting.
-    #[serde(rename = "SETUP_INFO", rename_all = "camelCase")]
-    SetupInfo {
-        #[serde(default)]
-        content_root: String,
-        #[serde(default)]
-        country_code: String,
-        #[serde(default)]
-        user_id: String,
-        #[serde(default)]
-        profile_id: String,
-        #[serde(default)]
-        receiver_name: String,
-        #[serde(default = "default_en")]
-        receiver_language_code: String,
-    },
+    #[serde(rename = "SETUP_INFO")]
+    SetupInfo(SetupInfo),
     /// Sender signals the user activated the device code.
     #[serde(rename = "AUTHORIZATION_DONE", rename_all = "camelCase")]
     AuthorizationDone {
@@ -40,10 +46,6 @@ pub enum ViaplayRequest {
     /// Sender signals app should return to idle state.
     #[serde(rename = "GOTO_IDLE")]
     GotoIdle {},
-}
-
-fn default_en() -> String {
-    "en".to_string()
 }
 
 fn default_true() -> bool {
@@ -110,8 +112,6 @@ pub struct ViaplayReceiverState {
     pub receiver_language_code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_product_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub loading_product_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authorization_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,39 +183,29 @@ pub struct HrefLink {
 /// HAL link for an encrypted playlist (DASH or HLS manifest).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct PlaylistLink {
     pub href: String,
-    #[serde(default)]
-    pub embedded_subtitles: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub streaming_format: String,
 }
 
 /// HAL link for a DRM license server.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct LicenseLink {
     pub href: String,
-    #[serde(default)]
+    /// Whether `href` is a URI template to expand before use.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub templated: bool,
-    #[serde(default)]
-    pub release_pid: String,
 }
 
 /// HAL link for a CDN fallback stream.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct FallbackLink {
     pub href: String,
-    #[serde(default = "default_dash")]
-    pub streaming_format: String,
-}
-
-fn default_dash() -> String {
-    "Dash".to_string()
+    #[serde(default)]
+    pub streaming_format: Option<String>,
 }
 
 /// `_links` section of a stream resolution response.
@@ -231,31 +221,29 @@ pub struct StreamResponseLinks {
     pub license_link: Option<LicenseLink>,
     #[serde(default, rename = "viaplay:widevineLicense")]
     pub widevine_license: Option<LicenseLink>,
-    #[serde(default, rename = "viaplay:fallbackMedia")]
+    #[serde(
+        default,
+        rename = "viaplay:fallbackMedia",
+        deserialize_with = "null_as_default"
+    )]
     pub fallback_media: Vec<FallbackLink>,
 }
 
 /// `product.content` in a stream resolution response.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[allow(dead_code)]
 pub struct StreamProductContent {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub title: String,
-    #[serde(default, rename = "type")]
-    pub content_type: String,
 }
 
 /// `product` in a stream resolution response.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct StreamProduct {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub content: StreamProductContent,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub stream_type: String,
-    #[serde(default)]
-    pub product_type: String,
 }
 
 /// Media object inside `_embedded.viaplay:media`.
@@ -279,7 +267,7 @@ pub struct StreamResponseEmbedded {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViaplayStreamResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub duration: f64,
     #[serde(default)]
     pub product: Option<StreamProduct>,
@@ -301,11 +289,11 @@ pub struct ViaplayStreamResponse {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUser {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub user_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub first_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub last_name: String,
 }
 
@@ -340,15 +328,16 @@ pub struct DeviceAuthLinks {
     pub authorized: Option<HrefLink>,
 }
 
-/// Response from the device authorization endpoint.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// Response from the device authorization endpoint. Not `Debug`: it holds a
+/// token.
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViaplayDeviceAuthResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub user_code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub device_token: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub verification_url: String,
     #[serde(default, rename = "_links")]
     pub links: Option<DeviceAuthLinks>,
