@@ -48,7 +48,9 @@ vibecast-audio-daemon discover --kind sonos
 vibecast-audio-daemon discover --kind dlna
 ```
 
-AirPlay virtual bridges (`am=aircast` / `am=airupnp` or `*-aircast` hostnames) are filtered by default; pass `--include-virtual` to include them. DLNA/Sonos SSDP discovery enforces that each `LOCATION` description URL is plain `http://`, points to the responding peer's literal private/link-local IP address, and returns <= 256 KiB of XML without redirects. The printed config leaves out devices at link-local addresses, because sinks cannot use them.
+AirPlay virtual bridges (`am=aircast` / `am=airupnp` or `*-aircast` hostnames) are filtered by default; pass `--include-virtual` to include them. Only AirPlay speakers with a private IPv4 address are listed. Add one with a public address by hand; `host` does not accept link-local or IPv6 unique local addresses. DLNA/Sonos SSDP discovery enforces that each `LOCATION` description URL is plain `http://`, points to the responding peer's literal private/link-local IP address, and returns <= 256 KiB of XML without redirects. The printed config leaves out devices at link-local addresses, because sinks cannot use them.
+
+For AirPlay speakers, `discover` also prints a `txt` table with the speaker's TXT records. Keep it: it tells `cliairplay` which encryption and metadata the speaker supports. `port` is the port of the AirPlay service. Without `--json`, `discover` warns if the speaker has RAOP on another port. If the speaker then does not play, set `protocol = "raop"` and `port` to the `raop_port` of the warning.
 
 ## Audio Processing & LAN HTTP Relay (`[processor]`)
 

@@ -16,11 +16,13 @@ use crate::state::{
 use crate::upnp::{
     cancel_upnp_polling, current_upnp_snapshot, read_upnp_volume, set_upnp_volume,
     start_upnp_polling, upnp_load_common, upnp_pause_common, upnp_play_common, upnp_seek_common,
-    upnp_stop_common, UpnpState, UpnpTransportProfile,
+    upnp_stop_common, UpnpState, UpnpTransportProfile, MP3_PROTOCOL_INFO,
 };
 
+const SONOS_MAX_VOLUME: f64 = 100.0;
+
 const SONOS_PROFILE: UpnpTransportProfile = UpnpTransportProfile {
-    seek_unit: "REL_TIME",
+    seek_units: &["REL_TIME"],
     enforce_buffering_timeout: false,
 };
 
@@ -30,30 +32,32 @@ pub struct SonosSink {
     base_url: String,
     allow_loopback: bool,
     http: reqwest::Client,
-    cmd_lock: AsyncMutex<()>,
+    cmd_lock: Arc<AsyncMutex<()>>,
     state: Arc<Mutex<UpnpState>>,
     poll_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SonosSink {
-    /// Connect to a Sonos speaker by hostname/IP on port `1400`, validating
-    /// against authority/URL injection and SSRF targets.
-    pub fn new(host: &str) -> Result<Self, String> {
+    /// Create a sink for the Sonos speaker at a hostname or IP, on port `1400`.
+    /// Rejects hosts that carry URL syntax or are restricted addresses. Does
+    /// not contact the speaker.
+    pub fn new(host: &str) -> Result<Self, SinkError> {
         let trimmed = validate_target_host(host)?;
         let formatted_host = vibecast_sdk::format_url_host(&trimmed);
         let base_url = format!("http://{formatted_host}:1400");
         Self::with_base_url_and_policy(base_url, false)
     }
 
-    /// Construct targeting an explicit base URL (primarily for tests / mocks).
-    pub fn with_base_url(base_url: impl Into<String>) -> Result<Self, String> {
+    /// Create a sink for an explicit base URL, for tests. Skips the host checks
+    /// of [`Self::new`] and accepts loopback media URLs.
+    pub fn with_base_url(base_url: impl Into<String>) -> Result<Self, SinkError> {
         Self::with_base_url_and_policy(base_url, true)
     }
 
     fn with_base_url_and_policy(
         base_url: impl Into<String>,
         allow_loopback: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SinkError> {
         let http = vibecast_sdk::build_hardened_http_client(
             None,
             allow_loopback,
@@ -65,7 +69,7 @@ impl SonosSink {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             allow_loopback,
             http,
-            cmd_lock: AsyncMutex::new(()),
+            cmd_lock: Arc::new(AsyncMutex::new(())),
             state: Arc::new(Mutex::new(UpnpState::default())),
             poll_task: Mutex::new(None),
         })
@@ -114,11 +118,12 @@ impl AudioBackend for SonosSink {
     }
 
     async fn read_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
-        Ok(Some(read_upnp_volume(&self.http, &self.rc_url()).await?))
+        let volume = read_upnp_volume(&self.http, &self.rc_url(), SONOS_MAX_VOLUME).await?;
+        Ok(Some(volume))
     }
 
     async fn set_volume(&self, level: f64, muted: bool) -> Result<(), SinkError> {
-        Ok(set_upnp_volume(&self.http, &self.rc_url(), level, muted).await?)
+        set_upnp_volume(&self.http, &self.rc_url(), SONOS_MAX_VOLUME, level, muted).await
     }
 
     async fn load(
@@ -131,15 +136,14 @@ impl AudioBackend for SonosSink {
         metadata: SinkMetadata,
     ) -> Result<(), SinkError> {
         let valid_url = validate_sink_media_url(url, self.allow_loopback)?;
+        // As in the DLNA sink: the poll may hold the lock.
+        cancel_upnp_polling(&self.poll_task).await;
         let _guard = self.cmd_lock.lock().await;
         cancel_upnp_polling(&self.poll_task).await;
 
         // Announce the alias `audio/mp3` as `audio/mpeg`.
         let (content_type, proto_extra) = match vibecast_sdk::infer_container(content_type) {
-            Some("mp3") => (
-                "audio/mpeg",
-                "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000",
-            ),
+            Some("mp3") => ("audio/mpeg", MP3_PROTOCOL_INFO),
             _ => (content_type, "*"),
         };
         let av = self.av_url();
@@ -162,6 +166,7 @@ impl AudioBackend for SonosSink {
             av,
             Arc::clone(&self.state),
             &self.poll_task,
+            Arc::clone(&self.cmd_lock),
             SONOS_PROFILE,
         );
         Ok(())
@@ -174,15 +179,15 @@ impl AudioBackend for SonosSink {
             &self.av_url(),
             &self.state,
             &self.poll_task,
+            Arc::clone(&self.cmd_lock),
             SONOS_PROFILE,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn pause(&self) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
-        Ok(upnp_pause_common(&self.http, &self.av_url(), &self.state).await?)
+        upnp_pause_common(&self.http, &self.av_url(), &self.state).await
     }
 
     async fn seek(&self, position: f64) -> Result<(), SinkError> {
@@ -190,15 +195,16 @@ impl AudioBackend for SonosSink {
         upnp_seek_common(
             &self.http,
             &self.av_url(),
-            SONOS_PROFILE.seek_unit,
             position,
             &self.state,
+            SONOS_PROFILE,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn stop(&self) -> Result<(), SinkError> {
+        // First: the poll may hold the lock while it waits for the renderer.
+        cancel_upnp_polling(&self.poll_task).await;
         let _guard = self.cmd_lock.lock().await;
         upnp_stop_common(
             &self.http,
@@ -206,8 +212,7 @@ impl AudioBackend for SonosSink {
             &self.state,
             &self.poll_task,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn shutdown(&self) {
@@ -222,6 +227,7 @@ impl AudioBackend for SonosSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::upnp::tests::wait_until;
     use std::sync::atomic::{AtomicBool, Ordering};
     use vibecast_messages::{IdleReason, PlayerState};
     use wiremock::matchers::{method, path};
@@ -327,11 +333,14 @@ mod tests {
         .unwrap();
 
         // Simulate track reaching end and Sonos resetting RelTime to 0:00:00 with STOPPED.
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let polled = || {
+            let calls = recorded.lock().unwrap();
+            calls.iter().any(|(a, _)| a.contains("#GetPositionInfo"))
+        };
+        wait_until("a poll", polled).await;
         *transport_state.lock().unwrap() = "STOPPED".to_string();
         *rel_time.lock().unwrap() = "0:00:00".to_string();
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert!(finished_seen.load(Ordering::SeqCst));
+        wait_until("the end", || finished_seen.load(Ordering::SeqCst)).await;
 
         // Verify autoplay = false stays Paused across polls (does not abort after 1s).
         sink.load(
@@ -369,5 +378,34 @@ mod tests {
         assert!(calls.iter().any(|a| a.contains("Play")));
         assert!(calls.iter().any(|a| a.contains("SetVolume")));
         assert!(calls.iter().any(|a| a.contains("Stop")));
+    }
+
+    #[tokio::test]
+    async fn a_track_that_never_starts_ends_with_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(SonosResponder {
+                actions: Arc::default(),
+                transport_state: Arc::new(Mutex::new("STOPPED".to_string())),
+                rel_time: Arc::new(Mutex::new("0:00:00".to_string())),
+            })
+            .mount(&server)
+            .await;
+        let sink = SonosSink::with_base_url(server.uri()).unwrap();
+        sink.load(
+            "http://192.168.1.10:8080/track.flac",
+            "audio/flac",
+            &HashMap::new(),
+            true,
+            0.0,
+            SinkMetadata::default(),
+        )
+        .await
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while sink.status().state != PlayerState::Idle && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(sink.status().idle_reason, Some(IdleReason::Error));
     }
 }

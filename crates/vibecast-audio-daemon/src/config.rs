@@ -1,6 +1,6 @@
 //! Configuration schema and secret/path resolution for `vibecast-audio-daemon`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -155,6 +155,9 @@ pub enum SinkEntry {
         #[serde(default)]
         protocol: AirPlayProtocol,
         device_id: Option<String>,
+        /// TXT records of the speaker, as `discover` prints them.
+        #[serde(default)]
+        txt: BTreeMap<String, String>,
         credentials: Option<String>,
         credentials_file: Option<String>,
         legacy_secret: Option<String>,

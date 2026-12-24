@@ -80,6 +80,7 @@ host = "192.168.1.50"
 port = 7000
 protocol = "auto"                  # auto | raop | airplay2 | airplay2-compat
 # device_id = "AA:BB:CC:DD:EE:FF"
+# txt = { am = "AudioAccessory5,1" }  # the speaker's TXT records, as printed by `discover`
 # Prefer file-backed secrets (relative paths resolve from `--data-dir`):
 # credentials_file = "homepod.credentials"
 # legacy_secret_file = "homepod.secret"
