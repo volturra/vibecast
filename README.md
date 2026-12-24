@@ -107,8 +107,9 @@ by default, or set a different path with `--certs`):
 
 Each peer certificate is only valid for a limited time. You can list several
 entries under `certs`, and vibecast uses whichever one is currently valid,
-switching automatically up to an hour before it expires. When no entry is valid, senders will
-reject the device.
+switching automatically up to an hour before it expires. When no entry is valid,
+vibecast does not start; if the last one expires while it runs, senders reject the
+device.
 
 On Android, copy the same file into the app's private storage with adb. See
 [`android/README.md`](android/README.md#install-and-provision-certificates).
@@ -129,7 +130,8 @@ player_port = 8010
 ```
 
 Command-line flags override the config file: `--data-dir`, `--certs`,
-`--model`, `--bind-host`, `--player-port`, `--log-level`.
+`--model`, `--bind-host`, `--player-port`, `--log-level`, and `--auth-*` for an
+external signer (see `--help`).
 
 ## Acknowledgments
 

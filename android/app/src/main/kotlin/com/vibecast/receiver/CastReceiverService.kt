@@ -214,9 +214,9 @@ class CastReceiverService :
         updateStatus(ReceiverLifecycle.RUNNING)
     }
 
+    /** The server keeps running, so its status does not change. */
     override fun onError(message: String) {
         ReceiverLog.append("receiver error: $message")
-        updateStatus(ReceiverLifecycle.ERROR, message)
         Log.e(TAG, "receiver error: $message")
     }
 

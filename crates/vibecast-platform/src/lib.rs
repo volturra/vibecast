@@ -1,19 +1,16 @@
 //! Shared receiver compose/run orchestration.
 //!
-//! Every platform binding — the desktop [`vibecast-cli`] binary and the
-//! `vibecast-ffi` cdylib (Android/iOS) — assembles the same portable core the
-//! same way: load certificates, register apps, build the HTTP client, start
-//! the player bridge, the device hub, the CastV2 TLS server, and the eureka
-//! HTTP/HTTPS endpoints, then supervise them under one cancellation token.
+//! Every platform binding — the desktop `vibecast-cli` binary, the
+//! `vibecast-ffi` cdylib (Android/iOS) and `vibecast-audio-daemon` — starts the
+//! same portable core with [`run`]: load certificates, register apps, build the
+//! HTTP client, and start the shared player bridge and the orchestrator. The
+//! orchestrator then runs one Cast receiver (`vibecast-receiver`: device hub, CastV2
+//! TLS server, eureka endpoints and optional mDNS) per registered player.
 //!
-//! That composition lives here so the two bindings never drift. What stays in
-//! each binding is only what is genuinely platform-specific: argument/settings
-//! sourcing, the async runtime, the tracing sink, and *discovery advertisement*
-//! (mDNS on desktop via [`CastAdvertisement`](vibecast_discovery::CastAdvertisement),
-//! `NsdManager` on Android — hence [`PlatformInputs::advertise_mdns`] and the
-//! [`PlayerObserver`] hook).
-//!
-//! [`vibecast-cli`]: ../vibecast_cli/index.html
+//! Each binding keeps only its platform-specific parts: argument/settings
+//! sourcing, the async runtime, the tracing sink, and *discovery advertisement*:
+//! desktop asks for mDNS with [`PlatformInputs::advertise_mdns`], and Android
+//! gives the facts from the [`PlayerObserver`] to `NsdManager`.
 
 #![forbid(unsafe_code)]
 
@@ -51,8 +48,8 @@ use vibecast_player_api::{
     normalize_and_validate_registration, Player, PlayerRegistration, PlayerReport,
 };
 use vibecast_receiver::ReceiverError;
-use vibecast_sdk::AppProvider;
-use vibecast_security::{CertResolver, CertificateStore, SecurityError};
+use vibecast_sdk::{read_body_bounded, AppProvider};
+use vibecast_security::{CertResolver, CertificateBundle, CertificateStore, SecurityError};
 use vibecast_settings::{
     CatalogError, PersistedAppSettings, PersistedSettings, PersistenceError, SettingValue,
     SettingsCatalog, SettingsPersistence, SettingsService, SettingsServiceError,
@@ -74,35 +71,51 @@ pub use vibecast_core::{
 };
 pub use vibecast_sdk::format_url_host;
 
+const LOCK_FILE: &str = "server.lock";
 const INSTALLATION_ID_FILE: &str = "installation_id";
 const SETTINGS_FILE: &str = "settings.json";
 const SETTINGS_VERSION: u32 = 1;
 
+/// An older file of a settings save is a leftover for certain.
+const STALE_TEMP_AGE: Duration = Duration::from_secs(60);
+/// How long a binding that shuts its runtime down waits for leftover blocking work, such
+/// as a file write.
+pub const BLOCKING_GRACE: Duration = Duration::from_secs(1);
+/// A CRL is valid for a limited time only.
+const CRL_REFRESH: Duration = Duration::from_secs(24 * 3600);
+const FIRST_CRL_RETRY: Duration = Duration::from_secs(60);
+const MAX_CRL_RETRY: Duration = Duration::from_secs(3600);
+/// The CRL is some 10 KiB.
+const MAX_CRL_BYTES: usize = 1024 * 1024;
+
 /// Google endpoint for the Cast device CRL (opaque protobuf blob).
 const CRL_URL: &str = "https://clients3.google.com/cast/chromecast/device/crl";
 
-/// Platform-supplied inputs that the shared compose logic cannot derive on its
-/// own: where state lives, which certificate manifest to load, and whether each
-/// per-player receiver advertises over mDNS from Rust.
-#[derive(Clone)]
+/// Platform-supplied inputs that the shared compose logic cannot derive on its own.
+#[derive(Clone, Default)]
 pub struct PlatformInputs {
-    /// Directory holding receiver state (hub scratch, app data).
+    /// Directory holding receiver state: `installation_id`, `settings.json` and app
+    /// data. Give each server its own: two on one directory overwrite each other's
+    /// app settings.
     pub data_dir: PathBuf,
-    /// Absolute path to the certificate manifest.
+    /// Absolute path to the certificate manifest. Not read with external auth or an
+    /// `auth_provider`.
     pub certs_path: PathBuf,
-    /// Advertise each per-player receiver over mDNS from Rust. Desktop sets
-    /// `true`; Android sets `false` and registers via `NsdManager` per player,
-    /// consuming the facts delivered to [`PlayerObserver::on_player_started`].
+    /// Advertise each per-player receiver over mDNS from Rust. Needs the `mdns` cargo
+    /// feature; without it, this has no effect. Desktop sets `true`; Android sets
+    /// `false` and registers via `NsdManager` per player, consuming the facts delivered to
+    /// [`PlayerObserver::on_player_started`].
     pub advertise_mdns: bool,
     /// LAN IP of the receiver. Eureka reports it as `ip_address` when the sender's
-    /// connection does not tell a better one. `None` derives it from the routed
-    /// interface via [`detect_local_ip`], a desktop heuristic. Frontends that resolve
-    /// their own LAN address (e.g. Android, from the first site-local IPv4 of its
+    /// connection does not tell a better one. For `None`, [`detect_local_ip`] uses a
+    /// concrete bind host, else the routed interface, a desktop heuristic. Frontends that
+    /// resolve their own LAN address (e.g. Android, from the first site-local IPv4 of its
     /// `NetworkInterface`s) should supply it.
     pub local_ip: Option<String>,
     /// Optional explicit identity/device-auth provider overriding `config.auth`.
     pub auth_provider: Option<Arc<dyn IdentityProvider>>,
-    /// Additional source (`AppProvider`) plugins beyond the compiled-in set.
+    /// Additional source (`AppProvider`) plugins beyond the compiled-in set. One
+    /// replaces every built-in provider that has its app key or any of its app ids.
     pub extra_apps: Vec<Arc<dyn AppProvider>>,
     /// Additional [`MediaProcessor`] stages executed before the built-in
     /// `ProfileNegotiator` stage.
@@ -124,21 +137,6 @@ impl std::fmt::Debug for PlatformInputs {
             .field("media_processors", &self.media_processors.len())
             .field("allow_loopback_proxy", &self.allow_loopback_proxy)
             .finish()
-    }
-}
-
-impl Default for PlatformInputs {
-    fn default() -> Self {
-        Self {
-            data_dir: PathBuf::new(),
-            certs_path: PathBuf::new(),
-            advertise_mdns: false,
-            local_ip: None,
-            auth_provider: None,
-            extra_apps: Vec::new(),
-            media_processors: Vec::new(),
-            allow_loopback_proxy: false,
-        }
     }
 }
 
@@ -172,13 +170,27 @@ pub enum PlatformError {
         #[source]
         source: std::io::Error,
     },
-    /// Loading certificate material or building the TLS config failed.
+    /// Loading the certificate manifest failed.
+    #[error("loading certificate manifest {path}")]
+    Manifest {
+        /// Manifest path, resolved against the data dir.
+        path: PathBuf,
+        /// Underlying certificate error.
+        #[source]
+        source: SecurityError,
+    },
+    /// Building the TLS config, or reading certificate material that was rotated or came
+    /// from an external identity provider, failed.
     #[error("certificate/TLS setup failed")]
     Certs(#[from] SecurityError),
-    /// Configuring or querying the external identity/auth provider failed.
+    /// The settings for the external identity/auth provider are invalid.
+    #[error("auth configuration error: {0}")]
+    AuthConfig(String),
+    /// Querying the external identity/auth provider, or reading its key or token
+    /// file, failed.
     #[error("auth provider error: {0}")]
     AuthProvider(String),
-    /// In-process sink registration failed validation.
+    /// A registration was invalid, or lost its player id to another one.
     #[error("invalid player registration: {0}")]
     InvalidRegistration(&'static str),
     /// Building the app registry failed (e.g. a duplicate app id).
@@ -190,18 +202,18 @@ pub enum PlatformError {
     /// Loading or validating persistent app settings failed.
     #[error("loading app settings")]
     Settings(#[from] SettingsServiceError),
-    /// Building the eureka discovery server failed.
+    /// Building the eureka discovery server or starting mDNS failed.
     #[error("discovery setup failed")]
     Discovery(#[from] DiscoveryError),
-    /// The derived `CAST-DEVICE-CAPABILITIES` header value was invalid.
-    #[error("invalid CAST-DEVICE-CAPABILITIES header")]
-    InvalidHeader(#[from] reqwest::header::InvalidHeaderValue),
     /// Building an HTTP client failed.
     #[error("building HTTP client")]
     HttpClient(#[source] reqwest::Error),
-    /// Starting the player bridge failed.
-    #[error("starting player bridge")]
-    BridgeStart(#[source] std::io::Error),
+    /// The server is stopping or has stopped.
+    #[error("receiver is shutting down")]
+    Stopped,
+    /// The task that starts a player's receiver ended early.
+    #[error("receiver startup task aborted")]
+    StartAborted,
     /// Binding a listening socket failed.
     #[error("binding {what} on port {port}")]
     Bind {
@@ -240,7 +252,10 @@ struct ShutdownState {
 
 /// A running vibecast server: the shared player bridge plus the per-player
 /// orchestrator. No Cast device exists until a player registers; each registered
-/// player gets its own receiver (see the per-player orchestrator, `PlayerManager`).
+/// player gets its own receiver.
+///
+/// Dropping it leaves the server running with no way to stop it: call
+/// [`shutdown`](Self::shutdown).
 #[derive(Clone)]
 pub struct RunningReceiver {
     shutdown_state: Arc<ShutdownState>,
@@ -250,8 +265,9 @@ pub struct RunningReceiver {
     next_inproc_epoch: Arc<AtomicU64>,
     /// Player-bridge port actually serving (players connect here to register).
     pub player_port: u16,
-    /// Best-effort LAN IP, found at the start. Senders are told the address they used
-    /// instead, where the connection has a usable one.
+    /// Best-effort LAN IP at the start. Without [`PlatformInputs::local_ip`], each new
+    /// receiver detects its own. Senders are told the address they used instead, where
+    /// the connection has a usable one.
     pub local_ip: String,
 }
 
@@ -348,7 +364,8 @@ impl Drop for SinkHandle {
 
 impl RunningReceiver {
     /// Register an in-process [`Player`] sink directly without opening a
-    /// WebSocket connection to `/player`.
+    /// WebSocket connection to `/player`. Returns once its Cast receiver runs or has
+    /// failed to start. It replaces a WebSocket player with the same id.
     pub async fn register_sink(
         &self,
         mut registration: PlayerRegistration,
@@ -356,10 +373,7 @@ impl RunningReceiver {
         reports: mpsc::Receiver<PlayerReport>,
     ) -> Result<SinkHandle, PlatformError> {
         if self.shutdown_state.shutdown.is_cancelled() {
-            return Err(PlatformError::BridgeStart(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "receiver is shutting down",
-            )));
+            return Err(PlatformError::Stopped);
         }
         normalize_and_validate_registration(&mut registration)
             .map_err(|error| PlatformError::InvalidRegistration(error.0))?;
@@ -395,10 +409,7 @@ impl RunningReceiver {
             })
             .is_err()
         {
-            return Err(PlatformError::BridgeStart(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "receiver orchestrator stopped",
-            )));
+            return Err(PlatformError::Stopped);
         }
         claim.sent_register = true;
 
@@ -421,10 +432,7 @@ impl RunningReceiver {
             }
             Err(_) => {
                 claim.sent_register = false;
-                Err(PlatformError::BridgeStart(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "receiver orchestrator stopped",
-                )))
+                Err(PlatformError::Stopped)
             }
         }
     }
@@ -440,8 +448,10 @@ impl RunningReceiver {
             .get_or_init(|| async {
                 self.shutdown_state.shutdown.cancel();
                 let mut manager = self.shutdown_state.manager.lock().await;
-                if let Some(mut handle) = manager.take() {
-                    if tokio::time::timeout(Duration::from_secs(15), &mut handle)
+                // Taken out only when done: if this caller is cancelled, the next one
+                // goes on waiting.
+                if let Some(handle) = manager.as_mut() {
+                    if tokio::time::timeout(Duration::from_secs(15), &mut *handle)
                         .await
                         .is_err()
                     {
@@ -450,8 +460,8 @@ impl RunningReceiver {
                         let _ = handle.await;
                     }
                 }
-                // Bound: the bridge's graceful shutdown awaits in-flight connections, and
-                // a long-lived `/player` WebSocket would otherwise never drain.
+                *manager = None;
+                // `stop` has a shorter limit of its own; this one is a backstop.
                 let _ =
                     tokio::time::timeout(Duration::from_secs(5), self.shutdown_state.bridge.stop())
                         .await;
@@ -464,7 +474,7 @@ impl RunningReceiver {
 ///
 /// Returns once the shared player bridge is listening and the orchestrator is
 /// running. Players then register over the bridge and each is given its own Cast
-/// receiver; per-player lifecycle is surfaced through `observer`.
+/// receiver; `observer` hears when each one starts and stops.
 pub async fn run(
     config: Config,
     inputs: PlatformInputs,
@@ -483,7 +493,6 @@ pub async fn run(
 
     let model = config.device.model.clone();
     let bind_host = config.network.bind_host.clone();
-    let local_ip = local_ip.unwrap_or_else(|| detect_local_ip(&bind_host));
     let dir_for_init = data_dir.clone();
     let installation_id = tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir_for_init).map_err(|source| PlatformError::StateWrite {
@@ -494,7 +503,7 @@ pub async fn run(
     })
     .await??;
 
-    // --- HTTP client for startup requests (each player's apps get their own) ---
+    // --- HTTP client for the CRL (each player's apps get their own) ---
     let http_timeout = resolve_http_timeout(&config);
     let http = build_http_client(&config.cast.user_agent, http_timeout, Default::default())?;
 
@@ -527,19 +536,12 @@ pub async fn run(
             .map(|app| app.manifest.settings.clone())
             .collect(),
     )?;
+    let data_dir_lock = lock_data_dir(&data_dir);
     let settings = SettingsService::new(
         catalog,
         Arc::new(FileSettingsPersistence::new(data_dir.join(SETTINGS_FILE))),
     )
     .await?;
-
-    // Device-auth CRL: prefer the bundle's embedded CRL, else fetch from Google
-    // when using an identity provider that does not manage its own CRL.
-    let crl = if identity_provider.manages_crl() {
-        bundle.crl.clone()
-    } else {
-        resolve_crl(&http, bundle.crl.clone()).await
-    };
 
     // --- shared player bridge (registration + proxy hosting) ---
     let (events_tx, events_rx) = mpsc::channel(64);
@@ -550,8 +552,26 @@ pub async fn run(
         events_tx,
         settings.clone(),
     ));
-    bridge.start().await.map_err(PlatformError::BridgeStart)?;
+    bridge.start().await.map_err(|source| PlatformError::Bind {
+        what: "player bridge",
+        port: config.network.player_port,
+        source,
+    })?;
     let player_port = bridge.serving_port().unwrap_or(config.network.player_port);
+
+    // Google's current CRL replaces the one in the bundle, which ages, unless the
+    // identity provider looks after it.
+    let (crl_tx, crl_updates) = mpsc::channel(1);
+    if let Some(delay) = first_crl_fetch(identity_provider.as_ref(), &bundle) {
+        tokio::spawn(async move {
+            let first = tokio::time::Instant::now() + delay;
+            let refresh = refresh_crl(&http, CRL_URL, first, FIRST_CRL_RETRY, CRL_REFRESH, &crl_tx);
+            tokio::select! {
+                () = crl_tx.closed() => {}
+                () = refresh => {}
+            }
+        });
+    }
 
     let pipeline = MediaPipeline::with_default_negotiator(media_processors);
 
@@ -569,8 +589,8 @@ pub async fn run(
         pipeline,
         resolver,
         identity_provider,
-        crl,
-        bind_host,
+        crl_updates,
+        bind_host: bind_host.clone(),
         local_ip: local_ip.clone(),
         eureka: EurekaConfig {
             manufacturer: config.device.manufacturer.clone(),
@@ -587,7 +607,11 @@ pub async fn run(
     };
     let shutdown = CancellationToken::new();
     let manager = PlayerManager::new(manager_config, bundle);
-    let manager_task = tokio::spawn(manager.run(events_rx, inproc_rx, shutdown.clone()));
+    let manager_done = manager.run(events_rx, inproc_rx, shutdown.clone());
+    let manager_task = tokio::spawn(async move {
+        manager_done.await;
+        drop(data_dir_lock);
+    });
     let shutdown_state = Arc::new(ShutdownState {
         shutdown,
         manager: tokio::sync::Mutex::new(Some(manager_task)),
@@ -602,7 +626,7 @@ pub async fn run(
         settings,
         next_inproc_epoch: Arc::new(AtomicU64::new(1 << 62)),
         player_port,
-        local_ip,
+        local_ip: local_ip.unwrap_or_else(|| detect_local_ip(&bind_host)),
     })
 }
 
@@ -617,16 +641,30 @@ async fn build_identity_provider(
     }
     match config.auth.provider {
         AuthProviderKind::Manifest => {
+            let auth = &config.auth;
+            if auth.url.is_some()
+                || auth.tls_key.is_some()
+                || auth.token_file.is_some()
+                || auth.allow_cert_mismatch
+            {
+                tracing::warn!("the external auth settings need `auth.provider = \"external\"`");
+            }
+            auth::warn_if_permissive_secret_file(certs_path, "certificate manifest").await;
             let manifest_path = certs_path.to_path_buf();
             let store = tokio::task::spawn_blocking(move || {
-                CertificateStore::from_manifest_path(&manifest_path)
+                CertificateStore::from_manifest_path(&manifest_path).map_err(|source| {
+                    PlatformError::Manifest {
+                        path: manifest_path,
+                        source,
+                    }
+                })
             })
             .await??;
             Ok(Arc::new(ManifestIdentityProvider::new(store)))
         }
         AuthProviderKind::External => {
             let url = config.auth.url.clone().ok_or_else(|| {
-                PlatformError::AuthProvider(
+                PlatformError::AuthConfig(
                     "external auth provider requires `auth.url` (`--auth-url`)".into(),
                 )
             })?;
@@ -690,24 +728,81 @@ pub fn resolve_path(data_dir: &Path, path: &Path) -> PathBuf {
 fn resolve_data_path(data_dir: &Path, raw: &str, field: &str) -> Result<PathBuf, PlatformError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(PlatformError::AuthProvider(format!(
+        return Err(PlatformError::AuthConfig(format!(
             "`{field}` must not be empty"
         )));
     }
     Ok(resolve_path(data_dir, Path::new(trimmed)))
 }
 
+/// Claim `data_dir` for the life of the returned file. A second server may run on it,
+/// for example with the same certificates, but each one saves its own copy of all
+/// settings, so warn.
+fn lock_data_dir(data_dir: &Path) -> Option<std::fs::File> {
+    let path = data_dir.join(LOCK_FILE);
+    let file = match std::fs::File::create(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "cannot create the lock file");
+            return None;
+        }
+    };
+    #[cfg(unix)]
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            tracing::warn!(
+                data_dir = %data_dir.display(),
+                "another server uses this data dir; the two overwrite each other's app \
+                 settings, so give each its own"
+            );
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "cannot lock the data dir");
+            return None;
+        }
+    }
+    let pattern = settings_temp_name("*");
+    let (prefix, suffix) = pattern.split_once('*').expect("the name holds the id");
+    // A crash during a save leaves its file. A recent one may belong to a server that
+    // runs without the lock.
+    for entry in std::fs::read_dir(data_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_temp = name.starts_with(prefix) && name.ends_with(suffix);
+        let age = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map(|modified| modified.elapsed().unwrap_or_default());
+        if is_temp && age.is_ok_and(|age| age > STALE_TEMP_AGE) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Some(file)
+}
+
+/// The name of the file that a settings save writes first.
+fn settings_temp_name(id: &str) -> String {
+    format!(".{SETTINGS_FILE}.{id}.tmp")
+}
+
 fn load_or_create_installation_id(data_dir: &Path) -> Result<uuid::Uuid, PlatformError> {
     let path = data_dir.join(INSTALLATION_ID_FILE);
     match std::fs::read_to_string(&path) {
         // The creator that wins the `create_new` race makes the file visible
-        // before its UUID write lands: an empty file is mid-creation, not
-        // corrupt. Wait out that window exactly like an AlreadyExists loser.
-        Ok(value) if value.trim().is_empty() => read_concurrently_created_installation_id(&path),
+        // before its UUID write lands: an empty file may be mid-creation. Wait
+        // out that window exactly like an AlreadyExists loser.
+        Ok(value) if is_blank(&value) => read_concurrently_created_installation_id(&path),
         Ok(value) => parse_installation_id(&path, &value),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => create_installation_id(&path),
         Err(source) => Err(PlatformError::StateRead { path, source }),
     }
+}
+
+/// Whether nothing was written. A power loss can leave NULs in place of the text.
+fn is_blank(value: &str) -> bool {
+    value.trim_matches('\0').trim().is_empty()
 }
 
 fn parse_installation_id(path: &Path, value: &str) -> Result<uuid::Uuid, PlatformError> {
@@ -725,11 +820,17 @@ fn create_installation_id(path: &Path) -> Result<uuid::Uuid, PlatformError> {
         .open(path)
     {
         Ok(mut file) => {
-            file.write_all(id.to_string().as_bytes())
-                .map_err(|source| PlatformError::StateWrite {
+            let written = file
+                .write_all(id.to_string().as_bytes())
+                .and_then(|()| file.sync_all());
+            if let Err(source) = written {
+                // Not an id for the next start to read.
+                let _ = std::fs::remove_file(path);
+                return Err(PlatformError::StateWrite {
                     path: path.to_path_buf(),
                     source,
-                })?;
+                });
+            }
             Ok(id)
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -743,10 +844,8 @@ fn create_installation_id(path: &Path) -> Result<uuid::Uuid, PlatformError> {
 }
 
 fn read_concurrently_created_installation_id(path: &Path) -> Result<uuid::Uuid, PlatformError> {
-    // The winning process creates the file before writing its UUID. Give that
-    // short window time to close rather than treating an empty file as corrupt.
-    // The budget is generous: under heavy CI-runner load the winner can be
-    // descheduled between create and write for far longer than a fast machine.
+    // The winning process creates the file before writing its UUID. Wait up to 2 s
+    // for that write: a loaded machine can deschedule the winner in between.
     for _ in 0..100 {
         let value = std::fs::read_to_string(path).map_err(|source| PlatformError::StateRead {
             path: path.to_path_buf(),
@@ -761,11 +860,25 @@ fn read_concurrently_created_installation_id(path: &Path) -> Result<uuid::Uuid, 
         path: path.to_path_buf(),
         source,
     })?;
+    if is_blank(&value) {
+        // Its creator died before the write, so no receiver has used an id yet.
+        match std::fs::remove_file(path) {
+            // Another process that waited as well may have been faster.
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(PlatformError::StateWrite {
+                    path: path.to_path_buf(),
+                    source: error,
+                });
+            }
+            _ => {}
+        }
+        return create_installation_id(path);
+    }
     parse_installation_id(path, &value)
 }
 
-/// Install the process-default rustls crypto provider (aws-lc-rs). Idempotent —
-/// harmless if one is already installed. Each binding calls this once at startup.
+/// Install the process-default rustls crypto provider (aws-lc-rs). Does nothing if
+/// one is already installed. Each binding calls this once at startup.
 pub fn install_default_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
@@ -817,7 +930,8 @@ impl FileSettingsPersistence {
         let file: SettingsFile =
             serde_json::from_slice(&bytes).map_err(|source| FileSettingsError::Parse {
                 path: self.path.clone(),
-                source,
+                line: source.line(),
+                column: source.column(),
             })?;
         if file.version != SETTINGS_VERSION {
             return Err(FileSettingsError::UnsupportedVersion {
@@ -835,7 +949,7 @@ impl FileSettingsPersistence {
 
         let temp_path = self
             .path
-            .with_file_name(format!(".{SETTINGS_FILE}.{}.tmp", uuid::Uuid::new_v4()));
+            .with_file_name(settings_temp_name(&uuid::Uuid::new_v4().to_string()));
         let result = self.write_temp_and_replace(&temp_path, &bytes);
         if result.is_err() {
             let _ = std::fs::remove_file(&temp_path);
@@ -870,12 +984,12 @@ impl FileSettingsPersistence {
             source,
         })?;
         if let Some(parent) = self.path.parent() {
-            std::fs::File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|source| FileSettingsError::Write {
-                    path: self.path.clone(),
-                    source,
-                })?;
+            // The new file is in place, so this is no failed save. Not every file
+            // system can sync a directory.
+            let synced = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
+            if let Err(error) = synced {
+                tracing::warn!(%error, "a power loss may undo the latest settings change");
+            }
         }
         Ok(())
     }
@@ -915,11 +1029,12 @@ enum FileSettingsError {
         #[source]
         source: std::io::Error,
     },
-    #[error("parsing settings file {path}")]
+    // Without the text of the JSON error, which can quote a value.
+    #[error("settings file {path} is invalid at line {line}, column {column}")]
     Parse {
         path: PathBuf,
-        #[source]
-        source: serde_json::Error,
+        line: usize,
+        column: usize,
     },
     #[error("unsupported settings file version {version} in {path}")]
     UnsupportedVersion { path: PathBuf, version: u32 },
@@ -1019,19 +1134,36 @@ impl From<SettingsFileApp> for PersistedAppSettings {
 }
 
 fn initial_volume(config: &Config) -> Volume {
+    let defaults = VolumeConfig::default();
     Volume {
-        level: config.volume.level,
+        level: unit_interval_or("volume.level", config.volume.level, defaults.level),
         muted: config.volume.muted,
         control_type: Some("attenuation".to_string()),
-        step_interval: Some(config.volume.step_interval),
+        step_interval: Some(unit_interval_or(
+            "volume.step_interval",
+            config.volume.step_interval,
+            defaults.step_interval,
+        )),
     }
+}
+
+fn unit_interval_or(key: &str, configured: f64, default: f64) -> f64 {
+    if (0.0..=1.0).contains(&configured) {
+        return configured;
+    }
+    tracing::warn!(
+        configured,
+        default,
+        "{key} is outside 0.0 to 1.0; using default"
+    );
+    default
 }
 
 const MAX_HTTP_TIMEOUT_SECS: f64 = 86_400.0;
 
 fn resolve_http_timeout(config: &Config) -> Duration {
     let raw = config.network.http_timeout;
-    let timeout_secs = if raw.is_finite() && raw > 0.0 {
+    let timeout_secs = if raw.is_finite() && raw >= 0.001 {
         if raw > MAX_HTTP_TIMEOUT_SECS {
             tracing::warn!(
                 configured_secs = raw,
@@ -1070,28 +1202,57 @@ fn build_http_client(
         .map_err(PlatformError::HttpClient)
 }
 
-/// Resolve the device-auth CRL: prefer the manifest's, else fetch from Google.
-/// A fetch failure is non-fatal — most senders authenticate without a CRL.
-async fn resolve_crl(http: &reqwest::Client, manifest_crl: Option<Vec<u8>>) -> Option<Vec<u8>> {
-    if let Some(crl) = manifest_crl {
-        tracing::info!(bytes = crl.len(), "using CRL from manifest");
-        return Some(crl);
-    }
-    match fetch_crl(http).await {
-        Ok(crl) => {
-            tracing::info!(bytes = crl.len(), "fetched Cast CRL");
-            Some(crl)
-        }
-        Err(error) => {
-            tracing::warn!(%error, "CRL fetch failed; continuing without a CRL");
-            None
-        }
+/// How long to delay the first CRL fetch, or `None` if `provider` manages the CRL.
+fn first_crl_fetch(
+    provider: &dyn IdentityProvider,
+    bundle: &CertificateBundle,
+) -> Option<Duration> {
+    // An embedded CRL serves for now, so its replacement need not slow the start.
+    let delay = bundle
+        .crl
+        .as_ref()
+        .map_or(Duration::ZERO, |_| FIRST_CRL_RETRY);
+    (!provider.manages_crl()).then_some(delay)
+}
+
+/// Send the current CRL to `updates`, at `first` and after each `period`.
+async fn refresh_crl(
+    http: &reqwest::Client,
+    url: &str,
+    first: tokio::time::Instant,
+    first_retry: Duration,
+    period: Duration,
+    updates: &mpsc::Sender<Vec<u8>>,
+) {
+    tokio::time::sleep_until(first).await;
+    while updates
+        .send(resolve_crl(http, url, first_retry).await)
+        .await
+        .is_ok()
+    {
+        tokio::time::sleep(period).await;
     }
 }
 
-async fn fetch_crl(http: &reqwest::Client) -> Result<Vec<u8>, reqwest::Error> {
-    let response = http.get(CRL_URL).send().await?.error_for_status()?;
-    Ok(response.bytes().await?.to_vec())
+/// Fetch the device-auth CRL from `url`, trying again until it works. Failure is
+/// not fatal: most senders authenticate without a CRL.
+async fn resolve_crl(http: &reqwest::Client, url: &str, first_retry: Duration) -> Vec<u8> {
+    let mut retry = first_retry;
+    loop {
+        match fetch_crl(http, url).await {
+            Ok(crl) => {
+                tracing::info!(bytes = crl.len(), "fetched Cast CRL");
+                return crl;
+            }
+            Err(error) => tracing::warn!(
+                error,
+                retry_secs = retry.as_secs(),
+                "CRL fetch failed; trying again later"
+            ),
+        }
+        tokio::time::sleep(retry).await;
+        retry = (retry * 2).min(MAX_CRL_RETRY);
+    }
 }
 
 /// Allow this process more open files than the usual default of 1024, or 256 on
@@ -1116,9 +1277,65 @@ pub fn raise_open_file_limit() {
     }
 }
 
-/// Best-effort LAN IP: use an explicit bind IP if given, else the address the
-/// kernel would route to the internet (no packets are actually sent).
+async fn fetch_crl(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| error_chain(&error))?;
+    let crl = read_body_bounded(response, MAX_CRL_BYTES).await?;
+    // It would replace a usable one.
+    if crl.is_empty() {
+        return Err("empty reply".into());
+    }
+    Ok(crl)
+}
+
+/// Directives for a tracing `EnvFilter`: `spec`, or `info` if it is missing or blank.
+///
+/// Below `info`, two dependencies log cookies and player frames, whose URLs can carry
+/// tokens. A plain level therefore leaves them at `info`; `spec` can still name them.
+#[must_use]
+pub fn log_directives(spec: Option<&str>) -> String {
+    let spec = spec
+        .filter(|spec| !spec.trim().is_empty())
+        .unwrap_or("info");
+    let verbose = spec.split(',').any(|directive| {
+        let level = directive.trim().parse::<tracing::Level>();
+        level.is_ok_and(|level| level > tracing::Level::INFO)
+    });
+    if verbose {
+        format!("tungstenite=info,cookie_store=info,{spec}")
+    } else {
+        spec.to_owned()
+    }
+}
+
+/// Render an error and its full `source()` chain into one readable line.
+#[must_use]
+pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        // Some errors already end with the text of their cause.
+        if !message.ends_with(&cause_text) {
+            message.push_str(": ");
+            message.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    message
+}
+
+/// Best-effort LAN IP: use an explicit bind IP if given, 127.0.0.1 for a loopback
+/// host name, else the address the kernel would route to the internet (sends no packets).
+/// Without a route that is 127.0.0.1, which senders cannot reach.
 pub fn detect_local_ip(bind_host: &str) -> String {
+    if vibecast_sdk::is_loopback_host_str(bind_host) && bind_host.parse::<IpAddr>().is_err() {
+        return "127.0.0.1".to_string();
+    }
     if !vibecast_sdk::is_wildcard_host_str(bind_host) {
         if let Ok(ip) = bind_host.parse::<IpAddr>() {
             return ip.to_string();
@@ -1289,11 +1506,7 @@ mod tests {
 
     #[test]
     fn installation_id_is_created_and_reused() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "vibecast-platform-installation-id-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir(&data_dir).unwrap();
+        let data_dir = temp_data_dir("installation-id");
 
         let first = load_or_create_installation_id(&data_dir).unwrap();
         let second = load_or_create_installation_id(&data_dir).unwrap();
@@ -1308,11 +1521,7 @@ mod tests {
 
     #[test]
     fn invalid_installation_id_is_rejected() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "vibecast-platform-invalid-installation-id-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir(&data_dir).unwrap();
+        let data_dir = temp_data_dir("invalid-installation-id");
         std::fs::write(data_dir.join(INSTALLATION_ID_FILE), "not-a-uuid").unwrap();
 
         assert!(matches!(
@@ -1325,11 +1534,7 @@ mod tests {
 
     #[test]
     fn concurrent_installation_id_creation_selects_one_id() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "vibecast-platform-concurrent-installation-id-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir(&data_dir).unwrap();
+        let data_dir = temp_data_dir("concurrent-installation-id");
         let barrier = Arc::new(std::sync::Barrier::new(2));
 
         let handles: Vec<_> = (0..2)
@@ -1375,33 +1580,200 @@ mod tests {
     }
 
     #[test]
+    fn an_abandoned_empty_installation_id_is_replaced() {
+        let data_dir = temp_data_dir("installation-id-abandoned");
+        for left_over in ["", "\0\0\0\0"] {
+            std::fs::write(data_dir.join(INSTALLATION_ID_FILE), left_over).unwrap();
+            let id = load_or_create_installation_id(&data_dir).unwrap();
+            assert_eq!(load_or_create_installation_id(&data_dir).unwrap(), id);
+        }
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn http_timeouts_have_a_usable_range() {
+        let resolved = |secs| {
+            let mut config = Config::default();
+            config.network.http_timeout = secs;
+            resolve_http_timeout(&config)
+        };
+        assert_eq!(resolved(2.5), Duration::from_millis(2500));
+        assert_eq!(resolved(1e9), Duration::from_secs(86_400));
+        for invalid in [0.0, -1.0, 1e-10, f64::NAN] {
+            let default = vibecast_sdk::AppContext::DEFAULT_HTTP_TIMEOUT;
+            assert_eq!(resolved(invalid), default);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_one_server_holds_the_data_dir() {
+        let data_dir = temp_data_dir("lock");
+        let leftover = data_dir.join(settings_temp_name("crash"));
+        let file = std::fs::File::create(&leftover).unwrap();
+        let old = std::time::SystemTime::now() - 2 * STALE_TEMP_AGE;
+        file.set_modified(old).unwrap();
+        let recent = data_dir.join(settings_temp_name("saving"));
+        std::fs::write(&recent, "{").unwrap();
+        std::fs::write(data_dir.join(SETTINGS_FILE), "{}").unwrap();
+        let first = lock_data_dir(&data_dir);
+        assert!(first.is_some());
+        assert!(!leftover.exists());
+        assert!(recent.exists());
+        assert!(data_dir.join(SETTINGS_FILE).exists());
+        assert!(lock_data_dir(&data_dir).is_none());
+        drop(first);
+        assert!(lock_data_dir(&data_dir).is_some());
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_in_process_sink_owns_its_id_until_it_unregisters() {
+        use crate::manager::tests::{no_rotation, NoPlayer};
+        let data_dir = temp_data_dir("sinks");
+        let mut config = Config::default();
+        config.network.bind_host = "127.0.0.1".into();
+        config.network.player_port = 0;
+        let inputs = PlatformInputs {
+            data_dir: data_dir.clone(),
+            auth_provider: Some(no_rotation()),
+            ..PlatformInputs::default()
+        };
+        let server = run(config, inputs, None).await.unwrap();
+        let register = || {
+            let registration = PlayerRegistration {
+                player_id: "sink".into(),
+                name: "Sink".into(),
+                kind: Default::default(),
+                model: None,
+                capabilities: Default::default(),
+            };
+            server.register_sink(registration, Arc::new(NoPlayer), mpsc::channel(1).1)
+        };
+        let sink = register().await.unwrap();
+        assert!(matches!(
+            register().await,
+            Err(PlatformError::InvalidRegistration(_))
+        ));
+        sink.unregister().await;
+        // A caller that gives up gives the id back too.
+        tokio::select! {
+            biased;
+            _ = register() => panic!("registered at the first poll"),
+            () = std::future::ready(()) => {}
+        }
+        let again = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match register().await {
+                    Ok(sink) => break sink,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        });
+        let _sink = again.await.expect("the id is free again");
+        server.clone().shutdown().await;
+        assert!(matches!(register().await, Err(PlatformError::Stopped)));
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn out_of_range_volume_settings_fall_back_to_the_defaults() {
+        let volume = |level, step_interval| {
+            let mut config = Config::default();
+            config.volume.level = level;
+            config.volume.step_interval = step_interval;
+            let volume = initial_volume(&config);
+            (volume.level, volume.step_interval.unwrap())
+        };
+        let defaults = VolumeConfig::default();
+        assert_eq!(volume(0.25, 0.1), (0.25, 0.1));
+        for bad in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+            assert_eq!(volume(bad, bad), (defaults.level, defaults.step_interval));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_certificate_manifest_is_named_in_the_error() {
+        let data_dir = temp_data_dir("missing-manifest");
+        let certs_path = data_dir.join("absent.json");
+        let inputs = PlatformInputs {
+            data_dir: data_dir.clone(),
+            certs_path: certs_path.clone(),
+            advertise_mdns: false,
+            local_ip: None,
+            auth_provider: None,
+            extra_apps: Vec::new(),
+            media_processors: Vec::new(),
+            allow_loopback_proxy: false,
+        };
+        let error = run(Config::default(), inputs, None).await.err().unwrap();
+        assert!(matches!(&error, PlatformError::Manifest { path, .. } if *path == certs_path));
+        assert!(error_chain(&error).contains("absent.json"));
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_crl_fetch_is_retried_and_refuses_an_endless_or_empty_body() {
+        let hits = Arc::new(AtomicU64::new(0));
+        let counted = hits.clone();
+        let app = axum::Router::new().route(
+            "/crl",
+            axum::routing::get(move || {
+                let hit = counted.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    match hit {
+                        0 => Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+                        1 => Ok(vec![0; MAX_CRL_BYTES + 1]),
+                        2 => Ok(Vec::new()),
+                        _ => Ok(b"crl".to_vec()),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/crl", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (updates, mut crls) = mpsc::channel(1);
+        let http = reqwest::Client::new();
+        let short = Duration::from_millis(1);
+        let now = tokio::time::Instant::now();
+        tokio::select! {
+            () = refresh_crl(&http, &url, now, short, short, &updates) => panic!("ended"),
+            () = async {
+                assert_eq!(crls.recv().await.unwrap(), b"crl");
+                assert!(hits.load(Ordering::Relaxed) >= 4);
+                // And again after the period.
+                assert_eq!(crls.recv().await.unwrap(), b"crl");
+            } => {}
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn a_provider_that_manages_its_crl_gets_no_other() {
+        use crate::manager::tests::{no_rotation, CountingProvider};
+        let mut bundle = no_rotation().active_bundle();
+        assert!(first_crl_fetch(&CountingProvider::default(), &bundle).is_none());
+        let other = no_rotation();
+        let embedded = first_crl_fetch(other.as_ref(), &bundle).unwrap();
+        assert!(embedded > Duration::ZERO);
+        bundle.crl = None;
+        assert_eq!(
+            first_crl_fetch(other.as_ref(), &bundle),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
     fn explicit_bind_ip_is_used_as_local_ip() {
         assert_eq!(detect_local_ip("192.168.1.50"), "192.168.1.50");
+        assert_eq!(detect_local_ip("localhost"), "127.0.0.1");
     }
 
     #[test]
     fn wildcard_bind_resolves_to_a_valid_ip() {
         let ip = detect_local_ip("0.0.0.0");
         assert!(ip.parse::<IpAddr>().is_ok(), "not an IP: {ip}");
-    }
-
-    #[test]
-    fn injected_local_ip_is_used_verbatim_else_heuristic() {
-        // Mirrors how `run` resolves the reported IP from `PlatformInputs`.
-        fn resolve(local_ip: Option<String>, bind_host: &str) -> String {
-            local_ip.unwrap_or_else(|| detect_local_ip(bind_host))
-        }
-
-        // A frontend-supplied address is used as-is (even one the routing
-        // heuristic would never pick), so a multi-interface host reports it.
-        assert_eq!(
-            resolve(Some("10.42.0.7".to_string()), "0.0.0.0"),
-            "10.42.0.7"
-        );
-
-        // `None` falls back to the heuristic, which yields a valid IP.
-        let fallback = resolve(None, "0.0.0.0");
-        assert!(fallback.parse::<IpAddr>().is_ok(), "not an IP: {fallback}");
     }
 
     #[test]
@@ -1467,7 +1839,7 @@ mod tests {
         .unwrap();
         let bridge = Arc::new(PlayerBridge::new("127.0.0.1", 0, events_tx, settings));
 
-        // Dropping > 32 handles synchronously must not lose any Disconnect command.
+        // Dropping many handles synchronously must not lose any Disconnect command.
         let mut handles = Vec::new();
         for i in 0..40_u64 {
             let id = format!("inproc-{i}");
@@ -1507,8 +1879,8 @@ mod tests {
             disarmed: false,
         };
         drop(fallback);
-        // After fallback release, claiming with epoch >= 8 is no longer blocked or stale.
-        assert!(bridge.claim_inproc_player("fallback-id", 6).is_some());
+        // The id is free again.
+        assert!(bridge.claim_inproc_player("fallback-id", 8).is_some());
     }
 
     #[test]

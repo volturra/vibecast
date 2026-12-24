@@ -21,5 +21,5 @@ mod bridge;
 mod listener;
 mod web;
 
-pub use bridge::{PlayerBridge, PlayerEvent};
+pub use bridge::{PlayerBridge, PlayerEvent, MAX_WS_CONNECTIONS};
 pub use vibecast_player_api::PlayerRegistration;

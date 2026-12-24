@@ -729,8 +729,16 @@ fn toml_quote(s: &str) -> String {
 
 fn init_tracing(log_level: Option<&str>) {
     let filter = match log_level {
-        Some(level) => EnvFilter::new(level),
-        None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        Some(level) => EnvFilter::new(vibecast_platform::log_directives(Some(level))),
+        None => {
+            let env = std::env::var("RUST_LOG").ok();
+            EnvFilter::try_new(vibecast_platform::log_directives(env.as_deref())).unwrap_or_else(
+                |error| {
+                    eprintln!("ignoring RUST_LOG: {error}");
+                    EnvFilter::new(vibecast_platform::log_directives(None))
+                },
+            )
+        }
     };
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }

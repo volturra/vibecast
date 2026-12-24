@@ -124,7 +124,8 @@ const MEDIA_PATH: &str = "/media";
 /// How long [`PlayerBridge::stop`] waits for requests in progress. The platform
 /// gives the whole call 5 s.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_WS_CONNECTIONS: usize = 64;
+/// Open `/player` sockets of all clients together.
+pub const MAX_WS_CONNECTIONS: usize = 64;
 /// `/player` sockets of one client address, so that others can still connect. All
 /// players behind one reverse proxy share it.
 const MAX_WS_CONNECTIONS_PER_PEER: usize = 32;
