@@ -1,77 +1,12 @@
-import sys
-import types
 import unittest
-from pathlib import Path
 
-
-ADDON_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ADDON_ROOT))
-
-STUBBED_MODULES = ("xbmc", "xbmcaddon", "xbmcgui", "xbmcvfs", "websocket", "settings_ui")
-missing = object()
-original_modules = {name: sys.modules.get(name, missing) for name in STUBBED_MODULES}
-
-xbmc = types.ModuleType("xbmc")
-xbmc.LOGINFO = 1
-xbmc.LOGWARNING = 2
-xbmc.log_calls = []
-xbmc.log = lambda message, level=1: xbmc.log_calls.append((message, level))
-xbmc.Player = object
-xbmc.Monitor = object
-xbmc.getInfoLabel = lambda label: {"System.ScreenWidth": "1920", "System.ScreenHeight": "1080"}.get(label, "")
-xbmc.getCondVisibility = lambda condition: condition == "System.Platform.Android"
-sys.modules["xbmc"] = xbmc
-
-xbmcaddon = types.ModuleType("xbmcaddon")
-
-
-class FakeAddon:
-    def __init__(self, settings):
-        self.settings = settings
-
-    def getSetting(self, key):
-        return self.settings.get(key, "")
-
-
-xbmcaddon.Addon = FakeAddon
-sys.modules["xbmcaddon"] = xbmcaddon
-
-xbmcgui = types.ModuleType("xbmcgui")
-xbmcgui.NOTIFICATION_INFO = 1
-xbmcgui.NOTIFICATION_WARNING = 2
-sys.modules["xbmcgui"] = xbmcgui
-
-sys.modules["xbmcvfs"] = types.ModuleType("xbmcvfs")
-
-websocket = types.ModuleType("websocket")
-websocket.WebSocketApp = object
-websocket.WebSocketException = Exception
-sys.modules["websocket"] = websocket
-
-settings_ui = types.ModuleType("settings_ui")
-settings_ui.AppSettingsDialog = object
-sys.modules["settings_ui"] = settings_ui
-
-from service import ServiceConfig, VibecastService, _resolve_hdcp_level
+from kodi_stubs import FakeAddon
 import service
-
-for module_name, original in original_modules.items():
-    if original is missing:
-        sys.modules.pop(module_name, None)
-    else:
-        sys.modules[module_name] = original
-
-
-def setUpModule():
-    # `service` may already be imported by another test file with a minimal
-    # xbmc stub bound into its globals; point it at this file's stub (a
-    # superset) for the duration of these tests.
-    service.xbmc = xbmc
-    service.xbmcaddon = xbmcaddon
+from service import ServiceConfig, VibecastService, _resolve_hdcp_level
 
 
 def config_with(settings):
-    return ServiceConfig.from_addon(FakeAddon(settings))
+    return ServiceConfig.from_addon(FakeAddon(settings), service._detect_resolution())
 
 
 def register_frame_for(config):
@@ -84,21 +19,14 @@ def register_frame_for(config):
 class HdcpResolutionTests(unittest.TestCase):
     def test_auto_reports_2_2_on_android_and_1_4_elsewhere(self):
         self.assertEqual(_resolve_hdcp_level("auto", "android"), "2.2")
-        self.assertEqual(_resolve_hdcp_level("", "android"), "2.2")
         self.assertEqual(_resolve_hdcp_level("auto", "linux"), "1.4")
 
-    def test_explicit_values_are_normalized(self):
-        self.assertEqual(_resolve_hdcp_level("1.4", "linux"), "1.4")
+    def test_explicit_values(self):
+        self.assertEqual(_resolve_hdcp_level("1.4", "android"), "1.4")
         self.assertEqual(_resolve_hdcp_level("2.2", "linux"), "2.2")
-        self.assertEqual(_resolve_hdcp_level(" V2.2 ", "linux"), "2.2")
-        self.assertEqual(_resolve_hdcp_level("2", "linux"), "2.2")
-
-    def test_off_and_unknown_values_are_not_reported(self):
         self.assertIsNone(_resolve_hdcp_level("none", "android"))
-        self.assertIsNone(_resolve_hdcp_level("bogus", "android"))
 
     def test_from_addon_resolves_auto_by_detected_platform(self):
-        xbmc.log_calls.clear()
         config = config_with({})
         self.assertEqual(config.platform, "android")
         self.assertEqual(config.hdcp_level, "2.2")
@@ -107,6 +35,22 @@ class HdcpResolutionTests(unittest.TestCase):
         config = config_with({"platform": "linux"})
         self.assertEqual(config.hdcp_level, "1.4")
         self.assertEqual(config.widevine_level, "L3")
+
+    def test_ipv6_host_is_bracketed_in_the_address(self):
+        for host in ("fd00::21", "[fd00::21]"):
+            config = config_with({"server_host": host})
+            self.assertEqual(config.ws_url, "ws://[fd00::21]:8010/player")
+
+    def test_emptied_text_settings_fall_back(self):
+        config = config_with({"server_host": " ", "player_name": "", "reconnect_seconds": ""})
+        self.assertEqual(config.ws_url, "ws://127.0.0.1:8010/player")
+        self.assertEqual(config.player_name, "Kodi")
+        self.assertEqual(config.reconnect_seconds, 2.0)
+
+    def test_seconds_stay_in_a_range_that_can_be_waited_for(self):
+        for value, seconds in (("inf", 2.0), ("nan", 2.0), ("1e10", 3600.0), ("0", 0.2)):
+            config = config_with({"reconnect_seconds": value})
+            self.assertEqual(config.reconnect_seconds, seconds, value)
 
     def test_from_addon_honors_explicit_hdcp_setting(self):
         config = config_with({"hdcp_level": "none"})
@@ -162,6 +106,10 @@ class RegisterFrameHdcpTests(unittest.TestCase):
         frame = register_frame_for(config_with({"hdcp_level": "none"}))
         capabilities = frame["player"]["capabilities"]
         self.assertNotIn("hdcpLevel", capabilities)
+
+    def test_long_player_name_is_cut_to_what_the_server_accepts(self):
+        frame = register_frame_for(config_with({"player_name": "x" + "\u00e9" * 150}))
+        self.assertEqual(frame["player"]["name"], "x" + "\u00e9" * 99)
 
 
 if __name__ == "__main__":

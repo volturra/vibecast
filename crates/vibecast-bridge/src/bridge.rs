@@ -1791,15 +1791,19 @@ mod tests {
 
     #[test]
     fn clients_know_the_paths_and_the_close_code() {
+        let kodi = include_str!("../../../kodi/service.vibecast/service.py");
         for path in [LICENSE_PATH, MANIFEST_PATH] {
             assert!(PLAYER_JS.contains(&format!("\"{path}/\"")), "{path}");
+            assert!(kodi.contains(&format!("\"{path}/\"")), "{path}");
         }
         assert!(PLAYER_JS.contains(&format!("^\\{MEDIA_PATH}\\/[0-9a-f]{{32}}\\/b")));
         let code = format!("CLOSE_CODE_SUPERSEDED = {CLOSE_CODE_SUPERSEDED}");
         assert!(PLAYER_JS.contains(&code));
-        let kodi = include_str!("../../../kodi/service.vibecast/service.py");
         assert!(kodi.contains(&code));
         assert!(kodi.contains(&format!("\"{MEDIA_PATH}/[0-9a-f]{{32}}/b")));
+        let protocol = include_str!("../../../kodi/service.vibecast/protocol.py");
+        let limit = vibecast_player_api::protocol::MAX_PLAYER_LABEL_LEN;
+        assert!(protocol.contains(&format!("MAX_NAME_BYTES = {limit}\n")));
     }
 
     #[tokio::test]

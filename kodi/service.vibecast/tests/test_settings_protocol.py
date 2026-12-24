@@ -4,7 +4,12 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from protocol import decode_server_message, registration_message, settings_update_message
+from protocol import (
+    decode_server_message,
+    registration_message,
+    request_headers,
+    settings_update_message,
+)
 from settings_model import SettingsCatalog
 
 
@@ -18,7 +23,7 @@ def app_wire(revision=3, value="balanced", writable=True):
                 "key": "quality",
                 "label": "Quality",
                 "description": "Preferred playback quality",
-                "kind": "select",
+                "kind": "choice",
                 "default": "balanced",
                 "value": value,
                 "writable": writable,
@@ -51,8 +56,8 @@ class ProtocolTests(unittest.TestCase):
     def test_server_parser_retains_top_level_playback_payload(self):
         message = decode_server_message('{"type":"seek","sessionId":"s","position":12}')
 
-        self.assertEqual(message.message_type, "seek")
-        self.assertEqual(message.payload["sessionId"], "s")
+        self.assertEqual(message["type"], "seek")
+        self.assertEqual(message["sessionId"], "s")
 
     def test_update_serialization_includes_revision_and_null_reset(self):
         message = settings_update_message("request-1", "example", 7, {"quality": None})
@@ -85,23 +90,27 @@ class SettingsCatalogTests(unittest.TestCase):
         self.assertEqual(message["changes"], {"quality": "highest"})
         self.assertEqual(self.catalog.app("example").setting("quality").value, "balanced")
 
-    def test_result_replaces_app_with_server_value(self):
-        self.catalog.set_connected(True)
-        self.catalog.begin_update("request-1", "example", "quality", "highest")
-
-        status = self.catalog.apply_update_result(
-            {
-                "type": "settingsUpdateResult",
-                "requestId": "request-1",
-                "status": "ok",
-                "app": app_wire(revision=4, value="highest"),
-            }
-        )
-
-        self.assertEqual(status, "ok")
-        self.assertEqual(self.catalog.app("example").revision, 4)
-        self.assertEqual(self.catalog.app("example").setting("quality").value, "highest")
-        self.assertFalse(self.catalog.app_has_pending_update("example"))
+    def test_every_result_replaces_app_with_server_value(self):
+        for status, value in (
+            ("applied", "highest"),
+            ("conflict", "balanced"),
+            ("rejected", "balanced"),
+        ):
+            with self.subTest(status=status):
+                self.setUp()
+                self.catalog.begin_update("request-1", "example", "quality", "highest")
+                result = self.catalog.apply_update_result(
+                    {
+                        "type": "settingsUpdateResult",
+                        "requestId": "request-1",
+                        "status": status,
+                        "app": app_wire(revision=4, value=value),
+                    }
+                )
+                self.assertEqual(result, status)
+                self.assertEqual(self.catalog.app("example").revision, 4)
+                self.assertEqual(self.catalog.app("example").setting("quality").value, value)
+                self.assertFalse(self.catalog.app_has_pending_update("example"))
 
     def test_disconnect_disables_updates_but_retains_snapshot_for_display(self):
         self.catalog.set_connected(False)
@@ -178,23 +187,19 @@ class SettingsCatalogTests(unittest.TestCase):
         self.assertFalse(self.catalog.app_has_pending_update("example"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-class StreamRequestHeadersTest(unittest.TestCase):
+class RequestHeadersTest(unittest.TestCase):
     def test_encodes_headers_for_inputstream_adaptive(self):
-        from protocol import stream_request_headers
-
         stream = {"url": "u", "headers": {"User-Agent": "Mozilla/5.0 (X11; Linux) CrKey/1.56"}}
         self.assertEqual(
-            stream_request_headers(stream),
+            request_headers(stream),
             "User-Agent=Mozilla%2F5.0+%28X11%3B+Linux%29+CrKey%2F1.56",
         )
 
     def test_missing_or_invalid_headers_yield_empty(self):
-        from protocol import stream_request_headers
+        self.assertEqual(request_headers({"url": "u"}), "")
+        self.assertEqual(request_headers({"headers": ["x"]}), "")
+        self.assertEqual(request_headers({"headers": {"A": 1, "": "b"}}), "")
 
-        self.assertEqual(stream_request_headers({"url": "u"}), "")
-        self.assertEqual(stream_request_headers({"headers": ["x"]}), "")
-        self.assertEqual(stream_request_headers({"headers": {"A": 1, "": "b"}}), "")
+
+if __name__ == "__main__":
+    unittest.main()
