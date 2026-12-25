@@ -533,17 +533,62 @@ fn register(daemon: &LoopbackDaemon, services: &[(&str, &str)]) {
 #[cfg(target_os = "linux")]
 #[test]
 fn delayed_answers_are_limited() {
-    // A query for all service types. Its answer repeats the name as it was asked, so
-    // each spelling gets an answer of its own, and none joins one that waits.
+    // Register 9 services under `TYPE` so known-answer subsets yield 2^9 - 1 = 511
+    // distinct non-empty PTR responses, exceeding the 256-entry queue cap.
+    let services: Vec<(&str, String)> = (0..9).map(|i| (TYPE, format!("s{i}"))).collect();
+    let refs: Vec<(&str, &str)> = services.iter().map(|(t, n)| (*t, n.as_str())).collect();
+    let daemon = LoopbackDaemon::start();
+    register(&daemon, &refs);
+    let socket = mdns_querier(daemon.port);
+    let type_wire = name(TYPE);
+    let ptr_records: Vec<Vec<u8>> = services
+        .iter()
+        .map(|(_, instance)| {
+            let full = name(&format!("{instance}.{TYPE}"));
+            let [high, low] = u16::try_from(full.len()).unwrap().to_be_bytes();
+            // TTL 4500 matches `DNS_OTHER_TTL` so known-answer suppression always applies.
+            [
+                type_wire.as_slice(),
+                &[0, PTR, 0, 1, 0, 0, 0x11, 0x94, high, low],
+                full.as_slice(),
+            ]
+            .concat()
+        })
+        .collect();
+    let mut mask = 0usize;
+    assert_queue_is_limited(&daemon, "delayed-responses", || {
+        for _ in 0..150 {
+            mask = (mask + 1) % ((1 << services.len()) - 1);
+            let mut known = Vec::new();
+            for (bit, rec) in ptr_records.iter().enumerate() {
+                if (mask >> bit) & 1 == 1 {
+                    known.push(rec.as_slice());
+                }
+            }
+            let ancount = u16::try_from(known.len()).unwrap().to_be_bytes();
+            let mut packet = vec![0, 0, 0, 0, 0, 1, ancount[0], ancount[1], 0, 0, 0, 0];
+            packet.extend([type_wire.as_slice(), &[0, PTR, 0, 1]].concat());
+            for rec in known {
+                packet.extend_from_slice(rec);
+            }
+            let _ = socket.send(&packet);
+        }
+    });
+}
+
+/// Mixed-case meta-queries canonicalize to one waiting answer instead of filling the queue.
+#[cfg(target_os = "linux")]
+#[test]
+fn mixed_case_meta_queries_share_one_delayed_answer() {
     const ALL_TYPES: &str = "_services._dns-sd._udp.local.";
     let daemon = LoopbackDaemon::start();
     register(&daemon, &[(TYPE, "own")]);
     let socket = mdns_querier(daemon.port);
-    let mut spelling = 0u32;
-    assert_queue_is_limited(&daemon, "delayed-responses", || {
-        // Fewer than the daemon's socket holds. It drops the rest.
-        for _ in 0..150 {
-            spelling += 1;
+    let mut longest = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while longest == 0 {
+        assert!(Instant::now() < deadline, "a meta-query answer waits");
+        for spelling in 1..=64u32 {
             let mut bits = spelling;
             let mut asked = ALL_TYPES.as_bytes().to_vec();
             for letter in asked.iter_mut().filter(|c| c.is_ascii_alphabetic()) {
@@ -555,7 +600,9 @@ fn delayed_answers_are_limited() {
             let asked = String::from_utf8(asked).unwrap();
             let _ = socket.send(&query(&[(&asked, PTR)]));
         }
-    });
+        longest = daemon.metrics()["delayed-responses"];
+    }
+    assert_eq!(longest, 1);
 }
 
 /// One waiting answer serves every host that asked the same.

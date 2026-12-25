@@ -964,19 +964,15 @@ async fn several_addresses_cannot_lock_other_senders_out() {
         .await
         .expect("a new sender still gets a slot");
 
-    // The hub learns that the replaced connection is gone.
-    let ServerEvent::Disconnected { id, .. } = next_event(&mut events).await else {
-        panic!("expected Disconnected");
-    };
-    assert_ne!(id, oldest_handle.id(), "one without a handshake goes first");
+    // An unhandshaked victim never emitted Connected, so it does not emit Disconnected.
     let ping = r#"{"type":"PING"}"#;
     let ping = message::build_string("s", "r", ns::HEARTBEAT, ping.into());
     oldest.send(ping).await.unwrap();
     assert!(oldest.next().await.unwrap().is_ok());
-    assert!(matches!(
-        next_event(&mut events).await,
-        ServerEvent::Connected(_)
-    ));
+    let ServerEvent::Connected(new_handle) = next_event(&mut events).await else {
+        panic!("expected Connected for the new sender");
+    };
+    assert_ne!(new_handle.id(), oldest_handle.id());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1039,4 +1035,87 @@ async fn one_address_cannot_hold_every_connection_slot() {
     tokio::time::timeout(Duration::from_secs(5), freed)
         .await
         .expect("ended connections free their slots");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn eviction_does_not_stall_when_events_channel_is_full() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events_tx, events) = mpsc::channel(1);
+    let _serve = spawn_server(listener, events_tx);
+
+    // Fill the 1-slot events channel with an unread Connected event.
+    let _first = tls_connect(connect_from("127.0.0.2", addr).await).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while events.capacity() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("events channel fills");
+
+    // Fill the remaining 63 slots across four loopback addresses.
+    let mut hoard = Vec::new();
+    for (ip, count) in [
+        ("127.0.0.2", 15),
+        ("127.0.0.3", 16),
+        ("127.0.0.4", 16),
+        ("127.0.0.5", 16),
+    ] {
+        for _ in 0..count {
+            hoard.push(connect_from(ip, addr).await);
+        }
+    }
+
+    // Evicting a victim must release its permit without waiting for `events` to drain.
+    let sender = tls_connect(connect_from("127.0.0.1", addr).await);
+    let _sender = tokio::time::timeout(Duration::from_secs(2), sender)
+        .await
+        .expect("new sender acquires slot even while events channel is full");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn evicting_an_established_connection_delivers_disconnected_when_events_drains() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Capacity 64: holds all 64 Connected events so `events` is completely full when the 65th arrives.
+    let (events_tx, mut events) = mpsc::channel(64);
+    let _serve = spawn_server(listener, events_tx);
+
+    let mut established = Vec::with_capacity(64);
+    for ip in ["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"] {
+        for _ in 0..16 {
+            established.push(tls_connect(connect_from(ip, addr).await).await);
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.capacity() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("all 64 Connected events fill the channel");
+
+    // A 65th sender evicts one established peer while `events` is full.
+    let sender = tls_connect(connect_from("127.0.0.1", addr).await);
+    let _sender = tokio::time::timeout(Duration::from_secs(5), sender)
+        .await
+        .expect("evicting an established peer does not stall TLS accept");
+
+    let mut saw_disconnected = false;
+    for _ in 0..65 {
+        if matches!(
+            next_event(&mut events).await,
+            ServerEvent::Disconnected { .. }
+        ) {
+            saw_disconnected = true;
+            break;
+        }
+    }
+    assert!(
+        saw_disconnected,
+        "evicted established peer must deliver Disconnected once events drains"
+    );
 }

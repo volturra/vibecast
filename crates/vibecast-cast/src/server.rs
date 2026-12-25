@@ -13,7 +13,7 @@ use tokio_rustls::TlsAcceptor;
 use vibecast_net::{admit, Admission, OpenConnection, MAX_CONNECTIONS};
 use vibecast_security::{server_config_for_bundle, SecurityError};
 
-use crate::connection::{run_connection, AuthMaterial, ServerEvent};
+use crate::connection::{run_connection_inner, AuthMaterial, ServerEvent};
 
 /// Longest a peer may hold a connection slot without completing the handshake.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -65,7 +65,7 @@ impl CastServer {
 
     /// Accept connections until this future is dropped, which also closes the
     /// connections it accepted; [`closed`](Self::closed) waits for their end.
-    /// Failed accepts are logged and retried. Call this for one listener only: all
+    /// The accept loop logs and retries failed accepts. Call this for one listener only: all
     /// connections of a server share its slots.
     ///
     /// Each accepted connection is handled in its own task and holds a slot, TLS
@@ -112,6 +112,7 @@ impl CastServer {
             };
             let (evict, evicted) = oneshot::channel();
             let established = Arc::new(AtomicBool::new(false));
+            let announced = Arc::new(AtomicBool::new(false));
             open.push(Slot {
                 ip: peer.ip(),
                 established: Arc::clone(&established),
@@ -131,13 +132,22 @@ impl CastServer {
                     peer: Arc::clone(&peer),
                 };
                 let connection_events = events.clone();
+                let announced_in_conn = Arc::clone(&announced);
                 let connection = async move {
                     let acceptor = TlsAcceptor::from(tls_config);
                     match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
                     {
                         Ok(Ok(tls)) => {
                             established.store(true, Ordering::Relaxed);
-                            run_connection(tls, id, peer, auth, connection_events).await;
+                            run_connection_inner(
+                                tls,
+                                id,
+                                peer,
+                                auth,
+                                connection_events,
+                                Some(&announced_in_conn),
+                            )
+                            .await;
                         }
                         Ok(Err(err)) => {
                             tracing::debug!(peer = %peer, error = %err, "TLS handshake failed")
@@ -147,10 +157,21 @@ impl CastServer {
                 };
                 let mut connection = Box::pin(connection);
                 tokio::select! {
+                    biased;
                     () = &mut connection => {}
                     Ok(()) = evicted => {
                         drop(connection);
-                        let _ = events.send(disconnected).await;
+                        // Release the slot before notifying so a full `events` channel cannot
+                        // stall the accept loop. Only peers whose `Connected` event was
+                        // actually delivered need `Disconnected`; while `events` is full no
+                        // new `Connected` can succeed, bounding parked tasks to MAX_CONNECTIONS.
+                        drop(_permit);
+                        if announced.load(Ordering::Acquire) {
+                            tokio::select! {
+                                _ = events.send(disconnected) => {}
+                                _ = stopped.changed() => {}
+                            }
+                        }
                     }
                     // `serve` was dropped; `changed` errors once `_serving` is gone.
                     _ = stopped.changed() => {

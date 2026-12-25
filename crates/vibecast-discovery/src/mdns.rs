@@ -423,15 +423,23 @@ impl MdnsResponder {
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .map_err(|e| DiscoveryError::Mdns(format!("responder does not run: {e}")))?;
             // Another program may hold the port. The daemon runs without its sockets.
-            let is_open = |socket| metrics.get(socket).is_some_and(|open| *open > 0);
-            let (ipv4, ipv6) = (is_open("ipv4-sockets"), is_open("ipv6-sockets"));
-            let usable = match advertisement.bind_ip {
-                Some(ip) if ip.is_ipv4() => ipv4,
-                Some(ip) if !ip.is_unspecified() => ipv6,
-                _ => ipv4 || ipv6,
-            };
-            if !usable {
-                return Err(DiscoveryError::Mdns("cannot open the mDNS port".into()));
+            // These metric keys come from our `vendor/mdns-sd` patch; an unpatched
+            // registry crate omits both.
+            if !metrics.contains_key("ipv4-sockets") && !metrics.contains_key("ipv6-sockets") {
+                tracing::warn!(
+                    "mdns-sd metrics omit socket counts (unpatched crate?); skipping port-open check"
+                );
+            } else {
+                let is_open = |socket| metrics.get(socket).is_some_and(|open| *open > 0);
+                let (ipv4, ipv6) = (is_open("ipv4-sockets"), is_open("ipv6-sockets"));
+                let usable = match advertisement.bind_ip {
+                    Some(ip) if ip.is_ipv4() => ipv4,
+                    Some(ip) if !ip.is_unspecified() => ipv6,
+                    _ => ipv4 || ipv6,
+                };
+                if !usable {
+                    return Err(DiscoveryError::Mdns("cannot open the mDNS port".into()));
+                }
             }
         }
 

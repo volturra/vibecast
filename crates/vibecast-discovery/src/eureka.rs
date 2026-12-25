@@ -547,8 +547,7 @@ fn build_payload(state: &EurekaState, params: Option<&[String]>, ip_address: Str
 ///
 /// Reported as `cloud_device_id` in eureka_info and as the mDNS `cd`; senders
 /// (e.g. YouTube) use it to tie a receiver's app sessions to the Cast device.
-/// `vibecast-apps-youtube` has its own version for UUIDs, because app crates depend
-/// only on the SDK; the tests of both pin the same example.
+/// `vibecast-receiver` populates `identity.cloud_device_id` from this function.
 #[must_use]
 pub fn cloud_device_id(ssdp_udn: &str) -> String {
     let cleaned: String = ssdp_udn.replace('-', "").to_uppercase();

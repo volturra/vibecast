@@ -160,7 +160,11 @@ impl TryFrom<RawLoadRequest> for LoadRequest {
                 .or(item.start_time)
                 .or(queue_start_time)
                 .unwrap_or(0.0);
-            let autoplay = raw.autoplay.or(item.autoplay).is_none_or(is_set);
+            let autoplay = raw
+                .autoplay
+                .filter(|v| !v.is_null())
+                .or(item.autoplay)
+                .is_none_or(is_set);
             let custom_data = raw.custom_data.or(item.custom_data);
             (item.media, current_time, autoplay, custom_data)
         };
@@ -250,7 +254,8 @@ pub struct SetPlaybackRateRequest {
     pub custom_data: Option<Value>,
 }
 
-/// QUEUE_LOAD request. Nothing is loaded: the reply is an empty MEDIA_STATUS.
+/// QUEUE_LOAD request. Nothing is loaded; the receiver replies with its current
+/// MEDIA_STATUS (empty only when idle with no active media or idle reason).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueLoadRequest {

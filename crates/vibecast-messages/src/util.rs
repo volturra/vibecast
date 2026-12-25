@@ -27,12 +27,6 @@ where
     Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
-/// A flag that only a JSON `false` clears. VLC 3 sends `"autoplay":"false"` as a
-/// string, expects playback to start and sends no PLAY after the load.
-pub(crate) fn flag_or_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    Ok(Value::deserialize(deserializer)? != Value::Bool(false))
-}
-
 /// A value that this crate does not know counts as absent, instead of failing the
 /// whole message.
 pub(crate) fn known_or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>

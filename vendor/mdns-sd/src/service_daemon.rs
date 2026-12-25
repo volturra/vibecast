@@ -3702,11 +3702,11 @@ impl Zeroconf {
 
                     if service.matches_type_or_subtype(q_name) {
                         out.add_answer_with_additionals(&msg, service, intf, dns_registry, is_ipv4);
-                    // vibecast patch: names match in any case (RFC 6762 section 16).
+                    // vibecast patch: names match ignoring ASCII case (RFC 6762 section 16).
                     } else if q_name.eq_ignore_ascii_case(META_QUERY) {
                         let ttl = service.get_other_ttl();
                         let alias = service.get_type().to_string();
-                        let ptr = DnsPointer::new(q_name, RRType::PTR, CLASS_IN, ttl, alias);
+                        let ptr = DnsPointer::new(META_QUERY, RRType::PTR, CLASS_IN, ttl, alias);
                         if !out.add_answer(&msg, ptr) {
                             trace!("answer was not added for meta-query {:?}", question);
                         }

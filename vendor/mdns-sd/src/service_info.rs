@@ -312,7 +312,7 @@ impl ServiceInfo {
 
     /// Returns whether the service type or subtype matches the given name.
     pub(crate) fn matches_type_or_subtype(&self, name: &str) -> bool {
-        // vibecast patch: in any case (RFC 6762 section 16).
+        // vibecast patch: ignoring ASCII case (RFC 6762 section 16).
         name.eq_ignore_ascii_case(self.get_type())
             || self
                 .get_subtype()

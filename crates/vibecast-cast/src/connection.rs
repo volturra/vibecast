@@ -236,6 +236,19 @@ pub async fn run_connection<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    run_connection_inner(stream, id, peer, auth, events, None).await;
+}
+
+pub(crate) async fn run_connection_inner<S>(
+    stream: S,
+    id: u64,
+    peer: Arc<str>,
+    auth: Arc<AuthMaterial>,
+    events: mpsc::Sender<ServerEvent>,
+    announced: Option<&AtomicBool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sink, mut reader) = Framed::new(stream, CastCodec).split();
     let (tx, mut rx) = mpsc::channel::<Queued>(64);
     let (close_tx, mut close_rx) = watch::channel(false);
@@ -276,6 +289,9 @@ pub async fn run_connection<S>(
         .is_err()
     {
         return;
+    }
+    if let Some(announced) = announced {
+        announced.store(true, Ordering::Release);
     }
 
     let mut last_received = Instant::now();
@@ -344,7 +360,15 @@ pub async fn run_connection<S>(
         handle.flushed().await;
     }
     tracing::info!(peer = %peer, "connection closed");
-    let _ = events.send(ServerEvent::Disconnected { id, peer }).await;
+    if events
+        .send(ServerEvent::Disconnected { id, peer })
+        .await
+        .is_ok()
+    {
+        if let Some(announced) = announced {
+            announced.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// Route one message. Returns `false` if the connection should shut down, because

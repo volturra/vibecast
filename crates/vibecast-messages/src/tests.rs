@@ -436,6 +436,14 @@ fn load_from_vlc_parses() {
     .unwrap();
     assert!(queued.autoplay);
 
+    let queued_false: LoadRequest = serde_json::from_value(json!({
+        "requestId": 7,
+        "autoplay": null,
+        "queueData": {"items": [{"autoplay": false, "media": {"contentId": "a"}}]}
+    }))
+    .unwrap();
+    assert!(!queued_false.autoplay);
+
     assert!(load(json!(null), "", "").autoplay);
     assert!(!load(json!(false), "", "").autoplay);
 }

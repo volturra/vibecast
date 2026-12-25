@@ -27,13 +27,14 @@ Every change is in `src/service_daemon.rs`, `src/dns_cache.rs` or
   is found again when it next announces itself or answers a query. Registered
   services are not part of the cache.
 - At most 16,384 timers, 256 delayed responses and 256 fast resolve retries. After
-  timers were dropped, the daemon wakes every second until the last of them was due.
+  dropping timers, the daemon wakes every second until the last dropped timer is due.
 - Queries that lead to the same delayed answer share one.
 - The daemon's metrics show the lengths of the last two queues as `delayed-responses`
   and `resolve-retries`, and the number of remembered services as `resolved`, for the
   tests.
 - `ipv4-sockets` and `ipv6-sockets` are 0 when the daemon could not open that socket,
-  which upstream only logs at debug level. `MdnsResponder::start` needs them.
+  which upstream only logs at debug level. `MdnsResponder::start` uses them when
+  present, and warns and skips the check on an unpatched crate that omits both.
 - A question repeated in one packet is answered once, and new addresses of one host
   in one packet lead to one pass over the cached services, not one each.
 - Service types and names in a question match in any case, as RFC 6762 section 16 says.

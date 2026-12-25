@@ -81,7 +81,7 @@ pub(crate) fn certified_key(bundle: &CertificateBundle) -> Result<CertifiedKey, 
 
 pub(crate) fn load_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, SecurityError> {
     // Parses the first PKCS#8/PKCS#1/SEC1 private-key block. The parser's error
-    // can quote the input, which is the key itself, so its text is dropped.
+    // can quote the input (the key itself), so we drop its text.
     PrivateKeyDer::from_pem_slice(pem)
         .map_err(|_| SecurityError::Tls("private key is not a valid PEM private key".into()))
 }
