@@ -20,6 +20,8 @@ DEFAULT_MODEL = "SHIELD Android TV"
 DEFAULT_WG_ADDRESS = "10.0.0.1/32"
 DEFAULT_WG_CLIENT_IP = DEFAULT_WG_ADDRESS.split("/", 1)[0]
 DEFAULT_WG_DNS = "10.0.0.53"
+
+# What the Cast listeners bind to and the advertiser is told.
 LISTEN_HOST = "0.0.0.0"
 
 CONNECTION_NAMESPACE = "urn:x-cast:com.google.cast.tp.connection"
