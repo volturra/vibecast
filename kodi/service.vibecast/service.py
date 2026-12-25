@@ -54,7 +54,8 @@ IDLE_REASON_FINISHED = "FINISHED"
 IDLE_REASON_ERROR = "ERROR"
 
 # Paths of the bridge's proxy routes; the session id comes next.
-BRIDGE_PROXY_PATHS = ("/license/", "/manifest/", "/media/")
+BRIDGE_PROXY_PATHS = ("/license/", "/manifest/")
+BRIDGE_MEDIA_PATH = re.compile(r"/media/[0-9a-f]{32}/b[0-9]+")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 COMMAND_TICK_SECONDS = 0.1
@@ -1143,8 +1144,10 @@ class VibecastService:
                 return False, reason
 
         if self._config.debug_logging:
+            # The path can hold a proxy token and the query a signature.
             log(
-                f"starting playback url={stream_url} protocol={protocol} session={session_id}",
+                f"starting playback host={urlparse(stream_url).netloc.rpartition('@')[2]} "
+                f"protocol={protocol} session={session_id}",
                 xbmc.LOGDEBUG,
             )
 
@@ -1178,29 +1181,6 @@ class VibecastService:
         )
         return bool(helper.check_inputstream())
 
-    def _isa_supports_drm_json(self) -> bool:
-        try:
-            version = _coerce_str(
-                xbmcaddon.Addon("inputstream.adaptive").getAddonInfo("version")
-            )
-        except Exception:
-            return False
-        if version is None:
-            return False
-        parts = []
-        for token in version.split("."):
-            match = re.match(r"(\d+)", token)
-            if match is None:
-                break
-            parts.append(int(match.group(1)))
-            if len(parts) == 3:
-                break
-        if not parts:
-            return False
-        while len(parts) < 3:
-            parts.append(0)
-        return tuple(parts) >= (22, 1, 5)
-
     def _configure_drm(
         self, list_item: xbmcgui.ListItem, drm: dict[str, Any], session_id: str
     ) -> tuple[bool, str]:
@@ -1225,30 +1205,8 @@ class VibecastService:
             if clean_headers:
                 headers_value = urlencode(clean_headers)
 
-        server_certificate = _coerce_str(drm.get("serverCertificate"))
-        audio_robustness = drm.get("audioRobustness")
-        if isinstance(audio_robustness, list) and audio_robustness:
-            log(
-                f"ignoring audioRobustness on Kodi InputStream Adaptive: {audio_robustness}",
-                xbmc.LOGDEBUG,
-            )
-
-        if server_certificate is not None and self._isa_supports_drm_json():
-            license_cfg: dict[str, Any] = {
-                "server_url": license_url,
-                "server_certificate": server_certificate,
-            }
-            if headers_value:
-                license_cfg["req_headers"] = headers_value
-            list_item.setProperty(
-                "inputstream.adaptive.drm",
-                json.dumps({drm_system: {"license": license_cfg}}),
-            )
-            return True, ""
-
-        # Kodi 21+ (InputStream Adaptive < 22.1.5) ignores `inputstream.adaptive.drm`;
-        # configure license URL/headers via `drm_legacy` and pass any server certificate
-        # through the legacy property.
+        # Kodi 21+ handles Widevine request formatting more reliably via
+        # drm_legacy than the older license_key placeholder path.
         drm_legacy_parts = [drm_system, license_url]
         if headers_value:
             drm_legacy_parts.append(headers_value)
@@ -1256,11 +1214,6 @@ class VibecastService:
             "inputstream.adaptive.drm_legacy",
             "|".join(drm_legacy_parts),
         )
-        if server_certificate is not None:
-            list_item.setProperty(
-                "inputstream.adaptive.server_certificate",
-                server_certificate,
-            )
         return True, ""
 
     def _populate_metadata(
@@ -1533,10 +1486,11 @@ class VibecastService:
             return url
 
         parsed = urlparse(url)
-        # The receiver's proxy key starts with the session id.
+        # The receiver's proxy key starts with the session id, but media has a
+        # random token.
         is_proxied = parsed.path.startswith(
             tuple(path + session_id for path in BRIDGE_PROXY_PATHS)
-        )
+        ) or bool(BRIDGE_MEDIA_PATH.fullmatch(parsed.path))
         if not is_proxied and parsed.hostname not in LOOPBACK_HOSTS:
             return url
 

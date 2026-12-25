@@ -18,33 +18,55 @@ use tokio::time::{Instant, Sleep};
 /// Open connections of all clients. The process also needs file descriptors for
 /// its Cast receivers and upstream requests; common limits are 1024 on Linux and
 /// 256 on macOS.
-const MAX_CONNECTIONS: usize = 160;
+const MAX_CONNECTIONS: usize = 128;
 /// Open connections of one client address, so that one address cannot take them all.
 const MAX_CONNECTIONS_PER_PEER: usize = 64;
 /// How long a connection may go without moving a byte in either direction. The
 /// bridge pings `/player` sockets far more often. A request that waits this long
 /// for its answer fails, and a player that stopped reading a media response for
 /// this long has to request the rest.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a new connection may take until its first response begins, so that
+/// a request sent byte by byte does not hold a place.
+const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the log may mention refused connections.
 const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How much of a limited resource each client address holds; see [`Slot`].
 pub(crate) type PeerUsage = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectionLimits {
+    pub(crate) max_connections: usize,
+    pub(crate) idle_timeout: Duration,
+    pub(crate) first_response_timeout: Duration,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_CONNECTIONS,
+            idle_timeout: IDLE_TIMEOUT,
+            first_response_timeout: FIRST_RESPONSE_TIMEOUT,
+        }
+    }
+}
+
 /// Unlike `GuardedListener` of `vibecast-audio-common`, which serves one known
-/// renderer, it limits each client by itself and sets no deadline for the first
-/// byte of an answer: a manifest may have to wait for a slow upstream.
+/// renderer, it limits each client by itself, refuses connections over the limit
+/// instead of letting them wait, and lets those of the same host stay silent.
 pub(crate) struct BoundedListener {
     listener: TcpListener,
+    limits: ConnectionLimits,
     open: PeerUsage,
     refusal_logged: Option<Instant>,
 }
 
 impl BoundedListener {
-    pub(crate) fn new(listener: TcpListener) -> Self {
+    pub(crate) fn new(listener: TcpListener, limits: ConnectionLimits) -> Self {
         Self {
             listener,
+            limits,
             open: PeerUsage::default(),
             refusal_logged: None,
         }
@@ -65,14 +87,22 @@ impl axum::serve::Listener for BoundedListener {
                 peer.ip(),
                 1,
                 MAX_CONNECTIONS_PER_PEER,
-                MAX_CONNECTIONS,
+                self.limits.max_connections,
             );
             if let Some(slot) = slot {
+                // Player commands are small frames that must not wait for an ACK.
+                let _ = stream.set_nodelay(true);
                 // A process on this host closes its connections when it ends, so a
                 // silent one is only paused.
                 let same_host = stream.local_addr().is_ok_and(|a| a.ip() == peer.ip());
-                let idle_timeout = (!same_host).then_some(IDLE_TIMEOUT);
-                return (Connection::new(stream, slot, idle_timeout), peer);
+                let idle_timeout = (!same_host).then_some(self.limits.idle_timeout);
+                let connection = Connection::new(
+                    stream,
+                    slot,
+                    idle_timeout,
+                    self.limits.first_response_timeout,
+                );
+                return (connection, peer);
             }
             if self
                 .refusal_logged
@@ -152,20 +182,34 @@ impl Drop for Slot {
     }
 }
 
-/// A client connection that fails after its idle timeout, if it has one, without
-/// progress.
+/// A client connection that fails when its first response does not begin in time,
+/// or after its idle timeout, if it has one, without progress.
 pub(crate) struct Connection<S> {
     stream: S,
     idle: Option<(Duration, Pin<Box<Sleep>>)>,
+    /// Until the first response byte.
+    first_response: Option<Pin<Box<Sleep>>>,
     _slot: Slot,
 }
 
 impl<S> Connection<S> {
-    fn new(stream: S, slot: Slot, idle_timeout: Option<Duration>) -> Self {
+    fn new(
+        stream: S,
+        slot: Slot,
+        idle_timeout: Option<Duration>,
+        first_response_timeout: Duration,
+    ) -> Self {
         Self {
             stream,
             idle: idle_timeout.map(|timeout| (timeout, Box::pin(tokio::time::sleep(timeout)))),
+            first_response: Some(Box::pin(tokio::time::sleep(first_response_timeout))),
             _slot: slot,
+        }
+    }
+
+    fn end_first_response(&mut self, written: &Poll<io::Result<usize>>) {
+        if matches!(written, Poll::Ready(Ok(1..))) {
+            self.first_response = None;
         }
     }
 
@@ -175,6 +219,11 @@ impl<S> Connection<S> {
         cx: &mut Context<'_>,
         polled: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
+        if let Some(deadline) = &mut self.first_response {
+            if deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+        }
         let Some((timeout, idle)) = &mut self.idle else {
             return polled;
         };
@@ -206,6 +255,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Connection<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let polled = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.end_first_response(&polled);
         self.check(cx, polled)
     }
 
@@ -215,6 +265,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Connection<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let polled = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.end_first_response(&polled);
         self.check(cx, polled)
     }
 
@@ -248,7 +299,11 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
         let server = tokio::spawn(async move {
-            let _ = axum::serve(BoundedListener::new(listener), app).await;
+            let _ = axum::serve(
+                BoundedListener::new(listener, ConnectionLimits::default()),
+                app,
+            )
+            .await;
         });
         let answer = || async {
             let mut stream = TcpStream::connect(address).await.unwrap();
@@ -310,11 +365,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_connection_from_the_same_host_may_stay_silent() {
-        let mut listener =
-            BoundedListener::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut listener = BoundedListener::new(listener, ConnectionLimits::default());
         let address = listener.listener.local_addr().unwrap();
         let mut client = TcpStream::connect(address).await.unwrap();
         let (mut connection, _) = axum::serve::Listener::accept(&mut listener).await;
+        connection.write_u8(b'r').await.unwrap();
         let silent = tokio::time::timeout(IDLE_TIMEOUT * 2, connection.read_u8()).await;
         assert!(silent.is_err(), "the bridge must keep the connection");
         client.write_all(b"a").await.unwrap();
@@ -326,7 +382,9 @@ mod tests {
         let open = PeerUsage::default();
         let slot = claim(&open, Ipv4Addr::LOCALHOST.into()).unwrap();
         let (mut client, server) = tokio::io::duplex(8);
-        let mut connection = Connection::new(server, slot, Some(IDLE_TIMEOUT));
+        let mut connection =
+            Connection::new(server, slot, Some(IDLE_TIMEOUT), FIRST_RESPONSE_TIMEOUT);
+        connection.write_u8(b'r').await.unwrap();
 
         for _ in 0..3 {
             let late_write = async {
@@ -341,5 +399,33 @@ mod tests {
         // The client does not read, so the write stalls.
         let write = connection.write_all(&[0; 64]).await.unwrap_err();
         assert_eq!(write.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trickled_request_does_not_postpone_the_first_response_deadline() {
+        let open = PeerUsage::default();
+        let slot = claim(&open, Ipv4Addr::LOCALHOST.into()).unwrap();
+        let (mut client, server) = tokio::io::duplex(8);
+        let mut connection = Connection::new(server, slot, None, FIRST_RESPONSE_TIMEOUT);
+        let start = Instant::now();
+        let trickle = async {
+            while start.elapsed() < FIRST_RESPONSE_TIMEOUT * 2 {
+                let _ = client.write_all(b"a").await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let read = async {
+            loop {
+                if let Err(error) = connection.read_u8().await {
+                    return error;
+                }
+            }
+        };
+        let error = tokio::select! {
+            error = read => error,
+            () = trickle => panic!("the connection must end"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < FIRST_RESPONSE_TIMEOUT + Duration::from_secs(2));
     }
 }
