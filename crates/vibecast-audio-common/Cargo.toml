@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["process", "fs", "sync", "time", "net", 
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+xmlparser = { workspace = true }
 xot = { workspace = true }
 
 [dev-dependencies]

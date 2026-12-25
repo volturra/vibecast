@@ -16,8 +16,9 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use vibecast_audio_common::{
-    collect_stderr, confine_http, drain_capped, format_ffmpeg_headers,
+    collect_stderr, confine_http, drain_tail_capped, format_ffmpeg_headers,
     prepare_square_artwork_with_policy, strip_host_brackets, strip_proxy_env,
+    AUDIO_STREAM_DEMUXERS,
 };
 use vibecast_messages::{IdleReason, PlayerState};
 use vibecast_player_api::{PlayerCapabilitiesPayload, PlayerRegistration, SinkKindPayload};
@@ -291,6 +292,9 @@ pub fn ffmpeg_pcm_argv_with_headers(
         "-protocol_whitelist".into(),
         // `crypto` decrypts HLS segments that it reads over the other two.
         "http,tcp,crypto".into(),
+        // Without this, `rtsp://` entries open directly over allowed `tcp`.
+        "-format_whitelist".into(),
+        AUDIO_STREAM_DEMUXERS.into(),
         "-rw_timeout".into(),
         "15000000".into(),
         "-reconnect".into(),
@@ -1545,7 +1549,7 @@ fn observe_native_progress(st: &mut SharedState, elapsed: f64, decoded_s: f64) -
 }
 
 /// Whether ffmpeg lost its input for good, which it reports only in `stderr`: it exits
-/// with success. Versions before 6 name just the input, which `drain_capped` replaces
+/// with success. Versions before 6 name just the input, which `drain_tail_capped` replaces
 /// by `<url>`, and the error; their warnings begin in the same way.
 fn lost_input(stderr: &str) -> bool {
     const ERRORS: [&str; 3] = [
@@ -1835,7 +1839,7 @@ impl AirPlaySink {
         };
         let dec_stderr_task = decoder
             .stderr()
-            .map(|se| tokio::spawn(drain_capped(se, DECODER_STDERR_BYTES)));
+            .map(|se| tokio::spawn(drain_tail_capped(se, DECODER_STDERR_BYTES)));
 
         let pump_handle = self.spawn_pcm_pump(my_gen, decoder, dec_stdout, dec_stderr_task);
         let mut pump_guard = crate::state::AbortOnDrop(Some(pump_handle));
@@ -2230,6 +2234,11 @@ mod tests {
         assert!(ff
             .windows(2)
             .any(|w| w == ["-protocol_whitelist", "http,tcp,crypto"]));
+        assert!(ff
+            .windows(2)
+            .any(|w| w == ["-format_whitelist", AUDIO_STREAM_DEMUXERS]));
+        let fwl_pos = ff.iter().position(|a| a == "-format_whitelist").unwrap();
+        assert!(!ff[fwl_pos + 1].contains("rtsp") && !ff[fwl_pos + 1].contains("ffconcat"));
         assert!(ff.windows(2).any(|w| w == ["-reconnect", "1"]));
         let wl_pos = ff.iter().position(|a| a == "-protocol_whitelist").unwrap();
         assert!(!ff[wl_pos + 1].contains("https") && !ff[wl_pos + 1].contains("file"));
@@ -3664,6 +3673,32 @@ done <&3"#;
         end_track(&mut sink.ctx.state.lock().unwrap());
         let ended = tokio::time::timeout(Duration::from_secs(3), updates).await;
         ended.expect("the updates go on").unwrap();
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cut_short_error_past_64kib_stderr_is_still_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = r#"echo "[STATUS] audio"
+cat >/dev/null
+echo "[STATUS] eof"
+exec sleep 30"#;
+        let sink = mock_sink_with(dir.path(), cli, false);
+        let warn_prefix = "reconnect warning line http://cdn.example/a?sig=12345\n".repeat(1500);
+        assert!(warn_prefix.len() > DECODER_STDERR_BYTES);
+        let pad_path = dir.path().join("warn.txt");
+        std::fs::write(&pad_path, warn_prefix).unwrap();
+        std::fs::write(
+            dir.path().join("ff.sh"),
+            format!(
+                "#!/bin/sh\nhead -c 17640 /dev/zero\ncat '{}' >&2\necho 'Error during demuxing: Input/output error' >&2\nexit 0\n",
+                pad_path.display()
+            ),
+        )
+        .unwrap();
+        load_dummy(&sink).await.unwrap();
+        wait_for_end(&sink).await;
+        assert_eq!(sink.status().idle_reason, Some(IdleReason::Error));
         sink.shutdown().await;
     }
 }

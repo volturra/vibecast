@@ -20,7 +20,7 @@ player_port = 8010
 http_timeout = 15.0
 cert_rotation_poll = 60.0
 
-# The level senders are shown until a sink reports its own. It does not set the
+# Initial volume reported to senders until a sink reports its own. It does not set the
 # speaker: `sonos` and `dlna` sinks keep the speaker's level, or start at 25% if
 # that is muted, 0 or unreadable. `airplay` and `mpv` sinks start at 25% when the
 # daemon starts, and when a new session finds them muted or at 0. `command` sinks
@@ -102,9 +102,10 @@ id = "cmd-custom"
 name = "Custom Command Sink"
 enabled = false
 # `{url}` is required. Without `{start_time}` (seconds) seeks are ignored and
-# every track starts at 0. No shell runs the command. The whitelist keeps a
-# hostile media file from making ffplay open other protocols. A command should
+# every track starts at 0. No shell runs the command. The protocol and format
+# whitelists keep a hostile media file from making ffplay open other protocols
+# or demuxers (including `rtsp://`, which opens raw `tcp`). A command should
 # exit with an error if it cannot play. ffplay does not, so if the track's length
 # is known, an exit before half of what was left when the command started counts
 # as an error too.
-command = "ffplay -nodisp -autoexit -protocol_whitelist http,tcp,crypto -ss {start_time} {url}"
+command = "ffplay -nodisp -autoexit -protocol_whitelist http,tcp,crypto -format_whitelist aac,ac3,aiff,amr,ape,asf,au,caf,dash,eac3,flac,hls,matroska,mov,mp3,mpegts,ogg,tta,w64,wav,wv -ss {start_time} {url}"

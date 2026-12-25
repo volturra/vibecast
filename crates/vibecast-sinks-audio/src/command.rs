@@ -290,9 +290,9 @@ impl AudioBackend for CommandSink {
         start_time: f64,
         metadata: SinkMetadata,
     ) -> Result<(), SinkError> {
-        let valid_url = self
+        let (grant, valid_url) = self
             .proxy
-            .prepare_url(
+            .resolve_url(
                 url,
                 headers,
                 self.allow_loopback,
@@ -300,7 +300,7 @@ impl AudioBackend for CommandSink {
             )
             .await?;
         let http_proxy = crate::state::player_http_proxy(&valid_url)?;
-        let answered = self.proxy.answered();
+        let answered = Some(grant.answered());
         let _guard = self.op_lock.lock().await;
         // Advance generation before terminating the old child so its SIGTERM watcher exit
         // cannot emit a stale Idle(Error) snapshot into SinkDriver.
@@ -310,6 +310,7 @@ impl AudioBackend for CommandSink {
             inner.generation
         };
         self.terminate_locked().await;
+        self.proxy.install_grant(grant);
 
         let clamped_start = if self.can_start_at {
             crate::state::clamp_non_negative(start_time)

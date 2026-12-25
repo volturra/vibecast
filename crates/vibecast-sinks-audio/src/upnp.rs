@@ -608,6 +608,10 @@ fn apply_poll(
         {
             return (PollStep::SendPending, false);
         }
+        "PAUSED_PLAYBACK" if st.pending_play => {
+            end_playback(st, IdleReason::Error);
+            return (PollStep::GiveUp, true);
+        }
         "PAUSED_PLAYBACK" => {
             if !st.awaiting_play && elapsed >= PLAY_GRACE {
                 (st.seen_playing, st.has_started) = (true, true);
@@ -1450,6 +1454,26 @@ pub(crate) mod tests {
         assert!(!matches!(step("STOPPED", 179.5), PollStep::SendPending));
         let paused = step("PAUSED_PLAYBACK", 179.5);
         assert!(matches!(paused, PollStep::SendPending));
+    }
+
+    #[test]
+    fn a_refused_play_on_paused_gives_up_after_buffering_timeout() {
+        let mut st = started(0.0, 2);
+        st.pending_play = true;
+        st.playback.state = PlayerState::Buffering;
+        st.load_started = Instant::now().checked_sub(BUFFERING_TIMEOUT);
+        let answer = PollAnswer {
+            state: "PAUSED_PLAYBACK".into(),
+            track_uri: None,
+            position: None,
+            duration: None,
+        };
+        let (step, report) = apply_poll(&mut st, &answer, SONOS_LIKE);
+        assert!(matches!(step, PollStep::GiveUp));
+        assert!(report);
+        assert_eq!(st.playback.state, PlayerState::Idle);
+        assert_eq!(st.playback.idle_reason, Some(IdleReason::Error));
+        assert!(!st.has_started);
     }
 
     #[test]

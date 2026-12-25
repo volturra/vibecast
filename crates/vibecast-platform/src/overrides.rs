@@ -35,6 +35,15 @@ pub struct ConfigOverrides {
 }
 
 impl ConfigOverrides {
+    /// Whether any external-bridge CLI flag is set (requiring `provider = "external"`).
+    #[must_use]
+    pub fn has_external_auth(&self) -> bool {
+        self.auth_url.is_some()
+            || self.auth_tls_key.is_some()
+            || self.auth_token_file.is_some()
+            || self.auth_allow_cert_mismatch
+    }
+
     /// Put the values into `config`.
     pub fn apply(self, config: &mut Config) {
         fn set<T>(target: &mut T, value: Option<T>) {

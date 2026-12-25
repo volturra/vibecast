@@ -33,10 +33,10 @@ use vibecast_sdk::{
 pub use dash::{extract_audio_from_inline_mpd, extract_audio_from_inline_mpd_with_policy};
 pub use relay::{local_address_for, normalize_ip, GuardedListener, MediaRelayServer};
 pub use vibecast_audio_common::{
-    build_artwork_http_client, collect_stderr, drain_capped, embedded_bar_inset,
+    build_artwork_http_client, collect_stderr, confine_http, drain_capped, embedded_bar_inset,
     format_ffmpeg_headers, prepare_square_artwork, prepare_square_artwork_checked,
     prepare_square_artwork_checked_with_client, prepare_square_artwork_with_policy,
-    strip_proxy_env, ArtworkHttpClient, ArtworkPrepOutcome,
+    strip_proxy_env, ArtworkHttpClient, ArtworkPrepOutcome, AUDIO_STREAM_DEMUXERS,
 };
 
 /// Default platform labels treated as remote-pull targets requiring relay
@@ -571,7 +571,17 @@ impl FfmpegAudioProcessor {
             cmd.args(["-protocol_whitelist", "file"]);
             cmd.args(["-format_whitelist", AUDIO_FILE_DEMUXERS]);
         } else {
-            cmd.args(["-protocol_whitelist", "http,tcp", "-rw_timeout", "15000000"]);
+            // Route any unrewritten plain HTTP reference back to the proxy, and
+            // disallow demuxers such as `rtsp` that open raw `tcp`.
+            confine_http(&mut cmd, ffmpeg_input);
+            cmd.args([
+                "-protocol_whitelist",
+                "http,tcp",
+                "-format_whitelist",
+                AUDIO_STREAM_DEMUXERS,
+                "-rw_timeout",
+                "15000000",
+            ]);
         }
         cmd.args(["-i", ffmpeg_input, "-map", "0:a:0", "-vn"]);
         cmd.args(profile.codec_args());

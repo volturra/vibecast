@@ -140,7 +140,7 @@ struct DiscoverArgs {
     #[arg(long, value_enum, default_value_t = DiscoverKind::All)]
     kind: DiscoverKind,
 
-    /// Discovery window in seconds (0.5 to 30; other values are brought into that range).
+    /// Discovery window in seconds (clamped to 0.5–30).
     #[arg(long, default_value_t = 4.0)]
     timeout: f64,
 
@@ -281,6 +281,18 @@ async fn run_discover(disc: &DiscoverArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn apply_cli_overrides(args: &Args, config: &mut vibecast_platform::Config) -> anyhow::Result<()> {
+    let overrides = args.overrides();
+    let has_external = overrides.has_external_auth();
+    overrides.apply(config);
+    anyhow::ensure!(
+        !has_external || config.auth.provider == AuthProviderKind::External,
+        "--auth-url, --auth-tls-key, --auth-token-file and --auth-allow-cert-mismatch \
+         need --auth-provider external"
+    );
+    Ok(())
+}
+
 async fn run_daemon(args: &Args) -> anyhow::Result<()> {
     let data_dir = args
         .data_dir
@@ -295,7 +307,7 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
     cfg.validate()?;
 
     let mut platform_cfg = cfg.to_platform_config();
-    args.overrides().apply(&mut platform_cfg);
+    apply_cli_overrides(args, &mut platform_cfg)?;
     let bind_host = platform_cfg.network.bind_host.clone();
     let certs_raw = args
         .certs
@@ -1034,5 +1046,39 @@ mod tests {
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(20));
         drop(release);
+    }
+
+    #[test]
+    fn external_auth_flags_require_external_provider() {
+        let mut cfg = AudioDaemonConfig::default().to_platform_config();
+        let args = Args::try_parse_from([
+            "vibecast-audio-daemon",
+            "--auth-url",
+            "http://127.0.0.1:8011",
+        ])
+        .unwrap();
+        let err = apply_cli_overrides(&args, &mut cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("--auth-provider external"),
+            "{err}"
+        );
+
+        let mut cfg_ok = AudioDaemonConfig::default().to_platform_config();
+        let args_ok = Args::try_parse_from([
+            "vibecast-audio-daemon",
+            "--auth-provider",
+            "external",
+            "--auth-url",
+            "http://127.0.0.1:8011",
+        ])
+        .unwrap();
+        apply_cli_overrides(&args_ok, &mut cfg_ok).unwrap();
+        assert_eq!(cfg_ok.auth.provider, AuthProviderKind::External);
+        assert_eq!(cfg_ok.auth.url.as_deref(), Some("http://127.0.0.1:8011"));
+
+        let mut cfg_toml = AudioDaemonConfig::default().to_platform_config();
+        cfg_toml.auth.provider = AuthProviderKind::External;
+        apply_cli_overrides(&args, &mut cfg_toml).unwrap();
+        assert_eq!(cfg_toml.auth.url.as_deref(), Some("http://127.0.0.1:8011"));
     }
 }

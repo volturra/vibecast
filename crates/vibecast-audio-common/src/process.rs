@@ -1,5 +1,6 @@
 //! Proxy environment of child processes and bounded async `stderr` draining.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -23,11 +24,19 @@ pub fn strip_proxy_env(cmd: &mut Command) {
     }
 }
 
-/// Make `ffmpeg` send all its HTTP requests to the server of `proxied_url`, which it got
-/// from [`SsrfSafeProxy`](crate::SsrfSafeProxy). The proxy refuses any URL but its own, so
-/// a manifest that it could not recognise, for example inside an encrypted segment, cannot
-/// make `ffmpeg` fetch another HTTP URL. Call this after [`strip_proxy_env`], which would
-/// undo it.
+/// FFmpeg demuxers allowed for network audio inputs (includes `hls` and `dash`
+/// for manifests fetched through [`SsrfSafeProxy`](crate::SsrfSafeProxy), while
+/// excluding `rtsp`, `rtp`, `sdp`, and `ffconcat`, which bypass `http_proxy`).
+pub const AUDIO_STREAM_DEMUXERS: &str =
+    "aac,ac3,aiff,amr,ape,asf,au,caf,dash,eac3,flac,hls,matroska,mov,mp3,mpegts,ogg,tta,w64,wav,wv";
+
+/// Set lowercase `http_proxy` on `cmd` to the origin of `proxied_url` (from
+/// [`SsrfSafeProxy`](crate::SsrfSafeProxy)) so plain `http://` requests that `ffmpeg`
+/// makes go through the proxy, which refuses URLs it did not issue. Does not set
+/// `https_proxy`, so pair this with `-protocol_whitelist` excluding `https` (and
+/// `-format_whitelist` excluding demuxers such as `rtsp` that use raw `tcp`).
+/// Returns silently without modifying `cmd` if `proxied_url` fails to parse.
+/// Call this after [`strip_proxy_env`], which removes `http_proxy`.
 pub fn confine_http(cmd: &mut Command, proxied_url: &str) {
     if let Ok(url) = url::Url::parse(proxied_url) {
         cmd.env("http_proxy", url.origin().ascii_serialization());
@@ -54,6 +63,53 @@ pub async fn drain_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> St
         }
     }
     redact_urls(String::from_utf8_lossy(&captured).trim())
+}
+
+/// Drain a child's `stderr` completely to EOF, keeping the last `cap` bytes read.
+///
+/// If earlier output was dropped and a newline appears before the end, discards
+/// the leading partial line so callers see whole lines (and avoid splitting a
+/// URL across the cut boundary). Decodes lossily and replaces HTTP(S) URLs with
+/// `<url>`.
+pub async fn drain_tail_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> String {
+    if cap == 0 {
+        let mut buf = [0u8; 4096];
+        while matches!(reader.read(&mut buf).await, Ok(n) if n > 0) {}
+        return String::new();
+    }
+    let mut captured = VecDeque::with_capacity(cap.min(4096));
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if n >= cap {
+                    let had_bytes = !captured.is_empty();
+                    captured.clear();
+                    captured.extend(&buf[n - cap..n]);
+                    truncated = n > cap || had_bytes;
+                } else {
+                    let overflow = captured.len().saturating_add(n).saturating_sub(cap);
+                    if overflow > 0 {
+                        captured.drain(..overflow);
+                        truncated = true;
+                    }
+                    captured.extend(&buf[..n]);
+                }
+            }
+        }
+    }
+    let slice = captured.make_contiguous();
+    let slice = if truncated {
+        match slice.iter().position(|&b| b == b'\n') {
+            Some(nl) if nl + 1 < slice.len() => &slice[nl + 1..],
+            _ => slice,
+        }
+    } else {
+        slice
+    };
+    redact_urls(String::from_utf8_lossy(slice).trim())
 }
 
 fn redact_urls(text: &str) -> String {
@@ -116,5 +172,20 @@ mod tests {
             drain_capped(&b"at http://h/?sig=S3"[..], 17).await,
             "at <url>"
         );
+    }
+
+    #[tokio::test]
+    async fn drain_tail_capped_keeps_ending_error_and_drops_partial_line() {
+        let mut stderr = "warn http://cdn.example/tok?s=1\n".repeat(40);
+        stderr.push_str("Error during demuxing: Input/output error\n");
+        let kept = drain_tail_capped(stderr.as_bytes(), 128).await;
+        assert!(
+            kept.ends_with("Error during demuxing: Input/output error"),
+            "{kept:?}"
+        );
+        assert!(kept.starts_with("warn <url>"), "{kept:?}");
+        assert!(!kept.contains("cdn.example"), "{kept:?}");
+        assert_eq!(drain_tail_capped(&b"0123456789"[..], 5).await, "56789");
+        assert_eq!(drain_tail_capped(&b"ignored"[..], 0).await, "");
     }
 }

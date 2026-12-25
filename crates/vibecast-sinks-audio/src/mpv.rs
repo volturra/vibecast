@@ -536,22 +536,22 @@ impl MpvSink {
         }
     }
 
-    /// The URL under which mpv gets `url` from the proxy. A failure ends the
-    /// current load.
-    async fn proxied(
+    /// Validate `url` and register a proxy grant without replacing the active grant
+    /// or mutating playback state, so callers can run DNS resolution outside `op_lock`.
+    async fn resolve_proxied(
         &self,
         url: &str,
         headers: &HashMap<String, String>,
-    ) -> Result<String, SinkError> {
+    ) -> Result<(vibecast_audio_common::ProxyGrantGuard, String), SinkError> {
         self.proxy
-            .prepare_url(
+            .resolve_url(
                 url,
                 headers,
                 self.allow_loopback,
                 &self.allowed_loopback_origins,
             )
             .await
-            .map_err(|err| self.fail_load(err.into()))
+            .map_err(Into::into)
     }
 
     /// Load `proxied_url`, which stands for `url`. The caller holds `op_lock`.
@@ -940,10 +940,12 @@ impl AudioBackend for MpvSink {
         start_time: f64,
         metadata: SinkMetadata,
     ) -> Result<(), SinkError> {
-        // Without the lock: this resolves the host, and volume changes must not
-        // wait for that.
-        let proxied = self.proxied(url, headers).await?;
+        // Resolve without the lock so volume changes do not wait for DNS, then
+        // commit the grant or fail state under `op_lock`.
+        let resolved = self.resolve_proxied(url, headers).await;
         let _guard = self.op_lock.lock().await;
+        let (grant, proxied) = resolved.map_err(|err| self.fail_load(err))?;
+        self.proxy.install_grant(grant);
         let length = (metadata.duration, metadata.live);
         self.load_inner(url, &proxied, headers, autoplay, start_time, length)
             .await
@@ -990,7 +992,7 @@ impl AudioBackend for MpvSink {
     async fn seek(&self, position: f64) -> Result<(), SinkError> {
         let _guard = self.op_lock.lock().await;
         let clamped = crate::state::clamp_non_negative(position);
-        let (url_info, autoplay, length, serial) = {
+        let (url_info, serial) = {
             let mut st = self.state.lock().unwrap();
             if st.playback.state == PlayerState::Idle {
                 return Ok(());
@@ -1005,8 +1007,6 @@ impl AudioBackend for MpvSink {
             st.playback.state = st.active_player_state();
             (
                 st.url.clone().map(|u| (u, st.headers.clone())),
-                st.autoplay,
-                (st.duration, st.live),
                 st.seek_serial,
             )
         };
@@ -1062,7 +1062,22 @@ impl AudioBackend for MpvSink {
                 let Some((url, headers)) = fallback else {
                     return Err(err.into());
                 };
-                let proxied = self.proxied(&url, &headers).await?;
+                // Release `op_lock` across DNS resolution so volume changes and
+                // stops do not stall behind a slow lookup.
+                drop(_guard);
+                let resolved = self.resolve_proxied(&url, &headers).await;
+                let _guard = self.op_lock.lock().await;
+                // Re-read playback flags after reacquiring `op_lock` so interleaved
+                // `play()`/`pause()` calls are preserved on reload.
+                let (autoplay, length) = {
+                    let st = self.state.lock().unwrap();
+                    if st.seek_serial != serial || st.playback.state == PlayerState::Idle {
+                        return Ok(());
+                    }
+                    (st.autoplay, (st.duration, st.live))
+                };
+                let (grant, proxied) = resolved.map_err(|err| self.fail_load(err))?;
+                self.proxy.install_grant(grant);
                 self.load_inner(&url, &proxied, &headers, autoplay, clamped, length)
                     .await
             }

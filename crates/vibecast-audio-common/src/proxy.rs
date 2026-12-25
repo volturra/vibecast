@@ -32,6 +32,9 @@ const MAX_GRANTS: usize = 64;
 const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 const SNIFF_WINDOW_BYTES: usize = 4096;
 const MAX_PROXY_CONNS: usize = 32;
+const MAX_XML_DEPTH: usize = 256;
+const MAX_XML_ATTRIBUTES_IN_SCOPE: usize = 256;
+const XML_NAMESPACE_WEIGHT: usize = 8;
 /// How long a connection may go without progress before the proxy closes it. A
 /// player that reads at playback speed looks idle until it has drained about a
 /// third of the socket's send buffer (up to 4 MiB): 3 minutes at 64 kbps.
@@ -434,133 +437,188 @@ async fn handle_proxy(
             head_only,
         )
     };
+    // Some servers cut the reply to an open range, or do not say how long the
+    // whole is. Sniff first; refetch without a range only if it looks like a
+    // manifest or ends before the sniff window completes.
+    let asked_for_all = range_hdr.is_none_or(|range| range.trim() == "bytes=0-");
+    let mut refetched = false;
     let mut validated = match fetch(range_hdr).await {
         Ok(v) => v,
         Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
     };
-    // Some servers cut the reply to an open range, or do not say how long the
-    // whole is. A short one could not be checked below, so ask without a range.
-    let asked_for_all = range_hdr.is_none_or(|range| range.trim() == "bytes=0-");
-    let refetched = asked_for_all
-        && range_hdr.is_some()
-        && !head_only
-        && validated.response.status().is_success()
-        && is_short_part(validated.response.headers());
-    if refetched {
-        validated = match fetch(None).await {
-            Ok(v) => v,
-            Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
-        };
-    }
 
-    let status = validated.response.status();
-    let content_type = validated
-        .response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let content_range = validated.response.headers().get(CONTENT_RANGE).cloned();
-    let content_length = validated.response.headers().get(CONTENT_LENGTH).cloned();
-    let accept_ranges = validated.response.headers().get(ACCEPT_RANGES).cloned();
-    let accept_ranges =
-        accept_ranges.or_else(|| refetched.then(|| HeaderValue::from_static("bytes")));
+    let (
+        status,
+        content_type,
+        content_range,
+        content_length,
+        accept_ranges,
+        final_url,
+        trusted_manifest_source,
+        mut upstream,
+        mut sniff_buf,
+        hit_eof,
+        deferred_id3_check_at,
+        hint_manifest,
+        is_manifest,
+    ) = loop {
+        let can_refetch = !refetched
+            && asked_for_all
+            && range_hdr.is_some()
+            && !head_only
+            && validated.response.status().is_success()
+            && is_short_part(validated.response.headers());
 
-    if head_only || !status.is_success() {
-        // An error body is not checked, and players may read it as media.
-        let mut resp = Response::new(Body::empty());
-        *resp.status_mut() = status;
-        copy_safe_headers(
-            &mut resp,
-            &content_type,
-            content_length.filter(|_| head_only),
-            content_range,
-            accept_ranges,
-        );
-        return resp;
-    }
-    grant.answered.get_or_init(Instant::now);
+        let status = validated.response.status();
+        let content_type = validated
+            .response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let content_range = validated.response.headers().get(CONTENT_RANGE).cloned();
+        let content_length = validated.response.headers().get(CONTENT_LENGTH).cloned();
+        let accept_ranges = validated.response.headers().get(ACCEPT_RANGES).cloned();
+        let accept_ranges = accept_ranges.or_else(|| {
+            (refetched && status.is_success()).then(|| HeaderValue::from_static("bytes"))
+        });
 
-    let final_url = validated.final_url.clone();
-    let trusted_manifest_source = grant.via_trusted_manifest
-        && (Some(origin_key(&final_url)) == grant.initial_origin
-            || is_trusted_parsed_origin(&final_url, &grant.scoped_origins));
-    let mut upstream = validated.response;
+        if head_only || !status.is_success() {
+            // An error body is not checked, and players may read it as media.
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = status;
+            copy_safe_headers(
+                &mut resp,
+                &content_type,
+                content_length.filter(|_| head_only),
+                content_range,
+                accept_ranges,
+            );
+            return resp;
+        }
+        grant.answered.get_or_init(Instant::now);
 
-    // Buffer the start of the body: the first `SNIFF_WINDOW_BYTES`, after any ID3v2
-    // tag, unless the body ends or shows itself to be a manifest before that. Text
-    // that only some players read as a playlist (CUE sheets, UTF-16, headerless
-    // lists) is recognised in the whole window.
-    let mut sniff_buf: Vec<u8> = Vec::new();
-    let mut hit_eof = false;
-    let hint_manifest = manifest_header_or_ext(&content_type, &final_url);
-    let mut deferred_id3_check_at: Option<usize> = None;
+        let final_url = validated.final_url.clone();
+        let trusted_manifest_source = grant.via_trusted_manifest
+            && (Some(origin_key(&final_url)) == grant.initial_origin
+                || is_trusted_parsed_origin(&final_url, &grant.scoped_origins));
+        let hint_manifest = manifest_header_or_ext(&content_type, &final_url);
 
-    while !hit_eof {
-        match upstream.chunk().await {
-            Ok(Some(c)) => {
-                if sniff_buf.len().saturating_add(c.len()) > MAX_PLAYLIST_BYTES {
-                    if hint_manifest || starts_like_manifest(&sniff_buf) {
-                        return (
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "manifest exceeds 2 MiB limit",
-                        )
-                            .into_response();
+        if can_refetch && hint_manifest {
+            refetched = true;
+            validated = match fetch(None).await {
+                Ok(v) => v,
+                Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
+            };
+            continue;
+        }
+
+        let mut upstream = validated.response;
+
+        // Buffer the start of the body: the first `SNIFF_WINDOW_BYTES`, after any ID3v2
+        // tag, unless the body ends or shows itself to be a manifest before that. Text
+        // that only some players read as a playlist (CUE sheets, UTF-16, headerless
+        // lists) is recognised in the whole window.
+        let mut sniff_buf: Vec<u8> = Vec::new();
+        let mut hit_eof = false;
+        let mut deferred_id3_check_at: Option<usize> = None;
+
+        while !hit_eof {
+            match upstream.chunk().await {
+                Ok(Some(c)) => {
+                    if sniff_buf.len().saturating_add(c.len()) > MAX_PLAYLIST_BYTES {
+                        if hint_manifest || starts_like_manifest(&sniff_buf) {
+                            return (
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "manifest exceeds 2 MiB limit",
+                            )
+                                .into_response();
+                        }
+                        sniff_buf.extend_from_slice(&c);
+                        if let Some(id3_end) = id3v2_tag_len(&sniff_buf) {
+                            if sniff_buf.len() < id3_end.saturating_add(SNIFF_WINDOW_BYTES) {
+                                deferred_id3_check_at = Some(id3_end);
+                            }
+                        }
+                        break;
                     }
                     sniff_buf.extend_from_slice(&c);
-                    if let Some(id3_end) = id3v2_tag_len(&sniff_buf) {
-                        if sniff_buf.len() < id3_end.saturating_add(SNIFF_WINDOW_BYTES) {
-                            deferred_id3_check_at = Some(id3_end);
-                        }
-                    }
-                    break;
-                }
-                sniff_buf.extend_from_slice(&c);
-                if hint_manifest || starts_like_manifest(&sniff_buf) {
-                    break;
-                }
-                if let Some(id3_end) = id3v2_tag_len(&sniff_buf) {
-                    if id3_end.saturating_add(SNIFF_WINDOW_BYTES) > MAX_PLAYLIST_BYTES {
-                        deferred_id3_check_at = Some(id3_end);
+                    if hint_manifest || starts_like_manifest(&sniff_buf) {
                         break;
                     }
-                    if sniff_buf.len() < id3_end {
+                    if let Some(id3_end) = id3v2_tag_len(&sniff_buf) {
+                        if id3_end.saturating_add(SNIFF_WINDOW_BYTES) > MAX_PLAYLIST_BYTES {
+                            deferred_id3_check_at = Some(id3_end);
+                            break;
+                        }
+                        if sniff_buf.len() < id3_end {
+                            continue;
+                        }
+                        let tail = &sniff_buf[id3_end..];
+                        if is_disallowed_post_id3(tail) {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                "disallowed manifest after ID3v2 header",
+                            )
+                                .into_response();
+                        }
+                        if tail.len() >= SNIFF_WINDOW_BYTES {
+                            break;
+                        }
                         continue;
                     }
-                    let tail = &sniff_buf[id3_end..];
-                    if is_disallowed_post_id3(tail) {
-                        return (
-                            StatusCode::FORBIDDEN,
-                            "disallowed manifest after ID3v2 header",
-                        )
-                            .into_response();
-                    }
-                    if tail.len() >= SNIFF_WINDOW_BYTES {
+                    if sniff_buf.len() >= SNIFF_WINDOW_BYTES {
+                        if strip_bom_and_ws(&sniff_buf).is_empty() {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                "excessive leading whitespace before media header",
+                            )
+                                .into_response();
+                        }
                         break;
                     }
-                    continue;
                 }
-                if sniff_buf.len() >= SNIFF_WINDOW_BYTES {
-                    if strip_bom_and_ws(&sniff_buf).is_empty() {
-                        return (
-                            StatusCode::FORBIDDEN,
-                            "excessive leading whitespace before media header",
-                        )
-                            .into_response();
-                    }
+                Ok(None) => {
+                    hit_eof = true;
                     break;
                 }
-            }
-            Ok(None) => {
-                hit_eof = true;
-                break;
-            }
-            Err(err) => {
-                return (StatusCode::BAD_GATEWAY, format!("upstream read: {err}")).into_response();
+                Err(err) => {
+                    return (StatusCode::BAD_GATEWAY, format!("upstream read: {err}"))
+                        .into_response();
+                }
             }
         }
-    }
+
+        let is_manifest = hint_manifest
+            || starts_like_manifest(&sniff_buf)
+            || is_headerless_m3u(&target, &content_type, &sniff_buf);
+
+        if can_refetch && (is_manifest || hit_eof || deferred_id3_check_at.is_some()) {
+            refetched = true;
+            validated = match fetch(None).await {
+                Ok(v) => v,
+                Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
+            };
+            continue;
+        }
+
+        break (
+            status,
+            content_type,
+            content_range,
+            content_length,
+            accept_ranges,
+            final_url,
+            trusted_manifest_source,
+            upstream,
+            sniff_buf,
+            hit_eof,
+            deferred_id3_check_at,
+            hint_manifest,
+            is_manifest,
+        );
+    };
 
     if deferred_id3_check_at.is_none() {
         if let Some(id3_end) = id3v2_tag_len(&sniff_buf) {
@@ -585,22 +643,20 @@ async fn handle_proxy(
 
     // The rest would come with the player's next range request, where the start
     // of a playlist is no longer recognised.
-    let whole = format!(
-        "bytes 0-{}/{1}",
-        sniff_buf.len().wrapping_sub(1),
-        sniff_buf.len()
-    );
-    if asked_for_all && hit_eof && content_range.as_ref().is_some_and(|range| range != &whole) {
+    let whole = (!sniff_buf.is_empty())
+        .then(|| format!("bytes 0-{}/{1}", sniff_buf.len() - 1, sniff_buf.len()));
+    if asked_for_all
+        && hit_eof
+        && content_range
+            .as_ref()
+            .is_some_and(|range| whole.as_deref() != Some(range.to_str().unwrap_or("")))
+    {
         return (
             StatusCode::BAD_GATEWAY,
             "upstream range is not the whole body",
         )
             .into_response();
     }
-
-    let is_manifest = hint_manifest
-        || starts_like_manifest(&sniff_buf)
-        || is_headerless_m3u(&target, &content_type, &sniff_buf);
 
     if is_manifest {
         if sniff_buf.len() > MAX_PLAYLIST_BYTES {
@@ -1339,6 +1395,34 @@ fn rewrite_pls(
     Ok(out.join("\n"))
 }
 
+fn xml_within_limits(xml: &str) -> bool {
+    let mut open = Vec::new();
+    let mut in_scope = 0usize;
+    for token in xmlparser::Tokenizer::from(xml) {
+        match token {
+            Ok(xmlparser::Token::ElementStart { .. }) => open.push(0usize),
+            Ok(xmlparser::Token::Attribute { prefix, local, .. }) => {
+                let namespace = prefix == "xmlns" || (prefix.is_empty() && local == "xmlns");
+                let weight = if namespace { XML_NAMESPACE_WEIGHT } else { 1 };
+                in_scope += weight;
+                if let Some(count) = open.last_mut() {
+                    *count += weight;
+                }
+            }
+            Ok(xmlparser::Token::ElementEnd {
+                end: xmlparser::ElementEnd::Close(..) | xmlparser::ElementEnd::Empty,
+                ..
+            }) => in_scope -= open.pop().unwrap_or(0),
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        if open.len() > MAX_XML_DEPTH || in_scope > MAX_XML_ATTRIBUTES_IN_SCOPE {
+            return false;
+        }
+    }
+    true
+}
+
 fn rewrite_dash_xml(
     xml: &str,
     base_url: &url::Url,
@@ -1347,6 +1431,9 @@ fn rewrite_dash_xml(
     grant: &StreamGrant,
     trusted_manifest_source: bool,
 ) -> Result<String, String> {
+    if !xml_within_limits(xml) {
+        return Err("DASH XML exceeds complexity limits".into());
+    }
     let mut xot = xot::Xot::new();
     let root = xot
         .parse(xml)
@@ -2307,5 +2394,75 @@ mod tests {
         body.truncate(SNIFF_WINDOW_BYTES - 6);
         body.extend(b"\xFF\xFB\x90\x00\x01\x02");
         assert!(!is_disguised_manifest(&body));
+    }
+
+    #[test]
+    fn xml_within_limits_rejects_excessive_attributes_and_depth() {
+        let attrs = (0..300)
+            .map(|i| format!(r#"a{i}="v""#))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!xml_within_limits(&format!("<MPD {attrs}/>")));
+
+        let mut deep = String::new();
+        for _ in 0..300 {
+            deep.push_str("<a>");
+        }
+        for _ in 0..300 {
+            deep.push_str("</a>");
+        }
+        assert!(!xml_within_limits(&deep));
+        assert!(xml_within_limits("<MPD><Period/></MPD>"));
+    }
+
+    #[tokio::test]
+    async fn large_partial_binary_reply_is_not_refetched() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/song.mp3",
+            any(move || {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut body = vec![0xFFu8, 0xFB, 0x90, 0x00];
+                    body.resize(16 * 1024, 0x11);
+                    let mut resp = Response::new(Body::from(body));
+                    *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    resp.headers_mut()
+                        .insert(CONTENT_TYPE, HeaderValue::from_static("audio/mpeg"));
+                    resp.headers_mut().insert(
+                        CONTENT_RANGE,
+                        HeaderValue::from_static("bytes 0-16383/1048576"),
+                    );
+                    resp
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let proxy = SsrfSafeProxy::start().await.unwrap();
+        let trusted = vec![("127.0.0.1".into(), addr.port())];
+        let (_grant, url) = proxy
+            .register_guarded(
+                &format!("http://{addr}/song.mp3"),
+                &HashMap::new(),
+                None,
+                false,
+                &trusted,
+            )
+            .await;
+        let resp = reqwest::Client::new()
+            .get(&url)
+            .header(RANGE, "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let bytes = resp.bytes().await.unwrap();
+        assert_eq!(bytes.len(), 16 * 1024);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
     }
 }

@@ -1,7 +1,7 @@
 //! Shared sink state machine, worker driver, URL/header validation, and volume policy.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -123,13 +123,6 @@ impl SinkProxySlot {
         let _ = self.active_grant.lock().unwrap().take();
     }
 
-    /// A cell that is set once the server of the active grant's URL has answered a
-    /// player; `None` without a grant.
-    pub(crate) fn answered(&self) -> Option<Arc<OnceLock<Instant>>> {
-        let grant = self.active_grant.lock().unwrap();
-        grant.as_ref().map(ProxyGrantGuard::answered)
-    }
-
     /// Drop any active grant, then shut down the proxy server.
     pub async fn shutdown(&self) {
         self.clear_grant();
@@ -138,17 +131,17 @@ impl SinkProxySlot {
         }
     }
 
-    /// Validate `url` and bind it behind the loopback `SsrfSafeProxy` so child
-    /// players cannot perform unpinned DNS lookups, follow unvalidated redirects,
-    /// leak auth headers cross-origin, or resolve SSRF playlists (including when
-    /// `allow_loopback == true`).
-    pub async fn prepare_url(
+    /// Validate `url` and register it behind the loopback `SsrfSafeProxy` without
+    /// replacing the slot's active grant yet. Pair with [`Self::install_grant`]
+    /// under the backend's `op_lock` so overlapping or failing loads cannot revoke
+    /// an active track's grant.
+    pub(crate) async fn resolve_url(
         &self,
         url: &str,
         headers: &HashMap<String, String>,
         allow_loopback: bool,
         allowed_loopback_origins: &[(String, u16)],
-    ) -> Result<String, String> {
+    ) -> Result<(ProxyGrantGuard, String), String> {
         let valid_url =
             validate_sink_media_url_with_origins(url, allow_loopback, allowed_loopback_origins)?;
         if !is_trusted_loopback_origin(&valid_url, allowed_loopback_origins) {
@@ -170,7 +163,7 @@ impl SinkProxySlot {
                 started
             }
         };
-        let (grant_guard, proxy_url) = proxy
+        Ok(proxy
             .register_guarded(
                 &valid_url,
                 headers,
@@ -178,8 +171,29 @@ impl SinkProxySlot {
                 allow_loopback,
                 allowed_loopback_origins,
             )
-            .await;
-        *self.active_grant.lock().unwrap() = Some(grant_guard);
+            .await)
+    }
+
+    /// Replace the slot's active grant, revoking any previous grant.
+    pub(crate) fn install_grant(&self, grant: ProxyGrantGuard) {
+        *self.active_grant.lock().unwrap() = Some(grant);
+    }
+
+    /// Validate `url` and bind it behind the loopback `SsrfSafeProxy` so child
+    /// players cannot perform unpinned DNS lookups, follow unvalidated redirects,
+    /// leak auth headers cross-origin, or resolve SSRF playlists (including when
+    /// `allow_loopback == true`).
+    pub async fn prepare_url(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        allow_loopback: bool,
+        allowed_loopback_origins: &[(String, u16)],
+    ) -> Result<String, String> {
+        let (grant_guard, proxy_url) = self
+            .resolve_url(url, headers, allow_loopback, allowed_loopback_origins)
+            .await?;
+        self.install_grant(grant_guard);
         Ok(proxy_url)
     }
 }

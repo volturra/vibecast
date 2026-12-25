@@ -22,5 +22,8 @@ pub use net::{
     local_address_for, normalize_ip, parse_ip_ignoring_zone, same_origin_url, strip_host_brackets,
     GuardedListener, GuardedStream,
 };
-pub use process::{collect_stderr, confine_http, drain_capped, strip_proxy_env};
+pub use process::{
+    collect_stderr, confine_http, drain_capped, drain_tail_capped, strip_proxy_env,
+    AUDIO_STREAM_DEMUXERS,
+};
 pub use proxy::{ProxyGrantGuard, SsrfSafeProxy};
