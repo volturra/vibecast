@@ -210,7 +210,7 @@ impl RunningReceiver {
 
     /// Cooperatively tear this receiver down: stop advertising, stop app
     /// sessions cleanly, then cancel and await the supervised tasks. The last
-    /// two steps are given up on after five seconds each.
+    /// two steps time out after five seconds each.
     pub async fn shutdown(mut self) {
         self.advertiser.stop().await;
         if tokio::time::timeout(HUB_STOP_TIMEOUT, self.hub_handle.shutdown())

@@ -9,8 +9,8 @@ use vibecast_sdk::{AppContext, PlaybackState};
 
 use crate::queue::Enqueue;
 
-/// Jobs one session may have waiting before new ones are shed. Senders control
-/// how many arrive, so the queue must stay bounded.
+/// Maximum callbacks queued for one session before the hub drops new ones.
+/// Senders control how many arrive, so the queue must stay bounded.
 pub(crate) const MAX_QUEUED_APP_JOBS: usize = 256;
 
 /// A unit of app-callback work run on a session's dedicated, ordered task so a
@@ -50,7 +50,7 @@ impl Enqueue for AppJob {
     /// does not repeat. Once [`MAX_QUEUED_APP_JOBS`] are waiting, an update
     /// also replaces the newest waiting one, preferably one that reports no
     /// ending; sender-driven jobs are dropped, and `Stop` is still queued.
-    fn enqueue(self, queue: &mut VecDeque<Self>) {
+    fn enqueue(self, queue: &mut VecDeque<Self>) -> bool {
         let full = queue.len() >= MAX_QUEUED_APP_JOBS;
         match &self {
             AppJob::Stop { .. } => {}
@@ -86,11 +86,12 @@ impl Enqueue for AppJob {
                         limit = MAX_QUEUED_APP_JOBS,
                         "app is not keeping up; dropping a sender message or connect callback"
                     );
-                    return;
+                    return false;
                 }
             }
         }
         queue.push_back(self);
+        true
     }
 }
 

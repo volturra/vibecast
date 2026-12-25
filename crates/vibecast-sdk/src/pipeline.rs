@@ -77,9 +77,10 @@ pub trait MediaProcessor: Send + Sync + std::fmt::Debug {
         media: PlaybackMedia,
     ) -> Result<PlaybackMedia, MediaProcessError>;
 
-    /// Optional teardown hook, called with [`ProcessingContext::session_id`] once
-    /// that load's media is over or was given up on. While a new load is prepared,
-    /// the media before it still plays, so its call comes later.
+    /// Optional teardown hook; the hub calls it with
+    /// [`ProcessingContext::session_id`] once that load's media ends, fails, is
+    /// stopped, or is replaced. While a new load is prepared, the media before
+    /// it still plays, so its call comes later.
     async fn on_session_stop(&self, _session_id: &str) {}
 }
 

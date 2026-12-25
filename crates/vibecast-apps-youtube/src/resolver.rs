@@ -81,8 +81,8 @@ impl PreferredVideoCodec {
 /// experiment (`fexp` 52227522).
 #[derive(Clone)]
 pub(crate) struct Resolver {
-    /// Its cookie store, if it has one, is shared by all requests: cookies
-    /// from a response to a sender's credential also go with anonymous ones.
+    /// Cookieless HTTP client so cookies returned on a vouched response cannot
+    /// be sent on anonymous or cross-player resolves.
     http: reqwest::Client,
     /// The player API.
     endpoint: String,
@@ -3331,6 +3331,45 @@ mod tests {
             resolve_audio(&resolver).await,
             Err(ResolveError::Protocol(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn vouched_response_cookies_are_not_sent_on_anonymous_requests() {
+        let server = MockServer::start().await;
+        mount_tv(&server, None).await;
+        let bad = opus_format(Some("https://media.example/a?n=bad"));
+        mount_vouched(
+            &server,
+            ResponseTemplate::new(200)
+                .insert_header("Set-Cookie", "SID=sender-secret; Path=/; HttpOnly")
+                .set_body_json(serde_json::json!({
+                    "playabilityStatus": {"status": "OK"},
+                    "streamingData": {"adaptiveFormats": [bad]}
+                })),
+        )
+        .await;
+        mount_playable(&server, serde_json::json!({})).await;
+        // Exercise the real hardened client helper (loopback enabled for WireMock).
+        let http = vibecast_sdk::build_hardened_http_client(
+            None,
+            true,
+            10,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let resolver = Resolver::with_endpoints(http, &server.uri());
+        // Fails over from vouched to anonymous inside resolve().
+        let _ = resolve_vouched(&resolver).await;
+        // Also run a separate anonymous resolve on the same client.
+        resolve_audio(&resolver).await.unwrap();
+        let requests = player_requests(&server).await;
+        assert!(requests.len() >= 2, "expected vouched + anonymous requests");
+        for request in &requests[1..] {
+            assert!(
+                !request.headers.contains_key("cookie"),
+                "anonymous request carried cookies from vouched response"
+            );
+        }
     }
 
     #[tokio::test]

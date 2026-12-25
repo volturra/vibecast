@@ -197,8 +197,10 @@ class PlaybackCallbackTests(unittest.TestCase):
 
     def test_reports_name_the_new_load_once_it_plays(self):
         svc = self._make_service(is_paused=False)
+        svc._newest_url = "http://a.example/old.mpd"
         svc.enqueue_volume_changed = lambda: None
         self._load_over_playing_item(svc)
+        svc._newest_url = "http://a.example/new.mpd"
         svc.on_av_started()
         self.assertEqual(svc.reports[-1]["playerState"], "PLAYING")
         self.assertEqual(svc.reports[-1]["loadId"], 2)
@@ -411,6 +413,121 @@ class PlaybackCallbackTests(unittest.TestCase):
         )
         self.assertEqual(svc.reports[-1]["type"], "volume")
         self.assertEqual(svc.reports[-1]["level"], 0.3)
+
+    def test_error_of_an_opened_replaced_item_does_not_fail_the_newer_load(self):
+        svc = self._make_service(is_paused=False)
+        svc._player.isPlaying = lambda: False
+        svc._active_session_id = None
+        self._load_over_playing_item(svc, load_id=1)
+        self._load_over_playing_item(svc, load_id=2)
+        svc.on_item_opened()
+        svc._play_next_stream_candidate = lambda _session_id: False
+        svc.on_playback_error()
+        self.assertEqual(svc._active_session_id, "sess-1")
+        self.assertEqual(svc._active_load_id, 2)
+        self.assertEqual([r for r in svc.reports if r["type"] == "error"], [])
+
+    def test_fallback_candidate_preserves_replaced_item_tracking(self):
+        svc = self._make_service(is_paused=False)
+        svc._active_load_id = 1
+        svc._player.isPlaying = lambda: True
+        svc._player.play = lambda **_kwargs: None
+        svc._ensure_inputstream = lambda *_args: True
+        svc._rewrite_if_loopback = lambda url: url
+        media = {
+            "streams": [
+                {"url": "http://a.example/first.mpd"},
+                {"url": "http://a.example/second.mpd"},
+            ]
+        }
+        with mock.patch.object(xbmcgui, "ListItem", mock.MagicMock(), create=True):
+            svc._handle_load(
+                {"sessionId": "sess-1", "loadId": 2, "media": media}
+            )
+            svc.on_playback_error()
+        self.assertEqual(svc._active_session_id, "sess-1")
+        svc.on_playback_stopped()
+        self.assertEqual(svc.reports[-1]["loadId"], 1)
+        self.assertEqual(svc._active_session_id, "sess-1")
+
+    def test_identical_direct_url_does_not_match_replaced_item_on_av_started(self):
+        svc = self._make_service(is_paused=False)
+        svc.enqueue_volume_changed = lambda: None
+        svc._player.isPlaying = lambda: False
+        svc._active_session_id = None
+        svc._player.play = lambda **_kwargs: None
+        svc._ensure_inputstream = lambda *_args: True
+        svc._rewrite_if_loopback = lambda url: url
+        direct_url = "http://cdn.example/same.mpd"
+        media = {"streams": [{"url": direct_url}]}
+        with mock.patch.object(xbmcgui, "ListItem", mock.MagicMock(), create=True):
+            svc._handle_load({"sessionId": "sess-1", "loadId": 1, "media": media})
+            svc._handle_load({"sessionId": "sess-1", "loadId": 2, "media": media})
+        svc._player.file = direct_url
+        svc.on_item_opened()
+        svc.on_av_started()
+        self.assertFalse(
+            any(r.get("playerState") == "PLAYING" for r in svc.reports), svc.reports
+        )
+        svc.on_playback_stopped()
+        self.assertEqual(svc._active_session_id, "sess-1")
+        svc.on_item_opened()
+        svc.on_av_started()
+        self.assertEqual(svc.reports[-1]["loadId"], 2)
+        self.assertEqual(svc.reports[-1]["playerState"], "PLAYING")
+
+    def test_opened_replaced_item_counter_is_decremented_on_stop_and_error(self):
+        # 2-load case: L1 opens then errors, then L2 errors immediately.
+        svc = self._make_service(is_paused=False)
+        svc._player.isPlaying = lambda: False
+        svc._active_session_id = None
+        self._load_over_playing_item(svc, load_id=1)
+        self._load_over_playing_item(svc, load_id=2)
+        svc.on_item_opened()
+        self.assertEqual(svc._opened_replaced_items, 1)
+        svc._play_next_stream_candidate = lambda _session_id: False
+        svc.on_playback_error()
+        self.assertEqual(svc._opened_replaced_items, 0)
+        self.assertEqual(svc._active_load_id, 2)
+        svc.on_playback_error()
+        self.assertEqual(svc.reports[-1]["loadId"], 2)
+        self.assertEqual(svc.reports[-1]["idleReason"], "ERROR")
+
+        # 3-load case: L1 opens then stops, L2 errors, L3 errors immediately.
+        svc = self._make_service(is_paused=False)
+        svc._player.isPlaying = lambda: False
+        svc._active_session_id = None
+        self._load_over_playing_item(svc, load_id=1)
+        self._load_over_playing_item(svc, load_id=2)
+        self._load_over_playing_item(svc, load_id=3)
+        svc.on_item_opened()
+        self.assertEqual(svc._opened_replaced_items, 1)
+        svc.on_playback_stopped()
+        self.assertEqual(svc._opened_replaced_items, 0)
+        svc._play_next_stream_candidate = lambda _session_id: False
+        svc.on_playback_error()
+        self.assertEqual(svc._active_load_id, 3)
+        self.assertEqual([r for r in svc.reports if r["type"] == "error"], [])
+        svc.on_playback_error()
+        self.assertEqual(svc.reports[-1]["loadId"], 3)
+        self.assertEqual(svc.reports[-1]["idleReason"], "ERROR")
+
+        # L1 already playing, L2 and L3 replace it, L2 opens, L1 stops, L2 errors -> L3 survives.
+        svc = self._make_service(is_paused=False)
+        self._load_over_playing_item(svc, load_id=2)
+        self._load_over_playing_item(svc, load_id=3)
+        self.assertEqual(svc._playing_replaced_items, 1)
+        self.assertEqual(svc._opened_replaced_items, 0)
+        svc.on_item_opened()
+        self.assertEqual(svc._opened_replaced_items, 1)
+        svc.on_playback_stopped()
+        self.assertEqual(svc._playing_replaced_items, 0)
+        self.assertEqual(svc._opened_replaced_items, 1)
+        svc._play_next_stream_candidate = lambda _session_id: False
+        svc.on_playback_error()
+        self.assertEqual(svc._active_load_id, 3)
+        self.assertEqual(svc._opened_replaced_items, 0)
+        self.assertEqual([r for r in svc.reports if r["type"] == "error"], [])
 
 
 if __name__ == "__main__":

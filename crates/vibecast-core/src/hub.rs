@@ -648,11 +648,8 @@ impl DeviceHub {
                 }
                 let pipeline_stops =
                     async { while self.pipeline_stops.join_next().await.is_some() {} };
-                let last_words = async {
-                    while self.app_tasks.join_next().await.is_some() {}
-                    self.outbox.flush().await;
-                };
-                let stops = async { tokio::join!(pipeline_stops, last_words) };
+                let app_stops = async { while self.app_tasks.join_next().await.is_some() {} };
+                let stops = async { tokio::join!(pipeline_stops, app_stops, self.outbox.flush()) };
                 if tokio::time::timeout(STOP_GRACE, stops).await.is_err() {
                     tracing::warn!(
                         "media processing, apps or the player did not stop in time; giving up on them"
@@ -1383,7 +1380,11 @@ impl DeviceHub {
                 let item_ids = self
                     .sessions
                     .get(transport)
-                    .map(|session| session.coordinator.queue_item_ids(r.media_session_id, session.coordinator.loading))
+                    .map(|session| {
+                        session
+                            .coordinator
+                            .queue_item_ids(r.media_session_id, session.coordinator.loading)
+                    })
                     .unwrap_or_default();
                 let response = QueueItemIdsResponse::new(r.request_id, item_ids);
                 self.send_to(conn_id, transport, source, ns::MEDIA, &response)
@@ -1394,9 +1395,11 @@ impl DeviceHub {
                     .sessions
                     .get(transport)
                     .map(|session| {
-                        session
-                            .coordinator
-                            .queue_items(r.media_session_id, &r.item_ids, session.coordinator.loading)
+                        session.coordinator.queue_items(
+                            r.media_session_id,
+                            &r.item_ids,
+                            session.coordinator.loading,
+                        )
                     })
                     .unwrap_or_default();
                 let response = QueueItemsResponse::new(r.request_id, items);
@@ -2632,22 +2635,21 @@ impl DeviceHub {
         rate: f64,
         preload: bool,
     ) {
-        let rate_done = if preload {
-            self.sessions.get_mut(session_id).map(|session| {
-                let seq = session.rate_seq.wrapping_add(1);
-                session.rate_seq = seq;
-                (seq, session.rate_done_tx.clone())
-            })
-        } else {
-            None
+        let Some(session) = self.sessions.get(session_id) else {
+            return;
         };
-        if let Some(session) = self.sessions.get(session_id) {
-            let ctx = self.callback_context(session, bound);
-            session.jobs.push(AppJob::PlaybackRateChanged {
-                ctx,
-                rate,
-                rate_done,
-            });
+        let next_seq = session.rate_seq.wrapping_add(1);
+        let rate_done = preload.then(|| (next_seq, session.rate_done_tx.clone()));
+        let ctx = self.callback_context(session, bound);
+        let queued = session.jobs.push(AppJob::PlaybackRateChanged {
+            ctx,
+            rate,
+            rate_done,
+        });
+        if queued && preload {
+            if let Some(session) = self.sessions.get_mut(session_id) {
+                session.rate_seq = next_seq;
+            }
         }
     }
 

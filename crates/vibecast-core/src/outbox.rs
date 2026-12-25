@@ -34,7 +34,7 @@ fn supersedes(newer: &PlayerCommand, older: &PlayerCommand) -> bool {
 }
 
 impl Enqueue for Outgoing {
-    fn enqueue(self, queue: &mut VecDeque<Self>) {
+    fn enqueue(self, queue: &mut VecDeque<Self>) -> bool {
         let mut volume = None;
         if let Outgoing::Command(newer) = &self {
             queue.retain(
@@ -57,6 +57,7 @@ impl Enqueue for Outgoing {
         }
         queue.push_back(self);
         queue.extend(volume);
+        true
     }
 }
 

@@ -391,9 +391,15 @@ class VibecastService:
         # Until it has, or it opens the newest item, callbacks and reports are
         # about a replaced item, so they carry a replaced load's id.
         self._replaced_items = 0
+        # Replaced items that were already playing (onAVStarted fired).
+        self._playing_replaced_items = 0
+        # Replaced items for which Kodi already fired on_item_opened() (not AVStarted).
+        self._opened_replaced_items = 0
         # Items passed to play() that Kodi has not reported as opened.
         self._opening_items = 0
         self._newest_url: str | None = None
+        # URLs of replaced items so identical direct URLs do not match early.
+        self._replaced_urls: set[str] = set()
         self._replaced_load_id: Any = None
         # When to give up on Kodi opening the newest item; set once an item that
         # counted as a replaced one ended.
@@ -849,6 +855,13 @@ class VibecastService:
                 or self._expected_stop_session_id is not None
             ):
                 self._replaced_items += 1
+                if self._opening_items == 0:
+                    if self._newest_started:
+                        self._playing_replaced_items += 1
+                    else:
+                        self._opened_replaced_items += 1
+                if self._newest_url is not None:
+                    self._replaced_urls.add(self._newest_url)
             else:
                 self._opening_items = 0
             # Load ids restart with each session; 0 matches no load.
@@ -1623,6 +1636,11 @@ class VibecastService:
             self._opening_items = max(self._opening_items - 1, 0)
             if self._opening_items == 0:
                 self._forget_older_items_locked()
+            elif (
+                self._replaced_items
+                > self._playing_replaced_items + self._opened_replaced_items
+            ):
+                self._opened_replaced_items += 1
 
     def _plays_newest_item(self) -> bool:
         """Whether Kodi plays the item last passed to play()."""
@@ -1634,7 +1652,10 @@ class VibecastService:
     def on_av_started(self) -> None:
         plays_newest = self._plays_newest_item()
         with self._state_lock:
-            if self._opening_items and not plays_newest:
+            ambiguous_direct_url = (
+                self._opening_items > 0 and self._newest_url in self._replaced_urls
+            )
+            if self._opening_items and (not plays_newest or ambiguous_direct_url):
                 # Late, from an item that a newer load is replacing.
                 return
             self._forget_older_items_locked()
@@ -1712,17 +1733,30 @@ class VibecastService:
             idle_reason=idle_reason,
             force=True,
         )
-        if not self._finish_replacement():
+        if not self._finish_replacement(opened=True):
             self._clear_active_session(session_id)
 
-    def _finish_replacement(self) -> bool:
+    def _finish_replacement(self, *, opened: bool = False) -> bool:
         """Count off an ended item; whether it was one that a newer load replaced."""
         with self._state_lock:
             if self._replaced_items == 0:
                 return False
             self._replaced_items -= 1
+            if opened:
+                if self._playing_replaced_items > 0:
+                    self._playing_replaced_items -= 1
+                elif self._opened_replaced_items > 0:
+                    self._opened_replaced_items -= 1
+            self._playing_replaced_items = min(
+                self._playing_replaced_items, self._replaced_items
+            )
+            self._opened_replaced_items = min(
+                self._opened_replaced_items,
+                self._replaced_items - self._playing_replaced_items,
+            )
             self._newest_due_at = time.monotonic() + NEWEST_ITEM_TIMEOUT_SECONDS
             if self._replaced_items == 0:
+                self._replaced_urls.clear()
                 self._expected_stop_session_id = None
                 self._expected_stop_reason = None
             return True
@@ -1740,6 +1774,9 @@ class VibecastService:
 
     def _forget_replaced_items_locked(self) -> None:
         self._replaced_items = 0
+        self._playing_replaced_items = 0
+        self._opened_replaced_items = 0
+        self._replaced_urls.clear()
         self._newest_due_at = None
 
     def _forget_older_items_locked(self) -> None:
@@ -1761,7 +1798,7 @@ class VibecastService:
             idle_reason=IDLE_REASON_FINISHED,
             force=True,
         )
-        if not self._finish_replacement():
+        if not self._finish_replacement(opened=True):
             self._clear_active_session(session_id)
 
     def on_playback_error(self) -> None:
@@ -1773,17 +1810,25 @@ class VibecastService:
         if session_id is None:
             return
 
-        # Kodi reports an error for the item it was opening, not a playing one.
+        # Kodi reports an error for the item it was opening, or an already-opened
+        # replaced item whose stop has not arrived yet.
         with self._state_lock:
+            if self._opened_replaced_items > 0:
+                self._opened_replaced_items -= 1
+                if self._finish_replacement():
+                    return
             # It opens items in order, so the error is about the older one.
             if self._opening_items > 1 and self._finish_replacement():
                 self._opening_items -= 1
                 return
-            self._forget_older_items_locked()
+            self._opening_items = max(self._opening_items - 1, 0)
 
         if self._play_next_stream_candidate(session_id):
             self._report_state(session_id, PLAYER_STATE_BUFFERING, force=True)
             return
+
+        with self._state_lock:
+            self._forget_older_items_locked()
 
         self._report_error(
             session_id, "PLAYBACK_ERROR", "Kodi player reported an error."

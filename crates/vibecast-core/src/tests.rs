@@ -7163,3 +7163,234 @@ async fn a_change_on_the_device_beats_an_older_volume_waiting_for_a_load() {
     hub_barrier(&mut harness.client, 10).await;
     assert!(volume_commands(&harness.player).is_empty());
 }
+
+#[tokio::test]
+async fn shutdown_flushes_player_stop_even_when_on_stop_hangs() {
+    struct HangingStopApp;
+
+    #[async_trait]
+    impl AppSession for HangingStopApp {
+        async fn resolve_media(
+            &self,
+            ctx: &AppContext,
+            _request: &LoadRequest,
+        ) -> Result<PlaybackMedia, MediaResolveError> {
+            Ok(PlaybackMedia {
+                session_id: ctx.session_id.clone(),
+                streams: vec![PlaybackStream::url(
+                    "https://cdn.example/video.mp4".to_string(),
+                    "video/mp4".to_string(),
+                )],
+                stream_type: StreamType::Buffered,
+                content_id: Some("vid-1".to_string()),
+                title: Some("Video".to_string()),
+                subtitle: None,
+                artist: None,
+                album_artist: None,
+                album_name: None,
+                track_number: None,
+                disc_number: None,
+                images: vec![],
+                duration: Some(60.0),
+                autoplay: true,
+                start_time: 0.0,
+                playback_rate: None,
+                custom_data: None,
+            })
+        }
+
+        async fn on_stop(&self, _ctx: &AppContext) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    struct HangingStopProvider;
+
+    #[async_trait]
+    impl AppProvider for HangingStopProvider {
+        fn manifest(&self) -> AppManifest {
+            AppManifest::without_settings("hang-app", &["HANG_APP"], "Hang App")
+        }
+
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            Ok(Arc::new(HangingStopApp))
+        }
+    }
+
+    let (harness, mut clients) = TestHubHarness::spawn_with_capabilities(
+        Arc::new(HangingStopProvider),
+        "dev-hang",
+        "hang",
+        1,
+        PlayerCapabilities::default(),
+    )
+    .await;
+    let transport = connect_and_launch(&mut clients, "HANG_APP").await;
+    send(
+        &mut clients[0],
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":2,"media":{"contentId":"vid-1","streamType":"BUFFERED","contentType":"video/mp4"}}"#,
+    )
+    .await;
+    wait_until(|| {
+        harness
+            .player
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, PlayerCommand::Load { .. }))
+    })
+    .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        harness.handle.shutdown(),
+    )
+    .await
+    .expect("shutdown stays bounded");
+    assert!(
+        harness.player.commands().iter().any(
+            |cmd| matches!(cmd, PlayerCommand::Stop { session_id } if *session_id == transport)
+        ),
+        "expected Stop command to be flushed despite hanging on_stop"
+    );
+}
+
+#[tokio::test]
+async fn dropped_preload_playback_rate_does_not_stall_later_loads() {
+    struct FloodableRateApp {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        blocked: AtomicBool,
+        resolved: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl AppSession for FloodableRateApp {
+        async fn resolve_media(
+            &self,
+            ctx: &AppContext,
+            _request: &LoadRequest,
+        ) -> Result<PlaybackMedia, MediaResolveError> {
+            self.resolved.notify_one();
+            Ok(PlaybackMedia {
+                session_id: ctx.session_id.clone(),
+                streams: vec![PlaybackStream::url(
+                    "https://cdn.example/book.mp3".to_string(),
+                    "audio/mpeg".to_string(),
+                )],
+                stream_type: StreamType::Buffered,
+                content_id: Some("book-1".to_string()),
+                title: Some("Book".to_string()),
+                subtitle: None,
+                artist: None,
+                album_artist: None,
+                album_name: None,
+                track_number: None,
+                disc_number: None,
+                images: vec![],
+                duration: Some(60.0),
+                autoplay: true,
+                start_time: 0.0,
+                playback_rate: None,
+                custom_data: None,
+            })
+        }
+
+        async fn on_message(
+            &self,
+            _ctx: &AppContext,
+            _namespace: &str,
+            _data: &Value,
+        ) -> vibecast_sdk::MessageDisposition {
+            if self.blocked.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            vibecast_sdk::MessageDisposition::Handled
+        }
+    }
+
+    struct FloodableRateProvider(Arc<FloodableRateApp>);
+
+    #[async_trait]
+    impl AppProvider for FloodableRateProvider {
+        fn manifest(&self) -> AppManifest {
+            AppManifest::without_settings("flood-app", &["FLOOD_APP"], "Flood App")
+                .with_namespaces(&["urn:x-cast:test.flood"])
+        }
+
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _credentials: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let app = Arc::new(FloodableRateApp {
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        blocked: AtomicBool::new(true),
+        resolved: Arc::new(tokio::sync::Notify::new()),
+    });
+    let (_harness, mut clients) = TestHubHarness::spawn_with_capabilities(
+        Arc::new(FloodableRateProvider(app.clone())),
+        "dev-flood",
+        "flood",
+        1,
+        PlayerCapabilities {
+            playback_rate: true,
+            ..PlayerCapabilities::default()
+        },
+    )
+    .await;
+    let transport = connect_and_launch(&mut clients, "FLOOD_APP").await;
+    let client = &mut clients[0];
+
+    // Block the session's job worker inside the first message.
+    send(client, "urn:x-cast:test.flood", &transport, r#"{"n":0}"#).await;
+    app.entered.notified().await;
+
+    // Fill the app job queue to capacity so the preload SET_PLAYBACK_RATE is dropped.
+    for i in 1..=(crate::jobs::MAX_QUEUED_APP_JOBS + 2) {
+        send(
+            client,
+            "urn:x-cast:test.flood",
+            &transport,
+            &format!(r#"{{"n":{i}}}"#),
+        )
+        .await;
+    }
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"SET_PLAYBACK_RATE","requestId":2,"playbackRate":1.5}"#,
+    )
+    .await;
+    assert_eq!(next_json(client).await["type"], "MEDIA_STATUS");
+    hub_barrier(client, 91).await;
+
+    // Unblock and drain the queue, then confirm LOAD resolves without the 2s rate wait.
+    app.release.notify_one();
+    let started = std::time::Instant::now();
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"LOAD","requestId":3,"media":{"contentId":"book-1","streamType":"BUFFERED","contentType":"audio/mpeg"}}"#,
+    )
+    .await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        app.resolved.notified(),
+    )
+    .await
+    .expect("LOAD must not stall waiting on a dropped preload SET_PLAYBACK_RATE");
+    assert!(started.elapsed() < std::time::Duration::from_millis(800));
+}

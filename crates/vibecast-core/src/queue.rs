@@ -8,8 +8,9 @@ use tokio::sync::Notify;
 /// How an item joins a [`Queue`], including which waiting items it makes
 /// obsolete. Implementations must keep the queue bounded.
 pub(crate) trait Enqueue: Sized {
-    /// Add `self` to `queue`, dropping whatever must give way.
-    fn enqueue(self, queue: &mut VecDeque<Self>);
+    /// Add `self` to `queue`, dropping whatever must give way. Returns `true`
+    /// if `self` was queued, or `false` if it was dropped.
+    fn enqueue(self, queue: &mut VecDeque<Self>) -> bool;
 }
 
 /// A FIFO whose producer never waits for a slot. If the hub waited, it could
@@ -30,10 +31,14 @@ impl<T> Default for Queue<T> {
 }
 
 impl<T: Enqueue> Queue<T> {
-    /// Add `item` by its own [`Enqueue`] rule.
-    pub(crate) fn push(&self, item: T) {
-        item.enqueue(&mut self.items.lock().unwrap_or_else(PoisonError::into_inner));
-        self.ready.notify_one();
+    /// Add `item` by its own [`Enqueue`] rule. Returns `true` if `item` was
+    /// queued, or `false` if it was dropped.
+    pub(crate) fn push(&self, item: T) -> bool {
+        let queued = item.enqueue(&mut self.items.lock().unwrap_or_else(PoisonError::into_inner));
+        if queued {
+            self.ready.notify_one();
+        }
+        queued
     }
 
     /// The oldest waiting item, if any.

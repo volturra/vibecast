@@ -77,7 +77,10 @@ impl AppProvider for YouTube {
         ctx: &AppContext,
         _credentials: LaunchCredentials,
     ) -> Result<Arc<dyn AppSession>, LaunchError> {
-        let resolver = Resolver::new(ctx.http.clone(), self.players.clone());
+        let resolver_http = ctx
+            .build_hardened_http_client(false, 10)
+            .map_err(|e| LaunchError::with_source("failed to build YouTube HTTP client", e))?;
+        let resolver = Resolver::new(resolver_http, self.players.clone());
         resolver.prewarm();
         let playback = ctx.playback_controller();
         let capabilities = ctx.receiver.capabilities.clone();
