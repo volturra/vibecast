@@ -273,12 +273,20 @@ exit 0
 # outside the module where the CA survives a reboot.
 _UNINSTALL_SH = """#!/system/bin/sh
 MODDIR="${1:-${0%/*}}"
+USER_CACERTS="/data/misc/user/0/cacerts-added"
+USER_DIR="${USER_CACERTS%/*}"
+[ ! -L "$USER_DIR" ] && [ ! -L "$USER_CACERTS" ] && [ -d "$USER_CACERTS" ] || exit 0
 for cert in "$MODDIR/certs_der"/*.0; do
   [ -f "$cert" ] || continue
   base="${cert##*/}"
   for dst in "/data/misc/user/0/cacerts-added/${base%.*}".*; do
+    [ ! -L "$dst" ] && [ -f "$dst" ] || continue
+    suffix="${dst##*.}"
+    case "$suffix" in
+      ''|*[!0-9]*) continue ;;
+    esac
     cmp -s "$cert" "$dst" || continue
-    if [ -e "${dst%.*}.$((${dst##*.} + 1))" ]; then
+    if [ -e "${dst%.*}.$((suffix + 1))" ]; then
       # Android stops at the first missing number, but skips an empty file.
       : > "$dst"
     else

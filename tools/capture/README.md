@@ -15,10 +15,13 @@ In one process, it runs:
   sessions, mitmproxy still decrypts non-`ignore_hosts` HTTPS traffic. While a
   shadow has `--http`, it keeps the latest flows in a bounded in-memory ring buffer
   (capped by age, count, and bytes) and writes
-  `http.jsonl` only while an HTTP-enabled shadow has an active session. Text
-  bodies are recorded up to 256 KiB; of larger ones only the start or the size is
-  kept. Media, event streams and bodies over 1 MB pass through and leave only their
-  headers. WebSocket messages are not recorded.
+  `http.jsonl` only while an HTTP-enabled shadow has an active session. The recorder
+  stores text bodies up to 256 KiB; for larger ones it keeps only the start or the size.
+  Streaming types (`text/event-stream`, NDJSON/JSON-seq), non-textual responses (for
+  example media or binary API payloads), and request/response bodies over 1 MB stream
+  through and record a `{"_binary": true, "streamed": true, ...}` or
+  `{"_truncated": true, "streamed": true, ...}` placeholder object in `http.jsonl`. The
+  recorder drops WebSocket messages without recording them.
 - **Auto-segmented timelines** — ignores routine LAN probes and creates a
   private (`0700`/`0600`) session directory (`captures/<ts>_<shadow>_<appId>/`)
   when a sender launches an app, when the device first reports a running app (even

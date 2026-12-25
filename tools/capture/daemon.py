@@ -21,6 +21,7 @@ import socket
 import ssl
 import struct
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -795,9 +796,10 @@ class SessionTracker:
                 sess.app_seen = not is_launch
                 self._write_to_session(sess, record)
                 return
-            self._session_conn_ids.add(conn_id)
-            self._session.app_ended = self._session.launch_failed = False
-            self._cancel_idle()
+            if is_launch:
+                self._session_conn_ids.add(conn_id)
+                self._session.app_ended = self._session.launch_failed = False
+                self._cancel_idle()
             self._write_to_session(self._session, record)
             return
 
@@ -972,10 +974,29 @@ class ShadowRuntime:
             advertiser = await asyncio.shield(starting)
         except BaseException:
             # If cancelled, the thread goes on, and must not leave an advertisement.
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread((await starting).stop)
-            server.close()
-            await wait_server_closed(server, f"shadow {self.config.name} rollback")
+            def _stop_late(fut: asyncio.Future[Any]) -> None:
+                if fut.cancelled() or fut.exception() is not None:
+                    return
+                with contextlib.suppress(Exception):
+                    fut.result().stop()
+
+            stopped = False
+            try:
+                with contextlib.suppress(Exception):
+                    advertiser = await asyncio.shield(starting)
+                    stopped = True
+                    await asyncio.to_thread(advertiser.stop)
+            except BaseException:
+                if not stopped:
+                    starting.add_done_callback(
+                        lambda fut: threading.Thread(
+                            target=_stop_late, args=(fut,), daemon=True
+                        ).start()
+                    )
+            finally:
+                server.close()
+                with contextlib.suppress(BaseException):
+                    await wait_server_closed(server, f"shadow {self.config.name} rollback")
             raise
         self._server = server
         self._advertiser = advertiser

@@ -481,5 +481,41 @@ class TestDeviceBundle(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(fresh_out.stat().st_mode), 0o700)
 
 
+class TestUninstallScriptSafety(unittest.TestCase):
+    def test_uninstall_skips_symlinks_and_non_numeric_suffixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mod_dir = root / "mod"
+            certs_dir = mod_dir / "certs_der"
+            user_dir = root / "data" / "misc" / "user" / "0"
+            user_cacerts = user_dir / "cacerts-added"
+            outside = root / "outside_secret"
+            certs_dir.mkdir(parents=True)
+            user_cacerts.mkdir(parents=True)
+
+            cert_bytes = b"public-der-ca-bytes"
+            (certs_dir / "deadbeef.0").write_bytes(cert_bytes)
+            outside.write_bytes(cert_bytes)
+            (user_cacerts / "deadbeef.0").symlink_to(outside)
+            (user_cacerts / "deadbeef.0.new").write_bytes(cert_bytes)
+            (user_cacerts / "deadbeef.1").write_bytes(cert_bytes)
+            (user_cacerts / "deadbeef.2").write_bytes(b"other-ca")
+
+            script = db._UNINSTALL_SH.replace("/data/misc/user/0", str(user_dir))
+            proc = subprocess.run(
+                ["sh", "-s", "--", str(mod_dir)],
+                input=script,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(outside.read_bytes(), cert_bytes)
+            self.assertEqual((user_cacerts / "deadbeef.0.new").read_bytes(), cert_bytes)
+            # Slot .1 matches and has slot .2 after it, so it is truncated to 0 bytes.
+            self.assertEqual((user_cacerts / "deadbeef.1").read_bytes(), b"")
+            self.assertEqual((user_cacerts / "deadbeef.2").read_bytes(), b"other-ca")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -321,7 +321,7 @@ def _print_cast_frame(
 def _cast_label(payload: Any) -> str:
     """A concise one-line label for a decoded Cast payload (console output).
 
-    Without the content, which can hold access tokens: this can go to the system journal.
+    Omits payload content because it can hold access tokens and reach the system journal.
     """
     if isinstance(payload, dict):
         for key in ("type", "responseType", "_decoded"):
@@ -850,8 +850,8 @@ def _add_auth_args(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         help=(
-            "PEM private key for the /identity cert. vibecast-signer needs it; only a "
-            "signer whose /identity returns the key works without, with --auth-token-file"
+            "PEM private key for the /identity cert. Required for vibecast-signer; omit only "
+            "with --auth-token-file when the signer's /identity returns the key"
         ),
     )
     parser.add_argument(
@@ -911,6 +911,23 @@ def _protect_mitmproxy_keys() -> None:
     os.umask(0o077)
     with contextlib.suppress(OSError):
         os.chmod(Path.home() / ".mitmproxy" / "wireguard.conf", 0o600)
+
+
+async def _wait_for_tunnel_report(
+    tunnel: Tunnel, host_ip: str, wg_port: int, stop: asyncio.Event
+) -> None:
+    report_task = asyncio.create_task(asyncio.to_thread(report_tunnel, tunnel, host_ip, wg_port))
+    stop_task = asyncio.create_task(stop.wait())
+    done, pending = await asyncio.wait(
+        {report_task, stop_task},
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    for t in pending:
+        t.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    if report_task in done:
+        report_task.result()
 
 
 async def _run_daemon(args: argparse.Namespace) -> None:
@@ -989,20 +1006,7 @@ async def _run_daemon(args: argparse.Namespace) -> None:
         )
         if not args.no_http and not stop.is_set():
             host_ip = args.local_ip or local_ip_towards("1.1.1.1")
-            report_task = asyncio.create_task(
-                asyncio.to_thread(report_tunnel, tunnel, host_ip, args.wg_port)
-            )
-            stop_task = asyncio.create_task(stop.wait())
-            done, pending = await asyncio.wait(
-                {report_task, stop_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            if report_task in done:
-                report_task.result()
+            await _wait_for_tunnel_report(tunnel, host_ip, args.wg_port, stop)
         if not stop.is_set():
             await stop.wait()
     except KeyboardInterrupt:
@@ -1647,12 +1651,7 @@ async def amain(args: argparse.Namespace) -> None:
         master_task.add_done_callback(lambda _task: stop.set())
         # In a thread: it waits for adb, and senders can connect already.
         tunnel = Tunnel(args.tunnel, args.tunnel_ip, args.adb_serial)
-        reporting = asyncio.create_task(
-            asyncio.to_thread(report_tunnel, tunnel, host_ip, args.wg_port)
-        )
-        stopping = asyncio.create_task(stop.wait())
-        await asyncio.wait({reporting, stopping}, return_when=asyncio.FIRST_COMPLETED)
-        stopping.cancel()
+        await _wait_for_tunnel_report(tunnel, host_ip, args.wg_port, stop)
 
     print(f'\nReady. Cast to "{friendly_name}" from your sender. Ctrl-C to stop.\n')
 

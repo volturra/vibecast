@@ -180,8 +180,8 @@ class ManifestAuthBundle:
         self._lock = threading.Lock()
         current = self._activate(load())
         # The certificate in use and the one before it: connections opened just before
-        # a switch still need their own signature. Replaced as a whole, so that readers
-        # need no lock.
+        # a switch still need their own signature. Replace the tuple atomically so
+        # readers need no lock.
         self._identities = (current, current)
         self._loaded_at = time.time()
 
@@ -256,6 +256,7 @@ class ExternalAuthBundle:
         self._token_file = token_file
         self._timeout = timeout
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         identity = self._fetch_identity_with_retry()
         # As in ManifestAuthBundle.
         self._identities = (identity, identity)
@@ -380,11 +381,16 @@ class ExternalAuthBundle:
 
     def refresh(self) -> None:
         """Re-fetch ``/identity`` and swap in a fresh TLS context if changed."""
-        identity = self._fetch_identity_with_retry()
-        with self._lock:
-            current = self._identities[0]
-            if (identity.cert_der, identity.key_pem) != (current.cert_der, current.key_pem):
-                self._identities = (identity, current)
+        # Serialize refreshes so a slow fetch cannot revert a newer rotation.
+        with self._refresh_lock:
+            identity = self._fetch_identity_with_retry()
+            with self._lock:
+                current = self._identities[0]
+                if (identity.cert_der, identity.key_pem) != (
+                    current.cert_der,
+                    current.key_pem,
+                ):
+                    self._identities = (identity, current)
 
     def sign_challenge(self, challenge_payload: bytes, ssl_ctx: ssl.SSLContext | None) -> bytes:
         """Have ``POST /sign`` answer a Cast ``AuthChallenge`` payload for the certificate

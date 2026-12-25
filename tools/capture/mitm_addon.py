@@ -334,7 +334,7 @@ def _stream_non_textual_headers(flow: Any) -> None:
 
 
 def _print_http_flow(request: Any, response: Any) -> None:
-    # Without the path, which can hold access tokens: this can go to the system journal.
+    # Omit the path because it can hold access tokens and reach the system journal.
     method = sanitize_console(request.method)
     host = sanitize_console(request.pretty_host)
     print(f"  http  {method:<6} [{response.status_code}]  {host}", flush=True)

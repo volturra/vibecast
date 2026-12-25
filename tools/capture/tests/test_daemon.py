@@ -3326,5 +3326,65 @@ class TestCastPayloadDecodingAndConnectDowngrade(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestWave1Regressions(unittest.TestCase):
+    def test_rotation_cap_probe_receiver_status_does_not_cancel_idle_close(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                shadow = dm.ShadowConfig(name="onn", upstream="10.0.30.40")
+                tracker = dm.SessionTracker(shadow, Path(tmp), idle_timeout=10.0)
+                tracker._can_rotate = lambda: False  # type: ignore[method-assign]
+                tracker.on_connect(1, "10.0.10.50:12345")
+                tracker.cast_record(
+                    1,
+                    "sender_to_device",
+                    "sender-0",
+                    "receiver-0",
+                    dm.RECEIVER_NAMESPACE,
+                    "string",
+                    {"type": "LAUNCH", "appId": "APP1"},
+                )
+                tracker.cast_record(
+                    1,
+                    "device_to_sender",
+                    "receiver-0",
+                    "sender-0",
+                    dm.RECEIVER_NAMESPACE,
+                    "string",
+                    {
+                        "type": "RECEIVER_STATUS",
+                        "status": {"applications": [{"appId": "APP1", "sessionId": "s1"}]},
+                    },
+                )
+                tracker.cast_record(
+                    1,
+                    "sender_to_device",
+                    "sender-0",
+                    "receiver-0",
+                    dm.RECEIVER_NAMESPACE,
+                    "string",
+                    {"type": "STOP", "sessionId": "s1"},
+                )
+                self.assertIsNotNone(tracker._idle_handle)
+                tracker.on_connect(99, "10.0.10.99:54321")
+                tracker.cast_record(
+                    99,
+                    "device_to_sender",
+                    "receiver-0",
+                    "sender-99",
+                    dm.RECEIVER_NAMESPACE,
+                    "string",
+                    {
+                        "type": "RECEIVER_STATUS",
+                        "status": {"applications": [{"appId": "APP2", "sessionId": "s2"}]},
+                    },
+                )
+                self.assertNotIn(99, tracker._session_conn_ids)
+                self.assertIsNotNone(tracker._idle_handle)
+                tracker.close_active()
+                await tracker.wait_pending_merges()
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

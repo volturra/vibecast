@@ -527,5 +527,57 @@ class TestExternalAuth(unittest.TestCase):
                     signer.stop()
 
 
+class TestExternalAuthRefreshSerialization(unittest.TestCase):
+    def test_concurrent_refresh_is_serialized(self) -> None:
+        key_pem, cert1_pem, cert1_der = _make_key_and_cert("c1")
+        _, cert2_pem, cert2_der = _make_key_and_cert("c2")
+        ctx1 = mock.MagicMock()
+        id1 = auth._SignerIdentity(ssl_ctx=ctx1, cert_der=cert1_der, key_pem=key_pem)
+        id2 = auth._SignerIdentity(ssl_ctx=ctx1, cert_der=cert2_der, key_pem=key_pem)
+        bundle = object.__new__(auth.ExternalAuthBundle)
+        bundle._lock = threading.Lock()
+        bundle._refresh_lock = threading.Lock()
+        bundle._identities = (id1, id1)
+        bundle._checked_at = 0.0
+
+        entered = threading.Event()
+        release = threading.Event()
+        second_started = threading.Event()
+        active = 0
+        max_active = 0
+        calls = 0
+        count_lock = threading.Lock()
+
+        def fake_fetch() -> auth._SignerIdentity:
+            nonlocal active, max_active, calls
+            with count_lock:
+                calls += 1
+                my_call = calls
+                active += 1
+                max_active = max(max_active, active)
+            if my_call == 1:
+                entered.set()
+                release.wait(timeout=5)
+            else:
+                second_started.set()
+            with count_lock:
+                active -= 1
+            return id2
+
+        bundle._fetch_identity_with_retry = fake_fetch  # type: ignore[method-assign]
+        t1 = threading.Thread(target=bundle.refresh)
+        t2 = threading.Thread(target=bundle.refresh)
+        t1.start()
+        self.assertTrue(entered.wait(timeout=5))
+        t2.start()
+        self.assertFalse(second_started.wait(timeout=0.05))
+        release.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertTrue(second_started.is_set())
+        self.assertEqual(max_active, 1)
+        self.assertIs(bundle._identities[0], id2)
+
+
 if __name__ == "__main__":
     unittest.main()

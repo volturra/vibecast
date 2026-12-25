@@ -450,6 +450,7 @@ class PlaybackCallbackTests(unittest.TestCase):
             ("x.nrg", "video/mp4"),
             ("x%2estrm", "video/mp4"),
             ("x.strm;a/b.mp4", "video/mp4"),
+            ("x.strm%3Ba/b.mp4", "video/mp4"),
             ("x.strm", "application/vnd.ms-sstr+xml"),
         ):
             started, _reason = svc._start_stream(
@@ -680,16 +681,18 @@ class PlaybackCallbackTests(unittest.TestCase):
         self.assertEqual([r for r in svc.reports if r["type"] == "error"], [])
         self.assertEqual(svc._newest_url, "http://a.example/b.mpd")
 
-    def _load_with_slow_check(self, svc, stream=None):
+    def _load_with_slow_check(self, svc, stream=None, *, wait_started=False):
         """Load a stream whose check for inputstream.adaptive takes until the
         returned function is called. Pass it one result for each check that runs."""
         svc._config.rewrite_loopback_urls = True
         svc._config.host = "10.0.0.9"
         answer = queue.Queue()
+        started = threading.Event()
         svc.checks = []
 
         def check(*args):
             svc.checks.append(args)
+            started.set()
             return answer.get(timeout=5)
 
         svc._ensure_inputstream = check
@@ -705,6 +708,8 @@ class PlaybackCallbackTests(unittest.TestCase):
             }
         )
         svc._tick()
+        if wait_started:
+            self.assertTrue(started.wait(timeout=5))
 
         def finish(*results):
             for result in results:
@@ -767,7 +772,9 @@ class PlaybackCallbackTests(unittest.TestCase):
         svc = self._make_service(is_paused=False)
         svc._player.play = lambda **_kwargs: None
         finish_check = self._load_with_slow_check(
-            svc, {"url": "http://a.example/b.mpd", "drm": self.WIDEVINE}
+            svc,
+            {"url": "http://a.example/b.mpd", "drm": self.WIDEVINE},
+            wait_started=True,
         )
         for load_id in (3, 4, 5):
             self._queue_load(
@@ -787,7 +794,9 @@ class PlaybackCallbackTests(unittest.TestCase):
         user_answers = threading.Event()
         self.addCleanup(user_answers.set)
         finish_check = self._load_with_slow_check(
-            svc, {"url": "http://a.example/b.mpd", "drm": self.WIDEVINE}
+            svc,
+            {"url": "http://a.example/b.mpd", "drm": self.WIDEVINE},
+            wait_started=True,
         )
         svc._ensure_inputstream = lambda _protocol, drm: not drm or user_answers.wait(5)
         self._queue_load(svc, {"url": "http://a.example/c.mpd"})
@@ -1287,6 +1296,38 @@ class PlaybackCallbackTests(unittest.TestCase):
         self.assertEqual(svc._active_load_id, 3)
         self.assertEqual(svc._opened_replaced_items, 0)
         self.assertEqual([r for r in svc.reports if r["type"] == "error"], [])
+
+    def test_stop_during_inputstream_check_preserves_interrupted_item_stop(self):
+        svc = self._make_service(is_paused=False)
+        svc._active_session_id = "s1"
+        svc._active_load_id = 1
+        svc._opening_items = 1
+        svc._player.isPlaying = lambda: False
+        svc._player.stop = lambda: svc._player.calls.append(("stop",))
+        svc._ensure_inputstream = lambda *_args: True
+        svc._rebase_bridge_url = lambda url, _sid: url
+        svc._check_inputstream = lambda *_args: setattr(svc, "_inputstream_check", object())
+        with mock.patch.object(xbmcgui, "ListItem", mock.MagicMock(), create=True):
+            svc._handle_load(
+                {
+                    "sessionId": "s2",
+                    "loadId": 2,
+                    "media": {"streams": [{"url": "http://a.example/2.mpd"}]},
+                }
+            )
+            svc.reports.clear()
+            svc._handle_stop({"sessionId": "s2"})
+        self.assertEqual(svc._expected_stop_session_id, "s1")
+        self.assertEqual(
+            [(r["sessionId"], r.get("playerState"), r.get("idleReason")) for r in svc.reports if r["type"] == "state"],
+            [("s2", "IDLE", "CANCELLED")],
+        )
+        svc.reports.clear()
+        svc.on_playback_stopped()
+        self.assertEqual(
+            [(r["sessionId"], r.get("playerState"), r.get("idleReason")) for r in svc.reports if r["type"] == "state"],
+            [("s1", "IDLE", "INTERRUPTED")],
+        )
 
 
 if __name__ == "__main__":

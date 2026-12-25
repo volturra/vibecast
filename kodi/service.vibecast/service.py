@@ -117,9 +117,9 @@ def _url_host(host: str) -> str:
 
 
 def _is_kodi_playlist(url: str) -> bool:
-    # Kodi ends the file name at any ";" too.
-    parts = urlsplit(url).path.split(";")
-    return any(unquote(part).lower().endswith(PLAYLIST_ENDINGS) for part in parts)
+    # Kodi ends the file name at any ";" too; unquote first so "%3B" is caught.
+    parts = unquote(urlsplit(url).path).split(";")
+    return any(part.lower().endswith(PLAYLIST_ENDINGS) for part in parts)
 
 
 COMMAND_TICK_SECONDS = 0.1
@@ -622,8 +622,8 @@ class VibecastService:
         # socket whose first frame isn't a valid `register`, so a failed send
         # means the connection is unusable: close it and let the loop reconnect
         # rather than marking it connected and sending reports into the void.
-        ws.sock.settimeout(None)
         try:
+            ws.sock.settimeout(None)
             ws.send(json.dumps(self._build_register_frame(), separators=(",", ":")))
         except (AttributeError, OSError, websocket.WebSocketException) as exc:
             # AttributeError: the socket closed during the call.
@@ -1188,9 +1188,7 @@ class VibecastService:
             return
 
         with self._state_lock:
-            preparing = (
-                self._inputstream_check is not None and self._opening_items == 0
-            )
+            preparing = self._inputstream_check is not None
             # Kodi is still ending an item of the session that this one interrupted.
             other_ends = preparing and self._expected_stop_session_id not in (
                 None,
