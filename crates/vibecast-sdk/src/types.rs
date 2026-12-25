@@ -359,6 +359,11 @@ pub struct PlaybackState {
     pub idle_reason: Option<IdleReason>,
     /// Current playback rate multiplier (0.0 when not actively playing).
     pub playback_rate: f64,
+    /// Whether the receiver has just dropped this media, after a `STOP` or a
+    /// failed load, and now holds none. It keeps media that ended by itself or
+    /// was stopped at the player. The ending of media that such a load had
+    /// interrupted comes just before, with this `false` and at position 0.
+    pub media_dropped: bool,
 }
 
 /// The receiver's output volume, reported to apps via `on_volume_update`.

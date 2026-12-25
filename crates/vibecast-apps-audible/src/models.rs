@@ -209,6 +209,8 @@ pub struct ContentLicense {
     #[serde(default)]
     pub license_response: Option<String>,
     #[serde(default)]
+    pub license_response_type: Option<String>,
+    #[serde(default)]
     pub status_code: Option<String>,
     #[serde(default)]
     pub certificate: Option<String>,
@@ -238,6 +240,7 @@ impl fmt::Debug for ContentLicense {
             .field("drm_type", &self.drm_type)
             .field("has_license_id", &self.license_id.is_some())
             .field("has_license_response", &self.license_response.is_some())
+            .field("license_response_type", &self.license_response_type)
             .field("status_code", &self.status_code)
             .field("has_certificate", &self.certificate.is_some())
             .field("has_acr", &self.acr.is_some())

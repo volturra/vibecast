@@ -1719,11 +1719,14 @@ impl DeviceHub {
                     duration: None,
                     idle_reason: Some(IdleReason::Cancelled),
                     playback_rate: 0.0,
+                    media_dropped: false,
                 },
             );
         }
         if let Some(session) = self.sessions.get(session_id) {
-            self.push_playback_update(session_id, playback_state(&session.coordinator));
+            let mut state = playback_state(&session.coordinator);
+            state.media_dropped = true;
+            self.push_playback_update(session_id, state);
         }
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.coordinator.current_media = None;
@@ -2888,6 +2891,7 @@ fn playback_state(coordinator: &Coordinator) -> PlaybackState {
         duration: coordinator.current_media.as_ref().and_then(|m| m.duration),
         idle_reason: coordinator.idle_reason,
         playback_rate: coordinator.effective_playback_rate(),
+        media_dropped: false,
     }
 }
 

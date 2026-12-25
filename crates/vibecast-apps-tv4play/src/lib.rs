@@ -246,8 +246,10 @@ impl AppSession for Tv4Session {
             let Some(media) = &guard.media else {
                 return;
             };
-            if state.content_id.is_some() && state.content_id != media.content_id {
-                // A late report about the asset before this one.
+            let names_other = state.content_id.is_some() && state.content_id != media.content_id;
+            if names_other && !state.media_dropped {
+                // A late report about the asset before this one. A stop or a failed
+                // load counts whatever it names, as this asset may never have played.
                 return;
             }
             let progress = progress(media, Some(&state));
@@ -1014,6 +1016,7 @@ mod tests {
                     duration: Some(120.0),
                     idle_reason: None,
                     playback_rate: 1.0,
+                    media_dropped: false,
                 },
             )
             .await;
@@ -1149,6 +1152,8 @@ mod tests {
             current_time,
             duration: Some(duration),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         }
     }
 
@@ -1532,6 +1537,32 @@ mod tests {
         let recorder = RecordingSender::default();
         session.on_sender_connected(&joined(&recorder), "s").await;
         assert!(sent(&recorder, "assetId").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_load_ends_an_asset_that_never_played() {
+        let (server, _account) = Account::start(false).await;
+        let session = session(&server, None);
+        let asset = load("asset", Some(json!({"accessToken": "access-1"})));
+        session
+            .resolve_media(&quiet_context(), &asset)
+            .await
+            .unwrap();
+        // It was replaced while it was being prepared, by one that failed.
+        for (media_dropped, joining_hears) in [(false, 1), (true, 0)] {
+            let failed = PlaybackState {
+                content_id: Some("another".into()),
+                player_state: PlayerState::Idle,
+                idle_reason: Some(IdleReason::Error),
+                media_dropped,
+                ..playing(0.0, 0.0)
+            };
+            session.on_playback_update(&quiet_context(), failed).await;
+            let recorder = RecordingSender::default();
+            let joined = context(Arc::new(recorder.clone()));
+            session.on_sender_connected(&joined, "s").await;
+            assert_eq!(sent(&recorder, "assetId").len(), joining_hears);
+        }
     }
 
     #[tokio::test]

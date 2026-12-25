@@ -1239,6 +1239,7 @@ mod tests {
                     duration: Some(2535.48),
                     idle_reason: None,
                     playback_rate: 1.0,
+                    media_dropped: false,
                 },
             )
             .await;
@@ -2093,6 +2094,8 @@ mod tests {
             current_time: 5.0,
             duration: Some(60.0),
             idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
         };
         session.on_playback_update(&ctx, paused).await;
         setup(&session, &ctx, &server.uri(), "user-1").await;

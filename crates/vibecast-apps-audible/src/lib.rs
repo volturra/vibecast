@@ -809,6 +809,10 @@ impl AppSession for AudibleSession {
         let (lph, stats, new_title, deferred) = {
             let mut state = self.state.lock().await;
             if state.is_catalog_sample {
+                if update.idle_reason.is_some() {
+                    // Of the book that the sample replaced.
+                    state.previous_license = None;
+                }
                 return;
             }
             let Some(book) = state.active_book.as_mut() else {
@@ -2320,43 +2324,44 @@ mod tests {
             .await;
         let ctx = context(true);
         let session = launch_session(&server, &ctx).await;
-        // Two senders play the same title, so both loads have one license URL.
-        let request = load_request("B09ABC1234", Some(json!({"asin": "B09ABC1234"})), None);
-        let mut license_url = String::new();
-        for _ in 0..2 {
-            let media = session.resolve_media(&ctx, &request).await.unwrap();
-            license_url = media.streams[0].drm.as_ref().unwrap().license_url.clone();
+        let book = load_request("B09ABC1234", Some(json!({"asin": "B09ABC1234"})), None);
+        // Another sender plays the same title, which has the same license URL.
+        let sample = load_request("https://cdn.example/sample.mp3", None, None);
+        for replacement in [&book, &sample] {
+            let media = session.resolve_media(&ctx, &book).await.unwrap();
+            let license_url = media.streams[0].drm.as_ref().unwrap().license_url.clone();
+            let media = session.resolve_media(&ctx, replacement).await.unwrap();
+            let stopped = PlaybackState {
+                content_id: media.content_id,
+                player_state: PlayerState::Idle,
+                current_time: 0.0,
+                duration: None,
+                idle_reason: Some(IdleReason::Cancelled),
+                playback_rate: 0.0,
+                media_dropped: true,
+            };
+            session.on_playback_update(&ctx, stopped).await;
+            let license = LicenseRequest {
+                session_id: "sess-1".into(),
+                body: b"challenge".to_vec(),
+                content_type: "application/octet-stream".into(),
+                route_id: Some("r0".into()),
+                headers: HeaderMap::new(),
+            };
+            let route = LicenseRoute {
+                route_id: "r0".into(),
+                system: DrmSystem::Widevine,
+                upstream_url: license_url,
+                headers: HeaderMap::new(),
+            };
+            let forwarder = RecordingForwarder {
+                called: AtomicBool::new(false),
+            };
+            let response = session
+                .resolve_license(&ctx, license, route, &forwarder)
+                .await;
+            assert_eq!(response.status, 409);
         }
-        let stopped = PlaybackState {
-            content_id: Some("B09ABC1234".into()),
-            player_state: PlayerState::Idle,
-            current_time: 0.0,
-            duration: None,
-            idle_reason: Some(IdleReason::Cancelled),
-            playback_rate: 0.0,
-            media_dropped: true,
-        };
-        session.on_playback_update(&ctx, stopped).await;
-        let license = LicenseRequest {
-            session_id: "sess-1".into(),
-            body: b"challenge".to_vec(),
-            content_type: "application/octet-stream".into(),
-            route_id: Some("r0".into()),
-            headers: HeaderMap::new(),
-        };
-        let route = LicenseRoute {
-            route_id: "r0".into(),
-            system: DrmSystem::Widevine,
-            upstream_url: license_url,
-            headers: HeaderMap::new(),
-        };
-        let forwarder = RecordingForwarder {
-            called: AtomicBool::new(false),
-        };
-        let response = session
-            .resolve_license(&ctx, license, route, &forwarder)
-            .await;
-        assert_eq!(response.status, 409);
     }
 
     #[tokio::test]
