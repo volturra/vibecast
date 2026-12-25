@@ -1,66 +1,9 @@
 import json
-import sys
 import types
 import unittest
-from pathlib import Path
 
-
-ADDON_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ADDON_ROOT))
-
-STUBBED_MODULES = ("xbmc", "xbmcaddon", "xbmcgui", "xbmcvfs", "websocket", "settings_ui")
-missing = object()
-original_modules = {name: sys.modules.get(name, missing) for name in STUBBED_MODULES}
-
-
-class Player:
-    def __init__(self):
-        pass
-
-
-class Monitor:
-    def __init__(self):
-        pass
-
-
-xbmc = types.ModuleType("xbmc")
-xbmc.LOGINFO = 1
-xbmc.LOGDEBUG = 0
-xbmc.LOGERROR = 3
-xbmc.Player = Player
-xbmc.Monitor = Monitor
-xbmc.log = lambda *_args, **_kwargs: None
-sys.modules["xbmc"] = xbmc
-
-xbmcaddon = types.ModuleType("xbmcaddon")
-xbmcaddon.Addon = object
-sys.modules["xbmcaddon"] = xbmcaddon
-
-xbmcgui = types.ModuleType("xbmcgui")
-xbmcgui.NOTIFICATION_INFO = 1
-xbmcgui.NOTIFICATION_WARNING = 2
-sys.modules["xbmcgui"] = xbmcgui
-
-xbmcvfs = types.ModuleType("xbmcvfs")
-sys.modules["xbmcvfs"] = xbmcvfs
-
-websocket = types.ModuleType("websocket")
-websocket.WebSocketApp = object
-websocket.WebSocketException = Exception
-sys.modules["websocket"] = websocket
-
-settings_ui = types.ModuleType("settings_ui")
-settings_ui.AppSettingsDialog = object
-sys.modules["settings_ui"] = settings_ui
-
+from kodi_stubs import xbmcaddon
 from service import VibecastService
-import service as service_mod
-
-for module_name, original in original_modules.items():
-    if original is missing:
-        sys.modules.pop(module_name, None)
-    else:
-        sys.modules[module_name] = original
 
 
 class FakeListItem:
@@ -80,16 +23,21 @@ class DrmConfigTests(unittest.TestCase):
         return service
 
     def test_uses_drm_legacy_without_server_certificate(self):
-        service = self._make_service()
-        item = FakeListItem()
-        ok, err = service._configure_drm(
-            item,
-            {
-                "system": "com.widevine.alpha",
-                "licenseUrl": "https://lic.example/wv",
-                "headers": {"X-Test": "1"},
-            },
-        )
+        original_addon = self._with_isa_version("22.1.5")
+        try:
+            service = self._make_service()
+            item = FakeListItem()
+            ok, err = service._configure_drm(
+                item,
+                {
+                    "system": "com.widevine.alpha",
+                    "licenseUrl": "https://lic.example/wv",
+                    "headers": {"X-Test": "1"},
+                },
+                "s1",
+            )
+        finally:
+            xbmcaddon.Addon = original_addon
         self.assertTrue(ok)
         self.assertEqual(err, "")
         self.assertEqual(
@@ -109,8 +57,8 @@ class DrmConfigTests(unittest.TestCase):
                     raise version_or_exc
                 return version_or_exc
 
-        original_addon = service_mod.xbmcaddon.Addon
-        service_mod.xbmcaddon.Addon = FakeAddon
+        original_addon = xbmcaddon.Addon
+        xbmcaddon.Addon = FakeAddon
         return original_addon
 
     def test_uses_drm_json_with_server_certificate_on_isa_22_1_5(self):
@@ -127,9 +75,10 @@ class DrmConfigTests(unittest.TestCase):
                     "serverCertificate": "Y2VydA==",
                     "audioRobustness": ["HW_SECURE_CRYPTO"],
                 },
+                "s1",
             )
         finally:
-            service_mod.xbmcaddon.Addon = original_addon
+            xbmcaddon.Addon = original_addon
         self.assertTrue(ok)
         self.assertEqual(err, "")
         self.assertNotIn("inputstream.adaptive.drm_legacy", item.properties)
@@ -148,8 +97,34 @@ class DrmConfigTests(unittest.TestCase):
             },
         )
 
+    def test_the_drm_json_license_url_is_one_this_device_can_reach(self):
+        original_addon = self._with_isa_version("22.1.5")
+        try:
+            service = self._make_service()
+            service._config = types.SimpleNamespace(
+                rewrite_loopback_urls=True, host="tv.local", port=8010, use_tls=False
+            )
+            item = FakeListItem()
+            ok, _ = service._configure_drm(
+                item,
+                {
+                    "system": "com.widevine.alpha",
+                    "licenseUrl": "http://127.0.0.1:8010/license/s1-2?a=1|b",
+                    "serverCertificate": "Y2VydA==",
+                },
+                "s1",
+            )
+        finally:
+            xbmcaddon.Addon = original_addon
+        self.assertTrue(ok)
+        parsed = json.loads(item.properties["inputstream.adaptive.drm"])
+        self.assertEqual(
+            parsed["com.widevine.alpha"]["license"]["server_url"],
+            "http://tv.local:8010/license/s1-2?a=1%7Cb",
+        )
+
     def test_uses_drm_legacy_and_server_certificate_on_kodi_21(self):
-        for version in ("21.5.9", RuntimeError("addon missing")):
+        for version in ("21.5.9", "22.1.4", RuntimeError("addon missing")):
             original_addon = self._with_isa_version(version)
             try:
                 service = self._make_service()
@@ -163,9 +138,10 @@ class DrmConfigTests(unittest.TestCase):
                         "serverCertificate": "Y2VydA==",
                         "audioRobustness": ["HW_SECURE_CRYPTO"],
                     },
+                    "s1",
                 )
             finally:
-                service_mod.xbmcaddon.Addon = original_addon
+                xbmcaddon.Addon = original_addon
             self.assertTrue(ok)
             self.assertEqual(err, "")
             self.assertNotIn("inputstream.adaptive.drm", item.properties)

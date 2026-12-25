@@ -339,7 +339,15 @@ class PlaybackCallbackTests(unittest.TestCase):
                 "https://tv.local:443/license/s1-2?route=r0",
             ),
             ("http://127.0.0.1:9000/a.mp4", "http://tv.local:9000/a.mp4"),
+            (
+                f"http://192.168.1.10:8010/media/{'0a' * 16}/b0?v=1",
+                f"https://tv.local:443/media/{'0a' * 16}/b0?v=1",
+            ),
             ("https://cdn.example/media/other/b0", "https://cdn.example/media/other/b0"),
+            (
+                f"https://cdn.example/media/{'0a' * 16}/v.mp4",
+                f"https://cdn.example/media/{'0a' * 16}/v.mp4",
+            ),
         ):
             self.assertEqual(svc._rebase_bridge_url(url, "s1"), expected)
 
@@ -1178,6 +1186,9 @@ class PlaybackCallbackTests(unittest.TestCase):
         svc._player.isPlaying = lambda: True
         svc._player.play = lambda **_kwargs: None
         svc._ensure_inputstream = lambda *_args: True
+        svc._check_inputstream = lambda sid, stream, *_: svc._start_stream(
+            sid, stream, inputstream_ready=True
+        )
         svc._rebase_bridge_url = lambda url, _sid: url
         media = {
             "streams": [
@@ -1197,11 +1208,14 @@ class PlaybackCallbackTests(unittest.TestCase):
 
     def test_identical_direct_url_does_not_match_replaced_item_on_av_started(self):
         svc = self._make_service(is_paused=False)
-        svc.enqueue_volume_changed = lambda: None
+        svc.enqueue_volume_report = lambda: None
         svc._player.isPlaying = lambda: False
         svc._active_session_id = None
         svc._player.play = lambda **_kwargs: None
         svc._ensure_inputstream = lambda *_args: True
+        svc._check_inputstream = lambda sid, stream, *_: svc._start_stream(
+            sid, stream, inputstream_ready=True
+        )
         svc._rebase_bridge_url = lambda url, _sid: url
         direct_url = "http://cdn.example/same.mpd"
         media = {"streams": [{"url": direct_url}]}
