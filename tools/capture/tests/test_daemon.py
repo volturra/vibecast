@@ -2836,7 +2836,7 @@ class TestCapturedInput(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(dm.asyncio, "shield", finish_then_cancel):
                 with self.assertRaises(asyncio.CancelledError):
                     await runtime.start()
-            self.assertTrue(stopped.is_set())
+            self.assertTrue(await asyncio.to_thread(stopped.wait, 5.0))
             await daemon.stop()
 
     async def test_flows_are_kept_only_while_a_shadow_records_http(self) -> None:
