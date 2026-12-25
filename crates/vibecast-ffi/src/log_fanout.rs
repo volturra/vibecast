@@ -167,7 +167,7 @@ fn dispatch() {
                 }
             }
         }
-        // This may be the last reference and run foreign code, so not under the lock.
+        // Drop outside the lock: releasing the last reference may run foreign code.
         drop(sink);
         entries = QUEUE.entries.lock().expect("log queue mutex poisoned");
     }

@@ -8,9 +8,10 @@
 //! manager also owns the single certificate-rotation loop, hot-swapping every
 //! live receiver on rotation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -169,11 +170,19 @@ struct RetireResult {
     done_tx: Option<watch::Sender<bool>>,
 }
 
+/// Coordinates cancellation of a queued spawn against entering `spawn_receiver`
+/// so superseded waiting spawns exit immediately without chaining on `player_barrier`.
+const SPAWN_WAITING: u8 = 0;
+const SPAWN_STARTING: u8 = 1;
+const SPAWN_CANCELLED: u8 = 2;
+
 struct PendingSpawn {
     spawn_id: u64,
     epoch: u64,
     is_inproc: bool,
     cancel: CancellationToken,
+    start_state: Arc<AtomicU8>,
+    prev_barrier: Option<watch::Receiver<bool>>,
     disconnect_acks: Vec<oneshot::Sender<()>>,
     done_tx: Option<watch::Sender<bool>>,
 }
@@ -296,8 +305,8 @@ impl RotationState {
         error: &(dyn std::error::Error + 'static),
     ) {
         let failure = format!("{what}: {}", error_chain(error));
-        // It may fail in the same ways until a restart, so report each only once, and
-        // no more than a few if their texts keep changing.
+        // A persistent error repeats until restart, so report each distinct message
+        // once, capped at `MAX_REPORTED_FAILURES`.
         if self.reported.len() >= MAX_REPORTED_FAILURES || self.reported.contains(&failure) {
             tracing::debug!("{failure}");
         } else {
@@ -375,6 +384,8 @@ pub(crate) struct PlayerManager {
     ws_slots: Arc<Semaphore>,
     next_spawn_id: u64,
     last_ws_epoch: HashMap<String, u64>,
+    /// In-process sink ids waiting for `events` to drain before forgetting `last_ws_epoch`.
+    deferred_forget: HashSet<String>,
     /// App sign-in cookies per player id, kept across reconnects.
     cookie_jars: HashMap<String, Arc<reqwest::cookie::Jar>>,
     retiring_players: HashMap<String, usize>,
@@ -404,6 +415,7 @@ impl PlayerManager {
             ws_slots: Arc::new(Semaphore::new(MAX_WS_RECEIVERS)),
             next_spawn_id: 1,
             last_ws_epoch: HashMap::new(),
+            deferred_forget: HashSet::new(),
             cookie_jars: HashMap::new(),
             retiring_players: HashMap::new(),
             player_barrier: HashMap::new(),
@@ -516,10 +528,10 @@ impl PlayerManager {
                     self.apply_fetched_crl(crl);
                 }
                 Some(res) = self.retire_rx.recv() => {
-                    self.on_retired(res);
+                    self.on_retired(res, !events.is_empty());
                 }
                 Some(outcome) = self.spawn_rx.recv() => {
-                    self.on_spawn_done(outcome);
+                    self.on_spawn_done(outcome, !events.is_empty());
                 }
                 event = events.recv() => match event {
                     Some(PlayerEvent::Registered {
@@ -582,6 +594,12 @@ impl PlayerManager {
                     }
                 },
             }
+            if events.is_empty() && !self.deferred_forget.is_empty() {
+                let ids: Vec<String> = self.deferred_forget.drain().collect();
+                for id in ids {
+                    self.forget_player_if_idle(&id);
+                }
+            }
         }
 
         if let Some(task) = rot.refresh_task.take() {
@@ -605,10 +623,10 @@ impl PlayerManager {
                     if let Some(ack) = outcome.inproc_ack.take() {
                         let _ = ack.send(Err(PlatformError::Stopped));
                     }
-                    self.on_spawn_done(outcome);
+                    self.on_spawn_done(outcome, false);
                 }
                 Some(res) = self.retire_rx.recv() => {
-                    self.on_retired(res);
+                    self.on_retired(res, !events.is_empty());
                 }
             }
         }
@@ -689,10 +707,24 @@ impl PlayerManager {
             self.last_ws_epoch.insert(player_id.clone(), epoch);
         }
 
-        // If replacing an in-flight spawn for the same player, supersede it but
-        // keep its completion barrier and disconnect acks.
+        // If replacing an in-flight spawn for the same player, supersede it. If it
+        // has not entered `spawn_receiver`, inherit its `prev_barrier` so cancelled
+        // waiting spawns never build a serial chain on `player_barrier`.
+        let mut inherited_barrier = None;
         if let Some(old) = self.pending_spawns.remove(&player_id) {
             old.cancel.cancel();
+            if old
+                .start_state
+                .compare_exchange(
+                    SPAWN_WAITING,
+                    SPAWN_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                inherited_barrier = Some(old.prev_barrier.clone());
+            }
             self.superseded_spawns.insert(old.spawn_id, old);
         }
 
@@ -700,9 +732,11 @@ impl PlayerManager {
         // asynchronously without stalling unrelated players on the mailbox.
         if let Some(existing) = self.receivers.remove(&player_id) {
             self.spawn_retire(player_id.clone(), existing, None);
+            inherited_barrier = None;
         }
 
-        let wait_prev = self.player_barrier.get(&player_id).cloned();
+        let wait_prev =
+            inherited_barrier.unwrap_or_else(|| self.player_barrier.get(&player_id).cloned());
         let (done_tx, done_rx) = watch::channel(false);
         self.player_barrier.insert(player_id.clone(), done_rx);
 
@@ -710,6 +744,7 @@ impl PlayerManager {
         self.next_spawn_id = self.next_spawn_id.wrapping_add(1);
         self.active_spawns += 1;
         let cancel = CancellationToken::new();
+        let start_state = Arc::new(AtomicU8::new(SPAWN_WAITING));
         self.pending_spawns.insert(
             player_id.clone(),
             PendingSpawn {
@@ -717,6 +752,8 @@ impl PlayerManager {
                 epoch,
                 is_inproc,
                 cancel: cancel.clone(),
+                start_state: start_state.clone(),
+                prev_barrier: wait_prev.clone(),
                 disconnect_acks: Vec::new(),
                 done_tx: Some(done_tx),
             },
@@ -796,24 +833,30 @@ impl PlayerManager {
                 () = cancel.cancelled() => None,
                 slot = may_start => Some(slot),
             };
-            let result = match slot {
-                Some(slot) => match params {
+            let committed = slot.is_some()
+                && start_state
+                    .compare_exchange(
+                        SPAWN_WAITING,
+                        SPAWN_STARTING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok();
+            let result = if committed {
+                match params {
                     Ok(params) => spawn_receiver(params)
                         .await
                         .map(|instance| SlottedReceiver {
                             instance,
-                            _slot: slot,
+                            _slot: slot.flatten(),
                         })
                         .map_err(PlatformError::from),
                     Err(error) => Err(error),
-                },
-                None => {
-                    drop(params);
-                    // This outcome lets the next spawn for the player start, so it
-                    // must wait for the receiver before this one too.
-                    wait_done(wait_prev).await;
-                    Err(PlatformError::InvalidRegistration(CANCELLED))
                 }
+            } else {
+                drop(params);
+                drop(slot);
+                Err(PlatformError::InvalidRegistration(CANCELLED))
             };
             if let Some(outcome) = guard.outcome.as_mut() {
                 outcome.result = result;
@@ -831,6 +874,7 @@ impl PlayerManager {
         inproc_ack: Option<oneshot::Sender<Result<(), PlatformError>>>,
         disconnect_acks: Vec<oneshot::Sender<()>>,
         done_tx: Option<watch::Sender<bool>>,
+        defer_inproc_forget: bool,
     ) {
         if is_inproc {
             self.config.bridge.release_inproc_player(player_id, epoch);
@@ -844,18 +888,29 @@ impl PlayerManager {
         if let Some(tx) = done_tx {
             let _ = tx.send(true);
         }
-        self.forget_player_if_idle(player_id);
+        self.forget_or_defer(player_id, is_inproc, defer_inproc_forget);
     }
 
-    fn on_retired(&mut self, res: RetireResult) {
+    fn forget_or_defer(&mut self, player_id: &str, is_inproc: bool, defer_inproc_forget: bool) {
+        if is_inproc && defer_inproc_forget {
+            // Keep `last_ws_epoch` until queued WebSocket events drain so a
+            // pre-watermark `Registered` event cannot revive after sink release.
+            self.deferred_forget.insert(player_id.to_string());
+        } else {
+            self.forget_player_if_idle(player_id);
+        }
+    }
+
+    fn on_retired(&mut self, res: RetireResult, defer_inproc_forget: bool) {
         let player_id = res.player_id.clone();
+        let release_inproc = res.release_inproc;
         finish_retire(
             &self.config.bridge,
             self.config.observer.as_ref(),
             &mut self.retiring_players,
             res,
         );
-        self.forget_player_if_idle(&player_id);
+        self.forget_or_defer(&player_id, release_inproc, defer_inproc_forget);
     }
 
     /// Drop the bookkeeping of a player that has no receiver, so that clients
@@ -877,7 +932,7 @@ impl PlayerManager {
         }
     }
 
-    fn on_spawn_done(&mut self, outcome: SpawnOutcome) {
+    fn on_spawn_done(&mut self, outcome: SpawnOutcome, defer_inproc_forget: bool) {
         self.active_spawns = self.active_spawns.saturating_sub(1);
         let SpawnOutcome {
             player_id,
@@ -929,6 +984,7 @@ impl PlayerManager {
                         inproc_ack,
                         disconnect_acks,
                         done_tx,
+                        defer_inproc_forget,
                     );
                 }
             }
@@ -949,6 +1005,7 @@ impl PlayerManager {
                     inproc_ack,
                     disconnect_acks,
                     done_tx,
+                    defer_inproc_forget,
                 );
                 return;
             }
@@ -1003,8 +1060,25 @@ impl PlayerManager {
         if let Some(pending) = self.pending_spawns.get_mut(player_id) {
             if !pending.cancel.is_cancelled() && pending.epoch == epoch {
                 pending.cancel.cancel();
+                let prev = if pending
+                    .start_state
+                    .compare_exchange(
+                        SPAWN_WAITING,
+                        SPAWN_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    pending.prev_barrier.clone()
+                } else {
+                    None
+                };
                 if let Some(tx) = ack {
                     pending.disconnect_acks.push(tx);
+                }
+                if let Some(prev) = prev {
+                    self.player_barrier.insert(player_id.to_string(), prev);
                 }
                 return;
             }
@@ -1741,7 +1815,7 @@ pub(crate) mod tests {
         for _ in 0..20 {
             let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
             assert!(outcome.result.is_err());
-            manager.on_spawn_done(outcome);
+            manager.on_spawn_done(outcome, false);
         }
         assert_eq!(manager.active_spawns, 0);
         assert!(manager.pending_spawns.is_empty());
@@ -1753,14 +1827,82 @@ pub(crate) mod tests {
         drop(others);
         register(&mut manager, registered("p2", 21).await);
         let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
-        manager.on_spawn_done(outcome);
+        manager.on_spawn_done(outcome, false);
         assert_eq!(manager.ws_slots.available_permits(), MAX_WS_RECEIVERS - 1);
         manager.on_disconnected("p2", 21, None);
         let retired = soon(manager.retire_rx.recv()).await.unwrap();
-        manager.on_retired(retired);
+        manager.on_retired(retired, false);
         assert_eq!(manager.ws_slots.available_permits(), MAX_WS_RECEIVERS);
         assert!(manager.last_ws_epoch.is_empty());
         assert!(manager.player_barrier.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deferred_inproc_forget_keeps_ws_watermark_and_superseded_waiting_spawn_exits_fast() {
+        let mut manager = test_manager(&valid_test_bundle(), no_rotation(), None).await;
+        // Simulate an in-process retirement while WS events are still queued.
+        manager.last_ws_epoch.insert("p1".into(), 6);
+        let res = RetireResult {
+            player_id: "p1".into(),
+            epoch: 10,
+            release_inproc: true,
+            notify_observer: false,
+            acks: Vec::new(),
+            done_tx: None,
+        };
+        manager.on_retired(res, true);
+        assert_eq!(manager.last_ws_epoch.get("p1"), Some(&6));
+        assert!(manager.deferred_forget.contains("p1"));
+        assert!(!PlayerManager::can_accept_registration(
+            &manager.receivers,
+            &manager.pending_spawns,
+            &manager.last_ws_epoch,
+            "p1",
+            false,
+            5,
+        ));
+        manager.deferred_forget.clear();
+        manager.forget_player_if_idle("p1");
+        assert!(manager.last_ws_epoch.is_empty());
+
+        // A superseded waiting spawn exits immediately without waiting for `player_barrier`.
+        let (blocker_tx, blocker_rx) = watch::channel(false);
+        manager.player_barrier.insert("p2".into(), blocker_rx);
+        register(&mut manager, registered("p2", 1).await);
+        register(&mut manager, registered("p2", 2).await);
+        let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
+        assert_eq!(outcome.epoch, 1);
+        assert!(matches!(
+            outcome.result,
+            Err(PlatformError::InvalidRegistration(CANCELLED))
+        ));
+        // Clean up blocker so the second spawn can finish.
+        let _ = blocker_tx.send(true);
+        manager.on_spawn_done(outcome, false);
+        let outcome2 = soon(manager.spawn_rx.recv()).await.unwrap();
+        assert_eq!(outcome2.epoch, 2);
+        manager.on_spawn_done(outcome2, false);
+        manager.on_disconnected("p2", 2, None);
+        let retired = soon(manager.retire_rx.recv()).await.unwrap();
+        manager.on_retired(retired, false);
+
+        // Failed/cancelled in-process spawn also defers forgetting `last_ws_epoch`.
+        manager.last_ws_epoch.insert("p3".into(), 6);
+        manager.cleanup_failed_spawn(
+            "p3",
+            11,
+            true,
+            PlatformError::StartAborted,
+            None,
+            Vec::new(),
+            None,
+            true,
+        );
+        assert_eq!(manager.last_ws_epoch.get("p3"), Some(&6));
+        assert!(manager.deferred_forget.contains("p3"));
+        manager.deferred_forget.clear();
+        manager.forget_player_if_idle("p3");
+        assert!(manager.last_ws_epoch.is_empty());
     }
 
     #[tokio::test]
@@ -1830,7 +1972,7 @@ pub(crate) mod tests {
         let mut manager = test_manager(&valid_test_bundle(), no_rotation(), None).await;
         register(&mut manager, registered("a", 2).await);
         let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
-        manager.on_spawn_done(outcome);
+        manager.on_spawn_done(outcome, false);
         manager.on_disconnected("a", 1, None);
         assert!(manager.receivers.contains_key("a"));
         manager.on_disconnected("a", 2, None);
@@ -1873,7 +2015,7 @@ pub(crate) mod tests {
         register(&mut manager, registered("p1", 100).await);
         assert_eq!(manager.active_spawns, 1);
         let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
-        manager.on_spawn_done(outcome);
+        manager.on_spawn_done(outcome, false);
         ack_rx.await.unwrap().unwrap();
         register(&mut manager, registered("p1", 101).await);
         assert_eq!(manager.active_spawns, 0);
@@ -1894,7 +2036,7 @@ pub(crate) mod tests {
             let error = outcome.result.as_ref().err().unwrap();
             std::error::Error::source(error).unwrap().to_string()
         };
-        manager.on_spawn_done(outcome);
+        manager.on_spawn_done(outcome, false);
         let calls = recorder.calls();
         assert_eq!(calls.len(), 1);
         assert!(calls[0].starts_with("error p1"), "{calls:?}");
@@ -2037,14 +2179,14 @@ pub(crate) mod tests {
         let mut manager = test_manager(&initial, no_rotation(), None).await;
         register(&mut manager, registered("live", 1).await);
         let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
-        manager.on_spawn_done(outcome);
+        manager.on_spawn_done(outcome, false);
         let live = manager.receivers["live"].receiver.instance.cast_port;
         assert_eq!(served_certificate(live).await, initial.peer_cert_der);
 
         register(&mut manager, registered("starting", 2).await);
         let started = soon(manager.spawn_rx.recv()).await.unwrap();
         manager.apply_rotated_bundle(&rotated).unwrap();
-        manager.on_spawn_done(started);
+        manager.on_spawn_done(started, false);
         let starting = manager.receivers["starting"].receiver.instance.cast_port;
         for port in [live, starting] {
             assert_eq!(served_certificate(port).await, rotated.peer_cert_der);

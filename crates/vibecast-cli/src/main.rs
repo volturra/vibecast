@@ -218,12 +218,23 @@ fn apply_cli_overrides(args: &Args, config: &mut Config) -> anyhow::Result<()> {
     if args.auth_allow_cert_mismatch {
         config.auth.allow_cert_mismatch = true;
     }
-    let has_external_flag = args.auth_url.is_some()
-        || args.auth_tls_key.is_some()
-        || args.auth_token_file.is_some()
-        || args.auth_allow_cert_mismatch;
+    let cli_auth = vibecast_platform::AuthConfig {
+        provider: AuthProviderKind::Manifest,
+        url: args.auth_url.clone(),
+        tls_key: config
+            .auth
+            .tls_key
+            .clone()
+            .filter(|_| args.auth_tls_key.is_some()),
+        token_file: config
+            .auth
+            .token_file
+            .clone()
+            .filter(|_| args.auth_token_file.is_some()),
+        allow_cert_mismatch: args.auth_allow_cert_mismatch,
+    };
     anyhow::ensure!(
-        !has_external_flag || config.auth.provider == AuthProviderKind::External,
+        !cli_auth.has_external_fields() || config.auth.provider == AuthProviderKind::External,
         "--auth-url, --auth-tls-key, --auth-token-file and --auth-allow-cert-mismatch \
          need --auth-provider external"
     );
@@ -324,6 +335,15 @@ mod tests {
         let mut external = Config::default();
         external.auth.provider = AuthProviderKind::External;
         apply_cli_overrides(&args, &mut external).unwrap();
+
+        // Overriding a config file that has `[auth] url = ...` back to manifest stays allowed.
+        let manifest_args =
+            Args::try_parse_from(["vibecast", "--auth-provider", "manifest"]).unwrap();
+        let mut from_toml = Config::default();
+        from_toml.auth.provider = AuthProviderKind::External;
+        from_toml.auth.url = Some("http://127.0.0.1:8011".to_string());
+        apply_cli_overrides(&manifest_args, &mut from_toml).unwrap();
+        assert_eq!(from_toml.auth.provider, AuthProviderKind::Manifest);
     }
 
     #[test]

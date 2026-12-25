@@ -169,8 +169,8 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for CallbackError {
 ///
 /// Callbacks run on the receiver's own threads and hold up its work, so they must
 /// return quickly. `ReceiverHandle::stop` and `start` behave differently inside
-/// one; see there. Release the handle outside of callbacks only, and call
-/// `stop` first: the release waits only a second for a callback that still runs.
+/// one; see there. Release the handle only outside callbacks, and call `stop`
+/// first; dropping the handle waits at most 1 s for an in-flight callback.
 #[uniffi::export(with_foreign)]
 pub trait ReceiverObserver: Send + Sync {
     /// A player registered and its receiver bound ports; register `cast_port` and
@@ -298,10 +298,10 @@ impl ReceiverHandle {
     /// returns, so do not call `start` on another thread before. (`is_running` in
     /// turn waits for a `start` in progress.)
     ///
-    /// Inside an observer callback this returns at once and the server stops after
-    /// the callback: the stop has to wait for the callback to return. The port may
-    /// stay in use for a short time. Releasing the handle during that time, which must be
-    /// done outside the callback, cuts the stop short.
+    /// Inside an observer callback, `stop` returns immediately and schedules
+    /// shutdown after the callback returns; ports stay in use until shutdown
+    /// finishes. Dropping the handle during that window (outside any callback)
+    /// aborts the pending shutdown.
     fn stop(&self) {
         let running = self.running.lock().expect("running mutex poisoned").take();
         if let Some(running) = running {
@@ -324,11 +324,11 @@ impl ReceiverHandle {
     /// Register the sink receiving mirrored log lines, or `None` to
     /// unregister (the default). The sink receives the same formatted lines
     /// the platform log receives (logcat on Android), one call per event, on
-    /// the fan-out dispatcher thread. Without a sink, lines are dropped; if the
-    /// sink cannot keep up, the oldest lines are dropped. At most one sink is
-    /// active per process: a later call replaces the previous one, and a sink
-    /// that keeps failing is unregistered. `None`
-    /// leaves a sink alone that another handle has registered since.
+    /// the fan-out dispatcher thread. Without a sink, the fan-out drops events;
+    /// if the sink cannot keep up, it drops the oldest events. At most one sink
+    /// is active per process: a later call replaces the previous one, and a sink
+    /// that keeps failing is unregistered. `None` does not unregister a sink
+    /// that another handle registered afterward.
     fn set_log_sink(&self, sink: Option<Arc<dyn LogSink>>) {
         let mut own = self.log_sink.lock().expect("log sink mutex poisoned");
         let displaced = match &sink {

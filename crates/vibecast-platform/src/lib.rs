@@ -247,6 +247,7 @@ struct ShutdownState {
     shutdown: CancellationToken,
     manager: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     bridge: Arc<PlayerBridge>,
+    data_dir_lock: tokio::sync::Mutex<Option<std::fs::File>>,
     done: tokio::sync::OnceCell<()>,
 }
 
@@ -266,8 +267,8 @@ pub struct RunningReceiver {
     /// Player-bridge port actually serving (players connect here to register).
     pub player_port: u16,
     /// Best-effort LAN IP at the start. Without [`PlatformInputs::local_ip`], each new
-    /// receiver detects its own. Senders are told the address they used instead, where
-    /// the connection has a usable one.
+    /// receiver detects its own. Senders receive the address they connected to
+    /// when the connection provides a usable one.
     pub local_ip: String,
 }
 
@@ -465,6 +466,8 @@ impl RunningReceiver {
                 let _ =
                     tokio::time::timeout(Duration::from_secs(5), self.shutdown_state.bridge.stop())
                         .await;
+                // Release `server.lock` only after both the orchestrator and bridge stop.
+                drop(self.shutdown_state.data_dir_lock.lock().await.take());
             })
             .await;
     }
@@ -494,12 +497,14 @@ pub async fn run(
     let model = config.device.model.clone();
     let bind_host = config.network.bind_host.clone();
     let dir_for_init = data_dir.clone();
-    let installation_id = tokio::task::spawn_blocking(move || {
+    let (installation_id, data_dir_lock) = tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir_for_init).map_err(|source| PlatformError::StateWrite {
             path: dir_for_init.clone(),
             source,
         })?;
-        load_or_create_installation_id(&dir_for_init)
+        let lock = lock_data_dir(&dir_for_init);
+        let id = load_or_create_installation_id(&dir_for_init)?;
+        Ok::<_, PlatformError>((id, lock))
     })
     .await??;
 
@@ -536,7 +541,6 @@ pub async fn run(
             .map(|app| app.manifest.settings.clone())
             .collect(),
     )?;
-    let data_dir_lock = lock_data_dir(&data_dir);
     let settings = SettingsService::new(
         catalog,
         Arc::new(FileSettingsPersistence::new(data_dir.join(SETTINGS_FILE))),
@@ -608,14 +612,12 @@ pub async fn run(
     let shutdown = CancellationToken::new();
     let manager = PlayerManager::new(manager_config, bundle);
     let manager_done = manager.run(events_rx, inproc_rx, shutdown.clone());
-    let manager_task = tokio::spawn(async move {
-        manager_done.await;
-        drop(data_dir_lock);
-    });
+    let manager_task = tokio::spawn(manager_done);
     let shutdown_state = Arc::new(ShutdownState {
         shutdown,
         manager: tokio::sync::Mutex::new(Some(manager_task)),
         bridge: bridge.clone(),
+        data_dir_lock: tokio::sync::Mutex::new(data_dir_lock),
         done: tokio::sync::OnceCell::new(),
     });
 
@@ -641,12 +643,7 @@ async fn build_identity_provider(
     }
     match config.auth.provider {
         AuthProviderKind::Manifest => {
-            let auth = &config.auth;
-            if auth.url.is_some()
-                || auth.tls_key.is_some()
-                || auth.token_file.is_some()
-                || auth.allow_cert_mismatch
-            {
+            if config.auth.has_external_fields() {
                 tracing::warn!("the external auth settings need `auth.provider = \"external\"`");
             }
             auth::warn_if_permissive_secret_file(certs_path, "certificate manifest").await;
@@ -847,32 +844,71 @@ fn read_concurrently_created_installation_id(path: &Path) -> Result<uuid::Uuid, 
     // The winning process creates the file before writing its UUID. Wait up to 2 s
     // for that write: a loaded machine can deschedule the winner in between.
     for _ in 0..100 {
-        let value = std::fs::read_to_string(path).map_err(|source| PlatformError::StateRead {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let value = match std::fs::read_to_string(path) {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return create_installation_id(path);
+            }
+            Err(source) => {
+                return Err(PlatformError::StateRead {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
         if let Ok(id) = uuid::Uuid::parse_str(value.trim()) {
             return Ok(id);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let value = std::fs::read_to_string(path).map_err(|source| PlatformError::StateRead {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if is_blank(&value) {
-        // Its creator died before the write, so no receiver has used an id yet.
-        match std::fs::remove_file(path) {
-            // Another process that waited as well may have been faster.
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(PlatformError::StateWrite {
-                    path: path.to_path_buf(),
-                    source: error,
-                });
-            }
-            _ => {}
+    // Re-open and lock in place instead of unlinking so concurrent waiters never
+    // delete a freshly written valid id or diverge on separate UUIDs.
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return create_installation_id(path);
         }
-        return create_installation_id(path);
+        Err(source) => {
+            return Err(PlatformError::StateRead {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    #[cfg(unix)]
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).map_err(|source| {
+        PlatformError::StateWrite {
+            path: path.to_path_buf(),
+            source: source.into(),
+        }
+    })?;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| PlatformError::StateRead {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut value = String::new();
+    file.read_to_string(&mut value)
+        .map_err(|source| PlatformError::StateRead {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if is_blank(&value) {
+        let id = uuid::Uuid::new_v4();
+        file.set_len(0)
+            .and_then(|()| file.seek(SeekFrom::Start(0)).map(|_| ()))
+            .and_then(|()| file.write_all(id.to_string().as_bytes()))
+            .and_then(|()| file.sync_all())
+            .map_err(|source| PlatformError::StateWrite {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        return Ok(id);
     }
     parse_installation_id(path, &value)
 }
@@ -1907,5 +1943,46 @@ mod tests {
         assert_eq!(app.manifest.app_key, "audible");
         assert_eq!(app.manifest.display_name, "Audible");
         assert!(app.manifest.namespaces.is_empty());
+    }
+
+    #[test]
+    fn concurrent_blank_installation_id_recovery_agrees_on_one_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibecast-blank-id-concurrent-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(INSTALLATION_ID_FILE), "").unwrap();
+        let path_a = dir.clone();
+        let path_b = dir.clone();
+        let a = std::thread::spawn(move || load_or_create_installation_id(&path_a));
+        let b = std::thread::spawn(move || load_or_create_installation_id(&path_b));
+        let id_a = a.join().unwrap().unwrap();
+        let id_b = b.join().unwrap().unwrap();
+        assert_eq!(id_a, id_b);
+        let persisted = std::fs::read_to_string(dir.join(INSTALLATION_ID_FILE)).unwrap();
+        assert_eq!(persisted.trim(), id_a.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blank_installation_id_removed_during_wait_is_recreated() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibecast-blank-id-removed-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id_path = dir.join(INSTALLATION_ID_FILE);
+        std::fs::write(&id_path, "").unwrap();
+        let remover_path = id_path.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = std::fs::remove_file(remover_path);
+        });
+        let id = load_or_create_installation_id(&dir).unwrap();
+        remover.join().unwrap();
+        let persisted = std::fs::read_to_string(&id_path).unwrap();
+        assert_eq!(persisted.trim(), id.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

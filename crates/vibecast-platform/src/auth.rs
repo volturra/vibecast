@@ -107,7 +107,7 @@ pub struct ExternalAuthConfig {
     /// Loopback HTTP base URL (e.g. `http://127.0.0.1:8011`).
     pub url: String,
     /// Local PEM private-key file paired with the bridge's TLS cert. Required unless
-    /// the bridge sends `tls_key_pem`; accepting that needs a bearer token.
+    /// the bridge sends `tls_key_pem`, which requires a bearer token.
     pub tls_key: Option<PathBuf>,
     /// Optional path to a bearer token file, re-read before every `/sign` request
     /// and identity refresh.

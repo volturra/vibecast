@@ -96,14 +96,25 @@ pub struct AuthConfig {
     /// Loopback HTTP base URL for `provider = "external"` (e.g. `http://127.0.0.1:8011`).
     pub url: Option<String>,
     /// Local PEM private-key path matching the external TLS cert (relative paths
-    /// resolve from the data dir). Required unless the bridge sends `tls_key_pem`,
-    /// as `vibecast-signer` does not; accepting that needs `token_file`.
+    /// resolve from the data dir). Required unless the bridge sends `tls_key_pem`
+    /// (`vibecast-signer` does not); accepting `tls_key_pem` requires `token_file`.
     pub tls_key: Option<String>,
     /// File holding the shared bearer token sent to the external bridge
     /// (relative paths resolve from the data dir).
     pub token_file: Option<String>,
     /// Allow signing when the receiver TLS cert differs from the signer's peer cert.
     pub allow_cert_mismatch: bool,
+}
+
+impl AuthConfig {
+    /// Whether any external-bridge option is set (requiring `provider = "external"`).
+    #[must_use]
+    pub fn has_external_fields(&self) -> bool {
+        self.url.is_some()
+            || self.tls_key.is_some()
+            || self.token_file.is_some()
+            || self.allow_cert_mismatch
+    }
 }
 
 /// `[device]` section.
@@ -123,9 +134,9 @@ pub struct DeviceConfig {
     /// Country code reported in eureka_info.
     pub country_code: String,
     /// Certificate bundle path (relative paths resolve from the data dir).
-    /// [`run`](crate::run) ignores this and reads
-    /// [`PlatformInputs::certs_path`](crate::PlatformInputs::certs_path), so a binding
-    /// that uses it must resolve it into that.
+    /// [`run`](crate::run) ignores this field and reads
+    /// [`PlatformInputs::certs_path`](crate::PlatformInputs::certs_path); bindings
+    /// that use `device.certs` must resolve it into `PlatformInputs::certs_path`.
     pub certs: String,
     /// Eureka device-capability flags (reused from the discovery crate).
     /// `display_supported` has no effect: the kind of each player decides it.
