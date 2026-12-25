@@ -54,17 +54,14 @@ pub enum ManifestKind {
 /// Infer the manifest kind from the content type and URL.
 #[must_use]
 pub fn infer_manifest_kind(content_type: Option<&str>, url: &str) -> ManifestKind {
-    let lowered_content_type = content_type.unwrap_or("").to_ascii_lowercase();
-    let lowered_path = Url::parse(url)
-        .map(|parsed| parsed.path().to_ascii_lowercase())
-        .unwrap_or_else(|_| url.to_ascii_lowercase());
+    let path = Url::parse(url)
+        .map(|parsed| parsed.path().to_owned())
+        .unwrap_or_else(|_| url.to_owned());
 
-    if lowered_content_type.contains("dash") || lowered_path.ends_with(".mpd") {
-        ManifestKind::Dash
-    } else if lowered_content_type.contains("mpegurl") || lowered_path.ends_with(".m3u8") {
-        ManifestKind::Hls
-    } else {
-        ManifestKind::Unknown
+    match vibecast_net::infer_manifest_token(content_type, &path) {
+        Some("dash") => ManifestKind::Dash,
+        Some("hls") => ManifestKind::Hls,
+        _ => ManifestKind::Unknown,
     }
 }
 

@@ -17,6 +17,7 @@ mod models;
 
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -303,6 +304,9 @@ struct TitlePlayback {
     /// What the sender supplied; identifies a repeated `Preload` or `LOAD`.
     sender: PreloadEnvelope,
     envelope: Arc<Refreshable<EnvelopeState>>,
+    /// Whether the most recent failed envelope refresh hit an auth rejection
+    /// (401), shared so concurrent waiters on `envelope` see the same cause.
+    envelope_auth_rejected: Arc<AtomicBool>,
     /// Sent with live/linear requests; stable until the sender supplies a
     /// different envelope or correlation id for the title.
     user_watch_session_id: String,
@@ -325,6 +329,7 @@ impl TitlePlayback {
                 correlation_id: sender.correlation_id.clone(),
                 expires_at: None,
             }),
+            envelope_auth_rejected: Arc::new(AtomicBool::new(false)),
             sender,
             user_watch_session_id: uuid::Uuid::new_v4().to_string(),
         }
@@ -517,6 +522,7 @@ impl PrimeState {
                 return Arc::new(TitlePlayback {
                     sender: supplied,
                     envelope: stored.envelope.clone(),
+                    envelope_auth_rejected: stored.envelope_auth_rejected.clone(),
                     user_watch_session_id: stored.user_watch_session_id.clone(),
                 });
             }
@@ -571,14 +577,20 @@ impl<'a> RequestCredentials<'a> {
     async fn replace_rejected(&mut self, error: &PrimeError) -> bool {
         if error.rejects_envelope() && !self.envelope_replaced {
             self.envelope_replaced = true;
-            // The envelope refresh needs an accepted token too.
-            return self.replace_envelope().await
-                || (self.replace_token().await && self.replace_envelope().await);
+            // Only refresh the token when the envelope refresh itself hit an auth error.
+            return match self.replace_envelope().await {
+                EnvelopeRefresh::Replaced => true,
+                EnvelopeRefresh::AuthRejected => {
+                    self.replace_token().await
+                        && matches!(self.replace_envelope().await, EnvelopeRefresh::Replaced)
+                }
+                EnvelopeRefresh::Failed => false,
+            };
         }
         error.rejects_token() && self.replace_token().await
     }
 
-    async fn replace_envelope(&mut self) -> bool {
+    async fn replace_envelope(&mut self) -> EnvelopeRefresh {
         let rejected = self.envelope.clone();
         let stale = move |envelope: &EnvelopeState| envelope.playback_envelope == rejected;
         let replaced = self
@@ -599,6 +611,13 @@ impl<'a> RequestCredentials<'a> {
         self.token = self.auth.tokens.current().access_token;
         replaced
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvelopeRefresh {
+    Replaced,
+    AuthRejected,
+    Failed,
 }
 
 /// The device a task runs for, and a channel that closes when it is done.
@@ -736,10 +755,19 @@ impl PrimeSession {
         identity: &LoadIdentity,
         title: &TitlePlayback,
         stale: impl Fn(&EnvelopeState) -> bool + Send + 'static,
-    ) -> bool {
+    ) -> EnvelopeRefresh {
         match self.fetch_envelope(token, identity, title) {
-            Some(fetch) => title.envelope.refresh(stale, fetch).await,
-            None => !stale(&title.envelope.current()),
+            Some(fetch) => {
+                if title.envelope.refresh(stale, fetch).await {
+                    EnvelopeRefresh::Replaced
+                } else if title.envelope_auth_rejected.load(Ordering::Acquire) {
+                    EnvelopeRefresh::AuthRejected
+                } else {
+                    EnvelopeRefresh::Failed
+                }
+            }
+            None if !stale(&title.envelope.current()) => EnvelopeRefresh::Replaced,
+            None => EnvelopeRefresh::Failed,
         }
     }
 
@@ -755,6 +783,7 @@ impl PrimeSession {
         title.envelope.current().correlation_id?;
         let api = self.base_api();
         let (token, identity) = (token.to_string(), identity.clone());
+        let auth_rejected = title.envelope_auth_rejected.clone();
         Some(move |envelope: EnvelopeState| -> BoxFuture<_> {
             Box::pin(async move {
                 let refreshed = api
@@ -766,8 +795,12 @@ impl PrimeSession {
                         envelope.correlation_id.as_deref().unwrap_or_default(),
                     )
                     .await
-                    .inspect_err(|error| tracing::warn!(%error, "prime envelope refresh failed"))
+                    .inspect_err(|error| {
+                        auth_rejected.store(error.rejects_token(), Ordering::Release);
+                        tracing::warn!(%error, "prime envelope refresh failed");
+                    })
                     .ok()?;
+                auth_rejected.store(false, Ordering::Release);
                 Some(EnvelopeState {
                     playback_envelope: refreshed.playback_envelope,
                     correlation_id: refreshed.correlation_id.or(envelope.correlation_id),
@@ -4305,6 +4338,96 @@ mod tests {
             ..PrimePlaybackResources::default()
         };
         assert_eq!(ordered_url_sets(&resources), ["u2", "u1"]);
+    }
+
+    #[tokio::test]
+    async fn envelope_refresh_non_auth_failure_does_not_refresh_token() {
+        for correlation_id in [Some("corr-1"), None] {
+            let server = MockServer::start().await;
+            let tags = "/playback/tags/getRefreshedPlaybackEnvelope";
+            mount_json(&server, tags, 500, json!({})).await;
+            let token = json!({"device_tokens": [{"actor_access_token": {"token": "fresh"}}]});
+            mount_json(&server, "/auth/token", 200, token).await;
+            let vod = "/playback/prs/GetVodPlaybackResources";
+            mount_json(&server, vod, 200, global_error("PlaybackEnvelope.Expired")).await;
+
+            let session = session(&server);
+            let auth = refreshable_auth("still-valid", Some(("account", "actor")), None);
+            session
+                .state
+                .lock()
+                .await
+                .store_account(account(None, auth));
+            session
+                .preload("title", "envelope-v1", correlation_id)
+                .await;
+            let request = load_request("title", StreamType::Buffered, None);
+            assert!(session
+                .resolve_media(&quiet_context(), &request)
+                .await
+                .is_err());
+
+            let requests = server.received_requests().await.unwrap();
+            assert!(
+                requests.iter().all(|r| r.url.path() != "/auth/token"),
+                "must not rotate token when correlation_id={correlation_id:?}"
+            );
+            if correlation_id.is_none() {
+                assert!(requests.iter().all(|r| r.url.path() != tags));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_envelope_and_token_rejection_recovers_both_callers() {
+        let server = MockServer::start().await;
+        let tags = "/playback/tags/getRefreshedPlaybackEnvelope";
+        let refreshed = tags_response("title", "envelope-v2", "corr-1");
+        Mock::given(method("POST"))
+            .and(path(tags))
+            .and(header("authorization", "Bearer fresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(refreshed))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(tags))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({}))
+                    .set_delay(Duration::from_millis(80)),
+            )
+            .mount(&server)
+            .await;
+        let token = json!({"device_tokens": [{"actor_access_token": {"token": "fresh"}}]});
+        mount_json(&server, "/auth/token", 200, token).await;
+        let vod = "/playback/prs/GetVodPlaybackResources";
+        let accepted = json!({"globalParameters": {"playbackEnvelope": "envelope-v2"}});
+        Mock::given(method("POST"))
+            .and(path(vod))
+            .and(body_partial_json(accepted))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vod_url_sets()))
+            .mount(&server)
+            .await;
+        mount_json(&server, vod, 200, global_error("PlaybackEnvelope.Expired")).await;
+
+        let session = session(&server);
+        let revoked = refreshable_auth("revoked", Some(("account", "actor")), None);
+        session
+            .state
+            .lock()
+            .await
+            .store_account(account(None, revoked));
+        session
+            .preload("title", "envelope-v1", Some("corr-1"))
+            .await;
+        let request = load_request("title", StreamType::Buffered, None);
+        let (ctx_a, ctx_b) = (quiet_context(), quiet_context());
+        let (a, b) = tokio::join!(
+            session.resolve_media(&ctx_a, &request),
+            session.resolve_media(&ctx_b, &request),
+        );
+        assert_eq!(a.unwrap().streams.len(), 2);
+        assert_eq!(b.unwrap().streams.len(), 2);
     }
 
     #[test]

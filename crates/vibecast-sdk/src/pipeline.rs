@@ -225,16 +225,21 @@ pub fn infer_container(content_type: &str) -> Option<&'static str> {
     }
 }
 
+/// Return `"dash"` or `"hls"` when `content_type` or `url_or_path` identifies an
+/// adaptive manifest, matching the proxy's classification rules.
+#[must_use]
+pub fn infer_manifest_token(content_type: Option<&str>, url_or_path: &str) -> Option<&'static str> {
+    let path = reqwest::Url::parse(url_or_path)
+        .map(|parsed| parsed.path().to_owned())
+        .unwrap_or_else(|_| url_or_path.to_owned());
+    vibecast_net::infer_manifest_token(content_type, &path)
+}
+
 /// Whether the receiver proxies `stream` as a manifest. It goes by the path of a
 /// URL too, because some apps give a playlist an audio type.
 fn is_manifest(stream: &PlaybackStream) -> bool {
-    let is_manifest_type = |mime: &str| matches!(infer_container(mime), Some("dash" | "hls"));
-    is_manifest_type(&stream.content_type)
-        || stream
-            .source
-            .as_url()
-            .and_then(mime_from_url_path)
-            .is_some_and(is_manifest_type)
+    let url = stream.source.as_url().unwrap_or("");
+    infer_manifest_token(Some(&stream.content_type), url).is_some()
 }
 
 /// Default negotiation stage: matches candidate streams to [`PlayerCapabilities`].

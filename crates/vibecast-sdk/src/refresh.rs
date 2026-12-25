@@ -28,6 +28,24 @@ pub struct Refreshable<T> {
     stalled_at: StdMutex<Option<Instant>>,
 }
 
+fn within_delay(at: Option<Instant>, now: Instant, delay: Duration) -> bool {
+    at.is_some_and(|at| now.saturating_duration_since(at) < delay)
+}
+
+enum FailureWindow {
+    Since(Instant),
+    Within(Duration),
+}
+
+impl FailureWindow {
+    fn blocks(&self, failed_at: Option<Instant>) -> bool {
+        match *self {
+            Self::Since(since) => failed_at.is_some_and(|at| at >= since),
+            Self::Within(delay) => within_delay(failed_at, Instant::now(), delay),
+        }
+    }
+}
+
 impl<T: Clone + Send + 'static> Refreshable<T> {
     /// Hold a credential.
     #[must_use]
@@ -64,7 +82,7 @@ impl<T: Clone + Send + 'static> Refreshable<T> {
     where
         F: Future<Output = Option<T>> + Send,
     {
-        self.refresh_unless_failed_since(Instant::now(), stale, fetch)
+        self.refresh_with_backoff(FailureWindow::Since(Instant::now()), stale, fetch)
             .await
     }
 
@@ -79,25 +97,28 @@ impl<T: Clone + Send + 'static> Refreshable<T> {
         F: Future<Output = Option<T>> + Send,
     {
         let now = Instant::now();
-        let since = now.checked_sub(EARLY_REFRESH_RETRY_DELAY).unwrap_or(now);
         let stalled_at = || {
             self.stalled_at
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
-        if stalled_at().is_some_and(|stalled_at| stalled_at >= since) {
+        if within_delay(*stalled_at(), now, EARLY_REFRESH_RETRY_DELAY) {
             return;
         }
-        let refresh = self.refresh_unless_failed_since(since, stale, fetch);
+        let refresh = self.refresh_with_backoff(
+            FailureWindow::Within(EARLY_REFRESH_RETRY_DELAY),
+            stale,
+            fetch,
+        );
         let result = tokio::time::timeout(EARLY_REFRESH_TIMEOUT, refresh).await;
         if result.is_err() {
-            *stalled_at() = Some(now);
+            *stalled_at() = Some(Instant::now());
         }
     }
 
-    async fn refresh_unless_failed_since<F>(
+    async fn refresh_with_backoff<F>(
         self: &Arc<Self>,
-        since: Instant,
+        window: FailureWindow,
         stale: impl Fn(&T) -> bool + Send + 'static,
         fetch: impl FnOnce(T) -> F + Send + 'static,
     ) -> bool
@@ -114,12 +135,17 @@ impl<T: Clone + Send + 'static> Refreshable<T> {
             if !stale(&current) {
                 return true;
             }
-            if failed_at.is_some_and(|failed_at| failed_at >= since) {
+            if window.blocks(*failed_at) {
                 return false;
             }
             match fetch(current).await {
                 Some(fresh) => {
                     *this.value() = fresh;
+                    *failed_at = None;
+                    *this
+                        .stalled_at
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = None;
                     true
                 }
                 None => {
@@ -144,6 +170,48 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn within_delay_handles_equal_and_elapsed_instants() {
+        let at = Instant::now();
+        assert!(within_delay(Some(at), at, EARLY_REFRESH_RETRY_DELAY));
+        assert!(within_delay(
+            Some(at),
+            at + Duration::from_secs(29),
+            EARLY_REFRESH_RETRY_DELAY
+        ));
+        assert!(!within_delay(
+            Some(at),
+            at + EARLY_REFRESH_RETRY_DELAY,
+            EARLY_REFRESH_RETRY_DELAY
+        ));
+        assert!(!within_delay(None, at, EARLY_REFRESH_RETRY_DELAY));
+    }
+
+    #[tokio::test]
+    async fn a_successful_refresh_clears_early_refresh_backoff() {
+        let credential = Refreshable::new("v1");
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetch = |result: Option<&'static str>| {
+            let fetches = fetches.clone();
+            move |_| async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                result
+            }
+        };
+        credential.refresh_early(|v| *v == "v1", fetch(None)).await;
+        *credential
+            .stalled_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        assert!(credential.refresh(|v| *v == "v1", fetch(Some("v2"))).await);
+        assert_eq!(credential.current(), "v2");
+        credential
+            .refresh_early(|v| *v == "v2", fetch(Some("v3")))
+            .await;
+        assert_eq!(credential.current(), "v3");
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+    }
 
     /// A failed early refresh is not repeated by the next request, but a
     /// rejected credential is always worth a try.

@@ -20,7 +20,10 @@ const IMAGE_DNS_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longer than the 5 s after which a system resolver usually asks its next server.
 const STREAM_DNS_TIMEOUT: Duration = Duration::from_secs(8);
 /// A lookup occupies a thread until the system resolver gives up, which may be long
-/// after our timeout. So artwork gets few, and streams are never short of them.
+/// after our timeout. Keep both pools bounded so slow or aborted loads cannot
+/// exhaust the blocking pool, and separate them so artwork cannot starve streams.
+const MAX_STREAM_LOOKUPS: usize = 32;
+static STREAM_LOOKUPS: Semaphore = Semaphore::const_new(MAX_STREAM_LOOKUPS);
 const MAX_IMAGE_LOOKUPS: usize = 16;
 static IMAGE_LOOKUPS: Semaphore = Semaphore::const_new(MAX_IMAGE_LOOKUPS);
 
@@ -82,15 +85,16 @@ async fn check_stream(
     } else {
         let parsed =
             validate_outbound_url(url, allow_loopback).map_err(OutboundDnsError::Refused)?;
-        let lookup = check_outbound_dns(&parsed, allow_loopback);
-        tokio::time::timeout(STREAM_DNS_TIMEOUT, lookup)
-            .await
-            .unwrap_or_else(|_| {
-                tracing::debug!("stream lookup timed out");
-                Err(OutboundDnsError::LookupFailed)
-            })?;
+        let checked =
+            bounded_dns_check(parsed, allow_loopback, &STREAM_LOOKUPS, STREAM_DNS_TIMEOUT)
+                .await
+                .inspect_err(|err| {
+                    if *err == OutboundDnsError::LookupFailed {
+                        tracing::debug!("stream lookup failed or timed out");
+                    }
+                })?;
         // As parsed for the check, so the player cannot read it differently.
-        *url = parsed.into();
+        *url = checked;
     }
     Ok(stream)
 }
@@ -111,13 +115,22 @@ async fn check_image(image: &MediaImage, allow_loopback: bool) -> Option<MediaIm
 
 async fn check_image_url(raw: &str, allow_loopback: bool) -> Result<String, OutboundDnsError> {
     let url = validate_outbound_url(raw, allow_loopback).map_err(OutboundDnsError::Refused)?;
+    bounded_dns_check(url, allow_loopback, &IMAGE_LOOKUPS, IMAGE_DNS_TIMEOUT).await
+}
+
+async fn bounded_dns_check(
+    url: reqwest::Url,
+    allow_loopback: bool,
+    lookups: &'static Semaphore,
+    wait: Duration,
+) -> Result<String, OutboundDnsError> {
     if url.domain().is_none() {
         return Ok(url.into());
     }
     let checked = url.clone();
     let lookup = async {
         // Wait here, so that a load that gives up also leaves the queue.
-        let permit = IMAGE_LOOKUPS.acquire().await.ok()?;
+        let permit = lookups.acquire().await.ok()?;
         // In a task of its own, which keeps the permit until the lookup really ends.
         let lookup = tokio::spawn(async move {
             let _permit = permit;
@@ -125,7 +138,7 @@ async fn check_image_url(raw: &str, allow_loopback: bool) -> Result<String, Outb
         });
         lookup.await.ok()
     };
-    match tokio::time::timeout(IMAGE_DNS_TIMEOUT, lookup).await {
+    match tokio::time::timeout(wait, lookup).await {
         Ok(Some(result)) => result.map(|()| checked.into()),
         _ => Err(OutboundDnsError::LookupFailed),
     }
@@ -234,5 +247,18 @@ mod tests {
         media.images = images.clone();
         check_media_urls(&mut media, false).await.unwrap();
         assert_eq!(media.images, images[2..MAX_IMAGES]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_lookup_times_out_when_pool_is_exhausted() {
+        static TEST_LOOKUPS: Semaphore = Semaphore::const_new(2);
+        let all = TEST_LOOKUPS.acquire_many(2).await;
+        let url = reqwest::Url::parse("https://stream.invalid/x.mp4").unwrap();
+        let error = bounded_dns_check(url, false, &TEST_LOOKUPS, STREAM_DNS_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(error, OutboundDnsError::LookupFailed);
+        drop(all);
+        assert_eq!(TEST_LOOKUPS.available_permits(), 2);
     }
 }

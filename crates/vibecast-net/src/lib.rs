@@ -131,6 +131,22 @@ fn is_valid_dns_label(label: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
+/// Return `"dash"` or `"hls"` when `content_type` or `path` identifies an
+/// adaptive manifest, matching the proxy's classification rules.
+#[must_use]
+pub fn infer_manifest_token(content_type: Option<&str>, path: &str) -> Option<&'static str> {
+    let lowered_content_type = content_type.unwrap_or("").to_ascii_lowercase();
+    let lowered_path = path.to_ascii_lowercase();
+
+    if lowered_content_type.contains("dash") || lowered_path.ends_with(".mpd") {
+        Some("dash")
+    } else if lowered_content_type.contains("mpegurl") || lowered_path.ends_with(".m3u8") {
+        Some("hls")
+    } else {
+        None
+    }
+}
+
 /// Append the parameters of `query` that `url` does not already carry, so a URL
 /// the CDN tokenized itself keeps its own token.
 #[must_use]

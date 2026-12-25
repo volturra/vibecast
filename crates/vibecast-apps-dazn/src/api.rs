@@ -8,7 +8,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use vibecast_sdk::{is_loopback_host_str, read_body_bounded};
+use vibecast_sdk::{is_loopback_host_str, read_body_bounded, validate_outbound_url};
 
 use crate::models::{
     MpxLicenseChallenge, MpxLicenseRequest, MpxLicenseResponse, PlaybackResponse, RefreshResponse,
@@ -135,6 +135,7 @@ impl Default for DaznApiConfig {
 pub struct DaznApi {
     client: reqwest::Client,
     config: DaznApiConfig,
+    allow_loopback: bool,
 }
 
 impl DaznApi {
@@ -144,6 +145,7 @@ impl DaznApi {
         Self {
             client,
             config: DaznApiConfig::default(),
+            allow_loopback: false,
         }
     }
 
@@ -151,7 +153,11 @@ impl DaznApi {
     #[cfg(test)]
     #[must_use]
     pub fn with_config(client: reqwest::Client, config: DaznApiConfig) -> Self {
-        Self { client, config }
+        Self {
+            client,
+            config,
+            allow_loopback: true,
+        }
     }
 
     /// Resolve an asset into CDN candidates, manifest URLs, and license URLs.
@@ -227,7 +233,7 @@ impl DaznApi {
         let mpx = jwt_claim(token, "mpx")
             .and_then(|value| value.as_str().map(str::to_string))
             .ok_or(DaznError::MissingField("mpx"))?;
-        let url = mpx_license_url(license_url, &mpx)?;
+        let url = mpx_license_url(license_url, &mpx, self.allow_loopback)?;
         let body = MpxLicenseRequest {
             get_widevine_license: MpxLicenseChallenge {
                 release_pid,
@@ -256,10 +262,16 @@ async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T
 }
 
 /// The MPX JSON endpoint for a `getWidevineLicense` URL, carrying `mpx` as the
-/// `token` query parameter. Refuses a URL that is neither https nor loopback, so
-/// the token never leaves this host in the clear.
-fn mpx_license_url(license_url: &str, mpx: &str) -> Result<reqwest::Url, DaznError> {
-    let mut url = reqwest::Url::parse(license_url).map_err(|_| DaznError::InvalidUrl)?;
+/// `token` query parameter. Validates the first-hop URL (honoring
+/// `allow_loopback`) and refuses cleartext HTTP for non-loopback hosts so the
+/// token never leaves this host in the clear.
+fn mpx_license_url(
+    license_url: &str,
+    mpx: &str,
+    allow_loopback: bool,
+) -> Result<reqwest::Url, DaznError> {
+    let mut url =
+        validate_outbound_url(license_url, allow_loopback).map_err(|_| DaznError::InvalidUrl)?;
     if url.scheme() != "https" && !url.host_str().is_some_and(is_loopback_host_str) {
         return Err(DaznError::InvalidUrl);
     }
@@ -309,18 +321,34 @@ mod tests {
 
     #[test]
     fn mpx_license_url_appends_an_encoded_token() {
-        let url = mpx_license_url("https://mpx.example/wv/getWidevineLicense", "a&b=c").unwrap();
+        let url =
+            mpx_license_url("https://mpx.example/wv/getWidevineLicense", "a&b=c", false).unwrap();
         assert_eq!(url.as_str(), "https://mpx.example/wv?token=a%26b%3Dc");
-        let url = mpx_license_url("https://mpx.example/getWidevineLicense?form=json", "t").unwrap();
+        let url = mpx_license_url(
+            "https://mpx.example/getWidevineLicense?form=json",
+            "t",
+            false,
+        )
+        .unwrap();
         assert_eq!(url.as_str(), "https://mpx.example/?form=json&token=t");
-        assert!(matches!(
-            mpx_license_url("not a url", "t"),
-            Err(DaznError::InvalidUrl)
-        ));
-        assert!(matches!(
-            mpx_license_url("http://mpx.example/getWidevineLicense", "t"),
-            Err(DaznError::InvalidUrl)
-        ));
+        let loopback =
+            mpx_license_url("http://127.0.0.1:8080/wv/getWidevineLicense", "t", true).unwrap();
+        assert_eq!(loopback.as_str(), "http://127.0.0.1:8080/wv?token=t");
+        for rejected in [
+            "not a url",
+            "http://mpx.example/getWidevineLicense",
+            "http://127.0.0.1:8080/wv/getWidevineLicense",
+            "https://169.254.169.254/wv/getWidevineLicense",
+            "https://user:pass@mpx.example/wv/getWidevineLicense",
+        ] {
+            assert!(
+                matches!(
+                    mpx_license_url(rejected, "t", false),
+                    Err(DaznError::InvalidUrl)
+                ),
+                "should reject {rejected}"
+            );
+        }
     }
 
     #[test]

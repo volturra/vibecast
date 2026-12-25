@@ -526,8 +526,8 @@ impl Session {
 struct HeldControls {
     playing: Option<bool>,
     position: Option<f64>,
-    /// The app hears of it when the load ends.
-    rate: Option<f64>,
+    /// The app hears of it when the load ends, bound to the requesting sender.
+    rate: Option<(f64, Option<(ConnectionHandle, String)>)>,
 }
 
 /// Construction parameters for the hub.
@@ -1639,10 +1639,15 @@ impl DeviceHub {
             }
         }
         tracing::debug!(session_id = %transport, request_id, rate, "SET_PLAYBACK_RATE");
+        let bound = self
+            .connections
+            .get(&conn_id)
+            .cloned()
+            .map(|handle| (handle, source.to_string()));
         let mut held = false;
         if let Some(session) = self.sessions.get_mut(transport) {
             if session.pending_load.is_some() {
-                session.held_controls.rate = Some(rate);
+                session.held_controls.rate = Some((rate, bound.clone()));
                 held = true;
                 if !active {
                     // The reply describes the media being loaded.
@@ -1652,7 +1657,7 @@ impl DeviceHub {
         }
         if !active {
             if !held {
-                self.notify_app_rate(transport, rate);
+                self.notify_app_rate(transport, rate, bound);
             }
             if let Some(session) = self.sessions.get(transport) {
                 let response = session.coordinator.status_response(request_id);
@@ -1671,7 +1676,7 @@ impl DeviceHub {
             rate,
         });
         // Also if it is held: the load may never get to deliver it.
-        self.notify_app_rate(transport, rate);
+        self.notify_app_rate(transport, rate, bound);
         self.notify_app(transport);
     }
 
@@ -1757,6 +1762,9 @@ impl DeviceHub {
         request_id: i64,
     ) {
         self.cancel_load(session_id).await;
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.held_controls = HeldControls::default();
+        }
         self.transition(session_id, requester, request_id, |coordinator| {
             coordinator.loading = false;
             coordinator.set_idle(Some(IdleReason::Cancelled));
@@ -1809,11 +1817,29 @@ impl DeviceHub {
         resolve: impl Future<Output = Result<PlaybackMedia, MediaResolveError>> + Send + 'static,
     ) {
         self.cancel_load(session_id).await;
+        let carried_rate = self.sessions.get_mut(session_id).and_then(|session| {
+            if session.coordinator.is_active() {
+                None
+            } else {
+                session.held_controls.rate.take()
+            }
+        });
+        let flush_rate = sender.as_ref().is_none_or(|s| s.playback_rate.is_some());
+        let preserved_rate = match carried_rate {
+            Some((rate, bound)) if flush_rate => {
+                self.notify_app_rate(session_id, rate, bound);
+                None
+            }
+            other => other,
+        };
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
         };
         session.load_id = session.next_load_id();
-        session.held_controls = HeldControls::default();
+        session.held_controls = HeldControls {
+            rate: preserved_rate,
+            ..HeldControls::default()
+        };
         let load_id = session.load_id;
         let key = load_key(session_id, load_id);
         let entered = Arc::new(AtomicBool::new(false));
@@ -2115,7 +2141,7 @@ impl DeviceHub {
         mut media: PlaybackMedia,
     ) {
         media.session_id = session_id.to_string();
-        let Some(session) = self.sessions.get(session_id) else {
+        let Some(session) = self.sessions.get_mut(session_id) else {
             return;
         };
         let media_session_id = session.coordinator.media_session_id;
@@ -2127,9 +2153,11 @@ impl DeviceHub {
         }
         // An app may copy a negative position from its sender.
         media.start_time = media.start_time.max(0.0);
-        let held_rate = session.held_controls.rate;
+        let held_rate = session.held_controls.rate.take();
         let playback_rate = if self.capabilities.playback_rate {
             held_rate
+                .as_ref()
+                .map(|(rate, _)| *rate)
                 .or(media
                     .playback_rate
                     .filter(|rate| is_valid_playback_rate(*rate)))
@@ -2203,8 +2231,8 @@ impl DeviceHub {
             self.command_player_volume(vec![session_id.to_string()])
                 .await;
         }
-        if let Some(rate) = held_rate {
-            self.notify_app_rate(session_id, rate);
+        if let Some((rate, bound)) = held_rate {
+            self.notify_app_rate(session_id, rate, bound);
         }
         self.notify_app(session_id);
     }
@@ -2301,8 +2329,8 @@ impl DeviceHub {
         })
         .await;
         self.drop_media(session_id);
-        if let Some(rate) = held_rate {
-            self.notify_app_rate(session_id, rate);
+        if let Some((rate, bound)) = held_rate {
+            self.notify_app_rate(session_id, rate, bound);
         }
     }
 
@@ -2750,13 +2778,18 @@ impl DeviceHub {
 
     /// Queue a sender's playback rate for the app. A later LOAD waits for it, like
     /// for a message.
-    fn notify_app_rate(&mut self, session_id: &str, rate: f64) {
+    fn notify_app_rate(
+        &mut self,
+        session_id: &str,
+        rate: f64,
+        bound: Option<(ConnectionHandle, String)>,
+    ) {
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.messages_received += 1;
         }
         if let Some(session) = self.sessions.get(session_id) {
             session.jobs.push(AppJob::PlaybackRateChanged {
-                ctx: self.callback_context(session, None),
+                ctx: self.callback_context(session, bound),
                 rate,
                 ticket: MessageTicket(session.messages_done.clone()),
             });

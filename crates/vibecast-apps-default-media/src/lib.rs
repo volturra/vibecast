@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use vibecast_sdk::{
-    base_mime, infer_container, normalize_stream_type, validate_outbound_url, AppContext,
-    AppManifest, AppProvider, AppSession, LaunchCredentials, LaunchError, LoadRequest,
+    base_mime, infer_container, infer_manifest_token, normalize_stream_type, validate_outbound_url,
+    AppContext, AppManifest, AppProvider, AppSession, LaunchCredentials, LaunchError, LoadRequest,
     MediaResolveError, PlaybackMedia, PlaybackStream,
 };
 
@@ -79,7 +79,7 @@ fn content_type_for(given: &str, path: &str) -> String {
         return inferred.unwrap_or_default().to_string();
     }
     // The receiver proxies a playlist URL as a playlist whatever its type says.
-    let is_playlist = |mime: &str| matches!(infer_container(mime), Some("hls" | "dash"));
+    let is_playlist = |mime: &str| infer_manifest_token(Some(mime), "").is_some();
     if let Some(playlist) = inferred.filter(|mime| is_playlist(mime) && !is_playlist(&base)) {
         return playlist.to_string();
     }
@@ -149,12 +149,19 @@ impl AppSession for DefaultMediaSession {
             vec![PlaybackStream::url(url.clone(), content_type)],
             normalize_stream_type(request.media.stream_type),
         );
-        media.content_id = if request.media.content_id.trim().is_empty() {
+        let requested_id = request.media.content_id.trim();
+        media.content_id = if requested_id.is_empty() || requested_id == raw_url {
             // Every sender sees the id, and the query may hold an access token.
             let mut id = url;
             id.set_query(None);
             id.set_fragment(None);
             Some(id.into())
+        } else if requested_id.contains("://") {
+            let id = requested_id
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(requested_id);
+            Some(id.to_string())
         } else {
             Some(request.media.content_id.clone())
         };
@@ -378,7 +385,14 @@ mod tests {
         // `contentUrl` wins, and its token stays out of the id all senders see.
         let mut request = req_with("", "", Vec::new());
         request.media.content_url = Some("https://93.184.216.34/a.mp3?token=1#t".into());
-        for (content_id, expected) in [("", "https://93.184.216.34/a.mp3"), ("ep-1", "ep-1")] {
+        for (content_id, expected) in [
+            ("", "https://93.184.216.34/a.mp3"),
+            ("ep-1", "ep-1"),
+            (
+                "https://93.184.216.34/other.mp3?token=secret#frag",
+                "https://93.184.216.34/other.mp3",
+            ),
+        ] {
             request.media.content_id = content_id.into();
             let media = session.resolve_media(&ctx, &request).await.unwrap();
             assert_eq!(
@@ -387,6 +401,24 @@ mod tests {
             );
             assert_eq!(media.content_id.as_deref(), Some(expected));
         }
+
+        // A signed URL passed in `contentId` without `contentUrl` strips query and fragment.
+        let signed = "https://93.184.216.34/track.mp3?token=secret#frag";
+        let media = session
+            .resolve_media(&ctx, &req_with(signed, "audio/mpeg", Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(media.streams[0].source.as_url(), Some(signed));
+        assert_eq!(
+            media.content_id.as_deref(),
+            Some("https://93.184.216.34/track.mp3")
+        );
+
+        // Non-standard DASH MIME types are preserved on `.m3u8` URLs, matching the proxy.
+        assert_eq!(
+            content_type_for("application/x-dash+xml", "/stream.m3u8"),
+            "application/x-dash+xml"
+        );
 
         let loopback_session = DefaultMedia::allowing_loopback()
             .launch(&ctx, LaunchCredentials::default())

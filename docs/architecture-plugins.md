@@ -42,7 +42,7 @@
 ## 2. Sources (`AppProvider` / `AppSession`)
 Sources resolve a Cast `LOAD` into canonical `PlaybackMedia` candidates without knowing what speaker or display will play them. Register additional sources at runtime with `PlatformInputs::extra_apps`.
 
-Built-in sources include `DefaultMedia` (`CC1AD845`, which blocks loopback, unspecified, and link-local/metadata URLs by default via `DefaultMedia::new()`, or allows loopback if `PlatformInputs::allow_loopback_proxy` is set), `YouTube`, `PrimeVideo`, `DAZN`, `SVT Play`, `TV4 Play`, `Viaplay`, `Spotify`, and `Audible`. Extra sources supplied via `PlatformInputs::extra_apps` can override built-in providers claiming the same `app_key` or `app_id`.
+Built-in sources include `DefaultMedia` (`CC1AD845`, which blocks loopback, unspecified, and link-local/metadata URLs by default via `DefaultMedia::new()`, or allows loopback when the embedder sets `PlatformInputs::allow_loopback_proxy`), `YouTube`, `PrimeVideo`, `DAZN`, `SVT Play`, `TV4 Play`, `Viaplay`, `Spotify`, and `Audible`. Extra sources supplied via `PlatformInputs::extra_apps` can override built-in providers claiming the same `app_key` or `app_id`.
 
 ## 3. Media Processing Pipeline (`vibecast-sdk::pipeline`)
 Off the `DeviceHub` mailbox, before the hub points stream URLs at the `SessionProxy` and sends `PlayerCommand::Load`, resolved streams pass through `MediaPipeline` (`(ProcessingContext { session_id, app_id, capabilities, http }, PlaybackMedia)`):

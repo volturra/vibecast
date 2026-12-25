@@ -162,9 +162,9 @@ pub struct AppContext {
     pub transport_id: String,
     /// Launched Cast app id.
     pub app_id: String,
-    /// HTTP client for app API calls. Its cookies are shared by all apps on this
-    /// player and kept in memory, also while the player is away, unless too many
-    /// other players appear in that time. It has no SSRF checks: for a
+    /// HTTP client for app API calls. All apps on this player share its
+    /// in-memory cookie jar. It persists while the player is away unless evicted
+    /// after more than 256 players connect. It has no SSRF checks: for a
     /// sender-supplied URL use [`build_hardened_http_client`](Self::build_hardened_http_client).
     pub http: reqwest::Client,
     /// Receiver metadata.

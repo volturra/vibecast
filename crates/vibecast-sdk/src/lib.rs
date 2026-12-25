@@ -109,8 +109,9 @@ pub use net::{
 };
 pub use nulls::null_as_default;
 pub use pipeline::{
-    base_mime, infer_container, is_audio_mime, is_opus_mime, is_video_mime, mime_from_url_path,
-    MediaPipeline, MediaProcessError, MediaProcessor, ProcessingContext, ProfileNegotiator,
+    base_mime, infer_container, infer_manifest_token, is_audio_mime, is_opus_mime, is_video_mime,
+    mime_from_url_path, MediaPipeline, MediaProcessError, MediaProcessor, ProcessingContext,
+    ProfileNegotiator,
 };
 pub use quality::StreamQuality;
 pub use refresh::{BoxFuture, Refreshable, EARLY_REFRESH_TIMEOUT};
@@ -281,10 +282,11 @@ pub trait AppSession: Send + Sync {
     ) -> Result<PlaybackMedia, MediaResolveError>;
 
     /// Handle a custom-namespace message (namespaces other than media).
-    /// Messages, [`on_sender_connected`](Self::on_sender_connected),
-    /// [`on_sender_disconnected`](Self::on_sender_disconnected), and
-    /// [`on_playback_rate_changed`](Self::on_playback_rate_changed) calls are
-    /// dropped while hundreds of callbacks are already waiting.
+    /// Messages and [`on_sender_connected`](Self::on_sender_connected) calls
+    /// are dropped while hundreds of callbacks are already waiting.
+    /// [`on_sender_disconnected`](Self::on_sender_disconnected) and
+    /// [`on_playback_rate_changed`](Self::on_playback_rate_changed) replace
+    /// the newest waiting call of the same kind instead (see their docs).
     async fn on_message(
         &self,
         _ctx: &AppContext,
@@ -297,22 +299,27 @@ pub trait AppSession: Send + Sync {
     /// Called when a sender connects to this app transport.
     async fn on_sender_connected(&self, _ctx: &AppContext, _sender_id: &str) {}
 
-    /// Called when the last sender disconnects from this app transport. The hub
-    /// drops this callback while hundreds of callbacks are already waiting.
+    /// Called when the last sender disconnects from this app transport. When the
+    /// callback queue is full, the hub replaces the newest waiting disconnect
+    /// (or appends it if none is waiting).
     async fn on_sender_disconnected(&self, _ctx: &AppContext, _sender_id: &str) {}
 
     /// Called when a sender issues `SET_PLAYBACK_RATE` with a finite rate in
     /// (0.0, [`MAX_PLAYBACK_RATE`]].
     ///
     /// The hub rejects invalid rates before calling this method. During active
-    /// playback this runs after session validation. While a `LOAD` is in
-    /// flight, the hub keeps only the latest rate and delivers it when that
-    /// `LOAD` resolves or fails to idle (a `STOP` or superseding `LOAD`
-    /// discards it). Pre-`LOAD` and idle requests run in order, and the next
-    /// `LOAD` waits up to 2 seconds for pending callbacks before calling
-    /// `resolve_media`. The hub drops this callback while hundreds of callbacks
-    /// are already waiting; a dropped preload callback does not stall later
-    /// `LOAD`s.
+    /// playback this runs after session validation, including when a `LOAD` is
+    /// in flight (in which case it is also delivered when that `LOAD` resolves
+    /// or fails). While idle with a `LOAD` in flight, the hub keeps only the
+    /// latest rate and delivers it when that `LOAD` resolves or fails (carrying
+    /// it across a superseding `LOAD` unless that `LOAD` is app-initiated or
+    /// sets its own `playbackRate`, in which case it is flushed immediately,
+    /// and discarding it on `STOP`). Pre-`LOAD`
+    /// and idle requests run in order, and the next `LOAD` waits up to 3
+    /// seconds for pending callbacks before calling `resolve_media`. When the
+    /// callback queue is full, the hub replaces the newest waiting
+    /// `PlaybackRateChanged` (or appends it if none is waiting); replacing
+    /// drops the older job's wait ticket so it does not stall later `LOAD`s.
     async fn on_playback_rate_changed(&self, _ctx: &AppContext, _rate: f64) {}
 
     /// Resolve a proxied DRM license request. The default forwards it unchanged;
