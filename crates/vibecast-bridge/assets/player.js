@@ -25,7 +25,7 @@
     positionKnown: false,
     // The start position the latest load asked for.
     startTime: 0,
-    // Where a seek went that the element cannot take yet.
+    // Target position of a seek waiting until the element can take it.
     seekWhenLoaded: null,
     // The speed the session asked for; loading a stream resets the element's.
     playbackRate: 1,

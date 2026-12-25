@@ -979,21 +979,26 @@ async fn run_commands(
 
         let load = match command {
             LoungeCommand::Play | LoungeCommand::Pause | LoungeCommand::Seek(_) => {
-                // The Cast LOAD of the current video may still resolve.
+                // Serialize with `resolve_media` between `take_start` and `expect_start`
+                // so a seek cannot miss registering on `handover.next`.
+                let selection_guard = selection_lock.lock().await;
                 let resolving = sender_load.send_if_modified(|latest| {
                     latest
                         .as_mut()
                         .filter(|latest| Some(latest.load) == selected_load)
                         .is_some_and(|latest| latest.start.change(&command))
                 });
+                if !resolving {
+                    if let LoungeCommand::Seek(position) = command {
+                        playback_tx.expect_seek(position);
+                    }
+                }
+                drop(selection_guard);
                 match command {
                     _ if resolving => {}
                     LoungeCommand::Play => playback.play().await,
                     LoungeCommand::Pause => playback.pause().await,
-                    LoungeCommand::Seek(position) => {
-                        playback_tx.expect_seek(position);
-                        playback.seek(position).await;
-                    }
+                    LoungeCommand::Seek(position) => playback.seek(position).await,
                     _ => {}
                 }
                 None
@@ -2504,8 +2509,7 @@ mod tests {
         tx.expect_start(0.0);
         check(&[(Buffering, 0.0), (Buffering, 60.0), (Playing, 60.0)]);
         check(&[(Paused, 61.0)]);
-        // A video that starts paused is moved, first by a seek that the hub
-        // reports and then in the player.
+        // A seek moves a paused start, first in the hub's report and then in the player.
         for first in [Paused, Buffering] {
             tx.expect_start(60.0);
             check(&[(Buffering, 60.0), (Paused, 60.0), (first, 0.0)]);
@@ -2522,6 +2526,15 @@ mod tests {
         tx.expect_start(0.0);
         tx.expect_seek(100.0);
         check(&[(Buffering, 0.0), (Paused, 0.0), (Paused, 100.0)]);
+        // Coalesced `Paused` at start or seek target still exits handover.
+        check(&[(Playing, 100.0)]);
+        tx.expect_start(60.0);
+        check(&[(Paused, 60.0)]);
+        check(&[(Playing, 100.0)]);
+        tx.expect_start(60.0);
+        tx.expect_seek(100.0);
+        tx.expect_seek(101.0);
+        check(&[(Buffering, 100.0), (Paused, 101.0)]);
     }
 
     #[tokio::test]
@@ -2565,6 +2578,7 @@ mod tests {
             sender_context(Arc::new(vibecast_sdk::NoopSenderChannel)).settings,
             SponsorBlock::new(reqwest::Client::new()),
             SenderLoads::default(),
+            Arc::new(tokio::sync::Mutex::new(())),
             cancel_rx,
         ));
         let mut check = |state, position| {

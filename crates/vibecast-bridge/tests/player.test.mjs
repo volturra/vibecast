@@ -635,7 +635,7 @@ for (const [when, seek] of [
       await finishSeek(page);
       assert.ok(Math.abs(page.video.currentTime - position) < 0.01, page.video.currentTime);
       assert.ok(Math.abs(page.reports("state").at(-1).currentTime - position) < 0.01);
-      // It is applied once.
+      // The player applies it once.
       page.video.currentTime = 80;
       page.video.dispatchEvent(new Event("loadedmetadata"));
       assert.equal(page.video.currentTime, 80);

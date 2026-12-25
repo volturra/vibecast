@@ -117,8 +117,8 @@ struct NextVideo {
     /// The last reported position of the video it replaces.
     replaced: Option<f64>,
     start: f64,
-    /// Where the remote moved it before it was reported to start.
-    moved: Option<f64>,
+    /// Positions where the remote moved it before the hub reported it starting.
+    moved: Vec<f64>,
     expected_at: Instant,
 }
 
@@ -132,13 +132,15 @@ impl Handover {
         }
         let position = report.current_time;
         if let Some(next) = &mut self.next {
-            // The hub reports a start as `Buffering`, at the start position
-            // unless a seek moved it in the meantime.
+            // The hub reports a start as `Buffering` (or `Paused` if coalesced
+            // by `AppJob::enqueue`), at the start position unless a seek moved it.
             let near_replaced = next.replaced.is_some_and(|replaced| {
                 (position - replaced).abs() <= REPLACED_POSITION_TOLERANCE_SECONDS
             });
-            let starts = report.player_state == PlayerState::Buffering
-                && (position == next.start || next.moved == Some(position) || !near_replaced);
+            let matches_expected = position == next.start || next.moved.contains(&position);
+            let starts = (report.player_state == PlayerState::Buffering
+                && (matches_expected || !near_replaced))
+                || (report.player_state == PlayerState::Paused && matches_expected);
             if !starts && next.expected_at.elapsed().as_secs_f64() < LATE_REPORT_SECONDS {
                 next.replaced = Some(position);
                 return true;
@@ -158,7 +160,7 @@ impl PlaybackSender {
         handover.next = Some(NextVideo {
             replaced: handover.latest,
             start: start_time,
-            moved: None,
+            moved: Vec::new(),
             expected_at: Instant::now(),
         });
     }
@@ -167,7 +169,12 @@ impl PlaybackSender {
     /// Call this before the hub gets the seek.
     pub(crate) fn expect_seek(&self, position: f64) {
         if let Some(next) = &mut self.inner.state.lock().unwrap().handover.next {
-            next.moved = Some(position);
+            if !next.moved.contains(&position) {
+                if next.moved.len() >= 16 {
+                    next.moved.remove(0);
+                }
+                next.moved.push(position);
+            }
         }
     }
 
