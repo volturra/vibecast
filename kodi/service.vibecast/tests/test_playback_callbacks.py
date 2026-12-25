@@ -26,8 +26,11 @@ class Monitor:
 
 xbmc = types.ModuleType("xbmc")
 xbmc.LOGINFO = 1
+xbmc.LOGDEBUG = 0
+xbmc.LOGERROR = 3
 xbmc.Player = Player
 xbmc.Monitor = Monitor
+xbmc.log = lambda *_args, **_kwargs: None
 sys.modules["xbmc"] = xbmc
 
 xbmcaddon = types.ModuleType("xbmcaddon")
@@ -51,7 +54,12 @@ settings_ui = types.ModuleType("settings_ui")
 settings_ui.AppSettingsDialog = object
 sys.modules["settings_ui"] = settings_ui
 
+import service
 from service import VibecastPlayer, VibecastService
+
+xbmc = service.xbmc
+xbmcgui = service.xbmcgui
+websocket = service.websocket
 
 for module_name, original in original_modules.items():
     if original is missing:
