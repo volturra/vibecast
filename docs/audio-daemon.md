@@ -63,7 +63,7 @@ When `[processor].enabled = true`, `FfmpegAudioProcessor::process`:
 3. Otherwise downloads/remuxes (`-c:a copy`) or transcodes (`libmp3lame` 192 kbps) to a temporary file and rewrites `PlaybackStream` to `MediaRelayServer` over the routed LAN IP (or `[processor].public_host`).
 4. Removes temporary session media immediately when `on_session_stop` fires.
 
-A track larger than `max_media_bytes` (default 64 MiB, at least 1024 bytes) after preparation is refused, not cut. Its source may be twice as large, and all files together may take eight times as much, or 512 MiB if that is more. `prepare_timeout_secs` (default 90, at least 5) limits the download, and then again the conversion. If a buffered source cannot be prepared, a sink on this host that supports its format gets it unprepared. A live stream that the sink cannot play directly is refused.
+The processor refuses (does not cut) a track larger than `max_media_bytes` (default 64 MiB, at least 1024 bytes) after preparation. Its source may be twice as large, and all files together may take eight times as much, or 512 MiB if that is more. `prepare_timeout_secs` (default 90, at least 5) limits the download, and then again the conversion. If a buffered source cannot be prepared, a sink on this host that supports its format gets it unprepared. It refuses any live stream that the sink cannot play directly.
 
 `ffmpeg` gets the URL of a manifest as a loopback proxy URL with a token. Other local users can read it from `/proc`, but not the stream's own URL.
 

@@ -81,22 +81,17 @@ pub async fn drain_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> St
         }
     }
     let text = String::from_utf8_lossy(&captured);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if cut {
-        // Whether there was markup in the rest of the last line is unknown.
-        lines.pop();
-    }
-    // `ffmpeg` quotes a DASH segment template from the middle, naming the `$` it expects.
-    lines.retain(|line| !line.contains(['<', '>', '"', '$']));
-    redact_urls(lines.join("\n").trim())
+    sanitize_stderr_lines(&text, cut)
 }
 
 /// Drain a child's `stderr` completely to EOF, keeping the last `cap` bytes read.
 ///
 /// If earlier output was dropped and a newline appears before the end, discards
 /// the leading partial line so callers see whole lines (and avoid splitting a
-/// URL across the cut boundary). Decodes lossily and replaces HTTP(S) URLs with
-/// `<url>`.
+/// URL across the cut boundary). If earlier output was dropped and no interior
+/// newline remains, returns `""`. Drops lines that may contain mid-URL manifest
+/// fragments (`<`, `>`, `"`, `$`), decodes lossily, and replaces HTTP(S) URLs
+/// with `<url>`.
 pub async fn drain_tail_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> String {
     if cap == 0 {
         let mut buf = [0u8; 4096];
@@ -130,12 +125,24 @@ pub async fn drain_tail_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) 
     let slice = if truncated {
         match slice.iter().position(|&b| b == b'\n') {
             Some(nl) if nl + 1 < slice.len() => &slice[nl + 1..],
-            _ => slice,
+            _ => return String::new(),
         }
     } else {
         slice
     };
-    redact_urls(String::from_utf8_lossy(slice).trim())
+    let text = String::from_utf8_lossy(slice);
+    sanitize_stderr_lines(&text, false)
+}
+
+fn sanitize_stderr_lines(text: &str, drop_last_line: bool) -> String {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if drop_last_line {
+        // Whether there was markup in the rest of the last line is unknown.
+        lines.pop();
+    }
+    // `ffmpeg` quotes a DASH segment template from the middle, naming the `$` it expects.
+    lines.retain(|line| !line.contains(['<', '>', '"', '$']));
+    redact_urls(lines.join("\n").trim())
 }
 
 fn redact_urls(text: &str) -> String {
@@ -228,7 +235,12 @@ mod tests {
         );
         assert!(kept.starts_with("warn <url>"), "{kept:?}");
         assert!(!kept.contains("cdn.example"), "{kept:?}");
-        assert_eq!(drain_tail_capped(&b"0123456789"[..], 5).await, "56789");
+        assert_eq!(drain_tail_capped(&b"0123456789"[..], 5).await, "");
         assert_eq!(drain_tail_capped(&b"ignored"[..], 0).await, "");
+        let libxml = "io%2F$Number$.m4s%3Ftoken%3DS3&amp;end\"/><X xmlns:q=\"rel uri\"\n\
+            Error during demuxing: Input/output error\n";
+        let kept = drain_tail_capped(libxml.as_bytes(), 4096).await;
+        assert!(!kept.contains("S3"), "{kept:?}");
+        assert_eq!(kept, "Error during demuxing: Input/output error");
     }
 }

@@ -575,6 +575,12 @@ fn dlna_features(mime: &str) -> String {
 /// ignored: it is malformed, in another unit, or names several ranges. An error if it lies
 /// outside the file.
 fn parse_byte_range(raw: &str, total: u64) -> Result<Option<(u64, u64)>, ()> {
+    let parse_u64 = |s: &str| -> Option<u64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    };
     let range = raw
         .split_once('=')
         .filter(|(unit, _)| unit.trim().eq_ignore_ascii_case("bytes"))
@@ -583,10 +589,10 @@ fn parse_byte_range(raw: &str, total: u64) -> Result<Option<(u64, u64)>, ()> {
         return Ok(None);
     };
     let (first, last) = (first.trim(), last.trim());
-    let (start, end) = match (first.parse::<u64>(), last.parse::<u64>()) {
-        (Ok(start), Ok(end)) if start <= end => (start, end),
-        (Ok(start), Err(_)) if last.is_empty() => (start, u64::MAX),
-        (Err(_), Ok(count)) if first.is_empty() => (total.saturating_sub(count), u64::MAX),
+    let (start, end) = match (parse_u64(first), parse_u64(last)) {
+        (Some(start), Some(end)) if start <= end => (start, end),
+        (Some(start), None) if last.is_empty() => (start, u64::MAX),
+        (None, Some(count)) if first.is_empty() => (total.saturating_sub(count), u64::MAX),
         _ => return Ok(None),
     };
     if start >= total {
@@ -773,5 +779,12 @@ mod tests {
         })
         .await
         .expect("a file was left behind");
+    }
+
+    #[test]
+    fn parse_byte_range_rejects_plus_prefixed_offsets() {
+        assert_eq!(parse_byte_range("bytes=+0-3", 10), Ok(None));
+        assert_eq!(parse_byte_range("bytes=-+4", 10), Ok(None));
+        assert_eq!(parse_byte_range("bytes=0-3", 10), Ok(Some((0, 3))));
     }
 }

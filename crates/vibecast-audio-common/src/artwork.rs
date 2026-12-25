@@ -31,9 +31,9 @@ const BAR_SAMPLE_SIDE: usize = 64;
 /// Why there is no square cover.
 #[derive(Debug, thiserror::Error)]
 pub enum ArtworkError {
-    /// The URL is not permitted or redirects, or its host resolves to a restricted address
-    /// or does not resolve. Nobody else should fetch it either.
-    #[error("the artwork URL is not permitted")]
+    /// The URL is not permitted, redirects, fails DNS resolution, or times out.
+    /// Nobody else should fetch it either.
+    #[error("the artwork URL is not permitted or timed out")]
     Rejected,
     /// The image could not be fetched or converted, or exceeded a size limit.
     #[error("{0}")]
@@ -81,29 +81,43 @@ impl ArtworkHttpClient {
         }
     }
 
-    /// Fetch the image at `source`, of at most 8 MiB.
+    /// Fetch the image at `source`, of at most 8 MiB, within a single 8-second deadline
+    /// covering both DNS validation and the HTTP request.
     pub async fn fetch(&self, source: &str) -> Result<Vec<u8>, ArtworkError> {
         let url = validate_outbound_url(source, self.allow_loopback)
             .map_err(|_| ArtworkError::Rejected)?;
+        let deadline = tokio::time::Instant::now() + ARTWORK_FETCH_TIMEOUT;
         // The resolver of the client does not tell a failed lookup from other errors.
-        tokio::time::timeout(
-            ARTWORK_FETCH_TIMEOUT,
-            check_outbound_dns(&url, self.allow_loopback),
-        )
-        .await
-        .map_err(|_| failed("looking up the host of the artwork timed out"))?
-        .map_err(|_| ArtworkError::Rejected)?;
-        self.fetch_from(url).await
+        // Fail closed on timeout so a remote-pull sink never receives an unvalidated URL.
+        tokio::time::timeout_at(deadline, check_outbound_dns(&url, self.allow_loopback))
+            .await
+            .map_err(|_| ArtworkError::Rejected)?
+            .map_err(|_| ArtworkError::Rejected)?;
+        self.fetch_from(url, deadline).await
     }
 
-    async fn fetch_from(&self, url: url::Url) -> Result<Vec<u8>, ArtworkError> {
-        let response = self.client.get(url).send().await.map_err(|err| {
-            if is_refused_address(&err) {
-                ArtworkError::Rejected
-            } else {
-                failed(err.without_url())
-            }
-        })?;
+    async fn fetch_from(
+        &self,
+        url: url::Url,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<u8>, ArtworkError> {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ArtworkError::Rejected);
+        }
+        let response = self
+            .client
+            .get(url)
+            .timeout(remaining)
+            .send()
+            .await
+            .map_err(|err| {
+                if is_refused_address(&err) || err.is_timeout() {
+                    ArtworkError::Rejected
+                } else {
+                    failed(err.without_url())
+                }
+            })?;
         let status = response.status();
         if status.is_redirection() {
             return Err(ArtworkError::Rejected);
@@ -325,7 +339,9 @@ mod tests {
         }
         // A host whose addresses changed after the check.
         let url = url::Url::parse("http://localhost:9/cover.png").unwrap();
-        let result = client.fetch_from(url).await;
+        let result = client
+            .fetch_from(url, tokio::time::Instant::now() + ARTWORK_FETCH_TIMEOUT)
+            .await;
         assert!(matches!(result, Err(ArtworkError::Rejected)), "{result:?}");
     }
 

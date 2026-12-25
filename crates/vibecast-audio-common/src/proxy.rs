@@ -32,8 +32,8 @@ use uuid::Uuid;
 use vibecast_player_api::{normalize_manifest_bytes, xml_within_limits, ManifestKind};
 
 use crate::http::{
-    check_url, origin_key, sanitize_http_headers, send_validated_request, with_query, FetchError,
-    OriginKey, ValidatedHttpClient,
+    check_url, origin_key, parse_content_range, sanitize_http_headers, send_validated_request,
+    with_query, FetchError, OriginKey, ValidatedHttpClient,
 };
 use crate::net::{constant_time_eq, is_trusted_origin, is_trusted_parsed_origin, GuardedListener};
 
@@ -58,7 +58,7 @@ static MANIFEST_REWRITES: Semaphore = Semaphore::const_new(2);
 /// them up with slow large ones.
 const LARGE_MANIFEST_BYTES: usize = 1024 * 1024;
 static LARGE_MANIFESTS: Semaphore = Semaphore::const_new(8);
-const SNIFF_WINDOW_BYTES: usize = 4096;
+pub const SNIFF_WINDOW_BYTES: usize = 4096;
 const AES_KEY_BYTES: usize = 16;
 /// Most that is read of the body of an error.
 const MAX_DRAINED_BYTES: u64 = 64 * 1024;
@@ -713,9 +713,14 @@ async fn handle_proxy(
     )
     .await;
     awaited.0 = None;
-    if let Some(segment) = segment {
+    if let Some(segment) = segment.clone() {
         // Nothing is left to read after an open range that starts at the end.
-        let open_range = |range: &HeaderValue| range.as_bytes().ends_with(b"-");
+        let open_range = |range: &HeaderValue| {
+            range
+                .to_str()
+                .ok()
+                .is_some_and(|s| parse_open_range_start(s).is_some())
+        };
         match response.as_ref().map(Response::status) {
             Ok(status) if status.is_success() => segment.delivered(),
             Ok(StatusCode::RANGE_NOT_SATISFIABLE)
@@ -739,7 +744,10 @@ async fn handle_proxy(
     response.unwrap_or_else(|failure| {
         let (status, reason) = match failure {
             ForwardError::Refused(reason) => {
-                let _ = grant.refused.set(reason.clone());
+                // Soft-404 HTML pages on past-the-end segments must not suppress MP3 fallback.
+                if segment.is_none() {
+                    let _ = grant.refused.set(reason.clone());
+                }
                 (StatusCode::FORBIDDEN, reason.to_string())
             }
             ForwardError::Upstream(reason) => (StatusCode::BAD_GATEWAY, reason),
@@ -816,33 +824,26 @@ async fn forward(
             head_only,
         )
     };
-    // Some servers cut the reply to an open range, or do not say how long the whole is. A
-    // short one could not be checked below, so ask without a range.
-    let open_from = range_hdr.map_or(Some(0), |range| {
-        range
-            .trim()
-            .strip_prefix("bytes=")?
-            .strip_suffix('-')?
-            .parse::<u64>()
-            .ok()
-    });
+    // Some servers cut the reply to an open range, or do not say how long the whole is.
+    // Segments always need the whole body; non-segment replies are sniffed first so ordinary
+    // binary streams avoid an extra round trip and range-less throttling.
+    let open_from = range_hdr.map_or(Some(0), parse_open_range_start);
     let asked_for_all = open_from == Some(0);
     let mut refetched = false;
     let mut fetched = fetch(range_hdr).await;
-    if let Ok(part) = &fetched {
-        refetched = asked_for_all
-            && range_hdr.is_some()
-            && !head_only
-            // A segment has to be whole, however long the part is.
-            && is_short_part(
-                &part.response,
-                if segment.is_some() { u64::MAX } else { MAX_MANIFEST_BYTES as u64 },
-            );
-        if refetched {
-            fetched = fetch(None).await;
+    if segment.is_some() {
+        if let Ok(part) = &fetched {
+            refetched = asked_for_all
+                && range_hdr.is_some()
+                && !head_only
+                // A segment has to be whole, however long the part is.
+                && is_short_part(&part.response, u64::MAX);
+            if refetched {
+                fetched = fetch(None).await;
+            }
         }
     }
-    let validated = fetched.map_err(|err| match err {
+    let map_fetch_err = |err| match err {
         FetchError::Refused(reason) => {
             // The refused address was never asked, so this does not say that the segment does
             // not exist.
@@ -852,132 +853,194 @@ async fn forward(
             ForwardError::from(reason)
         }
         err => ForwardError::Upstream(err.to_string()),
-    })?;
-
-    let status = validated.response.status();
-    let content_type = validated
-        .response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let content_range = validated.response.headers().get(CONTENT_RANGE).cloned();
-    let content_length = validated.response.headers().get(CONTENT_LENGTH).cloned();
-    let accept_ranges = validated.response.headers().get(ACCEPT_RANGES).cloned();
-    let accept_ranges =
-        accept_ranges.or_else(|| refetched.then(|| HeaderValue::from_static("bytes")));
-
-    if !status.is_success() {
-        let mut rest = validated.response;
-        if rest
-            .content_length()
-            .is_some_and(|len| len <= MAX_DRAINED_BYTES)
-        {
-            // The connection can only be used again once the body has been read.
-            tokio::spawn(tokio::time::timeout(Duration::from_secs(5), async move {
-                while let Ok(Some(_)) = rest.chunk().await {}
-            }));
-        }
-        // The body is not passed on, because it could be a manifest: `ffmpeg` reads it
-        // unless the status is one that it knows as an error.
-        let status = if status.is_client_error() || status.is_server_error() {
-            status
-        } else {
-            StatusCode::BAD_GATEWAY
-        };
-        let mut resp = status.into_response();
-        if let Some(range) = content_range {
-            resp.headers_mut().insert(CONTENT_RANGE, range);
-        }
-        return Ok(resp);
-    }
-    let hint_manifest = manifest_header_or_ext(&content_type, &validated.final_url);
-    let generic_text = is_generic_text_type(&content_type);
-    if head_only {
-        // `Body::empty` would state a length of 0.
-        let mut resp = Response::new(Body::from_stream(
-            stream::empty::<Result<Bytes, Infallible>>(),
-        ));
-        *resp.status_mut() = status;
-        copy_safe_headers(
-            &mut resp,
-            &content_type,
-            // Rewriting a manifest changes its length.
-            content_length.filter(|_| !hint_manifest && !generic_text),
-            content_range,
-            accept_ranges,
-        );
-        return Ok(resp);
-    }
-    let cut = match open_from {
-        Some(0) => is_short_part(&validated.response, u64::MAX),
-        Some(first) => stops_early(&validated.response, first),
-        None => false,
     };
-    if segment.is_some() && cut {
-        return Err(ForwardError::Upstream(
-            "only a part of the segment came".into(),
-        ));
-    }
+    let mut validated = fetched.map_err(map_fetch_err)?;
 
-    grant.answered.get_or_init(Instant::now);
+    let (
+        status,
+        content_type,
+        content_range,
+        content_length,
+        accept_ranges,
+        final_url,
+        trusted_manifest_source,
+        mut upstream,
+        mut sniff_buf,
+        mut hit_eof,
+        id3_tail_checked,
+        id3,
+        is_manifest,
+    ) = loop {
+        let status = validated.response.status();
+        let content_type = validated
+            .response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let content_range = validated.response.headers().get(CONTENT_RANGE).cloned();
+        let content_length = validated.response.headers().get(CONTENT_LENGTH).cloned();
+        let accept_ranges = validated.response.headers().get(ACCEPT_RANGES).cloned();
+        let accept_ranges =
+            accept_ranges.or_else(|| refetched.then(|| HeaderValue::from_static("bytes")));
 
-    let final_url = validated.final_url.clone();
-    let trusted_manifest_source = grant.via_trusted_manifest
-        && (Some(origin_key(&final_url)) == grant.initial_origin
-            || is_trusted_parsed_origin(&final_url, &grant.scoped_origins));
-    let mut upstream = validated.response;
-
-    // Buffer the start of the body: the first `SNIFF_WINDOW_BYTES` after any padding or
-    // ID3v2 tag, unless the body ends or shows itself to be a manifest before that.
-    let mut sniff_buf = BytesMut::new();
-    let mut hit_eof = false;
-    let mut id3_tail_checked = false;
-    // Only a client that asked for part of a file expects a tag to be cut off. Segments with
-    // a byte range are files of their own.
-    let may_end_in_tag = segment.is_none() && range_hdr.is_some_and(|range| !range.ends_with('-'));
-    let mut id3 = Id3Tags {
-        // A client that has all of the declared length does not see an error after it.
-        body_len: upstream
-            .content_length()
-            .filter(|_| !may_end_in_tag)
-            .and_then(|len| len.try_into().ok()),
-        ..Default::default()
-    };
-
-    while !hit_eof {
-        let Some(chunk) = upstream.chunk().await? else {
-            hit_eof = true;
-            break;
-        };
-        sniff_buf.extend_from_slice(&chunk);
-        if hint_manifest || starts_like_manifest(&sniff_buf) {
-            break;
-        }
-        id3.skip(&sniff_buf, 0).map_err(ManifestError::from)?;
-        if sniff_buf.len() > MAX_SNIFF_BYTES {
-            break;
-        }
-        if id3.found {
-            if let Some(tail) = id3.tail(&sniff_buf, 0) {
-                if is_disallowed_post_id3(tail) {
-                    return Err(DISALLOWED_AFTER_ID3.into());
-                }
-                if !should_continue_sniffing(tail) {
-                    id3_tail_checked = true;
-                    break;
-                }
+        if !status.is_success() {
+            let mut rest = validated.response;
+            if rest
+                .content_length()
+                .is_some_and(|len| len <= MAX_DRAINED_BYTES)
+            {
+                // The connection can only be used again once the body has been read.
+                tokio::spawn(tokio::time::timeout(Duration::from_secs(5), async move {
+                    while let Ok(Some(_)) = rest.chunk().await {}
+                }));
             }
+            // The body is not passed on, because it could be a manifest: `ffmpeg` reads it
+            // unless the status is one that it knows as an error.
+            let status = if status.is_client_error() || status.is_server_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            let mut resp = status.into_response();
+            if let Some(range) = content_range {
+                resp.headers_mut().insert(CONTENT_RANGE, range);
+            }
+            return Ok(resp);
+        }
+        let hint_manifest = manifest_header_or_ext(&content_type, &validated.final_url);
+        let generic_text = is_generic_text_type(&content_type);
+        if head_only {
+            // `Body::empty` would state a length of 0.
+            let mut resp = Response::new(Body::from_stream(stream::empty::<
+                Result<Bytes, Infallible>,
+            >()));
+            *resp.status_mut() = status;
+            copy_safe_headers(
+                &mut resp,
+                &content_type,
+                // Rewriting a manifest changes its length.
+                content_length.filter(|_| !hint_manifest && !generic_text),
+                content_range,
+                accept_ranges,
+            );
+            return Ok(resp);
+        }
+        let cut = match open_from {
+            Some(0) => is_short_part(&validated.response, u64::MAX),
+            Some(first) => stops_early(&validated.response, first),
+            None => false,
+        };
+        if segment.is_some() && cut {
+            return Err(ForwardError::Upstream(
+                "only a part of the segment came".into(),
+            ));
+        }
+
+        let can_refetch = !refetched
+            && asked_for_all
+            && range_hdr.is_some()
+            && segment.is_none()
+            && is_short_part(&validated.response, MAX_MANIFEST_BYTES as u64);
+        if can_refetch && hint_manifest {
+            refetched = true;
+            validated = fetch(None).await.map_err(map_fetch_err)?;
             continue;
         }
-        if leading_padding(&sniff_buf) >= SNIFF_WINDOW_BYTES {
-            return Err("excessive leading whitespace before media header".into());
+
+        grant.answered.get_or_init(Instant::now);
+
+        let final_url = validated.final_url.clone();
+        let trusted_manifest_source = grant.via_trusted_manifest
+            && (Some(origin_key(&final_url)) == grant.initial_origin
+                || is_trusted_parsed_origin(&final_url, &grant.scoped_origins));
+        let declared_len = if status == StatusCode::PARTIAL_CONTENT {
+            self::content_range(&validated.response).and_then(|(_, _, total)| total)
+        } else {
+            validated.response.content_length()
+        };
+        let mut upstream = validated.response;
+
+        // Buffer the start of the body: the first `SNIFF_WINDOW_BYTES` after any padding or
+        // ID3v2 tag, unless the body ends or shows itself to be a manifest before that.
+        let mut sniff_buf = BytesMut::new();
+        let mut hit_eof = false;
+        let mut id3_tail_checked = false;
+        // Only a client that asked for part of a file expects a tag to be cut off. Segments with
+        // a byte range are files of their own.
+        let may_end_in_tag = segment.is_none() && range_hdr.is_some() && open_from.is_none();
+        let mut id3 = Id3Tags {
+            // A client that has all of the declared length does not see an error after it.
+            body_len: declared_len
+                .filter(|_| !may_end_in_tag)
+                .and_then(|len| len.try_into().ok()),
+            ..Default::default()
+        };
+
+        while !hit_eof {
+            let Some(chunk) = upstream.chunk().await? else {
+                hit_eof = true;
+                break;
+            };
+            sniff_buf.extend_from_slice(&chunk);
+            if hint_manifest || starts_like_manifest(&sniff_buf) {
+                break;
+            }
+            id3.skip(&sniff_buf, 0).map_err(ManifestError::from)?;
+            if sniff_buf.len() > MAX_SNIFF_BYTES {
+                break;
+            }
+            if id3.found {
+                if let Some(tail) = id3.tail(&sniff_buf, 0) {
+                    if is_disallowed_post_id3(tail) {
+                        return Err(DISALLOWED_AFTER_ID3.into());
+                    }
+                    if !should_continue_sniffing(tail) {
+                        id3_tail_checked = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if leading_padding(&sniff_buf) >= SNIFF_WINDOW_BYTES {
+                return Err("excessive leading whitespace before media header".into());
+            }
+            if !should_continue_sniffing(&sniff_buf) {
+                break;
+            }
         }
-        if !should_continue_sniffing(&sniff_buf) {
-            break;
+
+        let is_manifest = hint_manifest
+            || starts_like_manifest(&sniff_buf)
+            || is_headerless_m3u(target, &sniff_buf)
+            || (generic_text
+                // An AES key may consist of printable bytes.
+                && sniff_buf.len() != AES_KEY_BYTES
+                && looks_text_like(sniff_window(&sniff_buf)));
+
+        if can_refetch && (is_manifest || hit_eof || (id3.found && !id3_tail_checked)) {
+            refetched = true;
+            validated = fetch(None).await.map_err(map_fetch_err)?;
+            continue;
         }
-    }
+
+        break (
+            status,
+            content_type,
+            content_range,
+            content_length,
+            accept_ranges,
+            final_url,
+            trusted_manifest_source,
+            upstream,
+            sniff_buf,
+            hit_eof,
+            id3_tail_checked,
+            id3,
+            is_manifest,
+        );
+    };
 
     // The rest would come with the client's next range request, where the start of a manifest
     // is no longer recognised.
@@ -993,14 +1056,7 @@ async fn forward(
             "upstream range is not the whole body".into(),
         ));
     }
-
-    let is_manifest = hint_manifest
-        || starts_like_manifest(&sniff_buf)
-        || is_headerless_m3u(target, &sniff_buf)
-        || (generic_text
-            // An AES key may consist of printable bytes.
-            && sniff_buf.len() != AES_KEY_BYTES
-            && looks_text_like(sniff_window(&sniff_buf)));
+    let may_end_in_tag = segment.is_none() && range_hdr.is_some() && open_from.is_none();
 
     if hit_eof && !may_end_in_tag && id3.ends_beyond(&sniff_buf, 0) {
         return Err(DISALLOWED_AFTER_ID3.into());
@@ -1243,13 +1299,25 @@ impl Id3Tags {
     }
 }
 
+/// Parse the starting offset of an open-ended `Range: bytes=<start>-` header
+/// (case-insensitive unit, strict ASCII digits, trimmed whitespace).
+fn parse_open_range_start(range: &str) -> Option<u64> {
+    let trimmed = range.trim();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let start = trimmed[6..].trim().strip_suffix('-')?.trim();
+    if start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    start.parse().ok()
+}
+
 /// First and last position and total length in the `Content-Range` of a reply. The total is
 /// `None` if the server does not know it.
 fn content_range(response: &reqwest::Response) -> Option<(u64, u64, Option<u64>)> {
-    let range = response.headers().get(CONTENT_RANGE)?.to_str().ok()?;
-    let (range, total) = range.strip_prefix("bytes ")?.split_once('/')?;
-    let (first, last) = range.split_once('-')?;
-    Some((first.parse().ok()?, last.parse().ok()?, total.parse().ok()))
+    parse_content_range(response.headers().get(CONTENT_RANGE)?.to_str().ok()?)
 }
 
 /// Whether the reply to a request for the whole resource is, or may be, only a part of it,
@@ -1267,11 +1335,11 @@ fn is_short_part(response: &reqwest::Response, max_len: u64) -> bool {
 }
 
 /// Whether the reply to a request for everything from position `first` on starts elsewhere or
-/// ends before the end.
+/// ends before the end (including when total length is unknown `*`).
 fn stops_early(response: &reqwest::Response, first: u64) -> bool {
     response.status() == StatusCode::PARTIAL_CONTENT
         && content_range(response).is_none_or(|(start, last, total)| {
-            start != first || total.is_some_and(|total| last.saturating_add(1) < total)
+            start != first || total.is_none_or(|total| last.saturating_add(1) < total)
         })
 }
 
@@ -1583,16 +1651,17 @@ fn manifest_starts() -> impl Iterator<Item = &'static [u8]> {
         .chain(schemes.map(|scheme| scheme.as_bytes()))
 }
 
-fn could_be_manifest_prefix(bytes: &[u8]) -> bool {
+pub fn could_be_manifest_prefix(bytes: &[u8]) -> bool {
     let body = strip_bom_and_ws(bytes);
     if body.is_empty() || body == [0xEF] || body == [0xEF, 0xBB] {
         // Only a BOM (maybe split across chunks) or whitespace so far: a manifest may follow.
         return bytes.len() < SNIFF_WINDOW_BYTES;
     }
     manifest_starts().any(|pat| could_prefix_match_ci(body, pat))
+        || (body.starts_with(b"<") && body.len() <= AES_KEY_BYTES)
 }
 
-fn starts_like_manifest(bytes: &[u8]) -> bool {
+pub fn starts_like_manifest(bytes: &[u8]) -> bool {
     let body = strip_bom_and_ws(bytes);
     if body.is_empty() {
         return false;
@@ -1760,7 +1829,41 @@ fn rewrite_manifest(
         ));
     }
     let text = if text.contains("#EXT-X-DEFINE:") {
-        let text = normalized(&import_hls_variables(text, ctx)?, ManifestKind::Hls);
+        let imported = import_hls_variables(text, ctx)?;
+        let text = normalized(&imported, ManifestKind::Hls);
+        if text == imported {
+            let mut referenced = HashSet::new();
+            let mut rest = imported.as_str();
+            while let Some(start) = rest.find("{$") {
+                let after_open = &rest[start + 2..];
+                let Some((before_close, after)) = after_open.split_once('}') else {
+                    break;
+                };
+                let name = before_close
+                    .rsplit_once("{$")
+                    .map_or(before_close, |(_, tail)| tail);
+                referenced.insert(name);
+                rest = after;
+            }
+            let has_unresolved_def = !referenced.is_empty()
+                && hls_definitions(&imported, "NAME")
+                    .any(|(name, line)| line.contains("VALUE=\"") && referenced.contains(name));
+            let has_resolvable_qp = base_url.query().is_some_and(|q| {
+                let q = q.replace('+', "%2B");
+                let mut first_values = HashMap::new();
+                for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                    first_values.entry(k).or_insert(v);
+                }
+                hls_definitions(&imported, "QUERYPARAM").any(|(name, _)| {
+                    first_values
+                        .get(name)
+                        .is_some_and(|v| !v.contains(['"', '\r', '\n']))
+                })
+            });
+            if has_unresolved_def || has_resolvable_qp {
+                return Err("HLS manifest exceeds rewriting limits".into());
+            }
+        }
         // A variable can take its value from the query of the URL, where `%00` stands for NUL.
         check_control_characters(&text)?;
         if text.contains("#EXT-X-STREAM-INF:") {
@@ -4874,5 +4977,98 @@ mod tests {
         assert_eq!(bytes.len(), 16 * 1024);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[test]
+    fn parse_open_range_start_is_case_insensitive_and_strict() {
+        assert_eq!(parse_open_range_start("bytes=0-"), Some(0));
+        assert_eq!(parse_open_range_start("BYTES=42- "), Some(42));
+        assert_eq!(parse_open_range_start("bytes=+0-"), None);
+        assert_eq!(parse_open_range_start("bytes=0-10"), None);
+    }
+
+    #[tokio::test]
+    async fn stops_early_rejects_unknown_total_and_soft_404_segment_does_not_latch_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/seg.ts",
+                any(|| async {
+                    let mut resp = Response::new(Body::from(vec![0u8; 100]));
+                    *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    resp.headers_mut()
+                        .insert(CONTENT_RANGE, HeaderValue::from_static("bytes 100-199/*"));
+                    resp
+                }),
+            )
+            .route(
+                "/soft404.ts",
+                any(|| async {
+                    (
+                        [(CONTENT_TYPE, "text/html")],
+                        "x".repeat(SNIFF_WINDOW_BYTES + 16),
+                    )
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::new();
+        let partial = client
+            .get(format!("http://{addr}/seg.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert!(stops_early(&partial, 100));
+
+        let proxy = SsrfSafeProxy::start().await.unwrap();
+        let trusted = vec![("127.0.0.1".into(), addr.port())];
+        let (grant, base_url) = proxy
+            .register_guarded(
+                &format!("http://{addr}/manifest.m3u8"),
+                &HashMap::new(),
+                None,
+                false,
+                &trusted,
+            )
+            .await;
+        // Fetch a segment URL ending with soft-404 HTML; grant.refused must stay clear.
+        let prefix = base_url.rsplit_once('/').unwrap().0;
+        let seg_url = format!("{prefix}/soft404.ts?u=http%3A%2F%2F{addr}%2Fsoft404.ts&t=1&r=1");
+        let resp = client.get(&seg_url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(grant.refused().is_none());
+    }
+
+    #[tokio::test]
+    async fn hls_define_budget_exhaustion_is_rejected() {
+        let val = "a".repeat(7000);
+        let mut playlist = format!("#EXTM3U\n#EXT-X-DEFINE:NAME=\"cdn\",VALUE=\"{val}\"\n");
+        for _ in 0..4900 {
+            playlist.push_str("#EXTINF:1,\n{$cdn}a\n");
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = playlist.clone();
+        let app = Router::new().route(
+            "/p.m3u8",
+            any(move || {
+                let body = body.clone();
+                async move { ([(CONTENT_TYPE, "application/vnd.apple.mpegurl")], body) }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let proxy = SsrfSafeProxy::start().await.unwrap();
+        let trusted = vec![("127.0.0.1".into(), addr.port())];
+        let (_grant, url) = proxy
+            .register_guarded(
+                &format!("http://{addr}/p.m3u8"),
+                &HashMap::new(),
+                None,
+                false,
+                &trusted,
+            )
+            .await;
+        let resp = reqwest::get(&url).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }

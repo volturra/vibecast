@@ -12,7 +12,7 @@ pub use artwork::{
     prepare_square_artwork_with_policy, write_square_artwork, ArtworkError, ArtworkHttpClient,
 };
 pub use http::{
-    apply_headers, format_ffmpeg_headers, origin_key, sanitize_http_headers,
+    apply_headers, format_ffmpeg_headers, origin_key, parse_content_range, sanitize_http_headers,
     send_validated_request, validate_target_host, with_query, FetchError, OriginKey,
     TargetHostError, ValidatedHttpClient, ValidatedHttpResponse,
 };
@@ -26,6 +26,7 @@ pub use process::{
     AUDIO_STREAM_DEMUXERS, PROXIED_PROTOCOLS,
 };
 pub use proxy::{
-    dash_xml_within_limits, manifest_header_or_ext, AudioStream, ManifestError, ProxyGrantGuard,
-    SsrfSafeProxy, PROXY_READ_TIMEOUT,
+    could_be_manifest_prefix, dash_xml_within_limits, manifest_header_or_ext, starts_like_manifest,
+    AudioStream, ManifestError, ProxyGrantGuard, SsrfSafeProxy, PROXY_READ_TIMEOUT,
+    SNIFF_WINDOW_BYTES,
 };

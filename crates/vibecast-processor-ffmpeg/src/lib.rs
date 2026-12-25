@@ -23,10 +23,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 use vibecast_audio_common::{
-    collect_stderr, confine_http, drain_capped, manifest_header_or_ext, origin_key,
-    send_validated_request, strip_proxy_env, with_query, write_square_artwork, ArtworkError,
-    ArtworkHttpClient, AudioStream, FetchError, ProxyGrantGuard, SsrfSafeProxy,
-    ValidatedHttpClient, AUDIO_STREAM_DEMUXERS, PROXIED_PROTOCOLS, PROXY_READ_TIMEOUT,
+    collect_stderr, confine_http, could_be_manifest_prefix, drain_capped, manifest_header_or_ext,
+    origin_key, parse_content_range, send_validated_request, starts_like_manifest, strip_proxy_env,
+    with_query, write_square_artwork, ArtworkError, ArtworkHttpClient, AudioStream, FetchError,
+    ProxyGrantGuard, SsrfSafeProxy, ValidatedHttpClient, AUDIO_STREAM_DEMUXERS, PROXIED_PROTOCOLS,
+    PROXY_READ_TIMEOUT, SNIFF_WINDOW_BYTES,
 };
 use vibecast_sdk::{
     base_mime, infer_container, is_audio_mime, is_loopback_host_str, is_opus_mime, is_video_mime,
@@ -190,8 +191,9 @@ fn sink_takes(mime: &str, capabilities: &PlayerCapabilities) -> bool {
 }
 
 /// Select `-c:a copy` if the container is copyable and the sink takes it (and, for
-/// Opus and Vorbis, the codec), otherwise transcode to MP3. Opus in MP4 is always
-/// transcoded, and Ogg that names no codec is taken for Vorbis.
+/// Opus, Vorbis, and MP4 codecs `ac-3`, `ec-3`, `alac`, and `flac`, the codec),
+/// otherwise transcode to MP3. Opus in MP4 is always transcoded, and Ogg that names
+/// no codec is taken for Vorbis.
 #[must_use]
 pub fn select_encoding(
     mime_type: &str,
@@ -1202,17 +1204,6 @@ enum Downloaded {
     Manifest,
 }
 
-fn starts_like_manifest(bytes: &[u8]) -> bool {
-    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let text = text.trim_ascii_start();
-    ["#EXTM3U", "[playlist]", "<?xml", "<MPD"]
-        .iter()
-        .any(|start| {
-            text.get(..start.len())
-                .is_some_and(|text| text.eq_ignore_ascii_case(start.as_bytes()))
-        })
-}
-
 async fn download_validated_audio(
     http: &ValidatedHttpClient,
     raw_url: &str,
@@ -1262,6 +1253,7 @@ async fn download_validated_audio(
                 .get("content-range")
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range)
+                .map(|(start, _end, full_len)| (start, full_len))
                 .ok_or_else(|| {
                     source_failed(
                         "audio source sent a partial response without a valid Content-Range".into(),
@@ -1303,15 +1295,50 @@ async fn download_validated_audio(
                 .max(received_before.saturating_add(length)),
         )?;
 
+        let is_manifest_start = |buf: &[u8]| {
+            if starts_like_manifest(buf) {
+                return true;
+            }
+            let mut trimmed = buf;
+            loop {
+                trimmed = trimmed.trim_ascii_start();
+                if let Some(rest) = trimmed.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                    trimmed = rest;
+                } else {
+                    break;
+                }
+            }
+            trimmed
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<MPD"))
+        };
+
+        let mut sniff_buf = Vec::new();
+        let mut sniffing = file.total == 0;
         while let Some(bytes) = resp
             .chunk()
             .await
             .map_err(|e| source_failed(format!("reading audio: {}", e.without_url())))?
         {
-            if file.total == 0 && starts_like_manifest(&bytes) {
+            if sniffing {
+                sniff_buf.extend_from_slice(&bytes);
+                if is_manifest_start(&sniff_buf) {
+                    return Ok(Downloaded::Manifest);
+                }
+                if !could_be_manifest_prefix(&sniff_buf) || sniff_buf.len() >= SNIFF_WINDOW_BYTES {
+                    file.write(&sniff_buf).await?;
+                    sniff_buf.clear();
+                    sniffing = false;
+                }
+            } else {
+                file.write(&bytes).await?;
+            }
+        }
+        if !sniff_buf.is_empty() {
+            if is_manifest_start(&sniff_buf) {
                 return Ok(Downloaded::Manifest);
             }
-            file.write(&bytes).await?;
+            file.write(&sniff_buf).await?;
         }
 
         if expected_total.is_none_or(|len| file.total >= len) {
@@ -1363,23 +1390,6 @@ async fn copy_byte_source(
         file.write(&chunk).await?;
     }
     Ok(())
-}
-
-/// Parse `Content-Range: bytes <start>-<end>/<total>` into the start offset and
-/// the total length (`None` when the server sends `*`).
-fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
-    let (range, full_len) = value.strip_prefix("bytes ")?.split_once('/')?;
-    let (start, end) = range.split_once('-')?;
-    let start: u64 = start.trim().parse().ok()?;
-    let end: u64 = end.trim().parse().ok()?;
-    if end < start {
-        return None;
-    }
-    let full_len = match full_len.trim() {
-        "*" => None,
-        len => Some(len.parse().ok()?),
-    };
-    Some((start, full_len))
 }
 
 fn stream_direct_compatible(
@@ -4247,6 +4257,49 @@ mod tests {
                 takes,
                 "{mime}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_validated_audio_detects_split_chunk_manifest() {
+        for (path, chunks) in [
+            (
+                "/stream.mp3",
+                vec![&b"#EX"[..], &b"TM3U\n#EXTINF:1,\na.ts\n"[..]],
+            ),
+            ("/dash.mp3", vec![&b"<M"[..], &b"PD><Period/></MPD>"[..]]),
+            ("/short_dash.mp3", vec![&b"<MPD><Period/>"[..]]),
+        ] {
+            let app = axum::Router::new().route(
+                path,
+                axum::routing::get(move || async move {
+                    let body = chunks
+                        .iter()
+                        .map(|c| Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(c)))
+                        .collect::<Vec<_>>();
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "audio/mpeg")],
+                        axum::body::Body::from_stream(futures_util::stream::iter(body)),
+                    )
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+
+            let dir = tempfile::tempdir().unwrap();
+            let mut file = SourceFile::create(dir.path().join("src.bin"), 1024 * 1024).unwrap();
+            let client = ValidatedHttpClient::new(None).unwrap();
+            let result = download_validated_audio(
+                &client,
+                &format!("http://{addr}{path}"),
+                &HashMap::new(),
+                true,
+                &mut file,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Downloaded::Manifest), "{path}");
         }
     }
 }

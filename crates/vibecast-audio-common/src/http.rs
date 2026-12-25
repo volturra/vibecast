@@ -186,8 +186,10 @@ pub(crate) fn check_url(
 /// Send a `GET` (or `HEAD` when `head_only`), following at most 5 redirects.
 ///
 /// Every hop, redirect targets included, must pass `validate_outbound_url`, and its host
-/// must resolve only to permitted addresses. An origin in `trusted_origins` skips both
-/// checks, unless `allow_loopback`: pass trusted origins only when `raw_url` itself is
+/// must resolve only to permitted addresses. An origin in `trusted_origins` skips
+/// `validate_outbound_url` and allows loopback DNS resolution, unless `allow_loopback`
+/// is already `true` (non-loopback restricted addresses are still checked by
+/// `SsrfSafeResolver`): pass trusted origins only when `raw_url` itself is
 /// trusted. `headers` go only to hops with the same origin as `raw_url`. `range_header` is
 /// the `Range` of every hop; one among `headers` is dropped.
 ///
@@ -318,6 +320,31 @@ pub fn with_query(mut url: url::Url, extra: &str) -> url::Url {
         url.set_query(merged.strip_prefix('?'));
     }
     url
+}
+
+/// Parse `Content-Range: bytes <first>-<last>/<total>` into `(first, last, total)`,
+/// where `total` is `None` only when the server sends `*`.
+#[must_use]
+pub fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let parse_u64 = |raw: &str| -> Option<u64> {
+        let raw = raw.trim();
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse().ok()
+    };
+    let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let first = parse_u64(first)?;
+    let last = parse_u64(last)?;
+    if last < first {
+        return None;
+    }
+    let total = match total.trim() {
+        "*" => None,
+        len => Some(parse_u64(len)?),
+    };
+    Some((first, last, total))
 }
 
 #[cfg(test)]
@@ -543,5 +570,17 @@ mod tests {
             let response = sent.await.unwrap().response;
             assert_eq!(response.text().await.unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn parse_content_range_rejects_malformed_and_plus_prefixed_values() {
+        assert_eq!(
+            parse_content_range("bytes 100-199/500"),
+            Some((100, 199, Some(500)))
+        );
+        assert_eq!(parse_content_range("bytes 0-9/*"), Some((0, 9, None)));
+        assert_eq!(parse_content_range("bytes 100-199/invalid"), None);
+        assert_eq!(parse_content_range("bytes 200-100/500"), None);
+        assert_eq!(parse_content_range("bytes +0-9/10"), None);
     }
 }

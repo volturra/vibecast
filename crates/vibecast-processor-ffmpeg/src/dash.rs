@@ -37,6 +37,7 @@ pub(crate) fn extract_audio_from_inline_mpd(
 
     for period in child_elements_named(&xot, doc_el, "Period") {
         let period_base = direct_base_url(&xot, period, mpd_base.as_deref()).or(mpd_base.clone());
+        let period_segmented = is_segmented(&xot, period);
         for adap in child_elements_named(&xot, period, "AdaptationSet") {
             let adap_content_type = attr_str(&xot, adap, "contentType");
             let adap_mime = attr_str(&xot, adap, "mimeType");
@@ -52,7 +53,7 @@ pub(crate) fn extract_audio_from_inline_mpd(
             let adap_base =
                 direct_base_url(&xot, adap, period_base.as_deref()).or(period_base.clone());
 
-            let adap_segmented = is_segmented(&xot, period) || is_segmented(&xot, adap);
+            let adap_segmented = period_segmented || is_segmented(&xot, adap);
 
             for rep in child_elements_named(&xot, adap, "Representation") {
                 let rep_mime = attr_str(&xot, rep, "mimeType").or_else(|| adap_mime.clone());
