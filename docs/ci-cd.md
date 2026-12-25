@@ -203,8 +203,8 @@ another release run is active, GitHub drops the waiting run of the release commi
 the run of the last commit builds the release. The binaries always come from the tag.
 
 Wait until no other release run is active: the two would race for `:latest`. Use only
-the tag of the newest draft: the workflow does not check it. A published tag gets its
-assets replaced, and any older version takes over `:latest` and the "latest" mark.
+the tag of the newest draft: the workflow refuses missing tags, already-published
+releases, and drafts older than or equal to any published SemVer release.
 
 **Do not delete the tag.** release-please starts its next scan from it; without the
 tag it scans the whole history again and opens a release PR with a wrong version.

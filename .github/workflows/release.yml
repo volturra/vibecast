@@ -8,8 +8,8 @@ name: Release
 # artifact succeeds — so a failed build never leaves a visible, partial release.
 #
 # To retry a failed release, run this workflow by hand, on the tag of the draft and
-# with `tag` set to it (see docs/ci-cd.md). Do not enter a published or older tag:
-# it would take over :latest and the "latest" mark.
+# with `tag` set to it (see docs/ci-cd.md). The manual retry check refuses missing,
+# already-published, or older-than-published tags.
 #
 # Do NOT delete the tag: release-please starts its next scan from it. Without
 # the tag it scans the whole history again and opens a release PR with a wrong
@@ -58,12 +58,77 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
         env:
           MANUAL_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if ! [[ "$MANUAL_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag format: '$MANUAL_TAG' (expected vX.Y.Z)" >&2
             exit 1
           fi
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" | python3 -c '
+          import json, os, re, sys
+
+          SEMVER_RE = re.compile(
+              r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+          )
+
+          def parse_semver(tag):
+              m = SEMVER_RE.match(tag or "")
+              if not m:
+                  return None
+              major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+              pre = m.group(4).split(".") if m.group(4) is not None else None
+              return (major, minor, patch, pre)
+
+          def cmp_semver(a, b):
+              if a[:3] != b[:3]:
+                  return -1 if a[:3] < b[:3] else 1
+              pa, pb = a[3], b[3]
+              if pa is None and pb is None:
+                  return 0
+              if pa is None:
+                  return 1
+              if pb is None:
+                  return -1
+              for ia, ib in zip(pa, pb):
+                  if ia == ib:
+                      continue
+                  na, nb = ia.isdigit(), ib.isdigit()
+                  if na and nb:
+                      return -1 if int(ia) < int(ib) else 1
+                  if na != nb:
+                      return -1 if na else 1
+                  return -1 if ia < ib else 1
+              return -1 if len(pa) < len(pb) else (1 if len(pa) > len(pb) else 0)
+
+          tag = os.environ["MANUAL_TAG"]
+          candidate = parse_semver(tag)
+          if candidate is None:
+              print(f"Tag is not valid SemVer: {tag!r}", file=sys.stderr)
+              sys.exit(1)
+
+          releases = [r for page in json.load(sys.stdin) for r in page]
+          matches = [r for r in releases if r.get("tag_name") == tag]
+          if not matches:
+              print(f"No release found for tag {tag!r}", file=sys.stderr)
+              sys.exit(1)
+          if not all(r.get("draft") is True for r in matches):
+              print(f"Refusing to retry already-published release {tag!r}", file=sys.stderr)
+              sys.exit(1)
+
+          for r in releases:
+              if r.get("draft") is True:
+                  continue
+              pub_tag = r.get("tag_name", "")
+              pub_ver = parse_semver(pub_tag)
+              if pub_ver is not None and cmp_semver(candidate, pub_ver) <= 0:
+                  print(
+                      f"Refusing to retry {tag!r}: published release {pub_tag!r} is newer or equal",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          '
           {
             echo "release_created=true"
             echo "tag=$MANUAL_TAG"
@@ -254,19 +319,27 @@ jobs:
         with:
           tool: cargo-ndk@4.1.2 # as in ci.yml
       - uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+      - name: Build Rust cdylib and UniFFI bindings
+        working-directory: android
+        run: ./gradlew :app:cargoBuildAndroid :app:generateUniffiKotlin --no-daemon --stacktrace
       - name: Decode signing keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
-          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
       - name: Build signed release APK
         working-directory: android
         env:
+          ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+        run: ./gradlew :app:assembleRelease -x :app:cargoBuildAndroid -x :app:cargoBuildHostFfi -x :app:generateUniffiKotlin --no-daemon --stacktrace
+      - name: Remove signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
       - name: Verify signature + package
         run: |
           apk=$(find android/app/build/outputs/apk/release -name '*.apk' | head -n1)

@@ -61,7 +61,7 @@ fun resolveNdkHome(): String =
         ?: throw GradleException("NDK not found: set ANDROID_NDK_HOME or install one via sdkmanager")
 
 fun Exec.applyCargoEnvironment() {
-    // Build scripts of the crates have no business with the signing key.
+    // Do not expose the signing key env vars to crate build scripts.
     setEnvironment(environment.filterKeys { !it.startsWith("ANDROID_KEY") })
     environment("ANDROID_NDK_HOME", resolveNdkHome())
     environment(

@@ -13,8 +13,8 @@ on:
     branches: [main]
   pull_request:
 
-# Cancel superseded PR runs; never cancel a run on main. A group per commit there,
-# because GitHub drops a waiting run when a newer one of the same group arrives.
+# Cancel superseded PR runs; never cancel a run on main. Use one group per commit
+# on main because GitHub drops a waiting run when a newer one joins the same group.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

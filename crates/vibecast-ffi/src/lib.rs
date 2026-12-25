@@ -329,7 +329,7 @@ impl ReceiverHandle {
     /// Register the sink receiving mirrored log lines, or `None` to
     /// unregister (the default). The sink receives the same formatted lines
     /// the platform log receives (logcat on Android), one call per event, on
-    /// the fan-out dispatcher thread; an event is cut after 8 KiB. Without a
+    /// the fan-out dispatcher thread; the fan-out truncates each event after 8 KiB. Without a
     /// sink, the fan-out drops events; if the sink cannot keep up, it drops the
     /// oldest events. At most one sink is active per process: a later call
     /// replaces the previous one, and a sink that keeps failing is unregistered.

@@ -66,7 +66,10 @@ class CastReceiverService :
     @Volatile
     private var wifiLock: WifiManager.WifiLock? = null
 
-    // Set (on main) once the service is being destroyed; read anywhere so the
+    // Serializes destroyed checks with ReceiverState updates and foreground notification changes.
+    private val statusLock = Any()
+
+    // Set (on main under statusLock) once the service is being destroyed; read anywhere so the
     // worker and late main-handler posts stop touching a torn-down service —
     // no new handle, no notification updates, no NSD re-registrations.
     @Volatile
@@ -112,9 +115,17 @@ class CastReceiverService :
         val subtypes: Set<String>,
     )
 
+    private enum class RegistrationState {
+        PENDING,
+        REGISTERED,
+        FAILED,
+    }
+
     private class PlayerRegistration(
         val listener: NsdManager.RegistrationListener,
         val advertisement: PlayerAdvertisement,
+        var state: RegistrationState = RegistrationState.PENDING,
+        var retryTask: Runnable? = null,
     )
 
     override fun onCreate() {
@@ -237,8 +248,17 @@ class CastReceiverService :
     /** Reflect the running server, its address and its players. Main looper only. */
     private fun refreshRunningState() {
         if (destroyed || servingPort == null) return
-        playerNames = registrations.values.map { it.advertisement.name }
-        updateStatus(ReceiverLifecycle.RUNNING)
+        playerNames =
+            registrations.values
+                .filter { it.state == RegistrationState.REGISTERED }
+                .map { it.advertisement.name }
+        val lifecycle =
+            if (registrations.values.any { it.state == RegistrationState.FAILED }) {
+                ReceiverLifecycle.ERROR
+            } else {
+                ReceiverLifecycle.RUNNING
+            }
+        updateStatus(lifecycle)
     }
 
     /**
@@ -264,9 +284,11 @@ class CastReceiverService :
             servingPort?.let { port -> "${lanIp ?: "this tv"}:$port" }.orEmpty()
         val status = ReceiverStatus(lifecycle, playerNames, connectionHint)
         // A start that fails after onDestroy must not replace the final state.
-        if (!destroyed) {
-            ReceiverState.update(status)
-            startForegroundNotification(notificationText(status))
+        synchronized(statusLock) {
+            if (!destroyed) {
+                ReceiverState.update(status)
+                startForegroundNotification(notificationText(status))
+            }
         }
     }
 
@@ -294,6 +316,7 @@ class CastReceiverService :
         delayMs: Long,
         detail: String,
     ) {
+        if (destroyed) return
         updateStatus(ReceiverLifecycle.ERROR)
         ReceiverLog.append("$detail; retrying in ${delayMs / 1000}s")
         cancelRetry()
@@ -343,6 +366,7 @@ class CastReceiverService :
                     // NsdManager may append " (2)" on a name clash; log the final name.
                     ReceiverLog.append("NSD registered as ${info.serviceName}")
                     Log.i(TAG, "NSD registered as ${info.serviceName}")
+                    mainHandler.post { markRegistered(playerId, this) }
                 }
 
                 override fun onRegistrationFailed(
@@ -368,6 +392,15 @@ class CastReceiverService :
         nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
     }
 
+    private fun markRegistered(
+        playerId: String,
+        listener: NsdManager.RegistrationListener,
+    ) {
+        val registration = registrations[playerId]?.takeIf { it.listener === listener } ?: return
+        registration.state = RegistrationState.REGISTERED
+        refreshRunningState()
+    }
+
     /**
      * Senders cannot find the player until its registration succeeds, so try again
      * unless the player has left or reconnected since.
@@ -378,26 +411,32 @@ class CastReceiverService :
         errorCode: Int,
     ) {
         val registration = registrations[playerId]?.takeIf { it.listener === failed } ?: return
+        registration.state = RegistrationState.FAILED
+        registration.retryTask?.let { mainHandler.removeCallbacks(it) }
+        refreshRunningState()
         ReceiverLog.append(
             "NSD registration of ${registration.advertisement.name} failed ($errorCode); " +
                 "retrying in ${NSD_RETRY_MS / 1000}s",
         )
-        mainHandler.postDelayed(
-            {
-                if (registrations[playerId] === registration) {
+        val retry =
+            Runnable {
+                if (!destroyed && registrations[playerId] === registration) {
                     registerPlayer(playerId, registration.advertisement)
                 }
-            },
-            NSD_RETRY_MS,
-        )
+            }
+        registration.retryTask = retry
+        mainHandler.postDelayed(retry, NSD_RETRY_MS)
     }
 
     private fun unregisterPlayer(playerId: String) {
         registrations.remove(playerId)?.let { registration ->
+            registration.retryTask?.let { mainHandler.removeCallbacks(it) }
+            registration.retryTask = null
+            if (registration.state == RegistrationState.FAILED) return
             try {
                 nsdManager.unregisterService(registration.listener)
             } catch (error: IllegalArgumentException) {
-                // Its registration failed, so there is nothing to undo.
+                // Its registration failed or did not finish yet, so there is nothing to undo.
                 Log.w(TAG, "NSD listener was not registered", error)
             }
         }
@@ -491,14 +530,17 @@ class CastReceiverService :
     override fun onDestroy() {
         // Stop the worker and any late main-handler posts from touching a
         // torn-down service (new handles, notification updates, retries).
-        destroyed = true
+        synchronized(statusLock) {
+            destroyed = true
+            ReceiverState.update(
+                ReceiverStatus(ReceiverLifecycle.STOPPED, players = emptyList()),
+            )
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
         (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
             .unregisterNetworkCallback(networkCallback)
         mainHandler.removeCallbacksAndMessages(null)
         registrations.keys.toList().forEach { unregisterPlayer(it) }
-        ReceiverState.update(
-            ReceiverStatus(ReceiverLifecycle.STOPPED, players = emptyList()),
-        )
         val lock = wifiLock
         wifiLock = null
         worker.execute {
@@ -524,7 +566,6 @@ class CastReceiverService :
             )
         }
         worker.shutdown()
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 

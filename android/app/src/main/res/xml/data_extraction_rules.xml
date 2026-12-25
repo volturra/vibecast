@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- allowBackup="false" does not stop a transfer to another device. The private key and
-     the installation id must not be copied: two receivers would share one identity. -->
+<!-- allowBackup="false" does not stop a transfer to another device. Do not copy
+     the private key or the installation id: two receivers would share one identity. -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude

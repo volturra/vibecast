@@ -47,8 +47,8 @@ impl From<TracingLevel> for LogLevel {
 }
 
 /// Receives mirrored log lines: the same formatted text the platform sink
-/// writes (logcat on Android), one call per event; an event's text may span
-/// lines, and is cut after 8 KiB. The native frontend implements this to feed a
+/// writes (logcat on Android), one call per event; each event may span lines;
+/// the fan-out truncates it to 8 KiB. The native frontend implements this to feed a
 /// log viewer; calls arrive on the fan-out dispatcher thread and must not call back
 /// into the receiver.
 #[uniffi::export(with_foreign)]

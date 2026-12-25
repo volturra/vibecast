@@ -36,8 +36,8 @@ object ReceiverLog {
     }
 
     /**
-     * Append one line (already level-prefixed for mirrored Rust lines). Only the
-     * start of a long line is kept.
+     * Append one line (already level-prefixed for mirrored Rust lines). Keeps only
+     * the first [MAX_LINE_CHARS] characters of a long line.
      */
     fun append(line: String) {
         val stamped = "${LocalTime.now().format(timeFormat)} ${line.take(MAX_LINE_CHARS)}"
