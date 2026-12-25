@@ -3664,7 +3664,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "vibecast-audio-common",
  "vibecast-messages",
  "vibecast-player-api",
  "vibecast-sdk",

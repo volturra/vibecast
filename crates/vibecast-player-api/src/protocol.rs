@@ -67,9 +67,13 @@ pub struct DrmPayload {
 pub struct PlaybackStreamPayload {
     /// Manifest / media URL.
     ///
-    /// Bridge URLs (path `/manifest/`, `/media/` or `/license/`, then a key that
-    /// starts with the session id) name the bridge's bind host, or loopback when
-    /// it binds all interfaces.
+    /// Bridge URLs name the bridge's bind host, or loopback when it binds all
+    /// interfaces:
+    /// - `/manifest/` and `/license/` are followed by a key starting with the
+    ///   session id.
+    /// - `/media/` is followed by a random 32-character lowercase hex token and
+    ///   `/b{n}` (not the session id).
+    ///
     /// A player on another machine must replace their host and port with those it
     /// opened `/player` with, and use `http` (`https` if it opened `/player` with
     /// `wss`).

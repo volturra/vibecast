@@ -253,9 +253,9 @@ pub trait AppSession: Send + Sync {
     /// Translate a Cast `LOAD` request into canonical playback media.
     ///
     /// Runs beside the other callbacks, so it can overtake messages that arrived
-    /// before the `LOAD`. When another load or a stop makes it pointless, its
-    /// future is dropped at an `.await`; the call for a newer `LOAD` starts after
-    /// that.
+    /// before the `LOAD`. When another load or a stop supersedes it, the hub
+    /// drops its future at an `.await`; the hub starts the call for a newer
+    /// `LOAD` after that.
     async fn resolve_media(
         &self,
         ctx: &AppContext,

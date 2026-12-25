@@ -985,3 +985,40 @@ test("a stream's DRM certificate and robustness do not reach the next stream", a
   await load({ system, licenseUrl });
   assert.deepEqual(Object.keys(page.drmAdvanced), []);
 });
+
+test("a zero outerWidth does not inflate reported screen resolution", async () => {
+  const page = await openPage({
+    screen: { width: 1920, height: 1080 },
+    scale: 1,
+    outerWidth: 0,
+    innerWidth: 1920,
+  });
+  assert.deepEqual(page.reports("register")[0].player.capabilities.maxResolution, {
+    width: 1920,
+    height: 1080,
+  });
+});
+
+test("pending play rejection after stop does not retry muted", async () => {
+  const page = await openPage();
+  let plays = 0;
+  let rejectFirst;
+  page.video.play = () => {
+    plays += 1;
+    if (plays === 1) {
+      return new Promise((_resolve, reject) => {
+        rejectFirst = reject;
+      });
+    }
+    return Promise.resolve();
+  };
+  await page.load("s1", ["https://cdn.example/a.mpd"], { autoplay: true }, 1);
+  page.loads.at(-1).resolve();
+  await settle();
+  assert.equal(plays, 1);
+  await page.command({ type: "stop", sessionId: "s1" });
+  rejectFirst(named("NotAllowedError", "blocked"));
+  await settle();
+  assert.equal(plays, 1);
+  assert.equal(page.video.muted, false);
+});

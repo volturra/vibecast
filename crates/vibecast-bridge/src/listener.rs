@@ -5,6 +5,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -26,8 +27,10 @@ const MAX_CONNECTIONS_PER_PEER: usize = 64;
 /// for its answer fails, and a player that stopped reading a media response for
 /// this long has to request the rest.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a new connection may take until its first response begins, so that
-/// a request sent byte by byte does not hold a place.
+/// How long a connection may take (starting on accept, and again on each
+/// subsequent HTTP request before upgrade) until its response begins, so that a
+/// request sent byte by byte does not hold a place. Disabled once a connection
+/// upgrades to WebSocket.
 const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the log may mention refused connections.
 const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
@@ -119,13 +122,36 @@ impl axum::serve::Listener for BoundedListener {
     }
 }
 
-/// The address of the client that opened a connection.
-#[derive(Clone, Copy)]
-pub(crate) struct Peer(pub(crate) IpAddr);
+/// The address of the client that opened a connection, plus a handle to
+/// disable the per-request HTTP response deadline on WebSocket upgrade.
+#[derive(Clone)]
+pub(crate) struct Peer {
+    pub(crate) addr: IpAddr,
+    upgraded: Arc<AtomicBool>,
+}
+
+impl Peer {
+    #[cfg(test)]
+    pub(crate) fn for_test(addr: IpAddr) -> Self {
+        Self {
+            addr,
+            upgraded: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Disables the per-request HTTP response deadline once the connection
+    /// upgrades to a long-lived WebSocket.
+    pub(crate) fn mark_upgraded(&self) {
+        self.upgraded.store(true, Ordering::Release);
+    }
+}
 
 impl Connected<IncomingStream<'_, BoundedListener>> for Peer {
     fn connect_info(stream: IncomingStream<'_, BoundedListener>) -> Self {
-        Self(stream.remote_addr().ip())
+        Self {
+            addr: stream.remote_addr().ip(),
+            upgraded: Arc::clone(&stream.io().upgraded),
+        }
     }
 }
 
@@ -187,8 +213,12 @@ impl Drop for Slot {
 pub(crate) struct Connection<S> {
     stream: S,
     idle: Option<(Duration, Pin<Box<Sleep>>)>,
-    /// Until the first response byte.
-    first_response: Option<Pin<Box<Sleep>>>,
+    /// Until the next response byte begins after accepting or reading request bytes.
+    response_deadline: Option<Pin<Box<Sleep>>>,
+    response_timeout: Duration,
+    /// Set once the connection upgrades to WebSocket so inbound frames no longer
+    /// arm the HTTP response deadline.
+    upgraded: Arc<AtomicBool>,
     _slot: Slot,
 }
 
@@ -197,19 +227,21 @@ impl<S> Connection<S> {
         stream: S,
         slot: Slot,
         idle_timeout: Option<Duration>,
-        first_response_timeout: Duration,
+        response_timeout: Duration,
     ) -> Self {
         Self {
             stream,
             idle: idle_timeout.map(|timeout| (timeout, Box::pin(tokio::time::sleep(timeout)))),
-            first_response: Some(Box::pin(tokio::time::sleep(first_response_timeout))),
+            response_deadline: Some(Box::pin(tokio::time::sleep(response_timeout))),
+            response_timeout,
+            upgraded: Arc::new(AtomicBool::new(false)),
             _slot: slot,
         }
     }
 
-    fn end_first_response(&mut self, written: &Poll<io::Result<usize>>) {
+    fn end_response_wait(&mut self, written: &Poll<io::Result<usize>>) {
         if matches!(written, Poll::Ready(Ok(1..))) {
-            self.first_response = None;
+            self.response_deadline = None;
         }
     }
 
@@ -219,9 +251,11 @@ impl<S> Connection<S> {
         cx: &mut Context<'_>,
         polled: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
-        if let Some(deadline) = &mut self.first_response {
-            if deadline.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        if !self.upgraded.load(Ordering::Acquire) {
+            if let Some(deadline) = &mut self.response_deadline {
+                if deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+                }
             }
         }
         let Some((timeout, idle)) = &mut self.idle else {
@@ -243,7 +277,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for Connection<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
         let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
+        if !self.upgraded.load(Ordering::Acquire)
+            && matches!(polled, Poll::Ready(Ok(())))
+            && buf.filled().len() > before
+            && self.response_deadline.is_none()
+        {
+            let timeout = self.response_timeout;
+            self.response_deadline = Some(Box::pin(tokio::time::sleep(timeout)));
+        }
         self.check(cx, polled)
     }
 }
@@ -255,7 +298,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Connection<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let polled = Pin::new(&mut self.stream).poll_write(cx, buf);
-        self.end_first_response(&polled);
+        self.end_response_wait(&polled);
         self.check(cx, polled)
     }
 
@@ -265,7 +308,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Connection<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let polled = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
-        self.end_first_response(&polled);
+        self.end_response_wait(&polled);
         self.check(cx, polled)
     }
 
@@ -393,6 +436,7 @@ mod tests {
             };
             let (read, ()) = tokio::join!(connection.read_u8(), late_write);
             assert_eq!(read.unwrap(), b'a');
+            connection.write_u8(b'r').await.unwrap();
         }
         let read = connection.read_u8().await.unwrap_err();
         assert_eq!(read.kind(), io::ErrorKind::TimedOut);
@@ -427,5 +471,53 @@ mod tests {
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < FIRST_RESPONSE_TIMEOUT + Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_second_request_on_keep_alive_also_times_out() {
+        let open = PeerUsage::default();
+        let slot = claim(&open, Ipv4Addr::LOCALHOST.into()).unwrap();
+        let (mut client, server) = tokio::io::duplex(8);
+        let mut connection = Connection::new(server, slot, None, FIRST_RESPONSE_TIMEOUT);
+        // First request gets a response, clearing the initial deadline.
+        connection.write_u8(b'r').await.unwrap();
+        let start = Instant::now();
+        let trickle = async {
+            while start.elapsed() < FIRST_RESPONSE_TIMEOUT * 2 {
+                let _ = client.write_all(b"a").await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let read = async {
+            loop {
+                if let Err(error) = connection.read_u8().await {
+                    return error;
+                }
+            }
+        };
+        let error = tokio::select! {
+            error = read => error,
+            () = trickle => panic!("the second request must time out"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < FIRST_RESPONSE_TIMEOUT + Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upgraded_connection_skips_the_response_deadline() {
+        let open = PeerUsage::default();
+        let slot = claim(&open, Ipv4Addr::LOCALHOST.into()).unwrap();
+        let (mut client, server) = tokio::io::duplex(8);
+        let mut connection = Connection::new(server, slot, None, FIRST_RESPONSE_TIMEOUT);
+        connection.upgraded.store(true, Ordering::Release);
+        connection.write_u8(b'r').await.unwrap();
+        client.write_all(b"a").await.unwrap();
+        assert_eq!(connection.read_u8().await.unwrap(), b'a');
+        assert!(connection.response_deadline.is_none());
+        let waiting = tokio::time::timeout(FIRST_RESPONSE_TIMEOUT * 2, connection.read_u8()).await;
+        assert!(
+            waiting.is_err(),
+            "upgraded socket must not hit response deadline"
+        );
     }
 }

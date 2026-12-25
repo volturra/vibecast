@@ -626,7 +626,7 @@ fn is_allowed_ws_origin(headers: &HeaderMap, resolved_host: &str, port: u16) -> 
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
-    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
     State(state): State<BridgeState>,
 ) -> Response {
@@ -640,7 +640,7 @@ async fn ws_handler(
     }
     let slot = Slot::claim(
         &state.players,
-        peer,
+        peer.addr,
         1,
         MAX_WS_CONNECTIONS_PER_PEER,
         MAX_WS_CONNECTIONS,
@@ -652,6 +652,7 @@ async fn ws_handler(
         )
             .into_response();
     };
+    peer.mark_upgraded();
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| handle_socket(socket, state, slot))
@@ -1164,12 +1165,13 @@ fn license_content_type(upstream: &str) -> &'static str {
 
 async fn manifest_handler(
     method: Method,
-    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
     Path((session_id, route_path)): Path<(String, String)>,
     State(state): State<BridgeState>,
     Query(params): Query<HashMap<String, String>>,
     request_headers: HeaderMap,
 ) -> Response {
+    let peer = peer.addr;
     let Some((session, registered)) = state.session_manifests(&session_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1686,7 +1688,7 @@ mod tests {
 
     /// The routes as a client at `peer` reaches them.
     fn router_for(state: &BridgeState, peer: IpAddr) -> Router {
-        router(state.clone()).layer(MockConnectInfo(Peer(peer)))
+        router(state.clone()).layer(MockConnectInfo(Peer::for_test(peer)))
     }
 
     async fn drive(

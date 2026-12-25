@@ -572,7 +572,7 @@ class PlaybackCallbackTests(unittest.TestCase):
         svc._player.isPlaying = lambda: True
         svc._player.play = lambda **_kwargs: None
         svc._ensure_inputstream = lambda *_args: True
-        svc._rewrite_if_loopback = lambda url: url
+        svc._rebase_bridge_url = lambda url, _sid: url
         media = {
             "streams": [
                 {"url": "http://a.example/first.mpd"},
@@ -596,7 +596,7 @@ class PlaybackCallbackTests(unittest.TestCase):
         svc._active_session_id = None
         svc._player.play = lambda **_kwargs: None
         svc._ensure_inputstream = lambda *_args: True
-        svc._rewrite_if_loopback = lambda url: url
+        svc._rebase_bridge_url = lambda url, _sid: url
         direct_url = "http://cdn.example/same.mpd"
         media = {"streams": [{"url": direct_url}]}
         with mock.patch.object(xbmcgui, "ListItem", mock.MagicMock(), create=True):

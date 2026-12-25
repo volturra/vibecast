@@ -16,6 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use tokio::sync::Semaphore;
+use vibecast_player_api::headers::{filter_upstream_headers, filter_upstream_response_headers};
 use vibecast_player_api::{
     append_segment_query, default_manifest_content_type, infer_manifest_kind,
     manifest_route_suffix, normalize_dash_with_query, normalize_manifest_bytes, proxy_hls_children,
@@ -107,17 +108,37 @@ pub(crate) struct RefreshUrl {
 const MAX_REFRESH_FAILURES: u32 = 3;
 
 impl ManifestRoute {
+    fn has_credentials(&self) -> bool {
+        self.segment_query.is_some() || !self.request_headers.is_empty()
+    }
+
+    fn needs_rewrite(&self) -> bool {
+        self.segment_query.is_some()
+            || (self.kind == ManifestKind::Hls && !self.request_headers.is_empty())
+    }
+
     /// Rewrite the URLs of a normalized manifest body as `segment_query` and
     /// `request_headers` require. With either, an HLS master playlist gets its
-    /// children routed back through `route_file`. With `segment_query`, any other
-    /// manifest gets it on every segment URL.
-    fn rewrite_urls(&self, body: Vec<u8>, route_file: &str) -> Vec<u8> {
+    /// children routed back through `route_file` (refusing cross-origin URIs
+    /// and HTTPS-to-HTTP downgrades). With `segment_query`, any other manifest
+    /// gets it on every segment URL.
+    fn rewrite_urls(&self, body: Vec<u8>, route_file: &str, base_url: Option<&str>) -> Vec<u8> {
         let query = self.segment_query.as_deref();
-        let fetches_children = query.is_some() || !self.request_headers.is_empty();
-        if self.kind == ManifestKind::Hls && fetches_children {
-            if let Some(master) =
-                proxy_hls_children(&body, route_file, query, |uri| self.child(uri))
-            {
+        if self.kind == ManifestKind::Hls && self.has_credentials() {
+            if let Some(master) = proxy_hls_children(&body, route_file, query, |uri| {
+                if let Some(base) = base_url {
+                    if (self.has_credentials() && !same_origin(base, uri))
+                        || is_https_downgrade(base, uri)
+                    {
+                        tracing::warn!(
+                            target = %redact_url(uri),
+                            "not proxying cross-origin or downgraded HLS child playlist"
+                        );
+                        return None;
+                    }
+                }
+                self.child(uri)
+            }) {
                 return master;
             }
         }
@@ -163,6 +184,20 @@ impl ManifestRoute {
         children.list.push(owned.clone());
         children.index_by_uri.insert(owned, idx);
         Some(idx)
+    }
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+fn is_https_downgrade(from: &str, to: &str) -> bool {
+    match (reqwest::Url::parse(from), reqwest::Url::parse(to)) {
+        (Ok(from), Ok(to)) => from.scheme() == "https" && to.scheme() == "http",
+        _ => false,
     }
 }
 
@@ -430,7 +465,7 @@ impl LicenseHandler for SessionProxy {
             body: request.body,
             content_type: request.content_type,
             route_id: Some(route_id.to_string()),
-            headers: request.headers,
+            headers: filter_upstream_headers(&request.headers),
         };
         let sdk_route = SdkLicenseRoute {
             route_id: route_id.to_string(),
@@ -522,10 +557,14 @@ impl ManifestHandler for SessionProxy {
                 let content_type = resolve_manifest_content_type(None, route);
                 let body = if is_head {
                     Vec::new()
+                } else if !route.needs_rewrite() {
+                    body.clone()
                 } else {
                     let body = body.clone();
                     let rewritten = self
-                        .rewrite_manifest(route, move |route| route.rewrite_urls(body, &route_file))
+                        .rewrite_manifest(route, move |route| {
+                            route.rewrite_urls(body, &route_file, None)
+                        })
                         .await;
                     let Some(body) = rewritten else {
                         return Ok(error_manifest(502, "manifest request failed"));
@@ -544,7 +583,7 @@ impl ManifestHandler for SessionProxy {
                 .unwrap_or_else(|| url.clone()),
         };
 
-        let mut headers = request.headers;
+        let mut headers = filter_upstream_headers(&request.headers);
         for (name, value) in &route.request_headers {
             headers.insert(name.clone(), value.clone());
         }
@@ -553,7 +592,13 @@ impl ManifestHandler for SessionProxy {
             tracing::warn!(reason, route = %redact_url(&upstream_url), "blocked restricted manifest target");
             return Ok(error_manifest(502, "manifest target is not permitted"));
         }
-        let Some(http) = self.http.as_ref().map(|http| &http.outbound) else {
+        let Some(http) = self.http.as_ref().map(|http| {
+            if route.has_credentials() {
+                &http.license
+            } else {
+                &http.outbound
+            }
+        }) else {
             return Ok(error_manifest(502, "hardened HTTP client unavailable"));
         };
         let method = if is_head {
@@ -583,7 +628,7 @@ impl ManifestHandler for SessionProxy {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
         let content_type = resolve_manifest_content_type(upstream_ct, route);
-        let response_headers = response.headers().clone();
+        let response_headers = filter_upstream_response_headers(response.headers());
 
         if is_head {
             return Ok(ManifestProxyResponse {
@@ -606,15 +651,16 @@ impl ManifestHandler for SessionProxy {
             }
         };
         if status < 400 {
+            let base_url = final_url.clone();
             let rewritten = self
                 .rewrite_manifest(route, move |route| match &route.segment_query {
                     Some(query) if route.kind == ManifestKind::Dash => {
-                        normalize_dash_with_query(&body, &final_url, query)
+                        normalize_dash_with_query(&body, &base_url, query)
                     }
                     _ => {
-                        let mut normalized =
-                            normalize_manifest_bytes(&body, &final_url, route.kind);
-                        normalized.body = route.rewrite_urls(normalized.body, &route_file);
+                        let mut normalized = normalize_manifest_bytes(&body, &base_url, route.kind);
+                        normalized.body =
+                            route.rewrite_urls(normalized.body, &route_file, Some(&base_url));
                         normalized
                     }
                 })
@@ -626,18 +672,28 @@ impl ManifestHandler for SessionProxy {
             let mut refresh = route.refresh_url();
             refresh.unanswered = 0;
             if let Some(url) = normalized.refresh_url {
-                // The CDN authorizes refreshes by the same token as segments.
-                let url = match &route.segment_query {
-                    Some(query) => with_missing_query(&url, query),
-                    None => url,
-                };
-                refresh.url = match validate_outbound_url(&url, self.allow_loopback) {
-                    Ok(_) => Some(url),
-                    Err(reason) => {
-                        tracing::warn!(reason, route = %redact_url(&url), "ignoring restricted manifest location");
-                        None
-                    }
-                };
+                if (route.has_credentials() && !same_origin(&final_url, &url))
+                    || is_https_downgrade(&final_url, &url)
+                {
+                    tracing::warn!(
+                        route = %redact_url(&url),
+                        "ignoring cross-origin or downgraded manifest location"
+                    );
+                    refresh.url = None;
+                } else {
+                    // The CDN authorizes refreshes by the same token as segments.
+                    let url = match &route.segment_query {
+                        Some(query) => with_missing_query(&url, query),
+                        None => url,
+                    };
+                    refresh.url = match validate_outbound_url(&url, self.allow_loopback) {
+                        Ok(_) => Some(url),
+                        Err(reason) => {
+                            tracing::warn!(reason, route = %redact_url(&url), "ignoring restricted manifest location");
+                            None
+                        }
+                    };
+                }
             }
         } else if (400..500).contains(&status) && !matches!(status, 408 | 429) {
             // The refresh URL is gone (e.g. an expired session), so the next
@@ -1825,8 +1881,11 @@ mod tests {
 
     #[tokio::test]
     async fn one_load_rewrites_one_manifest_at_a_time() {
-        let proxy = || {
-            let stream = PlaybackStream::inline_manifest("<MPD/>", "application/dash+xml");
+        let proxy = |segment_query: Option<&str>| {
+            let mut stream = PlaybackStream::inline_manifest("<MPD/>", "application/dash+xml");
+            if let Some(query) = segment_query {
+                stream = stream.with_segment_query(query);
+            }
             let media = PlaybackMedia::new("sess", vec![stream], StreamType::Live);
             SessionProxy::for_test(
                 Arc::new(UnreachableSession),
@@ -1842,14 +1901,20 @@ mod tests {
             headers: HeaderMap::new(),
             child: None,
         };
-        let (busy, other) = (proxy(), proxy());
+        let (busy, other, plain) = (proxy(Some("t=1")), proxy(Some("t=1")), proxy(None));
         let _running = busy.rewrites.acquire().await.unwrap();
+        let _plain_running = plain.rewrites.acquire().await.unwrap();
         // Another test can hold the shared places, so the wait below proves less.
         assert_eq!(busy.rewrites.available_permits(), 0);
         let waits = busy.handle_manifest(request());
         let early = tokio::time::timeout(Duration::from_millis(300), waits).await;
         assert!(early.is_err());
         assert_eq!(other.handle_manifest(request()).await.unwrap().status, 200);
+        // Inline manifest with nothing to rewrite bypasses the rewrite semaphore.
+        let instant =
+            tokio::time::timeout(Duration::from_millis(200), plain.handle_manifest(request()))
+                .await;
+        assert_eq!(instant.unwrap().unwrap().status, 200);
     }
 
     #[tokio::test]
@@ -2441,5 +2506,138 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, bytes::Bytes::from_static(b"2345"));
+    }
+
+    #[tokio::test]
+    async fn cross_origin_dash_location_and_hls_children_do_not_receive_credentials() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let origin = MockServer::start().await;
+        let other = MockServer::start().await;
+        let other_location = format!("{}/stolen.mpd", other.uri());
+        let other_child = format!("{}/child.m3u8", other.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/entry.mpd"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("<MPD><Location>{other_location}</Location></MPD>")),
+            )
+            .mount(&origin)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/stolen.mpd"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<MPD/>"))
+            .expect(0)
+            .mount(&other)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/redirect.mpd"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", other_location.as_str()),
+            )
+            .mount(&origin)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/master.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\n{other_child}\n"
+            )))
+            .mount(&origin)
+            .await;
+
+        let streams = vec![
+            PlaybackStream::url(
+                format!("{}/entry.mpd", origin.uri()),
+                "application/dash+xml",
+            )
+            .with_segment_query("tok=secret")
+            .with_request_header("Authorization", "Bearer secret"),
+            PlaybackStream::url(
+                format!("{}/redirect.mpd", origin.uri()),
+                "application/dash+xml",
+            )
+            .with_request_header("Authorization", "Bearer secret"),
+            PlaybackStream::url(
+                format!("{}/master.m3u8", origin.uri()),
+                "application/vnd.apple.mpegurl",
+            )
+            .with_segment_query("tok=secret")
+            .with_request_header("Authorization", "Bearer secret"),
+        ];
+        let media = PlaybackMedia::new("sess", streams, StreamType::Live);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            collect_routes(&media).0,
+            HashMap::new(),
+        );
+        let req = |idx: usize| ManifestProxyRequest {
+            session_id: "sess".into(),
+            route_id: RouteId::manifest(idx),
+            method: http::Method::GET,
+            headers: HeaderMap::new(),
+            child: None,
+        };
+
+        // First DASH fetch ignores cross-origin <Location>; second fetch stays on origin.
+        assert_eq!(proxy.handle_manifest(req(0)).await.unwrap().status, 200);
+        assert_eq!(proxy.handle_manifest(req(0)).await.unwrap().status, 200);
+        // Cross-origin 302 on a route with request_headers fails closed.
+        assert_eq!(proxy.handle_manifest(req(1)).await.unwrap().status, 502);
+        // Cross-origin HLS child URI is not rewritten to ?child=0 and does not receive tok=secret.
+        let master = proxy.handle_manifest(req(2)).await.unwrap();
+        assert_eq!(master.status, 200);
+        let master_text = String::from_utf8(master.body).unwrap();
+        assert!(!master_text.contains("?child="));
+        assert!(!master_text.contains("tok=secret"));
+        assert!(master_text.contains(&other_child));
+    }
+
+    #[tokio::test]
+    async fn session_proxy_filters_request_and_response_headers_itself() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/m.mpd"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("set-cookie", "s=secret")
+                    .insert_header("retry-after", "3")
+                    .set_body_string("<MPD/>"),
+            )
+            .mount(&server)
+            .await;
+
+        let stream = PlaybackStream::url(format!("{}/m.mpd", server.uri()), "application/dash+xml");
+        let media = PlaybackMedia::new("sess", vec![stream], StreamType::Live);
+        let proxy = SessionProxy::for_test(
+            Arc::new(UnreachableSession),
+            test_context(),
+            collect_routes(&media).0,
+            HashMap::new(),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", HeaderValue::from_static("player=secret"));
+        headers.insert("authorization", HeaderValue::from_static("Bearer nope"));
+        let resp = proxy
+            .handle_manifest(ManifestProxyRequest {
+                session_id: "sess".into(),
+                route_id: RouteId::manifest(0),
+                method: http::Method::GET,
+                headers,
+                child: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(!resp.headers.contains_key("set-cookie"));
+        assert_eq!(resp.headers["retry-after"], "3");
+        let received = server.received_requests().await.unwrap();
+        assert!(!received[0].headers.contains_key("cookie"));
+        assert!(!received[0].headers.contains_key("authorization"));
     }
 }

@@ -253,7 +253,7 @@
   // follow the zoom, and its frame makes the ratio slightly inexact.
   function zoomedOut() {
     const zoom = window.outerWidth / window.innerWidth;
-    if (!(zoom < 0.95)) return 1;
+    if (!(zoom > 0 && zoom < 0.95)) return 1;
     const distance = (level) => Math.abs(level - zoom);
     return ZOOM_LEVELS.reduce((a, b) => (distance(b) < distance(a) ? b : a));
   }
@@ -325,6 +325,7 @@
   function failSession(sessionId, code, message) {
     app.mediaReady = false;
     app.loading = false;
+    app.shouldPlay = false;
     videoEl.pause();
     if (!canSend()) return;
     wsSend({ type: "error", sessionId, loadId: app.activeLoadId, code, message });
@@ -841,7 +842,13 @@
     } catch (error) {
       failure = error;
     }
-    if (isAutoplayBlocked(failure) && !videoEl.muted && app.shouldPlay) {
+    if (
+      generation === app.generation &&
+      app.mediaReady &&
+      isAutoplayBlocked(failure) &&
+      !videoEl.muted &&
+      app.shouldPlay
+    ) {
       videoEl.muted = true;
       app.autoplayMuted = true;
       try {
@@ -856,7 +863,11 @@
     if (failure === null) return true;
 
     const message = errorMessage(failure);
-    if (generation !== app.generation || (failure && failure.name === "AbortError")) {
+    if (
+      generation !== app.generation ||
+      !app.mediaReady ||
+      (failure && failure.name === "AbortError")
+    ) {
       pushLog("info", "Playback start interrupted: " + message);
     } else if (isAutoplayBlocked(failure)) {
       pushLog("err", "Playback start blocked: " + message);
@@ -1247,6 +1258,7 @@
     const loadId = app.activeLoadId;
     app.activeSessionId = null;
     app.loading = false;
+    app.shouldPlay = false;
     return runLifecycle(async () => {
       await stopPlayback(sessionId, loadId, "CANCELLED");
       if (app.activeSessionId === null) resetSessionUi();
