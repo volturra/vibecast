@@ -280,13 +280,21 @@ impl PlaybackSender {
     }
 
     /// Announces a video a Cast sender is loading directly, and returns the
-    /// number to pass to [`Self::send_load_ended`]. Events queued before it are
-    /// about media it replaced, so they are dropped.
-    pub(crate) fn send_loaded(&self, video_id: String, start_time: f64) -> u64 {
+    /// number to pass to [`Self::send_load_ended`]. Invokes `record` with the
+    /// assigned load number under the channel lock before the event becomes
+    /// visible to [`PlaybackReceiver::recv`], dropping queued events about
+    /// media it replaced.
+    pub(crate) fn send_loaded_with(
+        &self,
+        video_id: String,
+        start_time: f64,
+        record: impl FnOnce(u64),
+    ) -> u64 {
         let load = {
             let mut state = self.inner.state.lock().unwrap();
             state.loads += 1;
             let load = state.loads;
+            record(load);
             if state.closed {
                 return load;
             }
@@ -302,6 +310,11 @@ impl PlaybackSender {
         load
     }
 
+    #[cfg(test)]
+    pub(crate) fn send_loaded(&self, video_id: String, start_time: f64) -> u64 {
+        self.send_loaded_with(video_id, start_time, |_| {})
+    }
+
     /// The number of the last Cast LOAD announced, or 0.
     pub(crate) fn loads(&self) -> u64 {
         self.inner.state.lock().unwrap().loads
@@ -311,8 +324,25 @@ impl PlaybackSender {
         self.push(PlaybackEvent::LoadEnded { load, failure });
     }
 
-    pub(crate) fn send_commands_done(&self, count: u64, failed: bool) {
-        self.push(PlaybackEvent::CommandsDone { count, failed });
+    /// Enqueues [`PlaybackEvent::CommandsDone`] only if no Cast `LOAD` newer
+    /// than `expected_load` has been announced. Returns `true` when queued.
+    pub(crate) fn send_commands_done_if_current(
+        &self,
+        count: u64,
+        failed: bool,
+        expected_load: u64,
+    ) -> bool {
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.closed || state.loads > expected_load {
+                return false;
+            }
+            state
+                .queue
+                .push_back(PlaybackEvent::CommandsDone { count, failed });
+        }
+        self.inner.notify.notify_one();
+        true
     }
 
     fn push(&self, event: PlaybackEvent) {
@@ -364,6 +394,10 @@ const USER_AGENT: &str =
     "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 Chrome/120 Safari/537.36 CrKey/1.56";
 /// Limit on one response, which can hold many messages.
 const MAX_BODY_LENGTH: usize = 4 * 1024 * 1024;
+/// Maximum outbound messages packed into one BrowserChannel POST batch.
+const MAX_OUTBOX_MESSAGES: usize = 64;
+/// Maximum encoded form bytes accumulated before starting a new batch (or dropping when full).
+const MAX_OUTBOX_BYTES: usize = 1024 * 1024;
 /// Used when the token response carries no refresh interval.
 const DEFAULT_TOKEN_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 /// Floor for the server's interval, and the retry delay after a failed refresh.
@@ -660,6 +694,11 @@ pub(crate) struct LoungeConnection {
     /// True while the server has not accepted the latest
     /// `Outbound::HasPreviousNext`, so the next bind's opening batch resends it.
     pending_has_previous_next: bool,
+    /// True when an `Outbound::HasPreviousNext` was dropped due to a full
+    /// outbox after any currently queued batch, so confirming older batches
+    /// must not clear [`Self::pending_has_previous_next`] and the next empty
+    /// outbox re-queues it.
+    dropped_has_previous_next: bool,
     /// Batches not yet confirmed by the server, oldest first. Posted one at a
     /// time, since their `ofs` values must arrive in order.
     outbox: VecDeque<PendingPost>,
@@ -925,6 +964,7 @@ impl LoungeConnection {
             volume: None,
             pushed_volume: None,
             pending_has_previous_next: false,
+            dropped_has_previous_next: false,
             outbox: VecDeque::new(),
             post_failures: 0,
             screen_path,
@@ -1148,6 +1188,9 @@ impl LoungeConnection {
                         continue;
                     }
                     self.confirm_post();
+                    if self.outbox.is_empty() && self.dropped_has_previous_next {
+                        self.enqueue(&[Outbound::HasPreviousNext]);
+                    }
                     if poll.is_none() {
                         poll = Some(self.next_poll(poll_failures));
                     }
@@ -1474,9 +1517,9 @@ impl LoungeConnection {
     }
 
     /// The command for the player if `state` reports that something other than
-    /// this app stopped playback. A stop by a sender or this app is reported
-    /// without a video (the session removes it), and the player confirms it with another such report. A
-    /// stop made at the player itself names the video.
+    /// this app stopped playback. The session clears `content_id` when a sender
+    /// or this app stops playback, and the player confirms with another report
+    /// lacking `content_id`. A stop at the player itself names the video.
     fn command_for_stop(&mut self, state: &PlaybackState) -> Option<LoungeCommand> {
         let hub_stop = state.content_id.is_none();
         let had_media = std::mem::replace(&mut self.hub_has_media, !hub_stop);
@@ -1630,7 +1673,7 @@ impl LoungeConnection {
     }
 
     /// Encodes `batch` against the current state and queues it for
-    /// [`Self::next_post`]. An empty batch is ignored.
+    /// [`Self::next_post`]. Ignores an empty batch.
     fn enqueue(&mut self, batch: &[Outbound]) {
         if batch.is_empty() {
             return;
@@ -1644,7 +1687,7 @@ impl LoungeConnection {
             "YouTube Lounge batch queued"
         );
         // The oldest batch may be on its way already; one behind it takes more
-        // messages.
+        // messages up to MAX_OUTBOX_MESSAGES / MAX_OUTBOX_BYTES.
         if self.outbox.len() < 2 {
             self.bound.rid += 1;
             let mut url = self.bind_url.clone();
@@ -1661,13 +1704,31 @@ impl LoungeConnection {
             });
         }
         let post = self.outbox.back_mut().expect("the outbox holds a batch");
+        let mut dropped = 0usize;
         for outbound in batch {
+            if post.count >= MAX_OUTBOX_MESSAGES || post.fields.len() >= MAX_OUTBOX_BYTES {
+                match outbound {
+                    Outbound::Volume(_) => self.pushed_volume = None,
+                    Outbound::HasPreviousNext => {
+                        self.pending_has_previous_next = true;
+                        self.dropped_has_previous_next = true;
+                    }
+                    _ => {}
+                }
+                dropped += 1;
+                continue;
+            }
             post.push(
                 outbound,
                 &self.current,
                 &self.discovery_device_id,
                 &self.device_id,
             );
+            if matches!(outbound, Outbound::HasPreviousNext) {
+                self.dropped_has_previous_next = false;
+            }
+            self.bound.ofs += 1;
+            self.pending_has_previous_next |= post.has_previous_next;
             let told = match outbound {
                 Outbound::State(state) => Some(state),
                 Outbound::NowPlaying if self.current.video_id.is_some() => {
@@ -1679,8 +1740,12 @@ impl LoungeConnection {
                 self.current.announced = Some((state.current_time, Instant::now()));
             }
         }
-        self.bound.ofs += batch.len() as u64;
-        self.pending_has_previous_next |= post.has_previous_next;
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                "YouTube Lounge outbox full; dropping excess outbound messages"
+            );
+        }
     }
 
     /// Records that the server accepted the oldest queued batch.
@@ -1688,8 +1753,8 @@ impl LoungeConnection {
         self.post_failures = 0;
         if let Some(post) = self.outbox.pop_front() {
             if post.has_previous_next {
-                self.pending_has_previous_next =
-                    self.outbox.iter().any(|post| post.has_previous_next);
+                self.pending_has_previous_next = self.dropped_has_previous_next
+                    || self.outbox.iter().any(|post| post.has_previous_next);
             }
         }
     }
@@ -2519,19 +2584,26 @@ async fn save_screen(path: &Path, screen: &StoredScreen) -> Result<(), LoungeErr
 }
 
 fn write_screen(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temp = path.with_extension("json.tmp");
-    match std::fs::remove_file(&temp) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+    let mut temp_name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("screen.json"));
+    temp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let temp = path.with_file_name(temp_name);
+    let result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&temp, path)
+    result
 }
 
 /// Restricts a screen file written by a version that used default permissions.
@@ -3008,6 +3080,7 @@ mod tests {
             volume: None,
             pushed_volume: None,
             pending_has_previous_next: false,
+            dropped_has_previous_next: false,
             outbox: VecDeque::new(),
             post_failures: 0,
             screen_path: PathBuf::new(),
@@ -3434,6 +3507,7 @@ mod tests {
             volume: None,
             pushed_volume: None,
             pending_has_previous_next: false,
+            dropped_has_previous_next: false,
             outbox: VecDeque::new(),
             post_failures: 0,
             screen_path: PathBuf::new(),
@@ -3790,6 +3864,7 @@ mod tests {
             volume: None,
             pushed_volume: None,
             pending_has_previous_next: false,
+            dropped_has_previous_next: false,
             outbox: VecDeque::new(),
             post_failures: 0,
             screen_path: PathBuf::new(),
@@ -5507,6 +5582,122 @@ mod tests {
         assert!(load_screen(&path).await.is_some());
         assert_eq!(mode(), 0o600);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_save_screen_calls_do_not_collide_or_leave_temp_files() {
+        let dir = std::env::temp_dir().join(format!("vibecast-lounge-{}", new_cpn()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lounge-concurrent.json");
+
+        let mut tasks = Vec::new();
+        for index in 0..16 {
+            let path = path.clone();
+            tasks.push(tokio::spawn(async move {
+                let screen = StoredScreen {
+                    screen_id: format!("screen-{index}"),
+                    screen_id_secret: format!("secret-{index}"),
+                    device_id: "device".into(),
+                };
+                save_screen(&path, &screen).await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert!(load_screen(&path).await.is_some());
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("lounge-concurrent.json")]
+        );
+
+        // Error path (target is a directory) cleans up its temp file.
+        let dir_target = dir.join("as-dir.json");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert!(write_screen(&dir_target, b"{}").is_err());
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entries.iter().any(|name| name.ends_with(".tmp")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn enqueue_bounds_outbox_batch_and_tracks_exact_ofs() {
+        let mut connection = test_connection();
+        let initial_ofs = connection.bound.ofs;
+        let batch: Vec<Outbound> = (0..(MAX_OUTBOX_MESSAGES * 3))
+            .map(|_| Outbound::HasPreviousNext)
+            .collect();
+        connection.enqueue(&[Outbound::HasPreviousNext]);
+        connection.enqueue(&batch);
+        assert_eq!(connection.outbox.len(), 2);
+        assert_eq!(connection.outbox[0].count, 1);
+        assert_eq!(connection.outbox[1].count, MAX_OUTBOX_MESSAGES);
+        assert_eq!(connection.outbox[0].ofs, initial_ofs);
+        assert_eq!(connection.outbox[1].ofs, initial_ofs + 1);
+        assert_eq!(
+            connection.bound.ofs,
+            initial_ofs + 1 + MAX_OUTBOX_MESSAGES as u64
+        );
+
+        // Byte cap also stops growth on large repeated NowPlaying payloads.
+        let mut connection = test_connection();
+        let big_queue: Vec<String> = (0..1_000).map(|i| format!("vid{i:08}")).collect();
+        connection.current.queue.video_ids = big_queue;
+        connection.current.video_id = Some("vid00000000".into());
+        let batch: Vec<Outbound> = (0..300).map(|_| Outbound::NowPlaying).collect();
+        connection.enqueue(&[Outbound::HasPreviousNext]);
+        connection.enqueue(&batch);
+        assert_eq!(connection.outbox.len(), 2);
+        let kept = (connection.outbox[0].count + connection.outbox[1].count) as u64;
+        assert!(kept < 300);
+        assert_eq!(connection.bound.ofs, kept);
+        assert!(connection.outbox[1].fields.len() < MAX_OUTBOX_BYTES + 128 * 1024);
+    }
+
+    #[test]
+    fn dropping_has_previous_next_preserves_pending_flag_across_confirm() {
+        let mut connection = test_connection();
+        connection.enqueue(&[Outbound::HasPreviousNext]);
+        let batch: Vec<Outbound> = (0..=MAX_OUTBOX_MESSAGES)
+            .map(|_| Outbound::HasPreviousNext)
+            .collect();
+        connection.enqueue(&batch);
+        assert!(connection.pending_has_previous_next);
+        assert!(connection.dropped_has_previous_next);
+
+        connection.confirm_post();
+        connection.confirm_post();
+        assert!(connection.outbox.is_empty());
+        assert!(connection.pending_has_previous_next);
+        assert!(connection.dropped_has_previous_next);
+
+        // Once the outbox drains and a fresh HasPreviousNext is queued, it clears the
+        // dropped flag and behaves normally upon confirmation.
+        connection.enqueue(&[Outbound::HasPreviousNext]);
+        assert!(!connection.dropped_has_previous_next);
+        assert!(connection.pending_has_previous_next);
+        connection.confirm_post();
+        assert!(!connection.pending_has_previous_next);
+    }
+
+    #[test]
+    fn send_loaded_with_records_load_even_when_closed() {
+        let (tx, rx) = playback_channel(4);
+        drop(rx);
+        // Simulate sender closed (e.g. session stopped / lounge exited).
+        tx.inner.state.lock().unwrap().closed = true;
+        let mut recorded = None;
+        let load = tx.send_loaded_with("vid".into(), 3.0, |load| {
+            recorded = Some(load);
+        });
+        assert_eq!(recorded, Some(load));
     }
 
     #[test]

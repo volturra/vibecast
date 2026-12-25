@@ -40,13 +40,15 @@ const MDX_NAMESPACE: &str = "urn:x-cast:com.google.youtube.mdx";
 const CUSTOM_DATA_NAMESPACE: &str = "urn:x-cast:com.google.cast.customdata";
 /// Sender requests waiting for an answer, per namespace.
 const MAX_REQUESTS: usize = 32;
+/// Maximum queued requests per sender connection, so distinct `source_id`
+/// strings on one connection cannot fill [`MAX_REQUESTS`].
+const MAX_REQUESTS_PER_CONNECTION: usize = 4;
 /// Limit on sending one message; see [`send_in_time`].
 const SEND_TIMEOUT: Duration = Duration::from_millis(100);
 /// How much further than the clock playback may move between two reports, or
-/// how far back, before that is a seek. A report can arrive late, and UPnP
-/// speakers correct their position by up to a second. So a seek this short into
-/// a SponsorBlock segment counts as playing into it, and
-/// the segment is skipped.
+/// how far back, before it counts as a seek. Reports can arrive late, and UPnP
+/// speakers correct their position by up to a second, so a seek this short into
+/// a SponsorBlock segment counts as playing into it and skips it.
 const PLAYBACK_DRIFT_TOLERANCE_SECONDS: f64 = 1.5;
 const ICON_URL: &str = "https://www.gstatic.com/youtube/img/branding/favicon/favicon_144x144.png";
 
@@ -106,10 +108,14 @@ impl AppProvider for YouTube {
         let (identity_tx, identity) = watch::channel(None);
         let (cancel, _) = watch::channel(false);
         let mdx_requests = Arc::new(MdxRequests::default());
+        let custom_data_requests = Arc::new(CustomDataRequests::default());
         let sender_load = SenderLoads::default();
+        let selection_lock = Arc::new(tokio::sync::Mutex::new(()));
         tokio::spawn(run_mdx(mdx_requests.clone(), identity, cancel.subscribe()));
-        let (custom_data_tx, custom_data_rx) = mpsc::channel(MAX_REQUESTS);
-        tokio::spawn(run_custom_data(custom_data_rx));
+        tokio::spawn(run_custom_data(
+            custom_data_requests.clone(),
+            cancel.subscribe(),
+        ));
         tokio::spawn(run_commands(
             command_rx,
             volume_rx.clone(),
@@ -120,6 +126,7 @@ impl AppProvider for YouTube {
             ctx.settings.clone(),
             sponsorblock.clone(),
             sender_load.clone(),
+            selection_lock.clone(),
             cancel.subscribe(),
         ));
         tokio::spawn(run_lounge(
@@ -135,12 +142,13 @@ impl AppProvider for YouTube {
             resolver: resolver.clone(),
             capabilities: ctx.receiver.capabilities.clone(),
             mdx_requests,
-            custom_data_tx,
+            custom_data_requests,
             playback_tx,
             volume_tx,
             playback,
             sponsorblock,
             sender_load,
+            selection_lock,
             cancel,
         }))
     }
@@ -150,13 +158,14 @@ struct YouTubeSession {
     resolver: Resolver,
     capabilities: vibecast_sdk::PlayerCapabilities,
     mdx_requests: Arc<MdxRequests>,
-    custom_data_tx: mpsc::Sender<(AppContext, serde_json::Value)>,
+    custom_data_requests: Arc<CustomDataRequests>,
     playback_tx: Arc<PlaybackSender>,
     /// The receiver's output volume, which the Lounge reports to the remote.
     volume_tx: watch::Sender<Option<VolumeState>>,
     playback: Arc<dyn PlaybackController>,
     sponsorblock: SponsorBlock,
     sender_load: SenderLoads,
+    selection_lock: Arc<tokio::sync::Mutex<()>>,
     cancel: watch::Sender<bool>,
 }
 
@@ -232,37 +241,58 @@ enum MdxReply {
     LoungeToken,
 }
 
-struct MdxRequest {
-    /// The sender's context.
+struct QueuedRequest<K, V> {
     ctx: AppContext,
-    reply: MdxReply,
+    key: K,
+    value: V,
 }
 
-/// Requests waiting for [`run_mdx`], at most one per sender and reply, so that
-/// one sender cannot crowd out the others. When full, the oldest is dropped.
-#[derive(Default)]
-struct MdxRequests {
-    waiting: Mutex<VecDeque<MdxRequest>>,
+/// Requests waiting for a reply task, at most one per sender and key, and at
+/// most [`MAX_REQUESTS_PER_CONNECTION`] per connection, so one sender (even
+/// with distinct `source_id` strings) cannot crowd out others. When full,
+/// `push` drops the oldest request.
+struct SenderRequests<K, V> {
+    waiting: Mutex<VecDeque<QueuedRequest<K, V>>>,
     added: Notify,
 }
 
-impl MdxRequests {
-    fn push(&self, request: MdxRequest) {
+impl<K, V> Default for SenderRequests<K, V> {
+    fn default() -> Self {
+        Self {
+            waiting: Mutex::new(VecDeque::new()),
+            added: Notify::new(),
+        }
+    }
+}
+
+impl<K: PartialEq, V> SenderRequests<K, V> {
+    fn push(&self, ctx: AppContext, key: K, value: V, what: &'static str) {
         {
             let mut waiting = self.waiting.lock().unwrap();
-            waiting.retain(|other| {
-                other.reply != request.reply || !other.ctx.same_sender(&request.ctx)
-            });
+            waiting.retain(|other| other.key != key || !other.ctx.same_sender(&ctx));
+            let conn_count = waiting
+                .iter()
+                .filter(|other| other.ctx.same_connection(&ctx))
+                .count();
+            if conn_count >= MAX_REQUESTS_PER_CONNECTION {
+                if let Some(pos) = waiting
+                    .iter()
+                    .position(|other| other.ctx.same_connection(&ctx))
+                {
+                    tracing::debug!(what, "dropping the oldest request from the same connection");
+                    waiting.remove(pos);
+                }
+            }
             if waiting.len() >= MAX_REQUESTS {
-                tracing::debug!("dropping the oldest YouTube MDX request");
+                tracing::debug!(what, "dropping the oldest queued YouTube request");
                 waiting.pop_front();
             }
-            waiting.push_back(request);
+            waiting.push_back(QueuedRequest { ctx, key, value });
         }
         self.added.notify_one();
     }
 
-    async fn next(&self) -> MdxRequest {
+    async fn next(&self) -> QueuedRequest<K, V> {
         loop {
             if let Some(request) = self.waiting.lock().unwrap().pop_front() {
                 return request;
@@ -271,6 +301,9 @@ impl MdxRequests {
         }
     }
 }
+
+type MdxRequests = SenderRequests<MdxReply, ()>;
+type CustomDataRequests = SenderRequests<Option<i64>, serde_json::Value>;
 
 /// A Cast LOAD announced to the Lounge. Dropping it tells the Lounge how it
 /// ended.
@@ -304,22 +337,23 @@ impl AppSession for YouTubeSession {
         // The remote shows what the Lounge has selected, so select this video
         // there. Announce it before resolving, so whichever of this and a
         // Lounge selection was requested last wins.
+        let load =
+            self.playback_tx
+                .send_loaded_with(video_id.clone(), request.current_time, |load| {
+                    self.sender_load.send_replace(Some(SenderLoad {
+                        load,
+                        start: Start {
+                            time: request.current_time,
+                            autoplay: request.autoplay,
+                        },
+                    }));
+                });
         let mut announced = AnnouncedLoad {
             playback_tx: &self.playback_tx,
             sender_load: &self.sender_load,
-            load: self
-                .playback_tx
-                .send_loaded(video_id.clone(), request.current_time),
+            load,
             failure: Some(IdleReason::Cancelled),
         };
-        let load = announced.load;
-        self.sender_load.send_replace(Some(SenderLoad {
-            load,
-            start: Start {
-                time: request.current_time,
-                autoplay: request.autoplay,
-            },
-        }));
         let mut latest = self.sender_load.subscribe();
         let replaced = async {
             let other = |latest: &Option<SenderLoad>| {
@@ -340,9 +374,8 @@ impl AppSession for YouTubeSession {
             () = replaced => None,
             resolved = resolve => Some(resolved),
         };
-        // Later remote commands go to the player.
-        let start = take_start(&self.sender_load, load);
-        let (Some(resolved), Some(start)) = (resolved, start) else {
+        let Some(resolved) = resolved else {
+            drop(prepared);
             // A result would play this video, or fail the media, until the newer
             // selection has resolved. The hub drops this task when that loads,
             // or when playback stops.
@@ -352,10 +385,18 @@ impl AppSession for YouTubeSession {
             announced.failure = Some(IdleReason::Error);
             map_resolve_error(error)
         })?;
+        let selection_guard = self.selection_lock.lock().await;
+        // Later remote commands go to the player.
+        let Some(start) = take_start(&self.sender_load, load) else {
+            drop(selection_guard);
+            drop(prepared);
+            return std::future::pending().await;
+        };
         start
             .apply(&mut media, prepared, &self.sponsorblock, &self.playback_tx)
             .await;
         announced.failure = None;
+        drop(selection_guard);
         Ok(media)
     }
 
@@ -376,13 +417,12 @@ impl AppSession for YouTubeSession {
                     "type": "CUSTOM_DATA",
                     "data": {},
                 });
-                if let Some(request_id) = data.get("requestId").and_then(serde_json::Value::as_i64)
-                {
+                let request_id = data.get("requestId").and_then(serde_json::Value::as_i64);
+                if let Some(request_id) = request_id {
                     reply["requestId"] = request_id.into();
                 }
-                if self.custom_data_tx.try_send((ctx.clone(), reply)).is_err() {
-                    tracing::debug!("dropping YouTube custom data request");
-                }
+                self.custom_data_requests
+                    .push(ctx.clone(), request_id, reply, "CUSTOM_DATA");
                 MessageDisposition::Handled
             }
             MDX_NAMESPACE => {
@@ -393,8 +433,7 @@ impl AppSession for YouTubeSession {
                     Some("getLoungeToken") => MdxReply::LoungeToken,
                     _ => return MessageDisposition::Unhandled,
                 };
-                let ctx = ctx.clone();
-                self.mdx_requests.push(MdxRequest { ctx, reply });
+                self.mdx_requests.push(ctx.clone(), reply, (), "MDX");
                 MessageDisposition::Handled
             }
             _ => MessageDisposition::Unhandled,
@@ -402,10 +441,8 @@ impl AppSession for YouTubeSession {
     }
 
     async fn on_sender_connected(&self, ctx: &AppContext, _sender_id: &str) {
-        self.mdx_requests.push(MdxRequest {
-            ctx: ctx.clone(),
-            reply: MdxReply::SessionStatus,
-        });
+        self.mdx_requests
+            .push(ctx.clone(), MdxReply::SessionStatus, (), "MDX");
     }
 
     async fn on_playback_update(&self, _ctx: &AppContext, mut state: PlaybackState) {
@@ -440,10 +477,15 @@ async fn send_in_time(what: &'static str, send: impl Future<Output = ()>) {
 
 /// Sends custom data replies apart from the session's callbacks, which a sender
 /// that does not read would otherwise block.
-async fn run_custom_data(mut replies: mpsc::Receiver<(AppContext, serde_json::Value)>) {
-    while let Some((ctx, reply)) = replies.recv().await {
-        let send = ctx.send_custom(CUSTOM_DATA_NAMESPACE, reply);
-        send_in_time("CUSTOM_DATA", send).await;
+async fn run_custom_data(requests: Arc<CustomDataRequests>, mut cancel: watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            () = cancelled(&mut cancel) => return,
+            QueuedRequest { ctx, value: reply, .. } = requests.next() => {
+                let send = ctx.send_custom(CUSTOM_DATA_NAMESPACE, reply);
+                send_in_time("CUSTOM_DATA", send).await;
+            }
+        }
     }
 }
 
@@ -475,7 +517,7 @@ async fn run_mdx(
                     return;
                 }
             }
-            MdxRequest { ctx, reply } = requests.next(), if current.is_some() => {
+            QueuedRequest { ctx, key: reply, .. } = requests.next(), if current.is_some() => {
                 if let Some(current) = &current {
                     let (what, message) = match reply {
                         MdxReply::SessionStatus => ("mdxSessionStatus", mdx_session_status(current)),
@@ -897,6 +939,7 @@ async fn run_commands(
     settings: AppSettingsReader,
     sponsorblock: SponsorBlock,
     sender_load: SenderLoads,
+    selection_lock: Arc<tokio::sync::Mutex<()>>,
     mut cancel: watch::Receiver<bool>,
 ) {
     // The number of the Cast LOAD that selected the current video, if one did.
@@ -1044,9 +1087,17 @@ async fn run_commands(
             }
             match media {
                 Ok(mut media) => {
+                    let guard = selection_lock.lock().await;
+                    if playback_tx.loads() > last_load {
+                        continue;
+                    }
                     start
                         .apply(&mut media, prepared, &sponsorblock, &playback_tx)
                         .await;
+                    drop(guard);
+                    if playback_tx.loads() > last_load {
+                        continue;
+                    }
                     playback.load(media).await;
                 }
                 Err(error) => {
@@ -1059,8 +1110,10 @@ async fn run_commands(
                 }
             }
         }
-        playback_tx.send_commands_done(number, failed);
-        if failed {
+        if playback_tx.send_commands_done_if_current(number, failed, last_load)
+            && failed
+            && playback_tx.loads() <= last_load
+        {
             playback.stop().await;
         }
     }
@@ -1261,6 +1314,7 @@ mod tests {
             sender_context(Arc::new(vibecast_sdk::NoopSenderChannel)).settings,
             SponsorBlock::new(reqwest::Client::new()),
             SenderLoads::default(),
+            Arc::default(),
             cancel_rx,
         ));
         (tx, cancel, worker)
@@ -2131,6 +2185,7 @@ mod tests {
             ctx.settings.clone(),
             SponsorBlock::new(reqwest::Client::new()),
             SenderLoads::default(),
+            Arc::default(),
             cancel_rx,
         )
         .await;
@@ -2206,6 +2261,7 @@ mod tests {
             ctx.settings.clone(),
             SponsorBlock::new(reqwest::Client::new()),
             session.sender_load.clone(),
+            session.selection_lock.clone(),
             session.cancel.subscribe(),
         ));
         let announced = LoungeCommand::LoadedBySender {
@@ -2499,17 +2555,19 @@ mod tests {
         resolver: Resolver,
     ) -> (YouTubeSession, PlaybackReceiver, vibecast_sdk::AppContext) {
         let (playback_tx, playback_rx) = playback_channel(4);
+        let cancel = watch::channel(false).0;
         let session = YouTubeSession {
             resolver,
             capabilities: audio_capabilities(),
             mdx_requests: Arc::default(),
-            custom_data_tx: spawn_custom_data(),
+            custom_data_requests: spawn_custom_data(&cancel),
             playback_tx: Arc::new(playback_tx),
             volume_tx: watch::channel(None).0,
             playback: Arc::new(RecordingPlayback::default()),
             sponsorblock: SponsorBlock::new(reqwest::Client::new()),
             sender_load: SenderLoads::default(),
-            cancel: watch::channel(false).0,
+            selection_lock: Arc::default(),
+            cancel,
         };
         let ctx = sender_context(Arc::new(vibecast_sdk::NoopSenderChannel));
         (session, playback_rx, ctx)
@@ -2694,6 +2752,7 @@ mod tests {
             ctx.settings,
             SponsorBlock::new(reqwest::Client::new()),
             SenderLoads::default(),
+            Arc::default(),
             cancelled,
         )
         .await;
@@ -2764,10 +2823,10 @@ mod tests {
         }
     }
 
-    fn spawn_custom_data() -> mpsc::Sender<(vibecast_sdk::AppContext, serde_json::Value)> {
-        let (custom_data_tx, replies) = mpsc::channel(MAX_REQUESTS);
-        tokio::spawn(run_custom_data(replies));
-        custom_data_tx
+    fn spawn_custom_data(cancel: &watch::Sender<bool>) -> Arc<CustomDataRequests> {
+        let requests = Arc::new(CustomDataRequests::default());
+        tokio::spawn(run_custom_data(requests.clone(), cancel.subscribe()));
+        requests
     }
 
     fn spawn_mdx(
@@ -2878,12 +2937,10 @@ mod tests {
         let requests = MdxRequests::default();
         for _ in 0..=MAX_REQUESTS {
             let ctx = sender_context(Arc::new(RecordingSender(sent_tx.clone())));
-            let reply = MdxReply::SessionStatus;
-            requests.push(MdxRequest { ctx, reply });
+            requests.push(ctx, MdxReply::SessionStatus, (), "MDX");
         }
         let ctx = sender_context(Arc::new(RecordingSender(sent_tx)));
-        let reply = MdxReply::LoungeToken;
-        requests.push(MdxRequest { ctx, reply });
+        requests.push(ctx, MdxReply::LoungeToken, (), "MDX");
         assert_eq!(requests.waiting.lock().unwrap().len(), MAX_REQUESTS);
 
         let (_identity_tx, identity) = watch::channel(screen("screen"));
@@ -2894,6 +2951,148 @@ mod tests {
             let last = index == MAX_REQUESTS - 1;
             assert_eq!(message["type"] == "loungeToken", last);
         }
+    }
+
+    struct ConnSender {
+        conn_id: u64,
+        sender_id: String,
+        tx: mpsc::UnboundedSender<(String, serde_json::Value)>,
+    }
+
+    #[async_trait]
+    impl vibecast_sdk::SenderChannel for ConnSender {
+        async fn send_custom(&self, ns: &str, data: serde_json::Value) {
+            let _ = self.tx.send((ns.to_string(), data));
+        }
+        async fn broadcast_custom(&self, _: &str, _: serde_json::Value) {}
+        fn sender(&self) -> Option<(u64, &str)> {
+            Some((self.conn_id, &self.sender_id))
+        }
+    }
+
+    #[tokio::test]
+    async fn distinct_source_ids_on_one_connection_cannot_crowd_out_others() {
+        let (healthy_tx, mut healthy_rx) = mpsc::unbounded_channel();
+        let (stalled_tx, _stalled_rx) = mpsc::unbounded_channel();
+        let requests = MdxRequests::default();
+        let healthy = sender_context(Arc::new(ConnSender {
+            conn_id: 1,
+            sender_id: "healthy".into(),
+            tx: healthy_tx,
+        }));
+        requests.push(healthy, MdxReply::SessionStatus, (), "MDX");
+        for i in 0..MAX_REQUESTS * 2 {
+            let spam = sender_context(Arc::new(ConnSender {
+                conn_id: 2,
+                sender_id: format!("spoof-{i}"),
+                tx: stalled_tx.clone(),
+            }));
+            requests.push(spam, MdxReply::SessionStatus, (), "MDX");
+        }
+        assert_eq!(
+            requests.waiting.lock().unwrap().len(),
+            1 + MAX_REQUESTS_PER_CONNECTION
+        );
+        let (_identity_tx, identity) = watch::channel(screen("screen"));
+        let (_cancel, cancelled) = watch::channel(false);
+        tokio::spawn(run_mdx(Arc::new(requests), identity, cancelled));
+        let answer = tokio::time::timeout(Duration::from_secs(2), healthy_rx.recv())
+            .await
+            .expect("healthy sender must still be answered");
+        assert_eq!(answer.unwrap().1["type"], "mdxSessionStatus");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_sender_cannot_starve_healthy_custom_data_replies() {
+        let (session, _playback_rx, _) =
+            load_session(Resolver::new(reqwest::Client::new(), Arc::default()));
+        let (healthy_tx, mut healthy_rx) = mpsc::unbounded_channel();
+        let healthy = sender_context(Arc::new(ConnSender {
+            conn_id: 1,
+            sender_id: "healthy".into(),
+            tx: healthy_tx,
+        }));
+        session
+            .on_message(
+                &healthy,
+                CUSTOM_DATA_NAMESPACE,
+                &serde_json::json!({"type": "CUSTOM_DATA", "requestId": 7}),
+            )
+            .await;
+        for i in 0..MAX_REQUESTS * 2 {
+            let spam = sender_context(Arc::new(StalledConnSender {
+                conn_id: 2,
+                sender_id: format!("s-{i}"),
+            }));
+            session
+                .on_message(
+                    &spam,
+                    CUSTOM_DATA_NAMESPACE,
+                    &serde_json::json!({"type": "CUSTOM_DATA", "requestId": i}),
+                )
+                .await;
+        }
+        let answer = tokio::time::timeout(SEND_TIMEOUT * 5, healthy_rx.recv())
+            .await
+            .expect("healthy CUSTOM_DATA reply must not be dropped or starved");
+        assert_eq!(answer.unwrap().1["requestId"], 7);
+    }
+
+    struct StalledConnSender {
+        conn_id: u64,
+        sender_id: String,
+    }
+
+    #[async_trait]
+    impl vibecast_sdk::SenderChannel for StalledConnSender {
+        async fn send_custom(&self, _: &str, _: serde_json::Value) {
+            std::future::pending().await
+        }
+        async fn broadcast_custom(&self, _: &str, _: serde_json::Value) {}
+        fn sender(&self) -> Option<(u64, &str)> {
+            Some((self.conn_id, &self.sender_id))
+        }
+    }
+
+    #[test]
+    fn send_loaded_with_populates_sender_load_before_event_is_visible() {
+        let (playback_tx, mut playback_rx) = playback_channel(4);
+        let sender_load = SenderLoads::default();
+        let load = playback_tx.send_loaded_with("vid".into(), 12.0, |load| {
+            sender_load.send_replace(Some(SenderLoad {
+                load,
+                start: Start {
+                    time: 12.0,
+                    autoplay: true,
+                },
+            }));
+        });
+        assert_eq!(sender_load.borrow().as_ref().map(|s| s.load), Some(load));
+        assert!(matches!(
+            playback_rx.try_recv(),
+            Some(PlaybackEvent::Loaded { load: got, .. }) if got == load
+        ));
+    }
+
+    #[test]
+    fn send_commands_done_if_current_suppresses_stale_failure() {
+        let (playback_tx, mut playback_rx) = playback_channel(4);
+        assert_eq!(playback_tx.send_loaded("vid-a".into(), 0.0), 1);
+        assert_eq!(playback_tx.send_loaded("vid-b".into(), 0.0), 2);
+        assert!(!playback_tx.send_commands_done_if_current(5, true, 1));
+        assert!(matches!(
+            playback_rx.try_recv(),
+            Some(PlaybackEvent::Loaded { load: 2, .. })
+        ));
+        assert!(playback_rx.try_recv().is_none());
+        assert!(playback_tx.send_commands_done_if_current(6, true, 2));
+        assert!(matches!(
+            playback_rx.try_recv(),
+            Some(PlaybackEvent::CommandsDone {
+                count: 6,
+                failed: true
+            })
+        ));
     }
 
     #[tokio::test]

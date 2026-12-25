@@ -226,6 +226,16 @@ impl AppContext {
             || (self.sender.sender().is_some() && self.sender.sender() == other.sender.sender())
     }
 
+    /// Whether both contexts share the same underlying sender connection.
+    #[must_use]
+    pub fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.sender, &other.sender)
+            || matches!(
+                (self.sender.sender(), other.sender.sender()),
+                (Some((a, _)), Some((b, _))) if a == b
+            )
+    }
+
     /// Bind this context to the app's live effective settings.
     #[must_use]
     pub fn with_settings(mut self, settings: AppSettingsReader) -> Self {

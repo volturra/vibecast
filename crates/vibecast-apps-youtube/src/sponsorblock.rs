@@ -251,8 +251,8 @@ impl SponsorBlock {
         }
     }
 
-    /// Makes `content_id` the video whose playback reports are checked for
-    /// skips. Its segments apply once their lookup completes.
+    /// Sets `content_id` as the active video for skip checks. Its segments apply
+    /// once their lookup completes.
     pub(crate) async fn activate(
         &self,
         prepared: PreparedSegments,
