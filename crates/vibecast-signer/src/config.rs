@@ -228,11 +228,27 @@ fn load_toml_config(path: &Path) -> Result<SignerTomlConfig, SignerError> {
     })
 }
 
-/// Drop the value from serde's "invalid type: string \"...\", expected u16".
+/// Drop quoted values and backticked key/table names from serde/TOML error messages.
 fn without_quoted_value(message: &str) -> String {
     if message.starts_with("invalid type: ") || message.starts_with("invalid value: ") {
-        if let Some((_, expected)) = message.rsplit_once(", expected ") {
-            return format!("wrong type or value, expected {expected}");
+        return match message.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("wrong type or value, expected {expected}"),
+            None => "wrong type or value".to_owned(),
+        };
+    }
+    if message.starts_with("duplicate key ") || message.starts_with("duplicate key:") {
+        return "duplicate key `<redacted>`".to_owned();
+    }
+    for (prefix, sep) in [
+        ("unknown field ", ", expected "),
+        ("unknown variant ", ", expected "),
+        ("dotted key ", " attempted to extend "),
+    ] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            return match rest.rsplit_once(sep) {
+                Some((_, tail)) => format!("{prefix}`<redacted>`{sep}{tail}"),
+                None => format!("{prefix}`<redacted>`"),
+            };
         }
     }
     message.to_owned()
@@ -702,15 +718,43 @@ token_file = "signer.token"
     fn toml_parse_error_names_the_line_without_quoting_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("signer.toml");
-        for text in [
-            "donor_host = \"10.0.0.1\"\nbearer_token = \"hunter2-secret\"\n",
-            "donor_host = \"10.0.0.1\"\nhunter2-secret\n",
-            "donor_host = \"10.0.0.1\"\ndonor_port = \"hunter2, expected secret\"\n",
+        for (text, expected_line) in [
+            (
+                "donor_host = \"10.0.0.1\"\nbearer_token = \"hunter2-secret\"\n",
+                "line 2",
+            ),
+            ("donor_host = \"10.0.0.1\"\nhunter2-secret\n", "line 2"),
+            (
+                "donor_host = \"10.0.0.1\"\ndonor_port = \"hunter2, expected secret\"\n",
+                "line 2",
+            ),
+            (
+                "donor_host = \"10.0.0.1\"\nhunter2-secret = \"x\"\n",
+                "line 2",
+            ),
+            ("\"hunter2-secret\" = 1\n\"hunter2-secret\" = 2\n", "line 2"),
+            (
+                "\"hunter2-secret\" = 1\n\"hunter2-secret\".sub = 2\n",
+                "line 2",
+            ),
+            (
+                "donor_host = \"10.0.0.1\"\n\"`hunter2-secret`\" = true\n",
+                "line 2",
+            ),
+            ("[hunter2-secret]\na = 1\na = 2\n", "line 3"),
+            (
+                "donor_host = \"10.0.0.1\"\n\"x, expected hunter2\" = 1\n",
+                "line 2",
+            ),
+            (
+                "\"x attempted to extend hunter2\" = 1\n\"x attempted to extend hunter2\".sub = 2\n",
+                "line 2",
+            ),
         ] {
             std::fs::write(&path, text).unwrap();
             let msg = load_toml_config(&path).unwrap_err().to_string();
             assert!(!msg.contains("hunter2"), "{msg}");
-            assert!(msg.contains("line 2"), "{msg}");
+            assert!(msg.contains(expected_line), "{msg}");
         }
     }
 

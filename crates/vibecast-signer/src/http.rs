@@ -51,7 +51,7 @@ const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// The router and [`spawn_cert_poller`] must share one instance: it orders their
 /// writes, so that a certificate observed earlier never replaces one observed later.
-/// Observations are numbered when a donor operation returns, just after its handshake.
+/// The signer numbers observations when a donor operation returns, just after its handshake.
 #[derive(Debug, Default)]
 pub struct CertSync {
     cert_path: Option<PathBuf>,
@@ -485,8 +485,9 @@ async fn security_middleware(
     // bookmark).
     if req
         .headers()
-        .get("sec-fetch-site")
-        .is_some_and(|site| site != "none")
+        .get_all("sec-fetch-site")
+        .iter()
+        .any(|site| site != "none")
     {
         return json_error(StatusCode::FORBIDDEN, "browser request rejected");
     }
@@ -543,7 +544,7 @@ fn donor_busy(include_ready: bool) -> Response {
 }
 
 /// The `503` for a failed donor operation or key check. Clients log only the status,
-/// so the cause is logged here, including the key file's path, which the body omits.
+/// so this helper logs the cause, including the key file's path, which the body omits.
 fn unavailable(err: &SignerError, include_ready: bool) -> Response {
     tracing::warn!(%err, "request failed");
     let detail = match err {
@@ -834,14 +835,19 @@ async fn sync_rotated_cert(
 ) -> Result<bool, SignerError> {
     cert_sync.check_spki(cert_spki_sha256(&cert_der)?).await?;
     // The rotation is real even if the file could not be updated, and the client needs
-    // the 409 to refresh.
-    Ok(cert_sync
-        .write_if_newer(seq, cert_der)
-        .await
-        .unwrap_or_else(|err| {
+    // the 409 to refresh. Key-pin and local-key failures still surface as 503.
+    classify_rotation_sync_result(cert_sync.write_if_newer(seq, cert_der).await)
+}
+
+fn classify_rotation_sync_result(res: Result<bool, SignerError>) -> Result<bool, SignerError> {
+    match res {
+        Ok(updated) => Ok(updated),
+        Err(err @ (SignerError::TlsKeyMismatch { .. } | SignerError::LocalKey { .. })) => Err(err),
+        Err(err) => {
             tracing::warn!(%err, "failed to sync rotated donor TLS certificate");
-            false
-        }))
+            Ok(false)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1423,5 +1429,67 @@ mod tests {
         assert!(matches!(err, SignerError::TlsKeyMismatch { .. }), "{err:?}");
         // Newer cert on disk must remain untouched.
         assert_cert_pem_eq(&cert_path, &cert_newer);
+    }
+
+    #[tokio::test]
+    async fn duplicate_sec_fetch_site_header_is_rejected() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let signer = Arc::new(RemoteDonorSigner::new(
+            "127.0.0.1",
+            1,
+            Duration::from_secs(1),
+        ));
+        let app = create_router(Arc::new(HttpAppConfig {
+            signer,
+            auth_token: None,
+            cert_sync: Arc::new(CertSync::default()),
+        }));
+        let handle = axum_server::Handle::new();
+        let server_handle = handle.clone();
+        let server = tokio::spawn(serve_http(listener.into_std().unwrap(), app, server_handle));
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET /health HTTP/1.1\r\n\
+                     Host: {addr}\r\n\
+                     Sec-Fetch-Site: none\r\n\
+                     Sec-Fetch-Site: cross-site\r\n\
+                     Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+        handle.graceful_shutdown(Some(Duration::from_secs(1)));
+        server.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn rotation_sync_propagates_key_errors_and_softens_cert_write_errors() {
+        let err = classify_rotation_sync_result(Err(SignerError::LocalKey {
+            path: "/tmp/device.key.pem".into(),
+            reason: "unreadable".into(),
+        }))
+        .unwrap_err();
+        assert!(matches!(err, SignerError::LocalKey { .. }), "{err:?}");
+
+        let err = classify_rotation_sync_result(Err(SignerError::TlsKeyMismatch {
+            expected_spki: "a".into(),
+            actual_spki: "b".into(),
+        }))
+        .unwrap_err();
+        assert!(matches!(err, SignerError::TlsKeyMismatch { .. }), "{err:?}");
+
+        assert!(
+            !classify_rotation_sync_result(Err(SignerError::Donor("disk full".into()))).unwrap()
+        );
+        assert!(classify_rotation_sync_result(Ok(true)).unwrap());
     }
 }

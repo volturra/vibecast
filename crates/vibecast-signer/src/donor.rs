@@ -162,8 +162,8 @@ pub(crate) fn parse_donor_endpoint(
 /// Delay before also trying the next address while earlier attempts are pending.
 const CONNECT_STAGGER: Duration = Duration::from_millis(250);
 
-/// Connect to the first of `addrs` that answers. The next address is tried as soon
-/// as an attempt fails, or after [`CONNECT_STAGGER`] while earlier ones are pending,
+/// Connect to the first of `addrs` that answers. Tries the next address as soon
+/// as an attempt fails, or after [`CONNECT_STAGGER`] while earlier attempts are pending,
 /// so an address that drops packets does not hold up the others.
 async fn connect_first_reachable(
     addrs: &[SocketAddr],

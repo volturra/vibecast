@@ -1,9 +1,9 @@
 //! A file to write, addressed through a handle of its directory.
 //!
-//! On Unix, the path is resolved one component at a time through directory handles, so
-//! another user cannot redirect the write with a symlink, not even between the check and
-//! the write. A symlink is followed only if no other user could have placed it or changed
-//! the way to it. Elsewhere, the path is used as it is.
+//! On Unix, `OutFile` resolves the path one component at a time through directory handles,
+//! so another user cannot redirect the write with a symlink, not even between the check and
+//! the write. It follows a symlink only if no other user could have placed it or changed
+//! the way to it. Elsewhere, it uses the path as given.
 
 use std::io;
 
@@ -114,9 +114,15 @@ mod unix {
     }
 
     impl OutFile {
-        /// Resolve `path`, which need not exist, and create its missing directories with
-        /// `dir_mode`. A symlink at `path` itself is only followed if `follow` is set.
-        pub(in crate::keys) fn open(path: &Path, follow: bool, dir_mode: u32) -> io::Result<Self> {
+        /// Resolve `path`, which need not exist. When `dir_mode` is `Some(mode)`, create
+        /// missing intermediate directories with `mode`; when `None`, return
+        /// `io::ErrorKind::NotFound` instead. A symlink at `path` itself is only followed
+        /// if `follow` is set.
+        pub(in crate::keys) fn open(
+            path: &Path,
+            follow: bool,
+            dir_mode: Option<u32>,
+        ) -> io::Result<Self> {
             let absolute = std::path::absolute(path)?;
             let mut todo = Vec::new();
             push_components(&mut todo, &absolute);
@@ -155,6 +161,9 @@ mod unix {
                 }
                 let next = match dir.open_dir(&name) {
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        let Some(dir_mode) = dir_mode else {
+                            return Err(err);
+                        };
                         match at::mkdirat(&dir.handle, &name, Mode::from_raw_mode(dir_mode as _)) {
                             Ok(()) | Err(Errno::EXIST) => dir.open_dir(&name),
                             Err(err) => Err(err.into()),
@@ -261,13 +270,21 @@ mod fallback {
     }
 
     impl OutFile {
-        /// Create the missing directories of `path`.
-        pub(in crate::keys) fn open(path: &Path, _follow: bool, _mode: u32) -> io::Result<Self> {
+        /// Create the missing directories of `path` when `dir_mode` is `Some`.
+        pub(in crate::keys) fn open(
+            path: &Path,
+            _follow: bool,
+            dir_mode: Option<u32>,
+        ) -> io::Result<Self> {
             let path = std::path::absolute(path)?;
             let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
                 return Err(io::Error::other("the path does not name a file"));
             };
-            fs::create_dir_all(dir)?;
+            if dir_mode.is_some() {
+                fs::create_dir_all(dir)?;
+            } else if !dir.exists() {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
             let name = name.to_owned();
             Ok(Self { path, name })
         }

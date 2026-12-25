@@ -169,7 +169,7 @@ fn sync_dir(target: &OutFile) {
 /// others access anyway is an error, and `path` is left unchanged.
 pub fn write_bytes_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), SignerError> {
     let dir_mode = if mode & 0o077 == 0 { 0o700 } else { 0o777 };
-    replace_file(&OutFile::open(path, false, dir_mode)?, data, mode)
+    replace_file(&OutFile::open(path, false, Some(dir_mode))?, data, mode)
 }
 
 fn replace_file(target: &OutFile, data: &[u8], mode: u32) -> Result<(), SignerError> {
@@ -244,7 +244,11 @@ fn read_token_file_inner(path: &Path) -> Result<Option<String>, SignerError> {
             path.display()
         ))
     };
-    let target = OutFile::open(path, true, 0o700).map_err(read_err)?;
+    let target = match OutFile::open(path, true, None) {
+        Ok(target) => target,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(read_err(err)),
+    };
     let Some(mut file) = target.open_existing().map_err(read_err)? else {
         return Ok(None);
     };
@@ -279,10 +283,47 @@ fn read_all(mut file: fs::File) -> io::Result<Vec<u8>> {
 }
 
 /// Whether a file with this content may be replaced by a certificate: it is empty, or
-/// holds PEM certificates and no private key.
+/// contains only valid PEM `CERTIFICATE` blocks (and whitespace).
 fn is_replaceable_cert_file(bytes: &[u8]) -> bool {
-    let contains = |marker: &[u8]| bytes.windows(marker.len()).any(|w| w == marker);
-    bytes.is_empty() || (contains(b"BEGIN CERTIFICATE-----") && !contains(b"PRIVATE KEY-----"))
+    let mut rest = bytes.trim_ascii();
+    if rest.is_empty() {
+        return true;
+    }
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+    let mut saw_cert = false;
+    while !rest.is_empty() {
+        if !rest.starts_with(BEGIN) {
+            return false;
+        }
+        let after_begin = &rest[BEGIN.len()..];
+        if !after_begin.starts_with(b"\n") && !after_begin.starts_with(b"\r\n") {
+            return false;
+        }
+        let Some(end_offset) = after_begin.windows(END.len()).position(|w| w == END) else {
+            return false;
+        };
+        if !after_begin[..end_offset].ends_with(b"\n") {
+            return false;
+        }
+        let block_end = BEGIN.len() + end_offset + END.len();
+        let Ok((leftover, pem)) = x509_parser::pem::parse_x509_pem(&rest[..block_end]) else {
+            return false;
+        };
+        if !leftover.trim_ascii().is_empty()
+            || pem.label != "CERTIFICATE"
+            || parse_x509_der(&pem.contents, "existing certificate file").is_err()
+        {
+            return false;
+        }
+        saw_cert = true;
+        let tail = &rest[block_end..];
+        if !tail.is_empty() && !tail.starts_with(b"\n") && !tail.starts_with(b"\r\n") {
+            return false;
+        }
+        rest = tail.trim_ascii();
+    }
+    saw_cert
 }
 
 /// Validate a DER X.509 certificate, optionally compare its SPKI SHA-256
@@ -311,7 +352,7 @@ pub(crate) fn write_cert_pem_atomic_with_expected_spki(
             cert_path.display()
         ))
     };
-    let file = OutFile::open(cert_path, true, 0o777).map_err(|err| file_err("open", &err))?;
+    let file = OutFile::open(cert_path, true, Some(0o777)).map_err(|err| file_err("open", &err))?;
     let existing = file
         .open_existing()
         .and_then(|file| file.map(read_all).transpose())
@@ -357,7 +398,7 @@ pub fn write_cert_pem_atomic(
 /// Logs a `tracing::warn!` on Unix when an existing readable token file grants
 /// group or other permissions (`mode & 0o077 != 0`), without logging its value.
 ///
-/// On a file system without hard links the token is written in place, so a reader
+/// On a file system without hard links, `load_or_create_token_file` writes the token in place, so a reader
 /// may briefly see an incomplete file. If the file system gives group or others access
 /// to a new token file, creating it is an error.
 ///
@@ -373,13 +414,13 @@ fn load_or_create_token_file_with(
 ) -> Result<String, SignerError> {
     if let Some(token) = read_token_file_inner(path)? {
         // An existing token is never written again, so clean up here too.
-        if let Ok(target) = OutFile::open(path, false, 0o700) {
+        if let Ok(target) = OutFile::open(path, false, Some(0o700)) {
             remove_stale_temp_files(&target);
         }
         return Ok(token);
     }
 
-    let target = OutFile::open(path, false, 0o700)?;
+    let target = OutFile::open(path, false, Some(0o700))?;
     remove_stale_temp_files(&target);
 
     let mut random_bytes = [0u8; 32];
@@ -688,6 +729,66 @@ mod tests {
                     .updated
             );
         }
+
+        // A valid certificate chain may be replaced.
+        let chain = format!(
+            "{}{}",
+            encode_pem("CERTIFICATE", &cert_der),
+            encode_pem("CERTIFICATE", &test_cert_der())
+        );
+        fs::write(&cert_path, &chain).unwrap();
+        assert!(
+            write_cert_pem_atomic(&cert_der, &cert_path, None)
+                .unwrap()
+                .updated
+        );
+
+        // Non-certificate files mentioning the marker, trailing garbage, corrupt PEM,
+        // or a cert combined with a key must not be overwritten.
+        let valid_pem = encode_pem("CERTIFICATE", &cert_der);
+        for (name, bad) in [
+            ("script.sh", "#!/bin/sh\necho BEGIN CERTIFICATE-----\n".to_string()),
+            ("trailing.pem", format!("{valid_pem}extra garbage\n")),
+            (
+                "combined.pem",
+                format!("{valid_pem}-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----\n"),
+            ),
+            (
+                "corrupt.pem",
+                "-----BEGIN CERTIFICATE-----\nnot-base64!!!\n-----END CERTIFICATE-----\n".to_string(),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, &bad).unwrap();
+            assert!(
+                write_cert_pem_atomic(&cert_der, &path, None).is_err(),
+                "{name} should be refused"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_token_symlink_creates_no_missing_directories() {
+        use std::os::unix::fs::symlink;
+
+        let dir = private_tempdir();
+        let missing = dir.path().join("missing_a").join("missing_b");
+        let link = dir.path().join("signer.token");
+        symlink(missing.join("signer.token"), &link).unwrap();
+
+        let err = load_or_create_token_file(&link).unwrap_err();
+        assert!(
+            err.to_string().contains("No such file")
+                || err.to_string().contains("not found")
+                || err.to_string().contains("exists"),
+            "{err}"
+        );
+        assert!(
+            !dir.path().join("missing_a").exists(),
+            "read-only lookup must not create directories behind a symlink"
+        );
     }
 
     /// Unlike `tempdir`, not writable by the group under umask 002.
@@ -849,7 +950,7 @@ mod tests {
         let certs = dir.path().join("certs");
         let victim = dir.path().join("victim");
         make_dir(&victim, 0o755);
-        let file = OutFile::open(&certs.join("donor.cert.pem"), true, 0o777).unwrap();
+        let file = OutFile::open(&certs.join("donor.cert.pem"), true, Some(0o777)).unwrap();
         let stale_name = ".donor.cert.pem.1.0.0123456789ab.tmp";
         for dir in [&certs, &victim] {
             let stale = fs::File::create(dir.join(stale_name)).unwrap();
@@ -868,7 +969,7 @@ mod tests {
         let secret = victim.join("secret");
         fs::write(&secret, "secret").unwrap();
         let path = dir.path().join("donor.cert.pem");
-        let file = OutFile::open(&path, true, 0o777).unwrap();
+        let file = OutFile::open(&path, true, Some(0o777)).unwrap();
         symlink(&secret, &path).unwrap();
         file.open_existing().unwrap_err();
         replace_file(&file, b"certificate", 0o644).unwrap();
@@ -970,7 +1071,7 @@ mod tests {
         load_or_create_token_file(&path).unwrap_err();
         load_or_create_token_file_with(&path, no_links).unwrap_err();
         // Refused before there is any data to write: this function gets none.
-        let target = OutFile::open(&path, false, 0o700).unwrap();
+        let target = OutFile::open(&path, false, Some(0o700)).unwrap();
         assert!(create_new_file(&target, target.name(), 0o600).is_err());
         write_bytes_atomic(&path, b"key", 0o600).unwrap_err();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
