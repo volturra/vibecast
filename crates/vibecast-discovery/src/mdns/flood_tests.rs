@@ -408,12 +408,18 @@ fn a_registered_service_answers_once_with_a_full_cache() {
     let info = ServiceInfo::new(TYPE, "own", "own.local.", "127.0.0.1", 8009, None).unwrap();
     daemon.daemon.register(info).unwrap();
     let mut most_cached = 0;
-    for i in 0..60u8 {
+    let flood_deadline = Instant::now() + Duration::from_secs(5);
+    let mut i = 0u8;
+    while most_cached <= MAX_RECORDS / 2 && Instant::now() < flood_deadline {
         let names: Vec<_> = (0..100u8)
             .map(|j| record(&[2, i, j, 0], TXT, &[1, b'x']))
             .collect();
         send(&daemon.socket, &names);
         most_cached = most_cached.max(daemon.cached());
+        i = i.wrapping_add(1);
+        if most_cached <= MAX_RECORDS / 2 && i.is_multiple_of(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     assert!(most_cached > MAX_RECORDS / 2, "the flood arrived");
 
