@@ -283,14 +283,15 @@ impl AppSession for ViaplaySession {
 
         let mut stream_info = self.api.fetch_stream(&play_url, &params).await;
         // A refusal for a user who has been replaced since says nothing about
-        // the new one.
+        // the new one. Check identity while holding both locks in `start_sign_in_if`.
         if matches!(stream_info, Err(ViaplayError::LoginRefused))
-            && self.state.lock().await.identity == params
+            && self
+                .start_sign_in_if(ctx, |state| state.identity == params, |_| {})
+                .await
         {
             // The login has expired: sign in again, and prompt if that takes a
             // new device code.
             tracing::info!(session_id = %ctx.session_id, "viaplay login refused; signing in again");
-            self.start_sign_in(ctx, |_| {}).await;
             let params = self.wait_for_sign_in(ctx).await?;
             stream_info = self.api.fetch_stream(&play_url, &params).await;
         }
@@ -424,16 +425,20 @@ impl AppSession for ViaplaySession {
             }
             ViaplayRequest::GotoIdle {} => {
                 ctx.playback_controller().stop_current().await;
+                // Only broadcast when already idle; if casting, wait for the hub's
+                // `on_playback_update` so a stale dropped `stop_current` cannot
+                // report IDLE while a newer load keeps playing.
                 let receiver_state = {
-                    let mut state = self.state.lock().await;
-                    state.playback_state = None;
-                    state.receiver_state()
+                    let state = self.state.lock().await;
+                    (!state.is_casting()).then(|| state.receiver_state())
                 };
-                ctx.broadcast_custom(
-                    NS_VIAPLAY,
-                    ViaplayResponse::ReceiverState { receiver_state },
-                )
-                .await;
+                if let Some(receiver_state) = receiver_state {
+                    ctx.broadcast_custom(
+                        NS_VIAPLAY,
+                        ViaplayResponse::ReceiverState { receiver_state },
+                    )
+                    .await;
+                }
             }
         }
 
@@ -540,6 +545,16 @@ impl ViaplaySession {
     /// Sign in the identity that `identify` leaves in the state, in place of any
     /// attempt in progress.
     async fn start_sign_in(&self, ctx: &AppContext, identify: impl FnOnce(&mut ViaplayState)) {
+        self.start_sign_in_if(ctx, |_| true, identify).await;
+    }
+
+    /// Sign in if `guard` holds while locking both `self.cancel` and `self.state`.
+    async fn start_sign_in_if(
+        &self,
+        ctx: &AppContext,
+        guard: impl FnOnce(&ViaplayState) -> bool,
+        identify: impl FnOnce(&mut ViaplayState),
+    ) -> bool {
         // Cancel the previous attempt before replacing the identity: tasks
         // check their token under the state lock, so none can sign in the new
         // user on the old one's result.
@@ -547,12 +562,15 @@ impl ViaplaySession {
         let mut current = self.cancel.lock().await;
         if self.tasks.is_closed() {
             // The session has stopped.
-            return;
+            return false;
         }
-        current.cancel();
-        *current = CancellationToken::new();
         let credentials_token = {
             let mut state = self.state.lock().await;
+            if !guard(&state) {
+                return false;
+            }
+            current.cancel();
+            *current = CancellationToken::new();
             identify(&mut state);
             state.authenticated = false;
             state.pending_auth = None;
@@ -563,6 +581,7 @@ impl ViaplaySession {
         self.spawn_auth(self.auth_task(ctx, current.clone()), |auth| async move {
             auth.run(credentials_token).await;
         });
+        true
     }
 
     async fn handle_setup_info(&self, ctx: &AppContext, info: SetupInfo) {
@@ -2074,12 +2093,44 @@ mod tests {
         let server = MockServer::start().await;
         let session = session_with(&server, true, None);
         let playback = Arc::new(Playback::default());
-        let (_recorder, ctx) = recording();
+        let (recorder, ctx) = recording();
         let ctx = ctx.with_playback_controller(playback.clone());
+        let playing = PlaybackState {
+            content_id: Some("load-2".into()),
+            player_state: PlayerState::Playing,
+            current_time: 10.0,
+            duration: Some(60.0),
+            idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
+        };
+        session.on_playback_update(&ctx, playing).await;
+        let before = sent(&recorder, "RECEIVER_STATE").len();
         session
             .on_message(&ctx, NS_VIAPLAY, &json!({"type": "GOTO_IDLE"}))
             .await;
         assert_eq!(*playback.0.lock().unwrap(), 1);
+        // When `stop_current` is dropped as stale, Viaplay stays CASTING until
+        // the hub reports IDLE via `on_playback_update`.
+        assert!(session.state.lock().await.is_casting());
+        assert_eq!(sent(&recorder, "RECEIVER_STATE").len(), before);
+
+        // When already idle, GOTO_IDLE still broadcasts the IDLE state.
+        let idle = PlaybackState {
+            content_id: Some("load-2".into()),
+            player_state: PlayerState::Idle,
+            current_time: 10.0,
+            duration: Some(60.0),
+            idle_reason: Some(vibecast_sdk::IdleReason::Cancelled),
+            playback_rate: 1.0,
+            media_dropped: true,
+        };
+        session.on_playback_update(&ctx, idle).await;
+        let before_idle = sent(&recorder, "RECEIVER_STATE").len();
+        session
+            .on_message(&ctx, NS_VIAPLAY, &json!({"type": "GOTO_IDLE"}))
+            .await;
+        assert_eq!(sent(&recorder, "RECEIVER_STATE").len(), before_idle + 1);
     }
 
     #[tokio::test]

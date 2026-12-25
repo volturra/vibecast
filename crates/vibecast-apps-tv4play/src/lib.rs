@@ -10,6 +10,7 @@ mod api;
 mod models;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -69,6 +70,7 @@ impl AppProvider for Tv4Play {
         Ok(Arc::new(Tv4Session {
             api: Tv4PlayApi::new(client, url_client),
             login: Arc::default(),
+            next_login_id: AtomicU64::new(1),
             state: Mutex::new(Tv4State::default()),
             allow_loopback: false,
         }))
@@ -79,6 +81,8 @@ const MAX_KNOWN_TOKENS: usize = 16;
 
 /// The TV4 login this session uses.
 struct Login {
+    /// Stable identifier across rotations of the same login chain.
+    id: u64,
     /// Its latest refresh tokens, up to [`MAX_KNOWN_TOKENS`]. A refresh rotates
     /// the token, but a sender may still supply an earlier one: its LOAD failed,
     /// or another sender's LOAD did the refresh.
@@ -111,6 +115,7 @@ struct Tv4Session {
     /// The latest login, also for LOADs that supply none. Locked during a
     /// refresh, so an overlapping LOAD waits for its outcome.
     login: Arc<Mutex<Option<Login>>>,
+    next_login_id: AtomicU64,
     state: Mutex<Tv4State>,
     /// Permit loopback media URLs (`true` only in tests).
     allow_loopback: bool,
@@ -140,6 +145,7 @@ impl AppSession for Tv4Session {
             request.media.custom_data.as_ref(),
         ]);
         let refresh_token = optional_string(custom_data.get("refreshToken"));
+        let supplied_refresh = refresh_token.is_some();
         let profile_id = optional_string(custom_data.get("profileId"));
 
         let access_token = optional_string(custom_data.get("accessToken"));
@@ -148,51 +154,55 @@ impl AppSession for Tv4Session {
         let mut login_error = None;
         let (token, renewable) = if let Some(refresh_token) = refresh_token {
             match self.sign_in(refresh_token, profile_id).await {
-                Ok(tokens) => {
+                Ok((id, tokens)) => {
                     echo_refresh_token(&mut custom_data, &tokens);
-                    (tokens.access_token, true)
+                    (tokens.access_token, Some(id))
                 }
                 Err(error) => match access_token.clone() {
                     Some(access_token) => {
                         tracing::warn!(%error, "TV4 refresh failed; using the LOAD's access token");
                         login_error = Some(error);
-                        (access_token, false)
+                        (access_token, None)
                     }
                     None => return Err(map_refresh_error(error)),
                 },
             }
         } else if let Some(access_token) = access_token.clone() {
-            (access_token, false)
+            (access_token, None)
         } else {
             let login = self.login.lock().await;
             let login = login.as_ref().ok_or_else(|| {
                 MediaResolveError::new(MediaResolveCode::AuthRequired, "NOT_AUTHENTICATED")
             })?;
-            (login.tokens.access_token.clone(), true)
+            (login.tokens.access_token.clone(), Some(login.id))
         };
 
         let mut resolved = self
             .api
             .resolve_media(&asset_id, Some(&token), &custom_data)
             .await;
-        if renewable && matches!(&resolved, Err(error) if error.is_unauthorized()) {
-            // The access token has expired; renew it once.
-            let token = match (self.renew().await, access_token) {
-                (Ok(tokens), _) => {
-                    echo_refresh_token(&mut custom_data, &tokens);
-                    tokens.access_token
-                }
-                (Err(error), Some(access_token)) => {
-                    tracing::warn!(%error, "TV4 renewal failed; using the LOAD's access token");
-                    login_error = Some(error);
-                    access_token
-                }
-                (Err(error), None) => return Err(map_refresh_error(error)),
-            };
-            resolved = self
-                .api
-                .resolve_media(&asset_id, Some(&token), &custom_data)
-                .await;
+        if let Some(login_id) = renewable {
+            if matches!(&resolved, Err(error) if error.is_unauthorized()) {
+                // The access token has expired; renew it once if still on the same login.
+                let token = match (self.renew(login_id, &token).await, access_token) {
+                    (Ok(tokens), _) => {
+                        if supplied_refresh {
+                            echo_refresh_token(&mut custom_data, &tokens);
+                        }
+                        tokens.access_token
+                    }
+                    (Err(error), Some(access_token)) => {
+                        tracing::warn!(%error, "TV4 renewal failed; using the LOAD's access token");
+                        login_error = Some(error);
+                        access_token
+                    }
+                    (Err(error), None) => return Err(map_refresh_error(error)),
+                };
+                resolved = self
+                    .api
+                    .resolve_media(&asset_id, Some(&token), &custom_data)
+                    .await;
+            }
         }
         let resolved = resolved.map_err(|error| match login_error {
             // The fallback token was no good either: report what stopped the login.
@@ -200,6 +210,7 @@ impl AppSession for Tv4Session {
             _ => map_tv4_error(error, "TV4_RESOLVE_FAILED"),
         })?;
 
+        custom_data.remove("accessToken");
         let media = playback_media_from_resolved(ctx, request, &resolved, &custom_data, &asset_id);
 
         {
@@ -261,39 +272,59 @@ impl AppSession for Tv4Session {
 }
 
 impl Tv4Session {
-    /// The tokens for the login a LOAD supplies, which becomes the session's.
+    /// The login id and tokens for the login a LOAD supplies, which becomes the session's.
     async fn sign_in(
         &self,
         supplied: String,
         profile_id: Option<String>,
-    ) -> Result<Tv4AuthTokens, Tv4Error> {
+    ) -> Result<(u64, Tv4AuthTokens), Tv4Error> {
         let mut slot = self.login.clone().lock_owned().await;
         let known = slot
             .as_mut()
             .filter(|login| login.known.contains(&supplied));
-        let (refresh_token, known) = match known {
+        let (login_id, refresh_token, known) = match known {
             Some(login) => {
                 remember(&mut login.known, supplied);
                 if login.profile_id == profile_id {
-                    return Ok(login.tokens.clone());
+                    return Ok((login.id, login.tokens.clone()));
                 }
-                (login.tokens.refresh_token.clone(), login.known.clone())
+                (
+                    login.id,
+                    login.tokens.refresh_token.clone(),
+                    login.known.clone(),
+                )
             }
-            None => (supplied.clone(), vec![supplied]),
+            None => {
+                let id = self.next_login_id.fetch_add(1, Ordering::Relaxed);
+                (id, supplied.clone(), vec![supplied])
+            }
         };
-        self.refresh(slot, refresh_token, known, profile_id).await
+        let tokens = self
+            .refresh(slot, login_id, refresh_token, known, profile_id)
+            .await?;
+        Ok((login_id, tokens))
     }
 
-    /// Refresh the session's login, for the profile it was obtained with.
-    async fn renew(&self) -> Result<Tv4AuthTokens, Tv4Error> {
+    /// Refresh login `login_id` if it is still stored and still holds `failed_access_token`.
+    /// If another task already refreshed the same login, return its fresh tokens without
+    /// rotating again.
+    async fn renew(
+        &self,
+        login_id: u64,
+        failed_access_token: &str,
+    ) -> Result<Tv4AuthTokens, Tv4Error> {
         let slot = self.login.clone().lock_owned().await;
-        let Some(login) = slot.as_ref() else {
+        let Some(login) = slot.as_ref().filter(|login| login.id == login_id) else {
             return Err(Tv4Error::NoAccessToken);
         };
+        if login.tokens.access_token != failed_access_token {
+            return Ok(login.tokens.clone());
+        }
         let refresh_token = login.tokens.refresh_token.clone();
         let known = login.known.clone();
         let profile_id = login.profile_id.clone();
-        self.refresh(slot, refresh_token, known, profile_id).await
+        self.refresh(slot, login_id, refresh_token, known, profile_id)
+            .await
     }
 
     /// Exchange `refresh_token` and store the result in `slot`. A failure
@@ -301,6 +332,7 @@ impl Tv4Session {
     async fn refresh(
         &self,
         mut slot: OwnedMutexGuard<Option<Login>>,
+        id: u64,
         refresh_token: String,
         mut known: Vec<String>,
         profile_id: Option<String>,
@@ -314,6 +346,7 @@ impl Tv4Session {
                 .await?;
             remember(&mut known, tokens.refresh_token.clone());
             *slot = Some(Login {
+                id,
                 known,
                 tokens: tokens.clone(),
                 profile_id,
@@ -416,9 +449,10 @@ fn optional_string(value: Option<&Value>) -> Option<String> {
     }
 }
 
-/// Put the rotated refresh token in the media's customData, so that the sender
-/// can use it next time. Deliberate, although every connected sender sees it,
-/// along with any token the LOAD itself carried.
+/// Echo the rotated refresh token into `custom_data` only when the LOAD itself
+/// supplied `refreshToken`, so the TV4 sender learns the rotated single-use
+/// token for its next session. `accessToken` is stripped and tokenless LOADs
+/// never receive the stored account's rotated `refreshToken`.
 fn echo_refresh_token(custom_data: &mut Map<String, Value>, tokens: &Tv4AuthTokens) {
     let token = Value::String(tokens.refresh_token.clone());
     custom_data.insert("refreshToken".to_string(), token);
@@ -444,9 +478,10 @@ async fn direct_media(
         media.content_type.clone()
     };
     let metadata = media.metadata.as_ref();
-    // Echoed with any tokens it carries, deliberately; see `echo_refresh_token`.
-    let custom_data =
+    let mut custom_data =
         merged_custom_data(&[request.custom_data.as_ref(), media.custom_data.as_ref()]);
+    custom_data.remove("accessToken");
+    custom_data.remove("refreshToken");
     Ok(PlaybackMedia {
         session_id: ctx.session_id.clone(),
         streams: vec![PlaybackStream {
@@ -740,10 +775,12 @@ mod tests {
         Tv4Session {
             api: Tv4PlayApi::with_config(reqwest::Client::new(), config),
             login: Arc::new(Mutex::new(tokens.map(|tokens| Login {
+                id: 1,
                 known: vec![tokens.refresh_token.clone()],
                 tokens,
                 profile_id: None,
             }))),
+            next_login_id: AtomicU64::new(2),
             state: Mutex::new(Tv4State::default()),
             allow_loopback: true,
         }
@@ -1411,16 +1448,64 @@ mod tests {
             access_token: "expired".into(),
             refresh_token: "refresh-1".into(),
         };
-        let media = session(&server, Some(stored))
+        let tv4 = session(&server, Some(stored));
+        let media = tv4
             .resolve_media(
                 &quiet_context(),
                 &load("asset", Some(json!({"profileId": "someone-else"}))),
             )
             .await
             .expect("the stored refresh token should renew the session");
-        assert_eq!(media.custom_data.unwrap()["refreshToken"], "refresh-2");
+        let custom = media.custom_data.unwrap();
+        assert!(custom.get("refreshToken").is_none());
+        assert!(custom.get("accessToken").is_none());
         // The login's own profile (none here), not the one in this LOAD.
         assert_eq!(*account.profiles.lock().unwrap(), [Value::Null]);
+        assert_eq!(*account.refreshes.lock().unwrap(), 1);
+        // A follow-up tokenless LOAD reuses the renewed stored token without refreshing again.
+        tv4.resolve_media(&quiet_context(), &load("asset", None))
+            .await
+            .unwrap();
+        assert_eq!(*account.refreshes.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_401s_on_same_login_refresh_once() {
+        let (server, account) = Account::start(false).await;
+        let stored = Tv4AuthTokens {
+            access_token: "expired".into(),
+            refresh_token: "refresh-1".into(),
+        };
+        let tv4 = session(&server, Some(stored));
+        let ctx = quiet_context();
+        let req = load("asset", None);
+        let (a, b) = tokio::join!(tv4.resolve_media(&ctx, &req), tv4.resolve_media(&ctx, &req),);
+        assert!(a.is_ok());
+        assert!(b.is_ok());
+        assert_eq!(*account.refreshes.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_401_does_not_renew_a_replacement_login() {
+        let (server, account) = Account::start(false).await;
+        let stored = Tv4AuthTokens {
+            access_token: "expired-a".into(),
+            refresh_token: "refresh-a".into(),
+        };
+        let tv4 = session(&server, Some(stored));
+        // Replace login A (id=1) with login B (id=2).
+        *tv4.login.lock().await = Some(Login {
+            id: 2,
+            known: vec!["refresh-1".into()],
+            tokens: Tv4AuthTokens {
+                access_token: "access-1".into(),
+                refresh_token: "refresh-1".into(),
+            },
+            profile_id: Some("profile-b".into()),
+        });
+        let result = tv4.renew(1, "expired-a").await;
+        assert!(matches!(result, Err(Tv4Error::NoAccessToken)));
+        assert_eq!(*account.refreshes.lock().unwrap(), 0);
     }
 
     #[tokio::test]
@@ -1571,7 +1656,7 @@ mod tests {
         let session = session(&server, None);
         let mut request = load(
             "https://tv4.example/asset/1",
-            Some(json!({"accessToken": "secret", "lang": "sv"})),
+            Some(json!({"accessToken": "secret", "refreshToken": "r-secret", "lang": "sv"})),
         );
         request.media.content_url = Some("http://127.0.0.1/master.m3u8".into());
         let media = session
@@ -1579,10 +1664,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(media.streams[0].content_type, "application/x-mpegURL");
-        assert_eq!(
-            media.custom_data,
-            Some(json!({"accessToken": "secret", "lang": "sv"}))
-        );
+        assert_eq!(media.custom_data, Some(json!({"lang": "sv"})));
 
         for hostile in ["plugin://addon/?run", "file:///etc/passwd", "smb://host/x"] {
             request.media.content_url = Some(hostile.into());

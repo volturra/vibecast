@@ -317,8 +317,8 @@ impl Tv4PlayApi {
         })
     }
 
-    /// The manifest to play: the Yospace one if the response names it and it can
-    /// be had, else the plain one.
+    /// Return the Yospace manifest if the response names one and resolution
+    /// succeeds; otherwise return the plain manifest.
     async fn manifest_url(&self, playback: &Tv4PlaybackResponse) -> Result<String, Tv4Error> {
         let item = playback.playback_item.as_ref();
         let item = item.ok_or(Tv4Error::NoManifestUrl)?;

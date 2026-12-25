@@ -269,13 +269,13 @@ pub trait SpotifyConnectBackend: Send + Sync {
     ///
     /// Implementations push playback and volume events on `events` and return
     /// an active [`SpotifyConnectSession`] to receive receiver state mirrors.
-    /// Until this returns nothing reads `events`, which holds 32. Dropping it
-    /// ends the events but not the session. The session a new login replaces is
-    /// stopped only after this returns.
+    /// Nothing reads `events` (capacity 32) until this method returns. Dropping
+    /// `events` stops event delivery without stopping the session. A new login
+    /// stops the previous session only after this method returns.
     ///
-    /// The returned future is dropped if a newer `addUser` or a session stop
-    /// supersedes it. No [`SpotifyConnectSession::on_stop`] follows in that
-    /// case, so release anything acquired so far on drop.
+    /// The receiver drops the returned future if a newer `addUser` or a session
+    /// stop supersedes it. No [`SpotifyConnectSession::on_stop`] follows in
+    /// that case, so release anything acquired so far on drop.
     async fn add_user(
         &self,
         receiver: &ReceiverContext,

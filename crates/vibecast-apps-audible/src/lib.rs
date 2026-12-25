@@ -232,7 +232,7 @@ impl ActiveBook {
 #[derive(Default)]
 struct AudibleSessionState {
     active_license: Option<ActiveLicense>,
-    /// The one before it: the old title plays on until the hub swaps the media.
+    /// License for the previous title, kept until the hub swaps media.
     previous_license: Option<ActiveLicense>,
     active_book: Option<ActiveBook>,
     is_catalog_sample: bool,
@@ -809,7 +809,7 @@ impl AppSession for AudibleSession {
         let (lph, stats, new_title, deferred) = {
             let mut state = self.state.lock().await;
             if state.is_catalog_sample {
-                if update.idle_reason.is_some() {
+                if update.idle_reason.is_some() || update.media_dropped {
                     // Of the book that the sample replaced.
                     state.previous_license = None;
                 }
@@ -818,24 +818,30 @@ impl AppSession for AudibleSession {
             let Some(book) = state.active_book.as_mut() else {
                 return;
             };
-            // Drop queued updates belonging to a displaced book.
-            if !book.matches_content_id(update.content_id.as_deref()) {
+            // Drop queued updates belonging to a displaced book unless the hub
+            // dropped its media (e.g. a superseding load failed before committing).
+            let matches_book = book.matches_content_id(update.content_id.as_deref());
+            if !matches_book && !update.media_dropped {
                 return;
             }
-            if update.current_time.is_finite()
-                && update.current_time >= 0.0
-                && (update.player_state != PlayerState::Idle
-                    || (update.idle_reason == Some(IdleReason::Finished)
-                        && update.current_time > 0.0))
-            {
-                book.last_position_sec = update.current_time;
-            }
-            if is_valid_playback_rate(update.playback_rate) {
-                book.playback_speed = update.playback_rate;
+            if matches_book {
+                if update.current_time.is_finite()
+                    && update.current_time >= 0.0
+                    && (update.player_state != PlayerState::Idle
+                        || (update.idle_reason == Some(IdleReason::Finished)
+                            && update.current_time > 0.0))
+                {
+                    book.last_position_sec = update.current_time;
+                }
+                if is_valid_playback_rate(update.playback_rate) {
+                    book.playback_speed = update.playback_rate;
+                }
             }
             let pos_ms = position_to_ms(book.last_position_sec);
 
-            let new_title = if update.player_state != PlayerState::Idle && !book.chapters.is_empty()
+            let new_title = if matches_book
+                && update.player_state != PlayerState::Idle
+                && !book.chapters.is_empty()
             {
                 let next_idx = find_chapter_index(&book.chapters, pos_ms);
                 if next_idx.is_some() && next_idx != book.current_chapter_index {
@@ -957,6 +963,8 @@ impl AppSession for AudibleSession {
                     if deferred {
                         book.session_flushed = false;
                         book.ended = true;
+                        state.active_license = None;
+                        state.previous_license = None;
                     } else {
                         state.active_book = None;
                         state.active_license = None;
@@ -964,26 +972,25 @@ impl AppSession for AudibleSession {
                     }
                 }
                 PlayerState::Idle
-                    if matches!(
-                        update.idle_reason,
-                        Some(IdleReason::Cancelled | IdleReason::Error)
-                    ) && book.matches_content_id(update.content_id.as_deref()) =>
+                    if update.media_dropped
+                        || (matches!(
+                            update.idle_reason,
+                            Some(IdleReason::Cancelled | IdleReason::Error)
+                        ) && matches_book) =>
                 {
                     let nothing_to_flush = !book.has_pending_end_flush();
                     if nothing_to_flush {
                         state.active_book = None;
-                        state.active_license = None;
-                        state.previous_license = None;
                     } else if require_slot() {
                         let (end_lph, end_stats) = Self::take_end_flush(book);
                         lph = end_lph;
                         stats = end_stats;
                         state.active_book = None;
-                        state.active_license = None;
-                        state.previous_license = None;
                     } else {
                         book.ended = true;
                     }
+                    state.active_license = None;
+                    state.previous_license = None;
                 }
                 _ => {}
             }
@@ -1226,8 +1233,8 @@ fn build_stream(
     }
 }
 
-/// A stream typed by its URL path, or else as `labelled`: which of the license's
-/// URLs is used can make it another kind of file than the grant says.
+/// Build a stream typed by its URL path extension, falling back to `labelled`:
+/// the selected license URL can point to a different container than the grant advertises.
 fn stream(url: String, labelled: &str) -> PlaybackStream {
     let content_type = mime_from_url_path(&url).unwrap_or(labelled);
     PlaybackStream::url(url.clone(), content_type)
@@ -2352,6 +2359,64 @@ mod tests {
                 route_id: "r0".into(),
                 system: DrmSystem::Widevine,
                 upstream_url: license_url,
+                headers: HeaderMap::new(),
+            };
+            let forwarder = RecordingForwarder {
+                called: AtomicBool::new(false),
+            };
+            let response = session
+                .resolve_license(&ctx, license, route, &forwarder)
+                .await;
+            assert_eq!(response.status, 409);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_unrelated_load_clears_committed_book_and_licenses() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::path_regex("/licenserequest$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content_license": {
+                    "drm_type": "Widevine",
+                    "status_code": "Granted",
+                    "license_response": "https://cdn.example/book.mpd"
+                }
+            })))
+            .mount(&server)
+            .await;
+        let ctx = context(true);
+        let session = launch_session(&server, &ctx).await;
+        let book_a = load_request("B09ABC1111", Some(json!({"asin": "B09ABC1111"})), None);
+        let book_b = load_request("B09ABC2222", Some(json!({"asin": "B09ABC2222"})), None);
+        let media_a = session.resolve_media(&ctx, &book_a).await.unwrap();
+        let license_a = media_a.streams[0].drm.as_ref().unwrap().license_url.clone();
+        let media_b = session.resolve_media(&ctx, &book_b).await.unwrap();
+        let license_b = media_b.streams[0].drm.as_ref().unwrap().license_url.clone();
+
+        // A superseding load C fails before committing, so the hub reports
+        // `media_dropped: true` with C's content_id.
+        let dropped = PlaybackState {
+            content_id: Some("B09OTHER99".into()),
+            player_state: PlayerState::Idle,
+            current_time: 999.0,
+            duration: None,
+            idle_reason: Some(IdleReason::Error),
+            playback_rate: 2.0,
+            media_dropped: true,
+        };
+        session.on_playback_update(&ctx, dropped).await;
+        for url in [license_a, license_b] {
+            let license = LicenseRequest {
+                session_id: "sess-1".into(),
+                body: b"challenge".to_vec(),
+                content_type: "application/octet-stream".into(),
+                route_id: Some("r0".into()),
+                headers: HeaderMap::new(),
+            };
+            let route = LicenseRoute {
+                route_id: "r0".into(),
+                system: DrmSystem::Widevine,
+                upstream_url: url,
                 headers: HeaderMap::new(),
             };
             let forwarder = RecordingForwarder {

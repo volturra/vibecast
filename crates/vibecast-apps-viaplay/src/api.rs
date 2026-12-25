@@ -46,7 +46,7 @@ const VIAPLAY_DOMAINS: &[&str] = &[
     "viaplay.co.uk",
 ];
 
-/// Redirect hops followed for one request.
+/// Maximum redirect hops followed for one request.
 const MAX_REDIRECTS: usize = 10;
 /// Lower bound on the time limit for one request, redirects included.
 const MIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -113,7 +113,7 @@ impl ViaplayError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Http(_) | Self::BodyRead | Self::TimedOut => true,
-            Self::HttpStatus(status) => *status >= 500,
+            Self::HttpStatus(status) => *status == 429 || *status >= 500,
             _ => false,
         }
     }
@@ -386,8 +386,8 @@ impl ViaplayApi {
         // the caller falls back to device authorization.
         let resp: ViaplaySessionResponse = if response.status == 200 {
             response.json()?
-        } else if response.status >= 500 {
-            // An outage says nothing about the login.
+        } else if response.status == 429 || response.status >= 500 {
+            // An outage or rate limit says nothing about the login.
             return Err(ViaplayError::HttpStatus(response.status));
         } else {
             tracing::debug!(status = response.status, "session check returned non-200");
@@ -841,5 +841,34 @@ mod tests {
             .await;
         // Refused before connecting: a failed connection would be `Http`.
         assert!(matches!(result, Err(ViaplayError::UntrustedUrl)));
+    }
+
+    #[tokio::test]
+    async fn session_check_treats_429_as_transient_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        let api = ViaplayApi::with_config(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            "device".into(),
+            "agent".into(),
+            ViaplayApiConfig {
+                allow_loopback: true,
+                ..Default::default()
+            },
+        );
+        let params = SetupParams {
+            content_root: server.uri(),
+            country_code: "se".into(),
+            ..Default::default()
+        };
+        let error = api.check_session(&params).await.unwrap_err();
+        assert!(matches!(error, ViaplayError::HttpStatus(429)));
+        assert!(error.is_transient());
     }
 }
