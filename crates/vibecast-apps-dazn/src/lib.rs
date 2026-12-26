@@ -29,7 +29,7 @@ use vibecast_sdk::{
     BoxFuture, DrmInfo, DrmSecurityLevel, DrmSystem, IdleReason, LaunchCredentials, LaunchError,
     LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRoute, LoadRequest,
     MediaResolveError, MessageDisposition, PlaybackMedia, PlaybackState, PlaybackStream,
-    PlayerCapabilities, PlayerState, Refreshable, StreamQuality, StreamType,
+    PlayerCapabilities, PlayerState, Refreshable, StreamQuality, StreamType, DASH_CONTENT_TYPE,
 };
 
 use crate::api::{token_expires_within, DaznApi, DaznError, PlaybackRequest, QualityParams};
@@ -40,7 +40,6 @@ use crate::models::{
 
 const NS_DAZN: &str = "urn:x-cast:DAZN";
 const APP_IDS: &[&str] = &["E1DE188D"];
-const DASH_CONTENT_TYPE: &str = "application/dash+xml";
 /// Refresh the access token when it expires within this many seconds (DAZN's
 /// receiver refreshes five minutes ahead).
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 300;

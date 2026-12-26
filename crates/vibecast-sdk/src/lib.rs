@@ -85,7 +85,6 @@ mod context;
 mod error;
 mod license;
 pub mod net;
-mod nulls;
 pub mod pipeline;
 mod quality;
 mod refresh;
@@ -103,15 +102,15 @@ pub use license::{LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRout
 pub use net::{
     build_hardened_http_client, build_same_host_http_client, check_outbound_dns,
     filter_resolved_addrs, format_url_host, hardened_client_builder, is_loopback_host_str,
-    is_loopback_ip, is_restricted_ip, is_wildcard_host_str, parse_byte_range, read_body_bounded,
-    try_read_body_bounded, validate_outbound_dns, validate_outbound_parsed_url,
+    is_loopback_ip, is_restricted_ip, is_wildcard_host_str, parse_ascii_u64, parse_byte_range,
+    read_body_bounded, try_read_body_bounded, validate_outbound_dns, validate_outbound_parsed_url,
     validate_outbound_url, with_missing_query, BodyError, OutboundDnsError, SsrfSafeResolver,
 };
-pub use nulls::null_as_default;
 pub use pipeline::{
     base_mime, infer_container, infer_manifest_token, is_audio_mime, is_opus_mime, is_video_mime,
-    mime_from_url_path, MediaPipeline, MediaProcessError, MediaProcessor, ProcessingContext,
-    ProfileNegotiator,
+    mime_from_extension, mime_from_url_path, non_empty, MediaPipeline, MediaProcessError,
+    MediaProcessor, ProcessingContext, ProfileNegotiator, DASH_CONTENT_TYPE, HLS_CONTENT_TYPE,
+    HLS_LEGACY_CONTENT_TYPE, MP3_CONTENT_TYPE,
 };
 pub use quality::StreamQuality;
 pub use refresh::{BoxFuture, Refreshable, EARLY_REFRESH_TIMEOUT};
@@ -123,7 +122,8 @@ pub use vibecast_net::civil_from_days;
 
 // Re-export the Cast protocol types apps need so they depend on this crate only.
 pub use vibecast_messages::{
-    IdleReason, LoadRequest, MediaImage, MediaInfo, MediaMetadata, PlayerState, StreamType,
+    null_as_default, IdleReason, LoadRequest, MediaImage, MediaInfo, MediaMetadata, PlayerState,
+    StreamType,
 };
 
 // Re-export the HTTP header types used in the license proxy API so app crates

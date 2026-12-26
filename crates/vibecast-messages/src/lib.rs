@@ -42,4 +42,4 @@ pub use receiver::{
     StopRequest,
 };
 pub use setup::{SetupData, SetupDeviceInfo, SetupRequest, SetupResponse};
-pub use util::extract_request_id;
+pub use util::{extract_request_id, null_as_default};

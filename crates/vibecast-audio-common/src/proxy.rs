@@ -1308,10 +1308,7 @@ fn parse_open_range_start(range: &str) -> Option<u64> {
         return None;
     }
     let start = trimmed[6..].trim().strip_suffix('-')?.trim();
-    if start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    start.parse().ok()
+    vibecast_sdk::parse_ascii_u64(start)
 }
 
 /// First and last position and total length in the `Content-Range` of a reply. The total is

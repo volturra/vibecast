@@ -188,9 +188,6 @@ impl<'a> QueryAppender<'a> {
     }
 
     fn is_exhausted(&self) -> bool {
-        if self.remaining_bytes.is_none() {
-            tracing::warn!("manifest has too many URLs for its query; passing it on without");
-        }
         self.remaining_bytes.is_none()
     }
 }
@@ -268,7 +265,11 @@ fn add_dash_segment_query(xot: &mut Xot, doc_el: Node, query: &str) -> bool {
             queried.push((node, None, urls.append(text)));
         }
     }
-    if queried.is_empty() || urls.is_exhausted() {
+    if queried.is_empty() {
+        return false;
+    }
+    if urls.is_exhausted() {
+        tracing::warn!("manifest has too many URLs for its query; passing it on without");
         return false;
     }
     for (node, attribute, url) in queried {
@@ -292,6 +293,7 @@ fn append_hls_segment_query(manifest: &str, query: &str) -> String {
         HlsLine::Uri(uri) => Some(urls.append(uri)),
     });
     if urls.is_exhausted() {
+        tracing::warn!("manifest has too many URLs for its query; passing it on without");
         return manifest.to_string();
     }
     out
@@ -576,6 +578,7 @@ fn apply_dash_base_url(xot: &mut Xot, doc_el: Node, upstream_url: &str) -> bool 
             }
             let joined = urls.join(trimmed);
             if urls.is_exhausted() {
+                tracing::warn!("manifest URLs are over the size limit; leaving them unresolved");
                 break;
             }
             set_element_text(xot, node, &joined);
@@ -719,6 +722,7 @@ fn transform_hls(manifest: &str, base_url: &str) -> String {
         HlsLine::Uri(uri) => Some(urls.absolutize(uri)),
     });
     if urls.is_exhausted() {
+        tracing::warn!("manifest URLs are over the size limit; leaving them unresolved");
         return manifest.to_string();
     }
     out
@@ -808,9 +812,6 @@ impl Absolutizer {
     }
 
     fn is_exhausted(&self) -> bool {
-        if self.remaining_bytes.is_none() {
-            tracing::warn!("manifest URLs are over the size limit; leaving them unresolved");
-        }
         self.remaining_bytes.is_none()
     }
 
