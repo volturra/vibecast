@@ -100,17 +100,20 @@ pub struct ValidatedHttpClient {
     loopback: reqwest::Client,
 }
 
+pub(crate) fn ssrf_client_builder(allow_loopback: bool) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .user_agent(USER_AGENT)
+        .dns_resolver(Arc::new(SsrfSafeResolver { allow_loopback }))
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 impl ValidatedHttpClient {
     /// Build a client. `read_timeout` bounds the wait for response headers and then
     /// for each body read, so it suits long-lived streams.
     pub fn new(read_timeout: Option<Duration>) -> Result<Self, reqwest::Error> {
         let build = |allow_loopback| {
-            let mut builder = reqwest::Client::builder()
-                .no_proxy()
-                .user_agent(USER_AGENT)
-                .dns_resolver(Arc::new(SsrfSafeResolver { allow_loopback }))
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(CONNECT_TIMEOUT);
+            let mut builder = ssrf_client_builder(allow_loopback).connect_timeout(CONNECT_TIMEOUT);
             if let Some(limit) = read_timeout {
                 builder = builder.read_timeout(limit);
             }

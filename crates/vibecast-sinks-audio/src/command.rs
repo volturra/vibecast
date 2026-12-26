@@ -751,15 +751,7 @@ mod tests {
         (!matches!(state, 'Z' | 'X')).then_some(state)
     }
 
-    async fn wait_until(what: &str, check: impl Fn() -> bool) {
-        for _ in 0..200 {
-            if check() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("timed out waiting for: {what}");
-    }
+    use crate::upnp::tests::wait_until;
 
     /// Load a wrapper script that runs its player as a child and then runs
     /// `then`; returns the player's pid.

@@ -7,7 +7,6 @@
 //! receiver (advertised over mDNS from Rust). All assembly lives in
 //! `vibecast-platform`, shared verbatim with the Android/iOS FFI binding.
 
-use std::future::Future;
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -92,17 +91,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(unix)]
     vibecast_platform::raise_open_file_limit();
 
-    block_on_bounded(run(args))
-}
-
-/// Run `fut` to completion, then wait at most [`vibecast_platform::BLOCKING_GRACE`] for
-/// leftover blocking work. A DNS lookup cannot be cancelled, and dropping the runtime
-/// would wait for it.
-fn block_on_bounded<T>(fut: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
-    let runtime = tokio::runtime::Runtime::new().context("starting the runtime")?;
-    let result = runtime.block_on(fut);
-    runtime.shutdown_timeout(vibecast_platform::BLOCKING_GRACE);
-    result
+    vibecast_platform::block_on_bounded(run(args)).context("starting the runtime")?
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
@@ -288,14 +277,13 @@ mod tests {
     fn a_stuck_blocking_call_does_not_hold_up_the_exit() {
         let (release, stuck) = std::sync::mpsc::channel::<()>();
         let started = std::time::Instant::now();
-        block_on_bounded(async {
+        vibecast_platform::block_on_bounded(async {
             let (running, runs) = tokio::sync::oneshot::channel();
             tokio::task::spawn_blocking(move || {
                 let _ = running.send(());
                 let _ = stuck.recv_timeout(Duration::from_secs(30));
             });
-            runs.await?;
-            Ok(())
+            runs.await.unwrap();
         })
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(20));

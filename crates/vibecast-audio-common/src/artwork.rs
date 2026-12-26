@@ -2,13 +2,13 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::process::Command;
-use vibecast_sdk::{check_outbound_dns, validate_outbound_url, SsrfSafeResolver};
+use vibecast_sdk::{check_outbound_dns, validate_outbound_url};
 
-use crate::http::{is_refused_address, USER_AGENT};
+use crate::http::is_refused_address;
 use crate::process::{collect_stderr, drain_capped, strip_proxy_env};
 
 const MAX_ARTWORK_SIDE: usize = 512;
@@ -24,7 +24,7 @@ const MAX_STDERR_BYTES: usize = 4096;
 const ARTWORK_FORMATS: &str = "apng,bmp_pipe,gif,gif_pipe,ico,jpeg_pipe,jpegxl_anim,jpegxl_pipe,\
     mjpeg,mov,png_pipe,tiff_pipe,webp_anim,webp_pipe";
 /// Largest cover `ffmpeg` may decode, bounding memory for highly compressed images.
-const ARTWORK_MAX_PIXELS: &str = "25000000";
+pub const ARTWORK_MAX_PIXELS: &str = "25000000";
 const DARK_LUMA_THRESHOLD: u8 = 12;
 const BAR_SAMPLE_SIDE: usize = 64;
 
@@ -56,11 +56,7 @@ impl ArtworkHttpClient {
     /// 8 seconds, and connects only to permitted addresses. `allow_loopback` decides whether
     /// artwork may be on this host.
     pub fn new(allow_loopback: bool) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .user_agent(USER_AGENT)
-            .dns_resolver(Arc::new(SsrfSafeResolver { allow_loopback }))
-            .redirect(reqwest::redirect::Policy::none())
+        let client = crate::http::ssrf_client_builder(allow_loopback)
             .timeout(ARTWORK_FETCH_TIMEOUT)
             // An idle connection belongs to the async runtime that opened it.
             .pool_max_idle_per_host(0)
@@ -367,7 +363,10 @@ mod tests {
             let (client, url) = (client.clone(), format!("http://{address}{path}"));
             async move { client.fetch(&url).await }
         };
-        assert_eq!(fetch("/cover").await.unwrap(), USER_AGENT.as_bytes());
+        assert_eq!(
+            fetch("/cover").await.unwrap(),
+            crate::http::USER_AGENT.as_bytes()
+        );
         assert!(matches!(fetch("/moved").await, Err(ArtworkError::Rejected)));
         assert!(matches!(fetch("/none").await, Err(ArtworkError::Failed(_))));
     }

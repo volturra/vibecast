@@ -1573,7 +1573,8 @@ fn lost_input(stderr: &str) -> bool {
     ];
     stderr.lines().any(|line| {
         line.contains("Error during demuxing")
-            || (line.starts_with("<url>") && ERRORS.iter().any(|e| line.trim_end().ends_with(e)))
+            || (line.starts_with(vibecast_audio_common::REDACTED_URL)
+                && ERRORS.iter().any(|e| line.trim_end().ends_with(e)))
     })
 }
 
@@ -1636,7 +1637,7 @@ impl AirPlaySink {
             // The last lines tell why it ended.
             let mut lines: Vec<&str> = stderr_text.lines().rev().take(20).collect();
             lines.reverse();
-            let stderr_tail = without_urls(&lines.join("\n")).into_owned();
+            let stderr_tail = without_urls(&lines.join("\n"));
             let cb = {
                 let mut st = st_ref.lock().unwrap();
                 if st.load_gen != my_gen {
@@ -2132,9 +2133,8 @@ impl AudioBackend for AirPlaySink {
 
 /// ffmpeg names its input in errors, and that URL can hold a proxy token or a
 /// signature.
-fn without_urls(text: &str) -> std::borrow::Cow<'_, str> {
-    static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)https?://\S+").unwrap());
-    URL.replace_all(text, "<url>")
+fn without_urls(text: &str) -> String {
+    vibecast_audio_common::redact_urls(text)
 }
 
 #[cfg(test)]

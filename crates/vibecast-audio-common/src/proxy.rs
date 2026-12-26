@@ -43,7 +43,7 @@ const MAX_SNIFF_BYTES: usize = 2 * 1024 * 1024;
 /// The player bridge accepts manifests of 4 MiB, and they reach this proxy with absolute URLs.
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 /// Limits the URL of a manifest, its base URLs and each reference in it.
-const MAX_URL_BYTES: usize = 8 * 1024;
+pub const MAX_URL_BYTES: usize = 8 * 1024;
 /// Upper bound on the URL bytes produced while rewriting one manifest. Rewriting turns a
 /// short relative reference into a full URL, so the input limit alone does not bound it.
 const MAX_REWRITTEN_URL_BYTES: usize = 32 * 1024 * 1024;
@@ -855,6 +855,9 @@ async fn forward(
         err => ForwardError::Upstream(err.to_string()),
     };
     let mut validated = fetched.map_err(map_fetch_err)?;
+    // Only a client that asked for part of a file expects a tag to be cut off. Segments with
+    // a byte range are files of their own.
+    let may_end_in_tag = segment.is_none() && range_hdr.is_some() && open_from.is_none();
 
     let (
         status,
@@ -967,9 +970,6 @@ async fn forward(
         let mut sniff_buf = BytesMut::new();
         let mut hit_eof = false;
         let mut id3_tail_checked = false;
-        // Only a client that asked for part of a file expects a tag to be cut off. Segments with
-        // a byte range are files of their own.
-        let may_end_in_tag = segment.is_none() && range_hdr.is_some() && open_from.is_none();
         let mut id3 = Id3Tags {
             // A client that has all of the declared length does not see an error after it.
             body_len: declared_len
@@ -1056,7 +1056,6 @@ async fn forward(
             "upstream range is not the whole body".into(),
         ));
     }
-    let may_end_in_tag = segment.is_none() && range_hdr.is_some() && open_from.is_none();
 
     if hit_eof && !may_end_in_tag && id3.ends_beyond(&sniff_buf, 0) {
         return Err(DISALLOWED_AFTER_ID3.into());
@@ -1610,7 +1609,9 @@ fn is_generic_text_type(content_type: &str) -> bool {
 }
 
 /// Strip leading UTF-8 BOM (`EF BB BF`) sequences and ASCII whitespace from raw bytes.
-fn strip_bom_and_ws(mut bytes: &[u8]) -> &[u8] {
+/// Strip leading ASCII whitespace and UTF-8 BOMs repeatedly.
+#[must_use]
+pub fn strip_bom_and_ws(mut bytes: &[u8]) -> &[u8] {
     loop {
         while let Some((&b, rest)) = bytes.split_first() {
             if is_c_space(b) {

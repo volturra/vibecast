@@ -666,8 +666,19 @@ mod tests {
         }
     }
 
+    struct TempTestDirs(&'static [&'static str]);
+
+    impl Drop for TempTestDirs {
+        fn drop(&mut self) {
+            for label in self.0 {
+                let _ = std::fs::remove_dir_all(test_dir(label));
+            }
+        }
+    }
+
     #[test]
     fn start_errors_tell_a_taken_port_from_bad_settings() {
+        let _dirs = TempTestDirs(&["taken", "host", "auth", "certs"]);
         let _guard = log_fanout::tests::TEST_LOCK.lock().unwrap();
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = taken.local_addr().unwrap().port();
@@ -699,14 +710,13 @@ mod tests {
         config.certs_path = "/nonexistent/certs.json".into();
         let error = receiver.start(config, Arc::new(Silent)).unwrap_err();
         assert!(matches!(error, ReceiverError::Certs { .. }), "{error:?}");
-        for label in ["taken", "host", "auth", "certs"] {
-            std::fs::remove_dir_all(test_dir(label)).unwrap();
-        }
     }
 
     #[test]
     fn a_registering_player_is_reported_to_the_observer_of_a_running_receiver() {
         use std::io::Write;
+
+        let _dirs = TempTestDirs(&["wired", "wired-2"]);
 
         let _guard = log_fanout::tests::TEST_LOCK.lock().unwrap();
         let receiver = ReceiverHandle::new();
@@ -755,13 +765,11 @@ mod tests {
         };
         assert_eq!(started.name, "TV [vibecast]");
         receiver.stop();
-        for label in ["wired", "wired-2"] {
-            std::fs::remove_dir_all(test_dir(label)).unwrap();
-        }
     }
 
     #[test]
     fn stop_and_start_inside_a_callback_neither_panic_nor_lose_the_server() {
+        let _dirs = TempTestDirs(&["reentrant", "reentrant-2", "reentrant-3"]);
         let _guard = log_fanout::tests::TEST_LOCK.lock().unwrap();
         let receiver = ReceiverHandle::new();
         receiver
@@ -779,9 +787,6 @@ mod tests {
             .start(startable("reentrant-3", 0), Arc::new(Silent))
             .unwrap();
         receiver.stop();
-        for label in ["reentrant", "reentrant-2", "reentrant-3"] {
-            std::fs::remove_dir_all(test_dir(label)).unwrap();
-        }
     }
 
     #[test]
