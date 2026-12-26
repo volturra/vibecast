@@ -18,7 +18,7 @@ mod tests;
 
 pub use connection::{
     run_connection, AuthMaterial, ConnectionHandle, DeviceAuthFuture, DeviceAuthSigner, SendStatus,
-    ServerEvent,
+    ServerEvent, MAX_QUEUED_BYTES, PLATFORM_RECEIVER_ID,
 };
 pub use error::CastError;
 pub use server::CastServer;

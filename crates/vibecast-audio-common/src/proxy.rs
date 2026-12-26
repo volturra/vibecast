@@ -229,7 +229,7 @@ impl SsrfSafeProxy {
         (stream_id, proxy_url)
     }
 
-    /// Wrap [`register_stream`] in an RAII [`ProxyGrantGuard`].
+    /// Wrap [`Self::register_stream`] in an RAII [`ProxyGrantGuard`].
     pub async fn register_guarded(
         self: &Arc<Self>,
         url: &str,

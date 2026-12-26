@@ -846,7 +846,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1652,9 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "mdns-sd"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb75febbe5fa1837a52fdbd1c735e168286c5c645fc2ddd31526f65c49941c2e"
+version = "0.21.7"
 dependencies = [
  "fastrand",
  "flume",
@@ -2399,7 +2397,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2828,7 +2826,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.7",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3686,6 +3684,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "vibecast-net",
  "vibecast-proto",
  "vibecast-security",
 ]
@@ -3736,6 +3735,7 @@ dependencies = [
  "axum-server",
  "base64 0.22.1",
  "hex",
+ "hyper-util",
  "md-5",
  "mdns-sd",
  "rcgen",
@@ -3743,10 +3743,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tower",
  "tracing",
+ "vibecast-net",
  "vibecast-security",
 ]
 
@@ -3785,6 +3787,7 @@ dependencies = [
  "base64 0.22.1",
  "rcgen",
  "reqwest",
+ "rustix 1.1.7",
  "rustls",
  "serde",
  "serde_json",

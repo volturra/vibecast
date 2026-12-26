@@ -6,13 +6,15 @@ use crate::*;
 
 #[test]
 fn parses_connect_via_discriminated_union() {
-    let msg: ConnectionMessage =
-        serde_json::from_value(json!({"type": "CONNECT", "userAgent": "chrome"})).unwrap();
-    assert!(matches!(msg, ConnectionMessage::Connect(_)));
+    let msg: ConnectionMessage = serde_json::from_value(json!({
+        "type": "CONNECT", "connType": "strong", "senderInfo": {"platform": "4"}
+    }))
+    .unwrap();
+    assert!(matches!(msg, ConnectionMessage::Connect));
 
     let msg: ConnectionMessage =
-        serde_json::from_value(json!({"type": "CLOSE", "reasonCode": 5})).unwrap();
-    assert!(matches!(msg, ConnectionMessage::Close(_)));
+        serde_json::from_value(json!({"type": "CLOSE", "reasonCode": "5"})).unwrap();
+    assert!(matches!(msg, ConnectionMessage::Close));
 }
 
 #[test]
@@ -117,10 +119,11 @@ fn launch_top_level_credentials_take_precedence() {
 
 #[test]
 fn set_volume_applies_only_provided_fields() {
-    let req: SetVolumeRequest = serde_json::from_value(
-        json!({"type": "SET_VOLUME", "requestId": 2, "volume": {"muted": true}}),
-    )
-    .unwrap();
+    let req: SetVolumeRequest =
+        serde_json::from_value(json!({"type": "SET_VOLUME", "requestId": 2, "volume": {
+            "muted": true, "controlType": "fixed", "stepInterval": 1.0
+        }}))
+        .unwrap();
     let mut volume = Volume {
         level: 0.8,
         muted: false,
@@ -128,23 +131,22 @@ fn set_volume_applies_only_provided_fields() {
         step_interval: Some(0.05),
     };
     volume.apply_update(&req.volume);
-    // Only `muted` changed; level and control_type preserved.
+    // Only `muted` changed: `level` was omitted, and a sender cannot set the
+    // receiver-owned control type and step interval.
     assert!(volume.muted);
     assert_eq!(volume.level, 0.8);
     assert_eq!(volume.control_type.as_deref(), Some("attenuation"));
-    // Presence tracking: omitted fields are Missing, provided ones are Set.
-    assert!(!req.volume.level.is_set());
-    assert!(req.volume.muted.is_set());
+    assert_eq!(volume.step_interval, Some(0.05));
 }
 
 #[test]
-fn set_volume_rejects_explicit_null_for_non_nullable_field() {
-    // An explicit `null` for a non-nullable field is a malformed update, not
-    // an omission: it must fail to parse rather than be silently ignored.
-    let result: Result<SetVolumeRequest, _> = serde_json::from_value(
-        json!({"type": "SET_VOLUME", "requestId": 2, "volume": {"level": null}}),
-    );
-    assert!(result.is_err());
+fn set_volume_treats_null_as_omitted() {
+    let req: SetVolumeRequest = serde_json::from_value(
+        json!({"type": "SET_VOLUME", "requestId": 2, "volume": {"level": null, "muted": true}}),
+    )
+    .unwrap();
+    assert_eq!(req.volume.level, None);
+    assert_eq!(req.volume.muted, Some(true));
 }
 
 #[test]
@@ -203,17 +205,19 @@ fn app_availability_marks_each_app_by_predicate() {
     ))
     .unwrap();
     assert_eq!(value["type"], "GET_APP_AVAILABILITY");
+    assert_eq!(value["responseType"], "GET_APP_AVAILABILITY");
     assert_eq!(value["availability"]["A"], "APP_AVAILABLE");
     assert_eq!(value["availability"]["B"], "APP_UNAVAILABLE");
 }
 
 #[test]
 fn device_info_response_has_defaults_and_camel_case() {
-    let value = serde_json::to_value(DeviceInfoResponse::new(
+    let value = serde_json::to_value(DeviceInfoResponse::with_video_support(
         4,
         "dev-id".into(),
         "Chromecast".into(),
         "Living Room".into(),
+        true,
     ))
     .unwrap();
     assert_eq!(value["type"], "DEVICE_INFO");
@@ -235,11 +239,12 @@ fn device_info_response_has_defaults_and_camel_case() {
 }
 
 #[test]
-fn setup_uses_snake_case_and_accepts_both_request_id_forms() {
-    let a: SetupRequest = serde_json::from_value(json!({"requestId": 5})).unwrap();
-    let b: SetupRequest = serde_json::from_value(json!({"request_id": 5})).unwrap();
-    assert_eq!(a.request_id, 5);
-    assert_eq!(b.request_id, 5);
+fn setup_answers_only_eureka_info_and_uses_snake_case() {
+    // A sender may send both spellings of the id.
+    let request = json!({"type": "eureka_info", "requestId": 5, "request_id": 5});
+    assert!(serde_json::from_value::<SetupRequest>(request).is_ok());
+    let other = json!({"type": "set_eureka_info", "request_id": 5});
+    assert!(serde_json::from_value::<SetupRequest>(other).is_err());
 
     let value =
         serde_json::to_value(SetupResponse::ok(5, "Living Room".into(), "udn".into())).unwrap();
@@ -270,9 +275,9 @@ fn media_metadata_preserves_book_title_and_parses_set_playback_rate() {
         "playbackRate": 1.25
     }))
     .unwrap();
-    assert_eq!(req.request_id(), 77);
     match req {
         MediaRequest::SetPlaybackRate(r) => {
+            assert_eq!(r.request_id, 77);
             assert_eq!(r.media_session_id, Some(1));
             assert_eq!(r.playback_rate, 1.25);
         }
@@ -320,6 +325,143 @@ fn media_metadata_music_track_round_trips_camel_case() {
     ] {
         assert!(!obj.contains_key(key), "None field {key} must be omitted");
     }
+}
+
+#[test]
+fn load_treats_null_optionals_as_omitted() {
+    let request: MediaRequest = serde_json::from_value(json!({
+        "type": "LOAD",
+        "requestId": 1,
+        "autoplay": null,
+        "currentTime": null,
+        "customData": null,
+        "media": {
+            "contentId": "x",
+            "contentType": null,
+            "streamType": null,
+            "duration": null,
+            "metadata": {"metadataType": null, "title": null, "images": null}
+        }
+    }))
+    .unwrap();
+    let MediaRequest::Load(load) = request else {
+        panic!("expected LOAD");
+    };
+    assert!(load.autoplay);
+    assert_eq!(load.current_time, 0.0);
+    assert_eq!(load.media.content_type, "");
+    assert_eq!(load.media.stream_type, StreamType::Buffered);
+    let metadata = load.media.metadata.unwrap();
+    assert_eq!(metadata.metadata_type, 0);
+    assert!(metadata.images.is_empty());
+}
+
+#[test]
+fn load_accepts_a_content_url_without_content_id() {
+    for media in [
+        json!({"contentUrl": "https://x.test/a.mp3"}),
+        json!({"contentId": null, "contentUrl": "https://x.test/a.mp3"}),
+    ] {
+        let load: LoadRequest =
+            serde_json::from_value(json!({"requestId": 1, "media": media})).unwrap();
+        assert_eq!(load.media.content_id, "");
+        assert_eq!(
+            load.media.content_url.as_deref(),
+            Some("https://x.test/a.mp3")
+        );
+    }
+}
+
+#[test]
+fn unlisted_stream_types_are_unspecified() {
+    for (wire, expected) in [
+        ("BUFFERED", StreamType::Buffered),
+        ("LIVE", StreamType::Live),
+        ("NONE", StreamType::None),
+        ("OTHER", StreamType::None),
+        ("SOMETHING_NEW", StreamType::None),
+    ] {
+        let parsed: StreamType = serde_json::from_value(json!(wire)).unwrap();
+        assert_eq!(parsed, expected, "{wire}");
+    }
+    assert_eq!(serde_json::to_value(StreamType::None).unwrap(), "NONE");
+}
+
+#[test]
+fn load_accepts_an_unlisted_media_category() {
+    for (wire, expected) in [
+        ("AUDIO", Some(MediaCategory::Audio)),
+        ("SOMETHING_NEW", None),
+    ] {
+        let media: MediaInfo =
+            serde_json::from_value(json!({"contentId": "a", "mediaCategory": wire})).unwrap();
+        assert_eq!(media.media_category, expected, "{wire}");
+    }
+}
+
+/// The LOAD that VLC builds by hand, with every value in the form VLC uses.
+#[test]
+fn load_from_vlc_parses() {
+    let load = |autoplay: Value, track: &str, disc: &str| -> LoadRequest {
+        let mut message = json!({
+            "type": "LOAD",
+            "requestId": 5,
+            "media": {
+                "contentId": "http://192.168.1.5:8010/stream",
+                "streamType": "LIVE",
+                "contentType": "audio/x-matroska",
+                "metadata": {
+                    "metadataType": 3,
+                    "title": "Song",
+                    "trackNumber": track,
+                    "discNumber": disc,
+                }
+            }
+        });
+        message["autoplay"] = autoplay;
+        serde_json::from_value(message).unwrap()
+    };
+
+    let request = load(json!("false"), "7", "");
+    assert!(request.autoplay, "VLC never sends PLAY after a load");
+    let metadata = request.media.metadata.unwrap();
+    assert_eq!(metadata.track_number, Some(7));
+    assert_eq!(metadata.disc_number, None);
+
+    let queued: LoadRequest = serde_json::from_value(json!({
+        "requestId": 6,
+        "autoplay": null,
+        "queueData": {"items": [{"autoplay": "false", "media": {"contentId": "a"}}]}
+    }))
+    .unwrap();
+    assert!(queued.autoplay);
+
+    let queued_false: LoadRequest = serde_json::from_value(json!({
+        "requestId": 7,
+        "autoplay": null,
+        "queueData": {"items": [{"autoplay": false, "media": {"contentId": "a"}}]}
+    }))
+    .unwrap();
+    assert!(!queued_false.autoplay);
+
+    assert!(load(json!(null), "", "").autoplay);
+    assert!(!load(json!(false), "", "").autoplay);
+}
+
+#[test]
+fn unusable_metadata_numbers_are_dropped() {
+    let metadata: MediaMetadata = serde_json::from_value(json!({
+        "metadataType": 1000,
+        "season": -1,
+        "episode": 4,
+        "images": [{"url": "https://x.test/a.png", "width": 1.5, "height": 10}],
+    }))
+    .unwrap();
+    assert_eq!(metadata.metadata_type, 0);
+    assert_eq!(metadata.season, None);
+    assert_eq!(metadata.episode, Some(4));
+    assert_eq!(metadata.images[0].width, None);
+    assert_eq!(metadata.images[0].height, Some(10));
 }
 
 #[test]

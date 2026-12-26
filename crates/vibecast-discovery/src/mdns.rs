@@ -7,9 +7,12 @@
 //! `NsdManager`, iOS `NWListener`) consumes its [`instance`](CastAdvertisement::instance)
 //! and [`txt`](CastAdvertisement::txt) to register the service itself.
 //!
-//! [`MdnsResponder`] is the desktop half: it actually announces the service
+//! [`MdnsResponder`] is the desktop half: it announces the service
 //! over multicast DNS via `mdns-sd`. It lives behind the `mdns` cargo feature
 //! so platforms that advertise through a native API never link `mdns-sd`.
+
+#[cfg(feature = "mdns")]
+use std::net::IpAddr;
 
 use md5::{Digest, Md5};
 
@@ -54,7 +57,7 @@ pub struct CastServiceTxt {
     pub st: String,
     /// `nf` — notification flag.
     pub nf: String,
-    /// `ic` — icon path.
+    /// `ic` — icon path. Real devices send it, but nothing serves the icon here.
     pub ic: String,
     /// `rs` — receiver status text.
     pub rs: String,
@@ -64,14 +67,16 @@ pub struct CastServiceTxt {
 
 fn sanitize_txt_value(raw: &str, max_bytes: usize) -> String {
     let cleaned: String = raw.trim().chars().filter(|ch| !ch.is_control()).collect();
-    if cleaned.len() <= max_bytes {
-        return cleaned;
-    }
-    let mut end = max_bytes;
-    while !cleaned.is_char_boundary(end) {
+    truncate(&cleaned, max_bytes).to_string()
+}
+
+/// The longest start of `text` that has at most `max_bytes` bytes.
+fn truncate(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    cleaned[..end].to_string()
+    &text[..end]
 }
 
 impl CastServiceTxt {
@@ -117,8 +122,7 @@ fn clean_device_id(device_id: &str) -> String {
 }
 
 fn instance_name(clean_id: &str) -> String {
-    let max_id_len = MAX_LABEL_LENGTH - INSTANCE_PREFIX.len();
-    let truncated: String = clean_id.chars().take(max_id_len).collect();
+    let truncated = truncate(clean_id, MAX_LABEL_LENGTH - INSTANCE_PREFIX.len());
     if truncated.is_empty() {
         "vibecast".into()
     } else {
@@ -138,6 +142,7 @@ fn server_name(device_id: &str, clean_id: &str) -> String {
     }
     let safe = device_id.trim().trim_matches('.');
     let safe = if safe.is_empty() { "vibecast" } else { safe };
+    let safe = truncate(safe, MAX_LABEL_LENGTH);
     format!("{safe}.local.")
 }
 
@@ -165,10 +170,14 @@ fn format_uuid(clean_id: &str) -> Option<String> {
 /// (via [`instance`](Self::instance) and [`txt`](Self::txt)).
 pub struct CastAdvertisement {
     instance: String,
+    #[cfg_attr(not(feature = "mdns"), allow(dead_code))]
     server: String,
+    #[cfg_attr(not(feature = "mdns"), allow(dead_code))]
     port: u16,
     txt: CastServiceTxt,
     subtypes: Vec<String>,
+    #[cfg(feature = "mdns")]
+    bind_ip: Option<IpAddr>,
 }
 
 /// Validate a single DNS-SD Cast app-ID subtype label (without leading `_` or
@@ -210,6 +219,8 @@ impl CastAdvertisement {
                 &compute_bs(device_id),
             ),
             subtypes: Vec::new(),
+            #[cfg(feature = "mdns")]
+            bind_ip: None,
         }
     }
 
@@ -287,25 +298,22 @@ impl CastAdvertisement {
         format!("{}.{SERVICE_TYPE}", self.instance)
     }
 
-    /// The SRV host target advertised.
+    /// Announce only addresses that a listener bound to `ip` answers on: `ip`
+    /// itself, every IPv4 address for `0.0.0.0`, or every address for `::`.
+    /// Without this, `MdnsResponder` announces every address of the host.
+    #[cfg(feature = "mdns")]
     #[must_use]
-    pub fn server(&self) -> &str {
-        &self.server
-    }
-
-    /// The advertised port.
-    #[must_use]
-    pub fn port(&self) -> u16 {
-        self.port
+    pub fn with_bind_ip(mut self, ip: IpAddr) -> Self {
+        self.bind_ip = Some(ip);
+        self
     }
 }
 
 /// Build the mDNS `ServiceInfo` for the given service domain (either the base
 /// `_googlecast._tcp.local.` or a subtype `_<ID>._sub._googlecast._tcp.local.`).
 ///
-/// TXT pairs are passed as an ordered slice (never a `HashMap`) so every
-/// daemon emits byte-identical TXT rdata and never triggers self-conflict
-/// renaming during probing when multiple subtype daemons share one fullname.
+/// TXT pairs are passed as an ordered slice (never a `HashMap`) so the subtype
+/// daemons, which share one fullname, emit byte-identical TXT rdata.
 #[cfg(feature = "mdns")]
 fn service_info_for(
     advertisement: &CastAdvertisement,
@@ -313,7 +321,7 @@ fn service_info_for(
 ) -> Result<mdns_sd::ServiceInfo, DiscoveryError> {
     let pairs = advertisement.txt.pairs();
     let ordered: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let info = mdns_sd::ServiceInfo::new(
+    let mut info = mdns_sd::ServiceInfo::new(
         ty_domain,
         &advertisement.instance,
         &advertisement.server,
@@ -323,7 +331,24 @@ fn service_info_for(
     )
     .map_err(|e| DiscoveryError::Mdns(e.to_string()))?
     .enable_addr_auto();
+    // The names contain the unique device id. A probe for conflicts would only let
+    // another host claim each name in turn and so keep us from ever announcing.
+    info.set_requires_probe(false);
+    if let Some(ip) = advertisement.bind_ip {
+        info.set_interfaces(vec![announced_interfaces(ip)]);
+    }
     Ok(info)
+}
+
+/// The interfaces whose addresses reach a listener bound to `ip`. An
+/// unspecified IPv6 address also accepts IPv4 where the OS is dual-stack.
+#[cfg(feature = "mdns")]
+fn announced_interfaces(ip: IpAddr) -> mdns_sd::IfKind {
+    match ip {
+        IpAddr::V4(v4) if v4.is_unspecified() => mdns_sd::IfKind::IPv4,
+        IpAddr::V6(v6) if v6.is_unspecified() => mdns_sd::IfKind::All,
+        ip => mdns_sd::IfKind::Addr(ip),
+    }
 }
 
 #[cfg(feature = "mdns")]
@@ -357,18 +382,22 @@ impl MdnsResponder {
     /// Start advertising the base `_googlecast._tcp` service and any opted-in
     /// app-ID subtypes (`_<ID>._sub._googlecast._tcp.local.`).
     pub fn start(advertisement: &CastAdvertisement) -> Result<Self, DiscoveryError> {
-        use mdns_sd::ServiceDaemon;
+        Self::start_with(advertisement, mdns_sd::ServiceDaemon::new)
+    }
 
-        // `mdns-sd` 0.20.1 holds only one `sub_domain` per `ServiceInfo` and
+    fn start_with(
+        advertisement: &CastAdvertisement,
+        new_daemon: impl Fn() -> mdns_sd::Result<mdns_sd::ServiceDaemon>,
+    ) -> Result<Self, DiscoveryError> {
+        // `mdns-sd` 0.21 holds only one `sub_domain` per `ServiceInfo` and
         // keys `my_services` by lowercase `fullname`:
         // - 0 subtypes: 1 daemon registering `_googlecast._tcp.local.`
         // - 1 subtype: 1 daemon registering `_<ID>._sub._googlecast._tcp.local.`
         //   (answers both base and subtype PTR records)
         // - 2+ subtypes: 1 daemon per subtype with identical instance name and
-        //   byte-identical ordered TXT rdata so probing never triggers rename.
-        // Known `mdns-sd` 0.20.1 limits: subtype matching is case-sensitive
-        // (Cast app IDs are uppercase hex), and known-answer suppression of the
-        // base PTR also suppresses the subtype PTR additional record.
+        //   byte-identical ordered TXT rdata, and none probes, so none renames itself.
+        // Known `mdns-sd` 0.21 limit: known-answer suppression of the base PTR also
+        // suppresses the subtype PTR additional record.
         let domains = advertisement.subtype_domains();
         let target_domains: Vec<String> = if domains.is_empty() {
             vec![SERVICE_TYPE.to_string()]
@@ -386,10 +415,32 @@ impl MdnsResponder {
             daemons: Vec::with_capacity(infos.len()),
         };
         for info in infos {
-            let daemon = ServiceDaemon::new().map_err(|e| DiscoveryError::Mdns(e.to_string()))?;
-            let registered = daemon.register(info);
+            let daemon = new_daemon().map_err(|e| DiscoveryError::Mdns(e.to_string()))?;
+            let metrics = daemon.register(info).and_then(|()| daemon.get_metrics());
             responder.daemons.push(daemon);
-            registered.map_err(|e| DiscoveryError::Mdns(e.to_string()))?;
+            let metrics = metrics
+                .map_err(|e| DiscoveryError::Mdns(e.to_string()))?
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| DiscoveryError::Mdns(format!("responder does not run: {e}")))?;
+            // Another program may hold the port. The daemon runs without its sockets.
+            // These metric keys come from our `vendor/mdns-sd` patch; an unpatched
+            // registry crate omits both.
+            if !metrics.contains_key("ipv4-sockets") && !metrics.contains_key("ipv6-sockets") {
+                tracing::warn!(
+                    "mdns-sd metrics omit socket counts (unpatched crate?); skipping port-open check"
+                );
+            } else {
+                let is_open = |socket| metrics.get(socket).is_some_and(|open| *open > 0);
+                let (ipv4, ipv6) = (is_open("ipv4-sockets"), is_open("ipv6-sockets"));
+                let usable = match advertisement.bind_ip {
+                    Some(ip) if ip.is_ipv4() => ipv4,
+                    Some(ip) if !ip.is_unspecified() => ipv6,
+                    _ => ipv4 || ipv6,
+                };
+                if !usable {
+                    return Err(DiscoveryError::Mdns("cannot open the mDNS port".into()));
+                }
+            }
         }
 
         tracing::info!(
@@ -404,9 +455,6 @@ impl MdnsResponder {
     /// Stop advertising and shut down every responder daemon in parallel
     /// against a single shared 2s deadline.
     pub fn stop(&mut self) {
-        if self.daemons.is_empty() {
-            return;
-        }
         shutdown_daemons(self.daemons.drain(..));
     }
 }
@@ -418,6 +466,9 @@ impl Drop for MdnsResponder {
     }
 }
 
+#[cfg(all(test, feature = "mdns"))]
+mod flood_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,10 +479,7 @@ mod tests {
         assert_eq!(instance_name("deadbeef"), "vibecast-deadbeef");
         assert_eq!(instance_name(""), "vibecast");
         // bs = uppercase hex of first 6 md5 bytes of the raw device id.
-        assert_eq!(compute_bs("device-1").len(), 12);
-        assert!(compute_bs("device-1")
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(compute_bs("device-1"), "D111F50A599B");
     }
 
     #[test]
@@ -447,6 +495,15 @@ mod tests {
             "living-room.local."
         );
         assert_eq!(server_name("", ""), "vibecast.local.");
+    }
+
+    #[test]
+    fn long_ids_and_names_are_cut_between_characters() {
+        // 63 bytes at most, and each `ä` takes two.
+        let id = "ä".repeat(40);
+        assert_eq!(instance_name(&id), format!("vibecast-{}", "ä".repeat(27)));
+        assert_eq!(server_name(&id, &id), format!("{}.local.", "ä".repeat(31)));
+        assert_eq!(sanitize_txt_value(" aä\n ", 2), "a");
     }
 
     #[test]
@@ -551,20 +608,14 @@ mod tests {
 
     #[cfg(feature = "mdns")]
     #[test]
-    fn mdns_responder_handles_single_and_multiple_subtypes_lifecycle() {
-        let single = CastAdvertisement::new("Single", "Chromecast", "dev-single", 8009)
-            .with_subtypes(["CC32E753"]);
-        let mut responder = MdnsResponder::start(&single).unwrap();
-        assert_eq!(responder.daemons.len(), 1);
-        responder.stop();
-        assert!(responder.daemons.is_empty());
+    fn announces_only_addresses_the_listener_answers_on() {
+        use mdns_sd::IfKind;
 
-        let multi = CastAdvertisement::new("Multi", "Chromecast", "dev-multi", 8009)
-            .with_subtypes(["CC32E753", "DEADBEEF"]);
-        let mut responder = MdnsResponder::start(&multi).unwrap();
-        assert_eq!(responder.daemons.len(), 2);
-        responder.stop();
-        assert!(responder.daemons.is_empty());
+        let kind = |ip: &str| announced_interfaces(ip.parse().unwrap());
+        assert!(matches!(kind("0.0.0.0"), IfKind::IPv4));
+        assert!(matches!(kind("::"), IfKind::All));
+        let lan: IpAddr = "192.168.1.10".parse().unwrap();
+        assert!(matches!(kind("192.168.1.10"), IfKind::Addr(ip) if ip == lan));
     }
 
     #[cfg(feature = "mdns")]

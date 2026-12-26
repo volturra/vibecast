@@ -57,54 +57,49 @@ pub fn build_auth_error(error_type: ErrorType) -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// Normalize a bearer token by trimming surrounding whitespace, stripping a
-/// leading UTF-8 BOM (`\u{feff}`), trimming again, and rejecting empty values
-/// or embedded control characters.
-pub fn normalize_bearer_token(
-    raw: &str,
-    source_label: impl std::fmt::Display,
-) -> Result<String, String> {
-    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() {
-        return Err(format!("{source_label} is empty"));
+/// The hash algorithm that a sender's encoded challenge asks to have signed.
+///
+/// Returns `Err(None)`, which gets no reply, if `payload` cannot be decoded as
+/// protobuf. Returns `Err(Some(error))`, which is sent to the peer, for unsupported
+/// algorithms and, with `require_challenge`, for an empty payload or one without a
+/// challenge.
+pub fn parse_challenge(
+    payload: &[u8],
+    require_challenge: bool,
+) -> Result<HashAlgorithm, Option<ErrorType>> {
+    if require_challenge && payload.is_empty() {
+        return Err(Some(ErrorType::InternalError));
     }
-    if trimmed.chars().any(char::is_control) {
-        return Err(format!(
-            "{source_label} contains invalid control characters"
-        ));
+    let message = DeviceAuthMessage::decode(payload).map_err(|_| None)?;
+    if require_challenge && message.challenge.is_none() {
+        return Err(Some(ErrorType::InternalError));
     }
-    Ok(trimmed.to_string())
+
+    // proto2 defaults: hash=SHA1, signature=RSASSA_PKCS1v15 when unset.
+    let challenge = message.challenge.unwrap_or_default();
+    let hash = challenge
+        .hash_algorithm
+        .unwrap_or(HashAlgorithm::Sha1 as i32);
+    let signature = challenge
+        .signature_algorithm
+        .unwrap_or(SignatureAlgorithm::RsassaPkcs1v15 as i32);
+    if signature != SignatureAlgorithm::RsassaPkcs1v15 as i32 {
+        return Err(Some(ErrorType::SignatureAlgorithmUnavailable));
+    }
+    HashAlgorithm::try_from(hash).map_err(|_| Some(ErrorType::SignatureAlgorithmUnavailable))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::normalize_bearer_token;
-
-    #[test]
-    fn normalize_bearer_token_trims_and_strips_bom() {
-        assert_eq!(
-            normalize_bearer_token("  \u{feff}  my-secret-token\r\n", "token file").unwrap(),
-            "my-secret-token"
-        );
-        assert_eq!(
-            normalize_bearer_token("\u{feff}abc", "bearer_token").unwrap(),
-            "abc"
-        );
-    }
-
-    #[test]
-    fn normalize_bearer_token_rejects_empty_and_control_chars() {
-        assert_eq!(
-            normalize_bearer_token("   \u{feff}\r\n ", "token file x").unwrap_err(),
-            "token file x is empty"
-        );
-        assert_eq!(
-            normalize_bearer_token("bad\x00token\n", "bearer_token").unwrap_err(),
-            "bearer_token contains invalid control characters"
-        );
-        assert_eq!(
-            normalize_bearer_token("bad\x1btoken", "bearer_token").unwrap_err(),
-            "bearer_token contains invalid control characters"
-        );
+/// Answer a sender's encoded challenge with the bundle's pre-computed signature, or
+/// with an `AuthError` if it asks for something else. Returns `None` if `payload`
+/// cannot be decoded, which a receiver leaves unanswered.
+#[must_use]
+pub fn answer_challenge(
+    bundle: &CertificateBundle,
+    payload: &[u8],
+    crl: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    match parse_challenge(payload, false) {
+        Ok(hash) => Some(build_auth_response(bundle, hash, crl)),
+        Err(error) => error.map(build_auth_error),
     }
 }

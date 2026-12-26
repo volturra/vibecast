@@ -233,6 +233,7 @@ impl AppSession for FakeSession {
         media.title = Some("Fake Title".into());
         media.duration = Some(120.0);
         media.start_time = request.current_time;
+        media.custom_data = request.media.custom_data.clone();
         Ok(media)
     }
 
@@ -1199,7 +1200,65 @@ async fn platform_get_device_info() {
     let reply = next_json(client).await;
     assert_eq!(reply["type"], "DEVICE_INFO");
     assert_eq!(reply["friendlyName"], "Living Room");
-    assert_eq!(reply["deviceId"], "dev-1");
+    assert_eq!(reply["deviceId"], "dev1");
+}
+
+#[tokio::test]
+async fn a_message_to_every_endpoint_gets_no_close() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    send(
+        client,
+        ns::CONNECTION,
+        "receiver-0",
+        r#"{"type":"CONNECT"}"#,
+    )
+    .await;
+    send(client, FAKE_NS, "*", r#"{"type":"PING"}"#).await;
+    send(client, FAKE_NS, "gone", r#"{"type":"PING"}"#).await;
+    let reply = client.next().await.unwrap().unwrap();
+    assert_eq!(
+        reply.source_id, "gone",
+        "only the unknown transport is closed"
+    );
+}
+
+/// The LOADING status repeats the media, but must fit into one message. It and the
+/// BUFFERING status that follows at once must fit into the queue of the connection,
+/// however many senders share it.
+#[tokio::test]
+async fn a_load_with_large_custom_data_reaches_every_sender_of_the_connection() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    for sender in ["sender-1", "b", "c", "d", "e", "f", "g"] {
+        let connect = r#"{"type":"CONNECT"}"#.to_string();
+        let connect = message::build_string(sender, &transport, ns::CONNECTION, connect);
+        client.send(connect).await.unwrap();
+        assert_eq!(next_json(client).await["type"], "MEDIA_STATUS");
+    }
+
+    let load = serde_json::json!({"type": "LOAD", "requestId": 2, "media": {
+        "contentId": "abc",
+        "contentType": "video/mp4",
+        "customData": "x".repeat(40 * 1024),
+    }});
+    send(client, ns::MEDIA, &transport, &load.to_string()).await;
+    // The app repeats the data in the media that it resolves.
+    let mut to = Vec::new();
+    loop {
+        let message = client.next().await.unwrap().unwrap();
+        let json: Value = serde_json::from_str(message.payload_utf8.as_deref().unwrap()).unwrap();
+        let status = &json["status"][0];
+        if status["playerState"] == "BUFFERING" {
+            break;
+        }
+        assert_eq!(status["extendedStatus"]["playerState"], "LOADING");
+        if status["media"]["customData"].is_string() {
+            to.push(message.destination_id);
+        }
+    }
+    assert_eq!(to, ["sender-1", "*"]);
 }
 
 #[tokio::test]
@@ -4256,6 +4315,76 @@ async fn unknown_transport_replies_with_close_except_for_close() {
     // Barrier reply must arrive directly with no intervening CLOSE frame.
     let status = hub_barrier(client, 22).await;
     assert_eq!(status["requestId"], 22);
+}
+
+#[tokio::test]
+async fn seek_without_a_position_applies_only_the_resume_state() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch_and_load(client).await;
+    let request = |id: i64, media_session_id: i64, resume: &str| {
+        format!(r#"{{"type":"SEEK","requestId":{id},"mediaSessionId":{media_session_id}{resume}}}"#)
+    };
+    let get_status = r#"{"type":"GET_STATUS","requestId":1}"#;
+    send_as(client, "sender-app", ns::MEDIA, &transport, get_status).await;
+    let before = next_json(client).await["status"][0].clone();
+    let media_session_id = before["mediaSessionId"].as_i64().unwrap();
+
+    let paused = request(2, media_session_id, r#","resumeState":"PLAYBACK_PAUSE""#);
+    send_as(client, "sender-app", ns::MEDIA, &transport, &paused).await;
+    let status = next_json(client).await;
+    assert_eq!(status["requestId"], 2);
+    assert_eq!(status["status"][0]["playerState"], "PAUSED");
+    assert_eq!(status["status"][0]["currentTime"], before["currentTime"]);
+
+    let bare = request(3, media_session_id, "");
+    send_as(client, "sender-app", ns::MEDIA, &transport, &bare).await;
+    let reply = next_json(client).await;
+    assert_eq!(reply["type"], "INVALID_REQUEST");
+    assert_eq!(reply["requestId"], 3);
+
+    let commands = harness.player.commands();
+    assert!(matches!(commands.last(), Some(PlayerCommand::Pause { .. })));
+    assert!(!commands
+        .iter()
+        .any(|command| matches!(command, PlayerCommand::Seek { .. })));
+}
+
+#[tokio::test]
+async fn app_replies_to_a_peer_that_stops_reading_do_not_stall_hub() {
+    let mut harness = setup().await;
+    let transport = launch(&mut harness.client).await;
+
+    // The peer never CONNECTs, so no broadcast ever finds its queue full.
+    let (stalled_server, stalled_client) = tokio::io::duplex(1024);
+    let (events_tx, mut events_rx) = mpsc::channel::<ServerEvent>(32);
+    tokio::spawn(run_connection(
+        stalled_server,
+        2,
+        Arc::from("stalled-peer"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+    let hub = harness.hub.clone();
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            if hub.send_server_event(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut stalled = Framed::new(stalled_client, CastCodec);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let echo = message::build_string("s", &transport, FAKE_NS, r#"{"type":"ECHO"}"#.into());
+        while stalled.send(echo.clone()).await.is_ok() {}
+    })
+    .await
+    .expect("a peer that never reads must be disconnected");
+
+    let barrier = hub_barrier(&mut harness.client, 40);
+    tokio::time::timeout(std::time::Duration::from_secs(2), barrier)
+        .await
+        .expect("hub stalled");
 }
 
 #[tokio::test]
@@ -7381,7 +7510,7 @@ async fn an_invalid_connect_does_not_close_the_connection() {
     let mut harness = setup().await;
     let transport = launch_and_load(&mut harness.client).await;
     let client = &mut harness.client;
-    let connect = r#"{"type":"CONNECT","connType":"strong"}"#;
+    let connect = r#"{"type":"CONNECT_AGAIN"}"#;
     send(client, ns::CONNECTION, "receiver-0", connect).await;
     send_as(client, "sender-app", ns::CONNECTION, &transport, connect).await;
     hub_barrier(client, 10).await;

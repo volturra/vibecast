@@ -36,6 +36,7 @@ from common import (
     DEFAULT_WG_CLIENT_IP,
     DEVICE_AUTH_NAMESPACE,
     DISCOVERY_NAMESPACE,
+    LISTEN_HOST,
     RECEIVER_NAMESPACE,
     atomic_temp_file,
     atomic_write_private,
@@ -772,7 +773,7 @@ class ShadowRuntime:
         tracker: SessionTracker,
         proxy_factory: Callable[[ShadowConfig, SessionTracker], Any],
         ssl_ctx: ssl.SSLContext | Callable[[], ssl.SSLContext] | None,
-        advertiser_factory: Callable[[str, str, str, int], Any],
+        advertiser_factory: Callable[[str, str, str, str, int], Any],
         *,
         effective_capture_http: bool = False,
     ) -> None:
@@ -813,7 +814,7 @@ class ShadowRuntime:
         self._proxy = self._proxy_factory(self.config, self.tracker)
         server = await asyncio.start_server(
             self._dispatch_client,
-            host="0.0.0.0",
+            host=LISTEN_HOST,
             port=0,
             ssl=None if callable(self._ssl_ctx) else self._ssl_ctx,
         )
@@ -824,6 +825,7 @@ class ShadowRuntime:
                 self.config.friendly_name,
                 self.config.model,
                 self.config.device_id,
+                LISTEN_HOST,
                 port,
             )
         except BaseException:
@@ -927,7 +929,7 @@ class CaptureDaemon:
         auth_url: str | None = None,
         proxy_factory: Callable[[ShadowConfig, SessionTracker], Any],
         ssl_ctx: ssl.SSLContext | Callable[[], ssl.SSLContext] | None,
-        advertiser_factory: Callable[[str, str, str, int], Any],
+        advertiser_factory: Callable[[str, str, str, str, int], Any],
         wg_port: int = 51820,
         no_http: bool = False,
         ignore_hosts: tuple[str, ...] = DEFAULT_IGNORE_HOSTS,

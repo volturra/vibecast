@@ -3,12 +3,14 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Inbound setup request.
+/// Inbound setup request. Its id may be spelled `request_id` or `requestId`:
+/// read it with [`extract_request_id`](crate::extract_request_id).
 #[derive(Debug, Clone, Deserialize)]
-pub struct SetupRequest {
-    /// Request id (accepts both `request_id` and `requestId`).
-    #[serde(alias = "requestId")]
-    pub request_id: i64,
+#[serde(tag = "type")]
+pub enum SetupRequest {
+    /// Request for the device info.
+    #[serde(rename = "eureka_info")]
+    EurekaInfo,
 }
 
 /// Setup device-info block.
@@ -25,7 +27,7 @@ pub struct SetupData {
     pub device_info: SetupDeviceInfo,
     /// Friendly name.
     pub name: String,
-    /// Setup protocol version.
+    /// Version of this reply. The HTTP `eureka_info` has its own number.
     pub version: i64,
 }
 

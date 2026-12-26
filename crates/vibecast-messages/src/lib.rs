@@ -13,7 +13,6 @@ pub mod connection;
 pub mod discovery;
 pub mod media;
 pub mod multizone;
-pub mod patch;
 pub mod receiver;
 pub mod setup;
 
@@ -26,18 +25,17 @@ pub use common::{
     ApplicationStatus, CastNamespace, IdleReason, MediaCategory, MediaImage, MediaInfo,
     MediaMetadata, PlayerState, ReceiverStatus, StreamType, Volume, VolumeUpdate,
 };
-pub use connection::{CloseMessage, CloseRequest, ConnectRequest, ConnectionMessage, SenderInfo};
+pub use connection::{CloseMessage, ConnectionMessage};
 pub use discovery::{DeviceInfoResponse, GetDeviceInfoRequest};
 pub use media::{
     media_command, ExtendedStatus, LoadCancelledResponse, LoadFailedResponse, LoadRequest,
-    MediaGetStatusRequest, MediaInvalidPlayerStateResponse, MediaInvalidRequestResponse,
-    MediaRequest, MediaSetVolumeRequest, MediaStatus, MediaStatusResponse, MediaStopRequest,
-    PauseRequest, PlayRequest, QueueGetItemIdsRequest, QueueGetItemsRequest, QueueItem,
-    QueueItemIdsResponse, QueueItemsResponse, QueueLoadRequest, QueueUpdateRequest, RepeatMode,
-    SeekRequest, SetPlaybackRateRequest,
+    MediaGetStatusRequest, MediaInvalidPlayerStateResponse, MediaRequest, MediaSetVolumeRequest,
+    MediaStatus, MediaStatusResponse, MediaStopRequest, PauseRequest, PlayRequest,
+    QueueGetItemIdsRequest, QueueGetItemsRequest, QueueItem, QueueItemIdsResponse,
+    QueueItemsResponse, QueueLoadRequest, QueueUpdateRequest, RepeatMode, SeekRequest,
+    SetPlaybackRateRequest,
 };
 pub use multizone::{MultizoneGetStatusRequest, MultizoneStatus, MultizoneStatusResponse};
-pub use patch::Patch;
 pub use receiver::{
     AppAvailabilityResponse, GetAppAvailabilityRequest, GetStatusRequest, InvalidRequestResponse,
     LaunchErrorResponse, LaunchRequest, ReceiverRequest, ReceiverStatusResponse, SetVolumeRequest,

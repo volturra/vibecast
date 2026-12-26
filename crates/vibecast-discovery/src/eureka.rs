@@ -1,24 +1,41 @@
 //! `/setup/eureka_info` endpoints probed by Cast senders during discovery.
 //!
-//! The JSON payload mirrors a real Chromecast. The same handler serves HTTP
-//! (8008) and HTTPS (8443); the payload is byte-for-byte identical modulo key
-//! ordering, which senders don't depend on.
+//! The JSON payload mirrors a real Chromecast. The same handler serves HTTP and
+//! HTTPS on listeners the caller binds. Per-player receivers use OS-assigned
+//! ports, not the 8008/8443 of a real device.
 
-use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Shutdown};
+use std::os::fd::AsFd;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
+use axum_server::accept::Accept;
 use base64::prelude::{Engine, BASE64_STANDARD};
+use hyper_util::rt::TokioTimer;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::Sha256;
+use tokio::net::TcpStream;
 
+use vibecast_net::{admit, Admission};
 use vibecast_security::CertificateBundle;
 
 use crate::error::DiscoveryError;
+
+/// Longest a peer may take to send its request headers.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default firmware build version reported in eureka_info.
+pub const DEFAULT_BUILD_VERSION: &str = "446070";
+/// Default firmware build revision reported in eureka_info.
+pub const DEFAULT_BUILD_REVISION: &str = "3.72.446070";
 
 /// Device capability flags advertised in eureka `device_info.capabilities`.
 ///
@@ -202,7 +219,7 @@ pub struct EurekaIdentity {
     pub device_model: String,
     /// SSDP UDN (also used for cloud id and token hash).
     pub ssdp_udn: String,
-    /// The device's advertised IP address.
+    /// The IP address to report when the connection has no usable one.
     pub ip_address: String,
     /// Manufacturer (default "Google Inc.").
     pub manufacturer: String,
@@ -235,8 +252,8 @@ impl EurekaIdentity {
             manufacturer: "Google Inc.".into(),
             locale: "en-US".into(),
             country_code: "US".into(),
-            build_version: "446070".into(),
-            build_revision: "3.72.446070".into(),
+            build_version: DEFAULT_BUILD_VERSION.into(),
+            build_revision: DEFAULT_BUILD_REVISION.into(),
             capabilities: None,
         }
     }
@@ -297,8 +314,8 @@ impl EurekaServer {
         &self,
         listener: tokio::net::TcpListener,
     ) -> Result<(), DiscoveryError> {
-        axum::serve(listener, self.router()).await?;
-        Ok(())
+        self.serve(axum_server::from_tcp(listener.into_std()?)?)
+            .await
     }
 
     /// Serve HTTPS on the given std listener using `config` for TLS.
@@ -308,12 +325,117 @@ impl EurekaServer {
         config: rustls::ServerConfig,
     ) -> Result<(), DiscoveryError> {
         let tls = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(config));
-        axum_server::from_tcp_rustls(listener, tls)?
-            .serve(self.router().into_make_service())
-            .await?;
+        // Bound std listeners are blocking, which tokio must never be handed.
+        listener.set_nonblocking(true)?;
+        self.serve(axum_server::from_tcp_rustls(listener, tls)?)
+            .await
+    }
+
+    /// Serve one request per connection, bounding how many connections are open
+    /// and how long each may stay silent.
+    async fn serve<A>(
+        &self,
+        server: axum_server::Server<std::net::SocketAddr, A>,
+    ) -> Result<(), DiscoveryError>
+    where
+        A: Accept<TcpStream, Router, Service = Router> + Clone + Send + Sync + 'static,
+        A::Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+        A::Future: Send + 'static,
+    {
+        let slots = Arc::new(ConnectionSlots::default());
+        let mut server = server
+            .map(|inner| CappedAcceptor { inner, slots })
+            .http1_only();
+        server
+            .http_builder()
+            .http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_TIMEOUT)
+            .keep_alive(false);
+        server.serve(self.router().into_make_service()).await?;
         Ok(())
     }
 }
+
+/// A connection being served, from accept to close.
+struct OpenConnection {
+    ip: IpAddr,
+    /// A second handle to the connection's socket, to close it from outside.
+    socket: std::net::TcpStream,
+}
+
+impl OpenConnection {
+    fn peer(&self) -> vibecast_net::OpenConnection {
+        vibecast_net::OpenConnection {
+            ip: self.ip,
+            // One request per connection, so no peer has a claim to stay.
+            established: false,
+        }
+    }
+}
+
+/// The connections of one listener, oldest first. Ended ones no longer upgrade.
+#[derive(Default)]
+struct ConnectionSlots(Mutex<Vec<Weak<OpenConnection>>>);
+
+impl ConnectionSlots {
+    /// Take a slot for `stream` if [`admit`] allows it, closing the connection that
+    /// it replaces. Each slot takes two file descriptors.
+    fn acquire(&self, stream: &TcpStream) -> io::Result<Arc<OpenConnection>> {
+        let ip = stream.peer_addr()?.ip();
+        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.retain(|slot| slot.strong_count() > 0);
+        let open: Vec<_> = slots.iter().filter_map(Weak::upgrade).collect();
+        let peers: Vec<_> = open.iter().map(|c| c.peer()).collect();
+        match admit(&peers, ip) {
+            Admission::Accept => {}
+            Admission::Refuse => return Err(io::Error::other("too many eureka connections")),
+            Admission::Replace(victim) => {
+                let _ = open[victim].socket.shutdown(Shutdown::Both);
+                slots.retain(|slot| !std::ptr::eq(slot.as_ptr(), Arc::as_ptr(&open[victim])));
+            }
+        }
+        let socket = stream.as_fd().try_clone_to_owned()?.into();
+        let connection = Arc::new(OpenConnection { ip, socket });
+        slots.push(Arc::downgrade(&connection));
+        Ok(connection)
+    }
+}
+
+/// Gives each connection a slot. The slot travels in the connection's service, so
+/// it is released when the connection ends.
+#[derive(Clone)]
+struct CappedAcceptor<A> {
+    inner: A,
+    slots: Arc<ConnectionSlots>,
+}
+
+impl<A> Accept<TcpStream, Router> for CappedAcceptor<A>
+where
+    A: Accept<TcpStream, Router, Service = Router>,
+    A::Future: Send + 'static,
+{
+    type Stream = A::Stream;
+    type Service = Router;
+    type Future = Pin<Box<dyn Future<Output = io::Result<(A::Stream, Router)>> + Send>>;
+
+    fn accept(&self, stream: TcpStream, service: Router) -> Self::Future {
+        match self.slots.acquire(&stream) {
+            Ok(slot) => {
+                let mut service = service.layer(Extension(slot));
+                if let Ok(addr) = stream.local_addr() {
+                    service = service.layer(Extension(LocalIp(addr.ip())));
+                }
+                Box::pin(self.inner.accept(stream, service))
+            }
+            Err(error) => Box::pin(async { Err(error) }),
+        }
+    }
+}
+
+/// The address on which a peer reached us.
+#[derive(Clone, Copy)]
+struct LocalIp(IpAddr);
 
 #[derive(Deserialize)]
 struct ParamsQuery {
@@ -323,9 +445,15 @@ struct ParamsQuery {
 async fn handle_eureka_info(
     State(state): State<Arc<EurekaState>>,
     Query(query): Query<ParamsQuery>,
+    local_ip: Option<Extension<LocalIp>>,
 ) -> Json<Value> {
     let params = query.params.as_deref().and_then(parse_params);
-    Json(build_payload(&state, params.as_deref()))
+    // The host's address can change after start, so prefer the one in use.
+    let ip_address = local_ip
+        .map(|Extension(LocalIp(ip))| ip.to_canonical())
+        .filter(|ip| ip.is_ipv4() && !ip.is_loopback())
+        .map_or_else(|| state.identity.ip_address.clone(), |ip| ip.to_string());
+    Json(build_payload(&state, params.as_deref(), ip_address))
 }
 
 fn parse_params(raw: &str) -> Option<Vec<String>> {
@@ -338,7 +466,7 @@ fn parse_params(raw: &str) -> Option<Vec<String>> {
     (!values.is_empty()).then_some(values)
 }
 
-fn build_payload(state: &EurekaState, params: Option<&[String]>) -> Value {
+fn build_payload(state: &EurekaState, params: Option<&[String]>, ip_address: String) -> Value {
     let uptime = state.started.elapsed().as_secs_f64();
     let id = &state.identity;
     let product_name = product_name(&id.device_model);
@@ -357,7 +485,7 @@ fn build_payload(state: &EurekaState, params: Option<&[String]>) -> Value {
         ethernet_connected: true,
         has_update: false,
         hotspot_bssid: String::new(),
-        ip_address: id.ip_address.clone(),
+        ip_address,
         locale: id.locale.clone(),
         location: Location {
             country_code: id.country_code.clone(),
@@ -408,11 +536,8 @@ fn build_payload(state: &EurekaState, params: Option<&[String]>) -> Value {
             value
         }
         Some(keys) => {
-            let filtered: Map<String, Value> = keys
-                .iter()
-                .filter_map(|key| object.get(key).map(|v| (key.clone(), v.clone())))
-                .collect();
-            Value::Object(filtered)
+            object.retain(|field, _| keys.contains(field));
+            value
         }
     }
 }
@@ -422,6 +547,7 @@ fn build_payload(state: &EurekaState, params: Option<&[String]>) -> Value {
 ///
 /// Reported as `cloud_device_id` in eureka_info and as the mDNS `cd`; senders
 /// (e.g. YouTube) use it to tie a receiver's app sessions to the Cast device.
+/// `vibecast-receiver` populates `identity.cloud_device_id` from this function.
 #[must_use]
 pub fn cloud_device_id(ssdp_udn: &str) -> String {
     let cleaned: String = ssdp_udn.replace('-', "").to_uppercase();
@@ -453,7 +579,9 @@ fn token_hash(ssdp_udn: &str) -> String {
 mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::{Request, StatusCode};
+    use axum::routing::get as get_route;
     use tower::ServiceExt;
+    use vibecast_net::{MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP};
 
     use super::*;
 
@@ -496,6 +624,26 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reports_the_address_the_sender_used() {
+        for (used, reported) in [
+            ("10.0.0.7", "10.0.0.7"),
+            ("::ffff:10.0.0.7", "10.0.0.7"),
+            ("127.0.0.1", "192.168.1.42"),
+            ("fe80::1", "192.168.1.42"),
+        ] {
+            let request = Request::builder()
+                .uri("/setup/eureka_info?params=ip_address")
+                .extension(LocalIp(used.parse().unwrap()))
+                .body(Body::empty())
+                .unwrap();
+            let response = server().router().oneshot(request).await.unwrap();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["ip_address"], reported, "{used}");
+        }
     }
 
     #[tokio::test]
@@ -549,8 +697,126 @@ mod tests {
             cloud_device_id("12345678-1234-1234-1234-123456789abc"),
             "12345678123412341234123456789ABC"
         );
-        // Otherwise MD5 hex uppercase (32 chars).
-        let hashed = cloud_device_id("not-a-uuid");
-        assert_eq!(hashed.len(), 32);
+        assert_eq!(
+            cloud_device_id("123e4567-e89b-12d3-a456-426614174000"),
+            "123E4567E89B12D3A456426614174000"
+        );
+        // Otherwise MD5 hex uppercase.
+        assert_eq!(
+            cloud_device_id("not-a-uuid"),
+            "84B1B24BC3A1DF06E7C746D2EE9DD6F7"
+        );
+    }
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn accept_tells_the_service_which_address_the_peer_used() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let acceptor = CappedAcceptor {
+            inner: axum_server::accept::DefaultAcceptor::new(),
+            slots: Arc::default(),
+        };
+        let echo = |Extension(LocalIp(ip)): Extension<LocalIp>| async move { ip.to_string() };
+        let router = Router::new().route("/", get_route(echo));
+
+        let (_stream, service) = acceptor.accept(stream, router).await.unwrap();
+        let request = Request::new(Body::empty());
+        let response = service.oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body, "127.0.0.1");
+    }
+
+    async fn serve_http() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = server();
+        tokio::spawn(async move { server.serve_http(listener).await });
+        addr
+    }
+
+    #[tokio::test]
+    async fn http_listener_answers_and_closes() {
+        let mut client = tokio::net::TcpStream::connect(serve_http().await)
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET /setup/eureka_info?params=name HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("connection: close"), "{response}");
+        assert!(
+            response.ends_with(r#"{"name":"Living Room"}"#),
+            "{response}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_http_peer_is_disconnected() {
+        let mut client = tokio::net::TcpStream::connect(serve_http().await)
+            .await
+            .unwrap();
+        client.write_all(b"GET /setup").await.unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), client.read_to_end(&mut rest))
+            .await
+            .expect("an unfinished request must not hold its connection")
+            .unwrap();
+    }
+
+    /// Uses other 127.0.0.0/8 addresses as further hosts, which only Linux answers
+    /// for by default.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn connections_are_capped_per_address_and_in_total() {
+        async fn connect_from(host: u8, addr: std::net::SocketAddr) -> TcpStream {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(([127, 0, 0, host], 0).into()).unwrap();
+            socket.connect(addr).await.unwrap()
+        }
+        async fn is_served(host: u8, addr: std::net::SocketAddr) -> bool {
+            let mut client = connect_from(host, addr).await;
+            let request = b"GET /setup/eureka_info HTTP/1.1\r\nHost: x\r\n\r\n";
+            let mut response = Vec::new();
+            let _ = client.write_all(request).await;
+            let _ = client.read_to_end(&mut response).await;
+            response.starts_with(b"HTTP/1.1 200")
+        }
+
+        let addr = serve_http().await;
+        let mut oldest = connect_from(1, addr).await;
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            held.push(connect_from(1, addr).await);
+        }
+        assert!(!is_served(1, addr).await, "over its share");
+        assert!(is_served(2, addr).await, "another host is unaffected");
+
+        for host in 2..=4 {
+            for _ in 0..MAX_CONNECTIONS_PER_IP {
+                held.push(connect_from(host, addr).await);
+            }
+        }
+        assert!(is_served(5, addr).await, "a new host replaces an old one");
+        let mut end = [0; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(5), oldest.read(&mut end));
+        let closed = closed.await.expect("the oldest connection was closed");
+        assert!(!matches!(closed, Ok(1..)), "{closed:?}");
+
+        held.clear();
+        let freed = async {
+            while !(is_served(1, addr).await && is_served(5, addr).await) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), freed)
+            .await
+            .expect("ended connections free their slots");
     }
 }

@@ -135,7 +135,7 @@ pub struct NetworkConfig {
     pub player_port: u16,
     /// HTTP client timeout (seconds).
     pub http_timeout: f64,
-    /// Certificate-rotation poll interval (seconds).
+    /// Certificate-rotation poll interval (seconds, at most 1800).
     pub cert_rotation_poll: f64,
 }
 
@@ -189,8 +189,8 @@ pub struct CastConfig {
 impl Default for CastConfig {
     fn default() -> Self {
         Self {
-            build_version: "446070".into(),
-            build_revision: "3.72.446070".into(),
+            build_version: vibecast_discovery::DEFAULT_BUILD_VERSION.into(),
+            build_revision: vibecast_discovery::DEFAULT_BUILD_REVISION.into(),
             user_agent: DEFAULT_USER_AGENT.into(),
             device_capabilities: CastDeviceCapabilities::default(),
         }

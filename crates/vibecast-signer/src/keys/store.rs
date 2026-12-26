@@ -263,7 +263,7 @@ fn read_token_file_inner(path: &Path) -> Result<Option<String>, SignerError> {
     }
     normalize_bearer_token(&raw, format_args!("token file {}", path.display()))
         .map(Some)
-        .map_err(SignerError::BadRequest)
+        .map_err(|error| SignerError::BadRequest(error.to_string()))
 }
 
 fn read_token_file(path: &Path) -> Result<String, SignerError> {
