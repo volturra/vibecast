@@ -46,6 +46,26 @@ fun versionCodeFrom(name: String): Int {
 val rustJniLibsDir = layout.buildDirectory.dir("rustJniLibs")
 val uniffiGenDir = layout.buildDirectory.dir("generated/uniffi")
 
+val ndkVersionComparator =
+    Comparator<File> { a, b ->
+        val segsA = a.name.split('.')
+        val segsB = b.name.split('.')
+        for (i in 0 until maxOf(segsA.size, segsB.size)) {
+            val partA = segsA.getOrNull(i) ?: return@Comparator -1
+            val partB = segsB.getOrNull(i) ?: return@Comparator 1
+            val numA = partA.toIntOrNull()
+            val numB = partB.toIntOrNull()
+            val cmp =
+                if (numA != null && numB != null) {
+                    numA.compareTo(numB)
+                } else {
+                    partA.compareTo(partB)
+                }
+            if (cmp != 0) return@Comparator cmp
+        }
+        0
+    }
+
 /** NDK path from env, else the newest NDK under the SDK. Resolved at exec time. */
 fun resolveNdkHome(): String =
     System.getenv("ANDROID_NDK_HOME")
@@ -56,23 +76,7 @@ fun resolveNdkHome(): String =
             "ndk",
         ).listFiles()
             ?.filter { it.isDirectory }
-            ?.maxWithOrNull(
-                Comparator { a, b ->
-                    val pa = a.name.split('.').map { it.toIntOrNull() }
-                    val pb = b.name.split('.').map { it.toIntOrNull() }
-                    for (i in 0 until maxOf(pa.size, pb.size)) {
-                        val cmp =
-                            when {
-                                i >= pa.size -> -1
-                                i >= pb.size -> 1
-                                pa[i] != null && pb[i] != null -> pa[i]!!.compareTo(pb[i]!!)
-                                else -> a.name.split('.')[i].compareTo(b.name.split('.')[i])
-                            }
-                        if (cmp != 0) return@Comparator cmp
-                    }
-                    0
-                },
-            )
+            ?.maxWithOrNull(ndkVersionComparator)
             ?.absolutePath
         ?: throw GradleException("NDK not found: set ANDROID_NDK_HOME or install one via sdkmanager")
 
