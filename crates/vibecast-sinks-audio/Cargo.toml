@@ -30,4 +30,4 @@ xot = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-wiremock = "0.6"
+wiremock = { workspace = true }

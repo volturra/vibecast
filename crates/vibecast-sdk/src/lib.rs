@@ -93,6 +93,7 @@ pub use capabilities::{
 };
 pub use context::{
     AppContext, NoopSenderChannel, PlaybackController, ReceiverContext, SenderChannel,
+    VOLUME_SETTLE,
 };
 pub use error::{LaunchError, MediaResolveCode, MediaResolveError};
 pub use license::{LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRoute};
@@ -311,7 +312,10 @@ pub trait AppSession: Send + Sync {
     /// callback may skip updates in between: it hears the latest state, and
     /// the hub keeps updates that report an ending (`idle_reason`) unless
     /// hundreds of callbacks are already waiting. While a load is resolving or in the
-    /// media pipeline it hears nothing, not even that the old media ended.
+    /// media pipeline it hears nothing, not even that the old media ended. The
+    /// hub's first update about the new media is `Buffering` at its start
+    /// position, which a seek received in the meantime moves. A busy app may
+    /// skip that one too, so do not wait for it without a time limit.
     async fn on_playback_update(&self, _ctx: &AppContext, _state: PlaybackState) {}
 
     /// Called with the receiver's output volume once the hub knows it (a

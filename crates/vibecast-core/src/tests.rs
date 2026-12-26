@@ -274,6 +274,19 @@ impl AppSession for FakeSession {
                 }
                 // A slow callback, e.g. one waiting on the network.
                 Some("APP_HOLD") => self.hold.notified().await,
+                Some("APP_BROADCAST_OFTEN") => {
+                    for index in 0..100 {
+                        let message = serde_json::json!({"type": "OFTEN", "index": index});
+                        let send = ctx.broadcast_custom(namespace, message);
+                        let limit = std::time::Duration::from_millis(10);
+                        let _ = tokio::time::timeout(limit, send).await;
+                    }
+                }
+                Some("GET_CLOUD_ID") => {
+                    let id = ctx.receiver.cloud_device_id.clone();
+                    let reply = serde_json::json!({"type": "CLOUD_ID", "id": id});
+                    ctx.send_custom(namespace, reply).await;
+                }
                 Some("APP_HOLD_THEN_BROADCAST") => {
                     self.hold.notified().await;
                     ctx.broadcast_custom(namespace, serde_json::json!({"type": "LATE"}))
@@ -399,7 +412,10 @@ async fn setup_harness(
     let app_hold = Arc::new(tokio::sync::Notify::new());
     let app_stopped = Arc::new(AtomicBool::new(false));
     let hub = DeviceHub::new(HubConfig {
-        identity: DeviceIdentity::new("Living Room".into(), "Chromecast".into(), "dev-1".into()),
+        identity: DeviceIdentity {
+            cloud_device_id: "cloud-1".into(),
+            ..DeviceIdentity::new("Living Room".into(), "Chromecast".into(), "dev-1".into())
+        },
         registry: AppRegistry::new(vec![Arc::new(FakeApp {
             launched_setting: launched_setting.clone(),
             playback: app_playback.clone(),
@@ -6745,6 +6761,74 @@ async fn app_broadcasts_reach_senders_that_joined_after_its_callback_began() {
     harness.app_hold.notify_one();
     let (_, message) = next_json_with_dest(&mut late).await;
     assert_eq!(message["type"], "LATE");
+}
+
+#[tokio::test]
+async fn app_broadcasts_do_not_wait_for_a_sender_that_does_not_read() {
+    let mut harness = setup().await;
+    let transport = launch(&mut harness.client).await;
+    let (stalled_server, stalled_client) = tokio::io::duplex(1024);
+    let (events_tx, mut events_rx) = mpsc::channel::<ServerEvent>(32);
+    let hub = harness.hub.clone();
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            let _ = hub.send_server_event(event).await;
+        }
+    });
+    tokio::spawn(run_connection(
+        stalled_server,
+        2,
+        Arc::from("stalled"),
+        Arc::new(dummy_auth()),
+        events_tx,
+    ));
+    let mut stalled = Framed::new(stalled_client, CastCodec);
+    let mut reading = connect_client(&harness.hub, 3).await;
+    for client in [&mut stalled, &mut reading] {
+        let connect = r#"{"type":"CONNECT"}"#;
+        send(client, ns::CONNECTION, &transport, connect).await;
+        assert_eq!(next_json(client).await["type"], "MEDIA_STATUS");
+    }
+
+    let request = r#"{"type":"APP_BROADCAST_OFTEN"}"#;
+    send(&mut reading, FAKE_NS, &transport, request).await;
+    for index in 0..100 {
+        let (_, message) = next_json_with_dest(&mut reading).await;
+        assert_eq!(message["index"], index);
+    }
+}
+
+#[tokio::test]
+async fn apps_get_the_cloud_device_id() {
+    let mut harness = setup().await;
+    let transport = launch(&mut harness.client).await;
+    let request = r#"{"type":"GET_CLOUD_ID"}"#;
+    send(&mut harness.client, FAKE_NS, &transport, request).await;
+    assert_eq!(next_json(&mut harness.client).await["id"], "cloud-1");
+}
+
+/// Apps tell reports about new media from late ones by this.
+#[tokio::test]
+async fn the_first_update_about_new_media_is_at_its_start() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+    while harness.app_playback_updates.try_recv().is_ok() {}
+    let client = &mut harness.client;
+    let load = r#"{"type":"LOAD","requestId":3,"currentTime":5,"media":{"contentId":"slow"}}"#;
+    send_as(client, "sender-app", ns::MEDIA, &transport, load).await;
+    assert_eq!(next_json(client).await["requestId"], 3);
+    let playback = harness.app_playback.lock().unwrap().clone().unwrap();
+    playback.seek(60.0).await;
+    hub_barrier(client, 90).await;
+    harness.app_hold.notify_one();
+    loop {
+        let heard = harness.app_playback_updates.recv().await.unwrap();
+        if heard.content_id.as_deref() == Some("slow") {
+            assert_eq!(heard.player_state, vibecast_sdk::PlayerState::Buffering);
+            assert_eq!(heard.current_time, 60.0);
+            break;
+        }
+    }
 }
 
 #[tokio::test]

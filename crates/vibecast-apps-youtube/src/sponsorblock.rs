@@ -8,15 +8,29 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 use url::Url;
-use vibecast_sdk::{PlayerState, SettingDescriptor, SettingKey, SettingScope, SettingsSnapshot};
+use vibecast_sdk::{
+    try_read_body_bounded, BodyError, PlaybackState, PlayerState, SettingDescriptor, SettingKey,
+    SettingScope, SettingsSnapshot,
+};
+
+use crate::plausible_progress;
 
 const API_ENDPOINT: &str = "https://sponsor.ajay.app/api/skipSegments";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
-const PLAYBACK_DRIFT_TOLERANCE_SECONDS: f64 = 0.5;
+/// Limit on one response, which holds the segments of every video with the
+/// same hash prefix.
+const MAX_BODY_LENGTH: usize = 4 * 1024 * 1024;
+/// How far a video can play after a stall before its player reports it.
+const RESUME_REPORT_DELAY_SECONDS: f64 = 2.0;
+/// A skip lands at least this long before the end of the video. The stream can
+/// be a little shorter than reported, and a UPnP speaker may refuse a seek past
+/// its end, which would stop the queue instead of playing its next video.
+const END_MARGIN_SECONDS: f64 = 1.0;
 
-pub(crate) const ENABLED_KEY: SettingKey<bool> = SettingKey::new("sponsorblock_enabled");
+const ENABLED_KEY: SettingKey<bool> = SettingKey::new("sponsorblock_enabled");
+const ENABLED_DEFAULT: bool = false;
 const SPONSOR_KEY: SettingKey<bool> = SettingKey::new("sponsorblock_sponsor");
 const SELF_PROMO_KEY: SettingKey<bool> = SettingKey::new("sponsorblock_selfpromo");
 const INTERACTION_KEY: SettingKey<bool> = SettingKey::new("sponsorblock_interaction");
@@ -106,9 +120,13 @@ pub(crate) fn setting_descriptors() -> Vec<SettingDescriptor> {
     settings.push(SettingDescriptor::Boolean {
         key: ENABLED_KEY.as_str().to_owned(),
         label: "SponsorBlock".to_owned(),
-        description: Some("Automatically skip selected community-submitted segments.".to_owned()),
+        description: Some(
+            "Automatically skip selected community-submitted segments. Changes apply from the \
+             next video."
+                .to_owned(),
+        ),
         scope: SettingScope::AppPlayer,
-        default: false,
+        default: ENABLED_DEFAULT,
     });
     settings.extend(
         CATEGORY_SETTINGS
@@ -132,10 +150,15 @@ struct SponsorBlockConfig {
 
 impl SponsorBlockConfig {
     fn from_snapshot(snapshot: &SettingsSnapshot) -> Self {
-        let enabled = bool_setting(snapshot, ENABLED_KEY, false);
+        Self::from_settings(|key, default| bool_setting(snapshot, key, default))
+    }
+
+    /// `read` takes a setting's key and default.
+    fn from_settings(read: impl Fn(SettingKey<bool>, bool) -> bool) -> Self {
+        let enabled = read(ENABLED_KEY, ENABLED_DEFAULT);
         let categories = CATEGORY_SETTINGS
             .iter()
-            .filter(|setting| bool_setting(snapshot, setting.key, setting.default))
+            .filter(|setting| read(setting.key, setting.default))
             .map(|setting| setting.category)
             .collect();
         Self {
@@ -146,7 +169,13 @@ impl SponsorBlockConfig {
 }
 
 fn bool_setting(snapshot: &SettingsSnapshot, key: SettingKey<bool>, default: bool) -> bool {
-    snapshot.get(key).ok().flatten().unwrap_or(default)
+    snapshot
+        .get(key)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "invalid SponsorBlock setting; using its default");
+            None
+        })
+        .unwrap_or(default)
 }
 
 #[derive(Clone)]
@@ -170,10 +199,8 @@ impl SponsorBlock {
     #[cfg(test)]
     fn with_endpoint(http: reqwest::Client, endpoint: String) -> Self {
         Self {
-            http,
             endpoint,
-            request_timeout: REQUEST_TIMEOUT,
-            active: Arc::new(Mutex::new(ActiveVideo::default())),
+            ..Self::new(http)
         }
     }
 
@@ -184,73 +211,95 @@ impl SponsorBlock {
         request_timeout: Duration,
     ) -> Self {
         Self {
-            http,
-            endpoint,
             request_timeout,
-            active: Arc::new(Mutex::new(ActiveVideo::default())),
+            ..Self::with_endpoint(http, endpoint)
         }
     }
 
-    pub(crate) async fn prepare(
-        &self,
-        video_id: &str,
-        snapshot: &SettingsSnapshot,
-    ) -> PreparedSegments {
-        let config = SponsorBlockConfig::from_snapshot(snapshot);
-        self.prepare_with_config(video_id, &config).await
+    /// Starts looking up `video_id`'s segments in the background, so a slow
+    /// lookup never delays playback. The settings apply to the whole video.
+    pub(crate) fn prepare(&self, video_id: &str, snapshot: &SettingsSnapshot) -> PreparedSegments {
+        self.prepare_with_config(video_id, SponsorBlockConfig::from_snapshot(snapshot))
     }
 
-    async fn prepare_with_config(
-        &self,
-        video_id: &str,
-        config: &SponsorBlockConfig,
-    ) -> PreparedSegments {
+    fn prepare_with_config(&self, video_id: &str, config: SponsorBlockConfig) -> PreparedSegments {
         if !config.enabled || config.categories.is_empty() {
-            return PreparedSegments::empty();
+            return PreparedSegments::default();
         }
 
-        match self.fetch(video_id, &config.categories).await {
-            Ok(segments) => PreparedSegments { segments },
-            Err(error) => {
-                tracing::warn!(%error, "SponsorBlock lookup failed; continuing without skips");
-                PreparedSegments::empty()
+        let (mut segments_tx, lookup) = oneshot::channel();
+        let this = self.clone();
+        let video_id = video_id.to_owned();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                // The video was superseded: nobody waits for its segments.
+                () = segments_tx.closed() => return,
+                result = this.fetch(&video_id, &config.categories) => result,
+            };
+            match result {
+                Ok(segments) => {
+                    let _ = segments_tx.send(segments);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "SponsorBlock lookup failed; continuing without skips");
+                }
             }
+        });
+        PreparedSegments {
+            lookup: Some(lookup),
         }
     }
 
-    pub(crate) async fn activate(&self, prepared: PreparedSegments, start_time: f64) {
-        *self.active.lock().await = ActiveVideo::new(prepared.segments, start_time);
+    /// Sets `content_id` as the active video for skip checks. Its segments apply
+    /// once their lookup completes.
+    pub(crate) async fn activate(
+        &self,
+        prepared: PreparedSegments,
+        content_id: Option<&str>,
+        start_time: f64,
+    ) {
+        *self.active.lock().await = ActiveVideo {
+            content_id: content_id.map(str::to_owned),
+            lookup: prepared.lookup,
+            ..ActiveVideo::new(Vec::new(), start_time)
+        };
     }
 
     #[cfg(test)]
-    pub(crate) async fn activate_for_test(&self, segments: &[(f64, f64)]) {
-        self.activate(
-            PreparedSegments {
-                segments: segments
-                    .iter()
-                    .map(|(start, end)| Segment {
-                        start: *start,
-                        end: *end,
-                    })
-                    .collect(),
-            },
-            0.0,
-        )
-        .await;
+    pub(crate) async fn activate_for_test(&self, content_id: &str, segments: &[(f64, f64)]) {
+        let segments = segments
+            .iter()
+            .map(|(start, end)| Segment {
+                start: *start,
+                end: *end,
+            })
+            .collect();
+        *self.active.lock().await = ActiveVideo {
+            content_id: Some(content_id.to_owned()),
+            ..ActiveVideo::new(segments, 0.0)
+        };
     }
 
-    pub(crate) async fn skip_target(
-        &self,
-        player_state: PlayerState,
-        current_time: f64,
-    ) -> Option<f64> {
-        if !current_time.is_finite() {
+    #[cfg(test)]
+    pub(crate) async fn active_video_id(&self) -> Option<String> {
+        self.active.lock().await.content_id.clone()
+    }
+
+    /// Where to seek if `state` just entered a segment of the active video.
+    /// Reports for any other video are ignored.
+    pub(crate) async fn skip_target(&self, state: &PlaybackState) -> Option<f64> {
+        if !state.current_time.is_finite() {
             return None;
         }
-        self.active
-            .lock()
-            .await
-            .skip_target(player_state, current_time, Instant::now())
+        let mut active = self.active.lock().await;
+        if state.content_id.is_none() || state.content_id != active.content_id {
+            return None;
+        }
+        active.poll_lookup();
+        let end = active.skip_target(state.player_state, state.current_time, Instant::now())?;
+        let latest = state.duration.unwrap_or(f64::INFINITY) - END_MARGIN_SECONDS;
+        Some(end.min(latest)).filter(|target| *target > state.current_time)
     }
 
     async fn fetch(
@@ -281,7 +330,8 @@ impl SponsorBlock {
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(Vec::new());
         }
-        let videos: Vec<ApiVideo> = response.error_for_status()?.json().await?;
+        let body = try_read_body_bounded(response.error_for_status()?, MAX_BODY_LENGTH).await?;
+        let videos: Vec<ApiVideo> = serde_json::from_slice(&body)?;
         let requested_categories = categories.iter().copied().collect::<HashSet<_>>();
         let segments = videos
             .into_iter()
@@ -292,42 +342,61 @@ impl SponsorBlock {
     }
 }
 
-#[derive(Debug)]
+/// The segment lookup for one video. `lookup` is `None` when SponsorBlock is
+/// off or no category is selected.
+#[derive(Debug, Default)]
 pub(crate) struct PreparedSegments {
-    segments: Vec<Segment>,
-}
-
-impl PreparedSegments {
-    fn empty() -> Self {
-        Self {
-            segments: Vec::new(),
-        }
-    }
+    lookup: Option<oneshot::Receiver<Vec<Segment>>>,
 }
 
 #[derive(Debug, Default)]
 struct ActiveVideo {
+    content_id: Option<String>,
+    lookup: Option<oneshot::Receiver<Vec<Segment>>>,
     segments: Vec<Segment>,
     last_playback: Option<PlaybackSample>,
-    /// Position treated as "before" the first playing sample, consumed once so
-    /// segments at the very start (e.g. intros at 0) are still skipped.
-    start_floor: Option<f64>,
+    /// Where the stretch not yet checked for segments begins, if before
+    /// `last_playback`. Only a playing report made after the lookup checks
+    /// it. It begins before 0 for a video played from the start, so a segment
+    /// at 0 is skipped too. A seek drops it.
+    unchecked_from: Option<f64>,
 }
 
 impl ActiveVideo {
     fn new(segments: Vec<Segment>, start_time: f64) -> Self {
         // Playing from the beginning skips a segment starting at 0, while
         // resuming inside a segment is respected.
-        let start_floor = if start_time > 0.0 {
+        let unchecked_from = if start_time > 0.0 {
             start_time
         } else {
             f64::NEG_INFINITY
         };
         Self {
+            content_id: None,
+            lookup: None,
             segments,
-            last_playback: None,
-            start_floor: Some(start_floor),
+            last_playback: Some(PlaybackSample {
+                player_state: PlayerState::Buffering,
+                current_time: start_time.max(0.0),
+                observed_at: Instant::now(),
+                lag: 0.0,
+            }),
+            unchecked_from: Some(unchecked_from),
         }
+    }
+
+    /// Takes over the segments of a completed lookup.
+    fn poll_lookup(&mut self) {
+        let Some(lookup) = &mut self.lookup else {
+            return;
+        };
+        match lookup.try_recv() {
+            Ok(segments) => self.segments = segments,
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            // The lookup failed: play without skips.
+            Err(oneshot::error::TryRecvError::Closed) => {}
+        }
+        self.lookup = None;
     }
 
     fn skip_target(
@@ -336,30 +405,48 @@ impl ActiveVideo {
         current_time: f64,
         observed_at: Instant,
     ) -> Option<f64> {
-        let previous = self.last_playback.replace(PlaybackSample {
+        let last = self.last_playback?;
+        // `Idle` says nothing about the position. The hub also repeats the last
+        // position when something else changed (e.g. the volume); timing the
+        // next one from the repeat would make it look like a seek. Where a video
+        // is moved while it buffers shows once it goes on.
+        if player_state == PlayerState::Idle
+            || (last.player_state == player_state
+                && (last.current_time == current_time || player_state == PlayerState::Buffering))
+        {
+            return None;
+        }
+        let elapsed = observed_at
+            .saturating_duration_since(last.observed_at)
+            .as_secs_f64();
+        let playable = match last.player_state {
+            PlayerState::Paused => last.lag,
+            PlayerState::Buffering => elapsed.min(RESUME_REPORT_DELAY_SECONDS),
+            _ => elapsed,
+        };
+        // The hub reports a pause at the last known position, and the player
+        // then reports where it really paused.
+        let repeats_position = player_state == PlayerState::Paused
+            && last.player_state == PlayerState::Playing
+            && last.current_time == current_time;
+        self.last_playback = Some(PlaybackSample {
             player_state,
             current_time,
             observed_at,
+            lag: if repeats_position { elapsed } else { 0.0 },
         });
-        if player_state != PlayerState::Playing {
+
+        let media_elapsed = current_time - last.current_time;
+        if !plausible_progress(media_elapsed, playable) {
+            // A seek: respect where the user went.
+            self.unchecked_from = None;
             return None;
         }
-
-        let previous_time = match previous {
-            Some(previous) if previous.player_state == PlayerState::Playing => {
-                let media_elapsed = current_time - previous.current_time;
-                let wall_elapsed = observed_at
-                    .saturating_duration_since(previous.observed_at)
-                    .as_secs_f64();
-                if media_elapsed < 0.0
-                    || media_elapsed > wall_elapsed + PLAYBACK_DRIFT_TOLERANCE_SECONDS
-                {
-                    return None;
-                }
-                previous.current_time
-            }
-            _ => self.start_floor.take()?,
-        };
+        let previous_time = *self.unchecked_from.get_or_insert(last.current_time);
+        if player_state != PlayerState::Playing || self.lookup.is_some() {
+            return None;
+        }
+        self.unchecked_from = None;
 
         self.segments
             .iter()
@@ -377,6 +464,8 @@ struct PlaybackSample {
     player_state: PlayerState,
     current_time: f64,
     observed_at: Instant,
+    /// How far the player may really be past `current_time` when paused.
+    lag: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -447,6 +536,10 @@ enum SponsorBlockError {
     InvalidEndpoint,
     #[error("SponsorBlock HTTP request failed")]
     Http(#[from] reqwest::Error),
+    #[error("SponsorBlock response could not be read")]
+    Body(#[from] BodyError),
+    #[error("SponsorBlock JSON response was invalid")]
+    Json(#[from] serde_json::Error),
 }
 
 #[cfg(test)]
@@ -456,20 +549,119 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn empty_snapshot() -> Arc<SettingsSnapshot> {
-        let context = vibecast_sdk::AppContext::new(
-            "session",
-            "transport",
-            "youtube",
-            reqwest::Client::new(),
-            vibecast_sdk::ReceiverContext::new(
-                "YouTube test",
-                "Test",
-                "test-device",
-                std::path::PathBuf::new(),
-            ),
-            Arc::new(vibecast_sdk::NoopSenderChannel),
-        );
+        let context = crate::tests::sender_context(Arc::new(vibecast_sdk::NoopSenderChannel));
         context.settings.snapshot()
+    }
+
+    const VIDEO_ID: &str = "dQw4w9WgXcQ";
+
+    fn playing(content_id: &str, current_time: f64) -> PlaybackState {
+        PlaybackState {
+            content_id: Some(content_id.to_owned()),
+            player_state: PlayerState::Playing,
+            current_time,
+            duration: Some(100.0),
+            idle_reason: None,
+            playback_rate: 1.0,
+            media_dropped: false,
+        }
+    }
+
+    fn sponsors_enabled() -> SponsorBlockConfig {
+        SponsorBlockConfig {
+            enabled: true,
+            categories: vec!["sponsor"],
+        }
+    }
+
+    async fn sponsor_server(segment: [f64; 2], delay: Duration) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(delay).set_body_json(
+                serde_json::json!([{
+                    "videoID": VIDEO_ID,
+                    "segments": [{
+                        "category": "sponsor", "actionType": "skip", "segment": segment
+                    }]
+                }]),
+            ))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn sponsorblock_for(server: &MockServer) -> SponsorBlock {
+        SponsorBlock::with_endpoint(
+            reqwest::Client::new(),
+            format!("{}/api/skipSegments", server.uri()),
+        )
+    }
+
+    async fn wait_for_lookup(sponsorblock: &SponsorBlock) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while {
+                let mut active = sponsorblock.active.lock().await;
+                active.poll_lookup();
+                active.lookup.is_some()
+            } {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the lookup finished");
+    }
+
+    #[tokio::test]
+    async fn a_skip_to_the_end_of_the_video_stays_inside_it() {
+        // At 0.4 s, in a segment that covers the whole video.
+        for (duration, expected) in [(100.0, Some(99.0)), (1.2, None)] {
+            let sponsorblock = SponsorBlock::new(reqwest::Client::new());
+            sponsorblock
+                .activate_for_test(VIDEO_ID, &[(0.0, duration)])
+                .await;
+            let report = PlaybackState {
+                duration: Some(duration),
+                ..playing(VIDEO_ID, 0.4)
+            };
+            assert_eq!(sponsorblock.skip_target(&report).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_outlasts_the_start_still_skips_the_opening_segment() {
+        let server = sponsor_server([0.0, 8.0], Duration::from_millis(200)).await;
+        let sponsorblock = sponsorblock_for(&server);
+
+        let prepared = sponsorblock.prepare_with_config(VIDEO_ID, sponsors_enabled());
+        sponsorblock.activate(prepared, Some(VIDEO_ID), 0.0).await;
+        assert_eq!(
+            sponsorblock.skip_target(&playing(VIDEO_ID, 0.1)).await,
+            None
+        );
+        wait_for_lookup(&sponsorblock).await;
+        assert_eq!(
+            sponsorblock.skip_target(&playing(VIDEO_ID, 0.5)).await,
+            Some(8.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_of_the_previous_video_do_not_use_the_new_segments() {
+        let sponsorblock = SponsorBlock::new(reqwest::Client::new());
+        sponsorblock
+            .activate_for_test(VIDEO_ID, &[(0.0, 8.0), (90.0, 120.0)])
+            .await;
+
+        assert_eq!(
+            sponsorblock
+                .skip_target(&playing("previous-id", 100.0))
+                .await,
+            None
+        );
+        assert_eq!(
+            sponsorblock.skip_target(&playing(VIDEO_ID, 0.4)).await,
+            Some(8.0)
+        );
     }
 
     #[test]
@@ -483,6 +675,19 @@ mod tests {
 
         assert!(!config.enabled);
         assert_eq!(config.categories, ["sponsor"]);
+    }
+
+    #[test]
+    fn each_setting_selects_its_own_category() {
+        let config = SponsorBlockConfig::from_settings(|_, default| !default);
+        assert!(config.enabled);
+        assert_eq!(config.categories.len(), CATEGORY_SETTINGS.len() - 1);
+        for setting in CATEGORY_SETTINGS {
+            let only = |key: SettingKey<bool>, _| key.as_str() == setting.key.as_str();
+            let config = SponsorBlockConfig::from_settings(only);
+            assert!(!config.enabled);
+            assert_eq!(config.categories, [setting.category]);
+        }
     }
 
     #[test]
@@ -598,34 +803,40 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_setting_does_not_make_a_request() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(0)
-            .mount(&server)
-            .await;
-        let sponsorblock = SponsorBlock::with_endpoint(
-            reqwest::Client::new(),
-            format!("{}/api/skipSegments", server.uri()),
-        );
-
-        let prepared = sponsorblock.prepare("dQw4w9WgXcQ", &empty_snapshot()).await;
-        sponsorblock.activate(prepared, 0.0).await;
-
-        assert_eq!(
-            sponsorblock.skip_target(PlayerState::Playing, 12.0).await,
-            None
-        );
+        // The lookup would be spawned: without it there is nothing to wait for.
+        let sponsorblock = SponsorBlock::new(reqwest::Client::new());
+        assert!(sponsorblock
+            .prepare(VIDEO_ID, &empty_snapshot())
+            .lookup
+            .is_none());
     }
 
     #[tokio::test]
-    async fn malformed_error_and_timeout_responses_prepare_empty_state() {
-        for response in [
-            ResponseTemplate::new(200).set_body_string("not json"),
-            ResponseTemplate::new(500),
-            ResponseTemplate::new(200)
-                .set_delay(Duration::from_millis(100))
-                .set_body_json(serde_json::json!([])),
+    async fn failed_lookups_leave_no_segments() {
+        let segments = serde_json::json!([{
+            "videoID": VIDEO_ID,
+            "segments": [{"category": "sponsor", "actionType": "skip", "segment": [11.0, 24.0]}]
+        }]);
+        let found = ResponseTemplate::new(200).set_body_json(&segments);
+        let padded = format!("{}{segments}", " ".repeat(MAX_BODY_LENGTH));
+        for (response, timeout, expected) in [
+            (found.clone(), 5000, Some(24.0)),
+            (found.set_delay(Duration::from_secs(5)), 50, None),
+            (
+                ResponseTemplate::new(500).set_body_json(&segments),
+                5000,
+                None,
+            ),
+            (
+                ResponseTemplate::new(200).set_body_string("not json"),
+                5000,
+                None,
+            ),
+            (
+                ResponseTemplate::new(200).set_body_string(padded),
+                5000,
+                None,
+            ),
         ] {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
@@ -635,20 +846,14 @@ mod tests {
             let sponsorblock = SponsorBlock::with_endpoint_and_timeout(
                 reqwest::Client::new(),
                 format!("{}/api/skipSegments", server.uri()),
-                Duration::from_millis(10),
+                Duration::from_millis(timeout),
             );
-            let config = SponsorBlockConfig {
-                enabled: true,
-                categories: vec!["sponsor"],
-            };
-
-            let prepared = sponsorblock
-                .prepare_with_config("dQw4w9WgXcQ", &config)
-                .await;
-            sponsorblock.activate(prepared, 0.0).await;
+            let prepared = sponsorblock.prepare_with_config(VIDEO_ID, sponsors_enabled());
+            sponsorblock.activate(prepared, Some(VIDEO_ID), 10.5).await;
+            wait_for_lookup(&sponsorblock).await;
             assert_eq!(
-                sponsorblock.skip_target(PlayerState::Playing, 12.0).await,
-                None
+                sponsorblock.skip_target(&playing(VIDEO_ID, 11.0)).await,
+                expected
             );
         }
     }
@@ -793,6 +998,187 @@ mod tests {
                 2.0,
                 started_at + Duration::from_secs(6)
             ),
+            None
+        );
+    }
+
+    /// Feeds `(state, position, seconds since this call)` and returns
+    /// the skip each report triggers.
+    fn skips(active: &mut ActiveVideo, reports: &[(PlayerState, f64, f64)]) -> Vec<Option<f64>> {
+        let started_at = Instant::now();
+        reports
+            .iter()
+            .map(|(state, position, at)| {
+                active.skip_target(*state, *position, started_at + Duration::from_secs_f64(*at))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_repeated_position_does_not_make_the_next_report_look_like_a_seek() {
+        let mut active = segment_video(8.0);
+        // The volume changes at 1.7 s, which repeats the report of 1.0 s.
+        assert_eq!(
+            skips(
+                &mut active,
+                &[
+                    (PlayerState::Playing, 8.2, 0.0),
+                    (PlayerState::Playing, 9.2, 1.0),
+                    (PlayerState::Playing, 9.2, 1.7),
+                    (PlayerState::Playing, 10.2, 2.0),
+                ]
+            ),
+            [None, None, None, Some(20.0)]
+        );
+    }
+
+    #[test]
+    fn a_late_report_or_a_position_correction_is_not_a_seek() {
+        for reports in [
+            // The report of 9.6 arrives 0.6 s late.
+            [
+                (PlayerState::Playing, 9.6, 0.6),
+                (PlayerState::Playing, 10.6, 1.0),
+            ],
+            // A speaker that lagged by almost a second catches up.
+            [
+                (PlayerState::Playing, 9.0, 0.0),
+                (PlayerState::Playing, 10.95, 1.0),
+            ],
+        ] {
+            let mut active = segment_video(9.0);
+            assert_eq!(skips(&mut active, &reports), [None, Some(20.0)]);
+        }
+    }
+
+    #[test]
+    fn the_previous_videos_position_while_loading_is_not_a_seek() {
+        let mut active = ActiveVideo::new(
+            vec![Segment {
+                start: 0.0,
+                end: 8.0,
+            }],
+            0.0,
+        );
+        assert_eq!(
+            skips(
+                &mut active,
+                &[
+                    (PlayerState::Buffering, 0.0, 0.0),
+                    (PlayerState::Buffering, 200.0, 0.1),
+                    (PlayerState::Playing, 0.1, 0.9),
+                ]
+            ),
+            [None, None, Some(8.0)]
+        );
+    }
+
+    #[test]
+    fn a_segment_entered_after_a_stall_or_a_pause_is_skipped() {
+        for state in [PlayerState::Buffering, PlayerState::Paused] {
+            let mut active = segment_video(9.0);
+            assert_eq!(
+                skips(
+                    &mut active,
+                    &[
+                        (PlayerState::Playing, 9.4, 0.4),
+                        (state, 9.8, 0.8),
+                        (PlayerState::Playing, 10.1, 60.0),
+                    ]
+                ),
+                [None, None, Some(20.0)]
+            );
+        }
+
+        // The stall or pause can also begin just inside the segment. The hub
+        // first reports a pause at the last known position.
+        for reports in [
+            &[(PlayerState::Buffering, 10.3, 1.3)][..],
+            &[(PlayerState::Paused, 10.3, 1.3)],
+            &[
+                (PlayerState::Paused, 9.4, 1.2),
+                (PlayerState::Paused, 10.3, 1.3),
+            ],
+        ] {
+            let mut active = segment_video(9.0);
+            let mut all = vec![(PlayerState::Playing, 9.4, 0.4)];
+            all.extend(reports);
+            all.push((PlayerState::Playing, 10.3, 60.0));
+            assert_eq!(skips(&mut active, &all).last(), Some(&Some(20.0)));
+        }
+
+        // A seek made while paused is respected.
+        let mut active = segment_video(9.0);
+        assert_eq!(
+            skips(
+                &mut active,
+                &[
+                    (PlayerState::Paused, 9.0, 0.4),
+                    (PlayerState::Paused, 12.0, 30.0),
+                    (PlayerState::Playing, 12.0, 60.0),
+                ]
+            ),
+            [None, None, None]
+        );
+    }
+
+    #[test]
+    fn only_a_seek_longer_than_the_tolerance_is_respected() {
+        for state in [PlayerState::Playing, PlayerState::Paused] {
+            for (position, expected) in [(10.9, Some(20.0)), (11.1, None)] {
+                let mut active = segment_video(9.0);
+                let skips = skips(
+                    &mut active,
+                    &[
+                        (PlayerState::Playing, 9.5, 0.0),
+                        (state, position, 0.0),
+                        (PlayerState::Playing, position + 0.1, 0.1),
+                    ],
+                );
+                let first = skips.into_iter().flatten().next();
+                assert_eq!(first, expected, "{state:?} at {position}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_while_the_video_buffers_is_respected() {
+        // Before the first frame, and during a stall.
+        for (start, position) in [(0.0, 0.0), (9.0, 9.4)] {
+            let mut active = segment_video(start);
+            assert_eq!(
+                skips(
+                    &mut active,
+                    &[
+                        (PlayerState::Playing, position, 0.0),
+                        (PlayerState::Buffering, position, 0.1),
+                        (PlayerState::Buffering, 15.0, 5.0),
+                        (PlayerState::Playing, 15.0, 30.0),
+                        (PlayerState::Playing, 16.0, 31.0),
+                    ][usize::from(position == 0.0)..]
+                )
+                .into_iter()
+                .flatten()
+                .next(),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_seek_while_the_lookup_runs_is_respected() {
+        let server = sponsor_server([90.0, 120.0], Duration::from_millis(100)).await;
+        let sponsorblock = sponsorblock_for(&server);
+
+        let prepared = sponsorblock.prepare_with_config(VIDEO_ID, sponsors_enabled());
+        sponsorblock.activate(prepared, Some(VIDEO_ID), 0.0).await;
+        for position in [0.1, 105.0] {
+            let report = playing(VIDEO_ID, position);
+            assert_eq!(sponsorblock.skip_target(&report).await, None);
+        }
+        wait_for_lookup(&sponsorblock).await;
+        assert_eq!(
+            sponsorblock.skip_target(&playing(VIDEO_ID, 105.3)).await,
             None
         );
     }

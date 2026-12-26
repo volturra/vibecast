@@ -28,7 +28,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
-wiremock = "0.6"
+wiremock = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # rquickjs ships no prebuilt bindings for Android targets.

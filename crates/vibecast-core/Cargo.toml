@@ -31,4 +31,4 @@ futures-util.workspace = true
 vibecast-security = { path = "../vibecast-security" }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
-wiremock = "0.6"
+wiremock = { workspace = true }

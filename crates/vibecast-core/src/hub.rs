@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures_util::FutureExt;
+use futures_util::{future::join_all, FutureExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -80,7 +80,7 @@ const VOLUME_CONFIRM_TOLERANCE: f64 = 0.005 + VOLUME_EPSILON;
 /// `PlayerReport::Volume`); the audio sinks read the output back right after
 /// each write. If a write plus read takes longer than this, the held report
 /// is broadcast when the window ends and the late confirmation corrects it.
-pub(crate) const VOLUME_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) use vibecast_sdk::VOLUME_SETTLE;
 /// How long shutdown waits for media-pipeline stops, for app sessions to finish
 /// `on_stop` and for the player to take its last commands before it gives up on
 /// them.
@@ -118,11 +118,16 @@ impl SenderChannel for HubSender {
 
     async fn broadcast_custom(&self, namespace: &str, data: Value) {
         let subscribers = self.subscribers.borrow().clone();
-        for handle in subscribers {
-            let _ = handle
-                .send_json(&self.transport_id, "*", namespace, &data)
-                .await;
-        }
+        // Together, so one that does not read cannot keep it from the others.
+        let sends = subscribers
+            .iter()
+            .map(|handle| handle.send_json(&self.transport_id, "*", namespace, &data));
+        join_all(sends).await;
+    }
+
+    fn sender(&self) -> Option<(u64, &str)> {
+        let (handle, sender_id) = self.bound.as_ref()?;
+        Some((handle.id(), sender_id))
     }
 }
 
@@ -924,6 +929,7 @@ impl DeviceHub {
                 friendly_name: self.identity.friendly_name.clone(),
                 device_model: self.identity.device_model.clone(),
                 device_id: self.identity.device_id.clone(),
+                cloud_device_id: self.identity.cloud_device_id.clone(),
                 data_dir,
                 user_agent: self.user_agent.clone(),
                 cast_device_capabilities: self.cast_device_capabilities.clone(),
