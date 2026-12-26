@@ -2271,19 +2271,16 @@ mod tests {
         ));
         let playback = Arc::new(RecordingPlayback::default());
         let (commands, command_rx) = mpsc::channel(8);
-        tokio::spawn(run_commands(
+        spawn_test_commands(
             command_rx,
-            watch::channel(None).1,
             session.playback_tx.clone(),
             Resolver::with_endpoints(reqwest::Client::new(), &server.uri()),
             playback.clone(),
-            audio_capabilities(),
             ctx.settings.clone(),
-            SponsorBlock::new(reqwest::Client::new()),
             session.sender_load.clone(),
             session.selection_lock.clone(),
             session.cancel.subscribe(),
-        ));
+        );
         let announced = LoungeCommand::LoadedBySender {
             load: 1,
             video_id: "dQw4w9WgXcQ".into(),
@@ -2560,6 +2557,32 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_test_commands(
+        command_rx: mpsc::Receiver<LoungeCommand>,
+        playback_tx: Arc<PlaybackSender>,
+        resolver: Resolver,
+        playback: Arc<RecordingPlayback>,
+        settings: vibecast_sdk::AppSettingsReader,
+        sender_load: SenderLoads,
+        selection_lock: Arc<tokio::sync::Mutex<()>>,
+        cancel_rx: watch::Receiver<bool>,
+    ) {
+        tokio::spawn(run_commands(
+            command_rx,
+            watch::channel(None).1,
+            playback_tx,
+            resolver,
+            playback,
+            audio_capabilities(),
+            settings,
+            SponsorBlock::new(reqwest::Client::new()),
+            sender_load,
+            selection_lock,
+            cancel_rx,
+        ));
+    }
+
     #[tokio::test]
     async fn a_remote_seek_during_a_paused_start_is_shown() {
         use PlayerState::{Buffering, Paused, Playing};
@@ -2568,19 +2591,16 @@ mod tests {
         let playback = Arc::new(RecordingPlayback::default());
         let (tx, rx) = mpsc::channel(8);
         let (_cancel, cancel_rx) = watch::channel(false);
-        tokio::spawn(run_commands(
+        spawn_test_commands(
             rx,
-            watch::channel(None).1,
             playback_tx.clone(),
             Resolver::new(reqwest::Client::new(), Arc::default()),
             playback.clone(),
-            audio_capabilities(),
             sender_context(Arc::new(vibecast_sdk::NoopSenderChannel)).settings,
-            SponsorBlock::new(reqwest::Client::new()),
             SenderLoads::default(),
             Arc::new(tokio::sync::Mutex::new(())),
             cancel_rx,
-        ));
+        );
         let mut check = |state, position| {
             assert!(playback_tx.send(&report_at(state, position)));
             let expected = PlaybackEvent::Report(report_at(state, position));

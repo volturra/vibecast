@@ -177,7 +177,7 @@ impl Connect {
             }
             result = self.backend.add_user(&ctx.receiver, req, event_tx) => result,
         };
-        match result {
+        let replies = match result {
             Ok(connect_session) => {
                 // Stop any previously active session BEFORE spawning the new
                 // pump so two backend pumps can never interleave commands.
@@ -226,47 +226,28 @@ impl Connect {
                         volume_task,
                     });
                 }
-                if self.stopped.load(Ordering::SeqCst) {
-                    return;
-                }
-                ctx.send_custom(
-                    SPOTIFY_NAMESPACE,
+                vec![
                     protocol::add_user_response(&interaction_ids),
-                )
-                .await;
-                ctx.send_custom(
-                    SPOTIFY_NAMESPACE,
                     protocol::transfer_success(&interaction_ids),
-                )
-                .await;
+                ]
             }
             Err(error @ SpotifyConnectError::TransferFailed(_)) => {
-                if self.stopped.load(Ordering::SeqCst) {
-                    return;
-                }
                 tracing::warn!(code = error.wire_code(), "Spotify Connect transfer failed");
-                ctx.send_custom(
-                    SPOTIFY_NAMESPACE,
+                vec![
                     protocol::add_user_response(&interaction_ids),
-                )
-                .await;
-                ctx.send_custom(
-                    SPOTIFY_NAMESPACE,
                     protocol::transfer_error(&error, &interaction_ids),
-                )
-                .await;
+                ]
             }
             Err(error) => {
-                if self.stopped.load(Ordering::SeqCst) {
-                    return;
-                }
                 tracing::warn!(code = error.wire_code(), "Spotify Connect addUser failed");
-                ctx.send_custom(
-                    SPOTIFY_NAMESPACE,
-                    protocol::add_user_error(&error, &interaction_ids),
-                )
-                .await;
+                vec![protocol::add_user_error(&error, &interaction_ids)]
             }
+        };
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        for reply in replies {
+            ctx.send_custom(SPOTIFY_NAMESPACE, reply).await;
         }
     }
 }
@@ -1041,7 +1022,7 @@ mod tests {
         assert_eq!(info["payload"]["remoteName"], "Living Room");
         assert_eq!(info["payload"]["modelDisplayName"], "Vibecast Box");
         assert_eq!(info["payload"]["deviceAPI_isGroup"], false);
-        assert_eq!(info["payload"]["status"], 101);
+        assert_eq!(info["payload"]["status"], backend::STATUS_OK);
         assert_eq!(info["payload"]["spotifyError"], 0);
         assert_eq!(info["payload"]["interactionIDs"], json!(["id-1"]));
         for field in [

@@ -108,13 +108,17 @@ impl From<reqwest::Error> for ViaplayError {
     }
 }
 
+fn is_transient_status(status: u16) -> bool {
+    status == 429 || status >= 500
+}
+
 impl ViaplayError {
     /// Whether the same request may well succeed when repeated.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Http(_) | Self::BodyRead | Self::TimedOut => true,
-            Self::HttpStatus(status) => *status == 429 || *status >= 500,
+            Self::HttpStatus(status) => is_transient_status(*status),
             _ => false,
         }
     }
@@ -387,7 +391,7 @@ impl ViaplayApi {
         // the caller falls back to device authorization.
         let resp: ViaplaySessionResponse = if response.status == 200 {
             response.json()?
-        } else if response.status == 429 || response.status >= 500 {
+        } else if is_transient_status(response.status) {
             // An outage or rate limit says nothing about the login.
             return Err(ViaplayError::HttpStatus(response.status));
         } else {

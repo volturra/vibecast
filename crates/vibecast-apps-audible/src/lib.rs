@@ -239,6 +239,17 @@ struct AudibleSessionState {
     stopped: bool,
 }
 
+impl AudibleSessionState {
+    fn replace_license(&mut self, license: Option<ActiveLicense>) {
+        self.previous_license = std::mem::replace(&mut self.active_license, license);
+    }
+
+    fn clear_licenses(&mut self) {
+        self.active_license = None;
+        self.previous_license = None;
+    }
+}
+
 /// Owned snapshot of last-position-heard (LPH) parameters extracted under the session mutex.
 struct LphFlush {
     api_base: String,
@@ -504,8 +515,7 @@ impl AudibleSession {
             if !needs_flush {
                 state.pending_session_rate = None;
                 state.is_catalog_sample = is_catalog_sample;
-                state.previous_license =
-                    std::mem::replace(&mut state.active_license, active_license);
+                state.replace_license(active_license);
                 state.active_book = active_book;
                 return;
             }
@@ -520,7 +530,7 @@ impl AudibleSession {
         state.pending_session_rate = None;
         let was_sample = state.is_catalog_sample;
         state.is_catalog_sample = is_catalog_sample;
-        state.previous_license = std::mem::replace(&mut state.active_license, active_license);
+        state.replace_license(active_license);
         let displaced = match active_book {
             Some(book) => state.active_book.replace(book),
             None => state.active_book.take(),
@@ -962,13 +972,10 @@ impl AppSession for AudibleSession {
                     if deferred {
                         book.session_flushed = false;
                         book.ended = true;
-                        state.active_license = None;
-                        state.previous_license = None;
                     } else {
                         state.active_book = None;
-                        state.active_license = None;
-                        state.previous_license = None;
                     }
+                    state.clear_licenses();
                 }
                 PlayerState::Idle
                     if update.media_dropped
@@ -988,8 +995,7 @@ impl AppSession for AudibleSession {
                     } else {
                         book.ended = true;
                     }
-                    state.active_license = None;
-                    state.previous_license = None;
+                    state.clear_licenses();
                 }
                 _ => {}
             }
@@ -1055,8 +1061,7 @@ impl AppSession for AudibleSession {
         let (lph, stats) = {
             let mut state = self.state.lock().await;
             state.stopped = true;
-            state.active_license = None;
-            state.previous_license = None;
+            state.clear_licenses();
             let was_sample = state.is_catalog_sample;
             match state.active_book.take().filter(|_| !was_sample) {
                 Some(mut book) => Self::take_end_flush(&mut book),
@@ -1203,7 +1208,7 @@ fn build_stream(
             if let Some(cert) = non_empty(license.certificate.as_deref()) {
                 drm = drm.with_server_certificate(cert);
             }
-            let stream = stream(media_url, DASH_CONTENT_TYPE).with_drm(drm);
+            let stream = stream(&media_url, DASH_CONTENT_TYPE).with_drm(drm);
             let active = ActiveLicense {
                 license_url: drm_license_url,
                 access_token: access_token.map(str::to_string),
@@ -1211,19 +1216,19 @@ fn build_stream(
             Ok((stream, Some(active)))
         }
         Some("hls") => Ok((
-            stream(extract_stream_url(license, false)?, HLS_CONTENT_TYPE),
+            stream(&extract_stream_url(license, false)?, HLS_CONTENT_TYPE),
             None,
         )),
         Some("dash") => Ok((
-            stream(extract_stream_url(license, false)?, DASH_CONTENT_TYPE),
+            stream(&extract_stream_url(license, false)?, DASH_CONTENT_TYPE),
             None,
         )),
         Some("mpeg") => Ok((
-            stream(extract_stream_url(license, true)?, MPEG_CONTENT_TYPE),
+            stream(&extract_stream_url(license, true)?, MPEG_CONTENT_TYPE),
             None,
         )),
         None => Ok((
-            stream(extract_stream_url(license, false)?, MPEG_CONTENT_TYPE),
+            stream(&extract_stream_url(license, false)?, MPEG_CONTENT_TYPE),
             None,
         )),
         Some(_) => Err(MediaResolveError::content_unavailable(
@@ -1234,9 +1239,9 @@ fn build_stream(
 
 /// Build a stream typed by its URL path extension, falling back to `labelled`:
 /// the selected license URL can point to a different container than the grant advertises.
-fn stream(url: String, labelled: &str) -> PlaybackStream {
-    let content_type = mime_from_url_path(&url).unwrap_or(labelled);
-    PlaybackStream::url(url.clone(), content_type)
+fn stream(url: &str, labelled: &str) -> PlaybackStream {
+    let content_type = mime_from_url_path(url).unwrap_or(labelled);
+    PlaybackStream::url(url, content_type)
 }
 
 fn extract_stream_url(
