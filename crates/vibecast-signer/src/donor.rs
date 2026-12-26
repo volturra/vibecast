@@ -1,7 +1,7 @@
 //! Live Cast V2 donor TLS client forwarding `AuthChallenge` payloads
 //! (port `8009` by default).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use tokio_util::codec::Framed;
@@ -123,7 +124,11 @@ pub(crate) fn remaining_timeout(deadline: tokio::time::Instant) -> Result<Durati
     Ok(remaining)
 }
 
-fn parse_donor_endpoint(host: &str) -> Result<(String, ServerName<'static>), SignerError> {
+/// Split a donor host (IP, bracketed IPv6 or DNS name, without a port) into the
+/// connect host and TLS server name. Does no network I/O.
+pub(crate) fn parse_donor_endpoint(
+    host: &str,
+) -> Result<(String, ServerName<'static>), SignerError> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
         return Err(SignerError::BadRequest(format!(
@@ -154,22 +159,73 @@ fn parse_donor_endpoint(host: &str) -> Result<(String, ServerName<'static>), Sig
     Ok((trimmed.to_string(), server_name))
 }
 
+/// Delay before also trying the next address while earlier attempts are pending.
+const CONNECT_STAGGER: Duration = Duration::from_millis(250);
+
+/// Connect to the first of `addrs` that answers. Tries the next address as soon
+/// as an attempt fails, or after [`CONNECT_STAGGER`] while earlier attempts are pending,
+/// so an address that drops packets does not hold up the others.
+async fn connect_first_reachable(
+    addrs: &[SocketAddr],
+    deadline: tokio::time::Instant,
+) -> Result<TcpStream, SignerError> {
+    // A short deadline still leaves time to start every attempt.
+    let share =
+        remaining_timeout(deadline)? / u32::try_from(addrs.len().max(1)).unwrap_or(u32::MAX);
+    let stagger = share.min(CONNECT_STAGGER);
+    let mut untried = addrs.iter().copied();
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut last_err = None;
+    loop {
+        if let Some(addr) = untried.next() {
+            attempts.spawn(TcpStream::connect(addr));
+        }
+        let wait_until = if untried.len() == 0 {
+            deadline
+        } else {
+            deadline.min(tokio::time::Instant::now() + stagger)
+        };
+        match tokio::time::timeout_at(wait_until, attempts.join_next()).await {
+            Ok(Some(Ok(Ok(tcp)))) => return Ok(tcp),
+            Ok(Some(Ok(Err(err)))) => last_err = Some(err.to_string()),
+            Ok(Some(Err(err))) => last_err = Some(err.to_string()),
+            Ok(None) => break,
+            Err(_) if wait_until == deadline => {
+                last_err = Some(match last_err {
+                    Some(err) => format!("timeout (another address: {err})"),
+                    None => "timeout".into(),
+                });
+                break;
+            }
+            Err(_) => {}
+        }
+    }
+    Err(SignerError::Donor(format!(
+        "failed to connect to donor: {}",
+        last_err.as_deref().unwrap_or("host has no addresses")
+    )))
+}
+
 async fn connect_donor_tls(
     host: &str,
     port: u16,
     deadline: tokio::time::Instant,
 ) -> Result<(TlsStream<TcpStream>, Vec<u8>), SignerError> {
-    let (connect_host, server_name) = parse_donor_endpoint(host)?;
+    let (connect_host, server_name) =
+        parse_donor_endpoint(host).map_err(|err| SignerError::Donor(err.to_string()))?;
     let connector = donor_tls_connector();
 
-    let connect_timeout = remaining_timeout(deadline)?;
-    let tcp = tokio::time::timeout(
-        connect_timeout,
-        TcpStream::connect((connect_host.as_str(), port)),
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(
+        remaining_timeout(deadline)?,
+        tokio::net::lookup_host((connect_host.as_str(), port)),
     )
     .await
-    .map_err(|_| SignerError::Donor("failed to connect to donor: timeout".into()))?
-    .map_err(|e| SignerError::Donor(format!("failed to connect to donor: {e}")))?;
+    .map_err(|_| SignerError::Donor("failed to resolve donor host: timeout".into()))?
+    .map_err(|e| SignerError::Donor(format!("failed to resolve donor host: {e}")))?
+    .collect();
+    let tcp = connect_first_reachable(&addrs, deadline).await?;
+    // Best effort: it only saves latency on the small challenge.
+    let _ = tcp.set_nodelay(true);
 
     let tls_timeout = remaining_timeout(deadline)?;
     let tls_stream = tokio::time::timeout(tls_timeout, connector.connect(server_name, tcp))
@@ -218,12 +274,19 @@ pub async fn sync_cert_pem_from_donor(
     write_cert_pem_atomic(&cert_der, cert_path, key_path)
 }
 
+/// Operations the HTTP routes and the cert poller may run on the donor at once.
+const MAX_CONCURRENT_DONOR_OPS: usize = 8;
+
 /// Live signer forwarding Cast V2 `AuthChallenge` payloads to a donor receiver.
+///
+/// Clones share one limit on concurrent donor operations. The HTTP routes and the
+/// cert poller observe it; the methods here do not.
 #[derive(Debug, Clone)]
 pub struct RemoteDonorSigner {
     pub donor_host: String,
     pub donor_port: u16,
     pub timeout: Duration,
+    op_permits: Arc<Semaphore>,
 }
 
 impl RemoteDonorSigner {
@@ -234,7 +297,13 @@ impl RemoteDonorSigner {
             donor_host: donor_host.into(),
             donor_port,
             timeout,
+            op_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DONOR_OPS)),
         }
+    }
+
+    /// Reserve one of the concurrent donor operations, or `None` if all are in use.
+    pub(crate) fn try_start_op(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.op_permits).try_acquire_owned().ok()
     }
 
     /// Build a challenge from `nonce` and forward it to the donor.
@@ -381,7 +450,7 @@ impl RemoteDonorSigner {
             precomputed_tls_sha256.as_deref(),
             Some((req_sig_alg, req_hash_alg)),
         )?;
-        if !(summary.sender_nonce_matched && summary.signature_verified && summary.chain_verified) {
+        if !summary.fully_verified() {
             return Err(SignerError::Donor(format!(
                 "donor AuthResponse failed verification: nonce={} sig={} chain={}",
                 summary.sender_nonce_matched, summary.signature_verified, summary.chain_verified
@@ -399,6 +468,28 @@ impl RemoteDonorSigner {
             tls_cert_spki_sha256,
         })
     }
+}
+
+/// A TLS acceptor with a self-signed certificate for `key`, and that certificate.
+#[cfg(test)]
+pub(crate) fn test_tls_acceptor(key: &rcgen::KeyPair) -> (tokio_rustls::TlsAcceptor, Vec<u8>) {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    let cert_der = params.self_signed(key).unwrap().der().to_vec();
+    let priv_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![CertificateDer::from(cert_der.clone())], priv_key)
+    .unwrap();
+    (
+        tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)),
+        cert_der,
+    )
 }
 
 #[cfg(test)]
@@ -434,22 +525,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_falls_through_an_address_that_never_answers() {
+        // A listener with a full accept queue drops further SYNs.
+        let dead = tokio::net::TcpSocket::new_v4().unwrap();
+        dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dead = dead.listen(1).unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(conn) =
+            tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(dead_addr)).await
+        {
+            queued.push(conn.unwrap());
+        }
+
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let start = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let tcp = connect_first_reachable(&[dead_addr, live_addr], deadline)
+            .await
+            .unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), live_addr);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "waited {:?} on the dead address",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_moves_on_at_once_from_addresses_that_refuse() {
+        // Bound but not listening: connections are refused.
+        let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+        refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let mut addrs = vec![refusing.local_addr().unwrap(); 12];
+        addrs.push(live_addr);
+
+        let start = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let tcp = connect_first_reachable(&addrs, deadline).await.unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), live_addr);
+        assert!(start.elapsed() < CONNECT_STAGGER * 6);
+
+        let err = connect_first_reachable(&addrs[..2], deadline)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("timeout"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_still_names_an_address_that_refused() {
+        let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+        refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        // A listener with a full accept queue drops further SYNs.
+        let silent = tokio::net::TcpSocket::new_v4().unwrap();
+        silent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let silent = silent.listen(1).unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(conn) =
+            tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(silent_addr)).await
+        {
+            queued.push(conn.unwrap());
+        }
+
+        let addrs = [refusing.local_addr().unwrap(), silent_addr];
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        let err = connect_first_reachable(&addrs, deadline)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timeout") && err.contains("refused"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn malformed_donor_host_is_a_donor_error_for_library_callers() {
+        // `resolve_settings` refuses such a host; a library caller can still pass it,
+        // and `POST /sign` must not blame its client with a `400`.
+        let signer = RemoteDonorSigner::new("10.0.0.1:8009", 8009, Duration::from_secs(1));
+        let err = signer.sign_nonce(b"nonce", 1, 1, None).await.unwrap_err();
+        assert!(matches!(err, SignerError::Donor(_)), "{err:?}");
+    }
+
+    #[tokio::test]
     async fn sign_nonce_enforces_shared_deadline_across_phases() {
         let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-        let cert_der = params.self_signed(&kp).unwrap().der().to_vec();
-        let priv_key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            rustls::pki_types::PrivatePkcs8KeyDer::from(kp.serialize_der()),
-        );
-        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![CertificateDer::from(cert_der)], priv_key)
-        .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let (acceptor, _) = test_tls_acceptor(&kp);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
