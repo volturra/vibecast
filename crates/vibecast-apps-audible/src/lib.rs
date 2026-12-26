@@ -25,9 +25,11 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use url::Url;
 use vibecast_sdk::{
-    is_valid_playback_rate, mime_from_url_path, normalize_stream_type,
+    is_valid_playback_rate, mime_from_url_path, non_empty, normalize_stream_type,
     validate_outbound_parsed_url, AppContext, AppManifest, AppProvider, AppSession, DrmInfo,
     DrmSystem, IdleReason, LaunchCredentials, LaunchError, LicenseForwarder, LicenseRequest,
+    DASH_CONTENT_TYPE, HLS_LEGACY_CONTENT_TYPE as HLS_CONTENT_TYPE,
+    MP3_CONTENT_TYPE as MPEG_CONTENT_TYPE,
     LicenseResponse, LicenseRoute, LoadRequest, MediaResolveCode, MediaResolveError, PlaybackMedia,
     PlaybackState, PlaybackStream, PlayerState,
 };
@@ -51,9 +53,6 @@ pub const AUDIBLE_DISPLAY_NAME: &str = "Audible";
 const APP_IDS: &[&str] = &[AUDIBLE_APP_ID];
 const RESPONSE_GROUPS: &str =
     "chapter_info,content_reference,last_position_heard,certificate,narration_speed";
-const DASH_CONTENT_TYPE: &str = "application/dash+xml";
-const HLS_CONTENT_TYPE: &str = "application/x-mpegURL";
-const MPEG_CONTENT_TYPE: &str = "audio/mpeg";
 const LPH_UPDATE_INTERVAL_SECS: f64 = 60.0;
 const LISTENING_STATS_MIN_SECS: f64 = 3.0;
 const TELEMETRY_QUEUE_CAPACITY: usize = 16;
@@ -1274,13 +1273,6 @@ fn extract_stream_url(
         "MISSING_STREAM_URL"
     };
     Err(MediaResolveError::content_unavailable(detail))
-}
-
-fn non_empty(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 fn validated_images(

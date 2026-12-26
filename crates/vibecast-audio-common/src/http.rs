@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue, ACCEPT_ENCODING, LOCATION, RANGE};
 use vibecast_sdk::net::SsrfSafeResolver;
-use vibecast_sdk::{format_url_host, validate_outbound_url, with_missing_query};
+use vibecast_sdk::{format_url_host, parse_ascii_u64, validate_outbound_url, with_missing_query};
 
 use crate::net::is_trusted_parsed_origin;
 
@@ -354,13 +354,7 @@ pub fn with_query(mut url: url::Url, extra: &str) -> url::Url {
 /// where `total` is `None` only when the server sends `*`.
 #[must_use]
 pub fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
-    let parse_u64 = |raw: &str| -> Option<u64> {
-        let raw = raw.trim();
-        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        raw.parse().ok()
-    };
+    let parse_u64 = |raw: &str| parse_ascii_u64(raw.trim());
     let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
     let (first, last) = range.split_once('-')?;
     let first = parse_u64(first)?;

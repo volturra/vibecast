@@ -19,7 +19,7 @@ pub fn extract_request_id(raw: &Value) -> i64 {
 
 /// Treat an explicit `null` like an omitted field. Senders may serialize unset
 /// optionals as `null`, which `#[serde(default)]` alone rejects.
-pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,

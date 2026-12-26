@@ -357,12 +357,7 @@ fn is_non_empty_object(value: &Value) -> bool {
     !matches!(value, Value::Object(map) if map.is_empty())
 }
 
-pub(crate) fn non_empty(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
+pub(crate) use vibecast_sdk::non_empty;
 
 #[cfg(test)]
 mod tests {
