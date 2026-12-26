@@ -43,8 +43,11 @@ impl AppProvider for SvtPlay {
         ctx: &AppContext,
         _credentials: LaunchCredentials,
     ) -> Result<Arc<dyn AppSession>, LaunchError> {
+        let client = ctx
+            .build_hardened_http_client(false, 10)
+            .map_err(|err| LaunchError::with_source("failed to build SVT Play HTTP client", err))?;
         Ok(Arc::new(SvtSession {
-            api: SvtPlayApi::new(ctx.http.clone()),
+            api: SvtPlayApi::new(client),
         }))
     }
 }

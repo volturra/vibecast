@@ -16,7 +16,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use tokio::sync::Semaphore;
-use vibecast_player_api::headers::{filter_upstream_headers, filter_upstream_response_headers};
+use vibecast_player_api::headers::{
+    connection_header_tokens, filter_upstream_headers, filter_upstream_response_headers,
+    HOP_BY_HOP_REQUEST_HEADERS,
+};
 use vibecast_player_api::{
     append_segment_query, default_manifest_content_type, infer_manifest_kind,
     manifest_route_suffix, normalize_dash_with_query, normalize_manifest_bytes, proxy_hls_children,
@@ -776,9 +779,19 @@ impl DefaultLicenseForwarder {
     ) -> Result<LicenseResponse, String> {
         validate_outbound_url(&route.upstream_url, self.allow_loopback).map_err(str::to_string)?;
         // Route headers take precedence over the player's, except Content-Type:
-        // that describes the body, which is the request's.
+        // that describes the body, which is the request's. Strip hop-by-hop
+        // headers (and any header listed in Connection) from both sources.
         let mut headers = route.headers.clone();
-        for (name, value) in &request.headers {
+        let conn_tokens = connection_header_tokens(&headers);
+        for name in HOP_BY_HOP_REQUEST_HEADERS
+            .iter()
+            .filter_map(|n| HeaderName::from_bytes(n.as_bytes()).ok())
+            .chain(conn_tokens)
+        {
+            headers.remove(name);
+        }
+        let filtered_request_headers = filter_upstream_headers(&request.headers);
+        for (name, value) in &filtered_request_headers {
             if !headers.contains_key(name) {
                 headers.append(name.clone(), value.clone());
             }
@@ -2640,5 +2653,60 @@ mod tests {
         let payload = serde_json::to_value(to_payload(&media)).unwrap();
         assert_eq!(payload["artist"], "Artist");
         assert_eq!(payload["albumName"], "Album");
+    }
+
+    #[tokio::test]
+    async fn default_license_forwarder_strips_hop_by_hop_headers() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/lic"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ok".to_vec()))
+            .mount(&server)
+            .await;
+
+        let forwarder = DefaultLicenseForwarder {
+            http: reqwest::Client::new(),
+            allow_loopback: true,
+        };
+        let mut route_headers = HeaderMap::new();
+        route_headers.insert("authorization", HeaderValue::from_static("Bearer route"));
+        route_headers.insert("connection", HeaderValue::from_static("x-route-hop"));
+        route_headers.insert("x-route-hop", HeaderValue::from_static("drop"));
+        route_headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert("cookie", HeaderValue::from_static("player=secret"));
+        req_headers.insert("x-custom", HeaderValue::from_static("keep"));
+        req_headers.insert("proxy-authorization", HeaderValue::from_static("drop"));
+
+        let resp = forwarder
+            .post(
+                &LicenseRequest {
+                    session_id: "s".into(),
+                    route_id: Some("0".into()),
+                    body: b"req".to_vec(),
+                    content_type: "application/octet-stream".into(),
+                    headers: req_headers,
+                },
+                &SdkLicenseRoute {
+                    route_id: "0".into(),
+                    system: DrmSystem::Widevine,
+                    upstream_url: format!("{}/lic", server.uri()),
+                    headers: route_headers,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let received = server.received_requests().await.unwrap();
+        let headers = &received[0].headers;
+        assert_eq!(headers["authorization"], "Bearer route");
+        assert_eq!(headers["x-custom"], "keep");
+        assert!(!headers.contains_key("cookie"));
+        assert!(!headers.contains_key("x-route-hop"));
+        assert!(!headers.contains_key("keep-alive"));
+        assert!(!headers.contains_key("proxy-authorization"));
     }
 }

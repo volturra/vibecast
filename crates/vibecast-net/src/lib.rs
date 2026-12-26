@@ -50,8 +50,16 @@ fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     let bytes = v6.octets();
     let ipv4_at = |i: usize| Ipv4Addr::new(bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
     match v6.segments() {
-        [0x64, 0xff9b, 0, 0, 0, 0, _, _] => Some(ipv4_at(12)),
+        // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48).
+        [0x64, 0xff9b, 0, 0, 0, 0, _, _] | [0x64, 0xff9b, 1, ..] => Some(ipv4_at(12)),
+        // 6to4 (2002::/16).
         [0x2002, ..] => Some(ipv4_at(2)),
+        // Teredo (2001:0000::/32): client IPv4 is bitwise-inverted in the last 4 bytes.
+        [0x2001, 0, ..] => Some(Ipv4Addr::new(
+            !bytes[12], !bytes[13], !bytes[14], !bytes[15],
+        )),
+        // IPv4-translated (::ffff:0:0:0/96).
+        [0, 0, 0, 0, 0xffff, 0, _, _] => Some(ipv4_at(12)),
         _ => v6.to_ipv4_mapped(),
     }
 }
@@ -407,8 +415,32 @@ mod tests {
         assert!(!is_restricted_ip("127.0.0.1".parse().unwrap(), true));
         assert!(!is_restricted_ip("::1".parse().unwrap(), true));
         assert!(!is_restricted_ip("::ffff:127.0.0.1".parse().unwrap(), true));
-        for embedded in ["64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1"] {
-            assert!(is_restricted_ip(embedded.parse().unwrap(), true));
+        for embedded in [
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:7f00:1",
+            // Teredo for 127.0.0.1 (~127.0.0.1 = 80.ff.ff.fe).
+            "2001:0:4136:e378:8000:63bf:80ff:fffe",
+        ] {
+            assert!(
+                is_restricted_ip(embedded.parse().unwrap(), false),
+                "expected {embedded} to be restricted"
+            );
+        }
+        for embedded in [
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "::ffff:0:a9fe:a9fe",
+            // Teredo for 169.254.169.254 (~169.254.169.254 = 56.01.56.01).
+            "2001:0:4136:e378:8000:63bf:5601:5601",
+        ] {
+            assert!(
+                is_restricted_ip(embedded.parse().unwrap(), true),
+                "expected {embedded} to be restricted even with allow_loopback"
+            );
         }
         assert!(!is_restricted_ip("64:ff9b::808:808".parse().unwrap(), true));
         assert!(is_restricted_ip("fd00:ec2::254".parse().unwrap(), true));

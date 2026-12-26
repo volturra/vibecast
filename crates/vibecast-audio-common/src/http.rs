@@ -133,6 +133,8 @@ pub enum FetchError {
     /// included.
     #[error("fetching URL failed: {0}")]
     Http(reqwest::Error),
+    #[error("fetching URL timed out")]
+    TimedOut,
     #[error("{0}")]
     BadRedirect(&'static str),
 }
@@ -183,6 +185,24 @@ pub(crate) fn check_url(
     validate_outbound_url(raw_url.trim(), allow_loopback)
 }
 
+type TrustedOrigins<'a> = &'a [(String, u16)];
+
+/// Validate a redirect target against `active_trusted`, dropping trusted origins once
+/// a hop leaves them so a later redirect cannot regain loopback privilege.
+fn validate_redirect_target<'a>(
+    next: &str,
+    allow_loopback: bool,
+    active_trusted: TrustedOrigins<'a>,
+) -> Result<(url::Url, TrustedOrigins<'a>), FetchError> {
+    let validated = check_url(next, allow_loopback, active_trusted).map_err(FetchError::Refused)?;
+    let next_trusted = if is_trusted_parsed_origin(&validated, active_trusted) {
+        active_trusted
+    } else {
+        &[]
+    };
+    Ok((validated, next_trusted))
+}
+
 /// Send a `GET` (or `HEAD` when `head_only`), following at most 5 redirects.
 ///
 /// Every hop, redirect targets included, must pass `validate_outbound_url`, and its host
@@ -206,15 +226,16 @@ pub async fn send_validated_request(
     range_header: Option<&str>,
     head_only: bool,
 ) -> Result<ValidatedHttpResponse, FetchError> {
-    let check = |candidate: &str| {
-        check_url(candidate, allow_loopback, trusted_origins).map_err(FetchError::Refused)
+    let mut active_trusted = trusted_origins;
+    let check = |candidate: &str, trusted: &[(String, u16)]| {
+        check_url(candidate, allow_loopback, trusted).map_err(FetchError::Refused)
     };
     let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
-    let mut current = check(raw_url)?;
+    let mut current = check(raw_url, active_trusted)?;
     let initial_origin = origin_key(&current);
 
     for _ in 0..=MAX_REDIRECT_HOPS {
-        let http = if allow_loopback || is_trusted_parsed_origin(&current, trusted_origins) {
+        let http = if allow_loopback || is_trusted_parsed_origin(&current, active_trusted) {
             &client.loopback
         } else {
             &client.public
@@ -232,7 +253,11 @@ pub async fn send_validated_request(
             req = req.header(RANGE, val).header(ACCEPT_ENCODING, "identity");
         }
         if let Some(deadline) = deadline {
-            req = req.timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(FetchError::TimedOut);
+            }
+            req = req.timeout(remaining);
         }
         let resp = req.send().await?;
 
@@ -251,7 +276,10 @@ pub async fn send_validated_request(
         let next = current
             .join(loc)
             .map_err(|_| FetchError::BadRedirect("invalid redirect URL"))?;
-        current = check(next.as_str())?;
+        let (next_validated, next_trusted) =
+            validate_redirect_target(next.as_str(), allow_loopback, active_trusted)?;
+        active_trusted = next_trusted;
+        current = next_validated;
     }
 
     Err(FetchError::BadRedirect("too many HTTP redirects"))
@@ -538,6 +566,48 @@ mod tests {
             .unwrap();
         assert!(matches!(err, FetchError::Http(_)), "{err}");
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn expired_redirect_deadline_returns_timed_out_without_sending_next_hop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let _ = sock.write_all(redirect("/next").as_bytes()).await;
+            }
+        });
+        let err = get(port, &HashMap::new(), Duration::from_millis(80))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, FetchError::Http(_) | FetchError::TimedOut),
+            "{err}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[test]
+    fn trusted_origins_are_dropped_after_leaving_them() {
+        let trusted = [("127.0.0.1".to_string(), 8080)];
+        let (hop1, remaining) =
+            validate_redirect_target("https://example.com/bounce", false, &trusted).unwrap();
+        assert_eq!(hop1.host_str(), Some("example.com"));
+        assert!(remaining.is_empty());
+
+        let err = validate_redirect_target("http://127.0.0.1:8080/back", false, remaining)
+            .err()
+            .unwrap();
+        assert!(matches!(err, FetchError::Refused(_)), "{err}");
     }
 
     #[tokio::test]

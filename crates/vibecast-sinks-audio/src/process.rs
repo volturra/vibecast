@@ -24,7 +24,9 @@ impl PlayerProcess {
         let pid = self.id();
         let status = self.0.try_wait()?;
         if let (Some(pid), Some(_)) = (pid, status) {
-            let _ = signal_group(pid, Signal::KILL);
+            if group_exists(pid) {
+                let _ = signal_group(pid, Signal::KILL);
+            }
         }
         Ok(status)
     }
@@ -43,7 +45,9 @@ impl PlayerProcess {
         let pid = self.id();
         let status = self.wait().await;
         if let Some(pid) = pid {
-            let _ = signal_group(pid, Signal::KILL);
+            if group_exists(pid) {
+                let _ = signal_group(pid, Signal::KILL);
+            }
         }
         status
     }

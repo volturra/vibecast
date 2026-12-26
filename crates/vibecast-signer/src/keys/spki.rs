@@ -52,9 +52,30 @@ pub fn cert_spki_sha256(cert_der: &[u8]) -> Result<String, SignerError> {
 
 /// Open a PEM private key file for [`read_key_spki`].
 pub(crate) fn open_key_file(key_path: &Path) -> Result<(File, Metadata), SignerError> {
-    File::open(key_path)
-        .and_then(|file| file.metadata().map(|meta| (file, meta)))
-        .map_err(|err| local_key_err(key_path, format!("{KEY_LOAD_FAILED}: {err}")))
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            key_path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| local_key_err(key_path, format!("{KEY_LOAD_FAILED}: {err}")))?;
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(key_path)
+        .map_err(|err| local_key_err(key_path, format!("{KEY_LOAD_FAILED}: {err}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| local_key_err(key_path, format!("{KEY_LOAD_FAILED}: {err}")))?;
+    if !meta.is_file() {
+        return Err(local_key_err(
+            key_path,
+            format!("{KEY_LOAD_FAILED}: path is not a regular file"),
+        ));
+    }
+    Ok((file, meta))
 }
 
 /// Read an opened PEM private key file and return its public SPKI SHA-256 hex.
@@ -280,5 +301,25 @@ mod tests {
         let wrapped = wrap_pkcs1_rsa_in_pkcs8(pkcs1_der);
         // Not `assert_eq!`: a failure must not print the key.
         assert!(wrapped == pkcs8_der.as_ref(), "wrapped key differs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_key_file_rejects_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.pem");
+        std::fs::write(&target, b"dummy").unwrap();
+        let link = dir.path().join("link.pem");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_key_file(&link).is_err(), "symlink must be rejected");
+
+        let fifo = dir.path().join("fifo.pem");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        assert!(open_key_file(&fifo).is_err(), "FIFO must be rejected");
     }
 }

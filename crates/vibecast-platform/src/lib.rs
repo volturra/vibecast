@@ -739,7 +739,28 @@ fn resolve_data_path(data_dir: &Path, raw: &str, field: &str) -> Result<PathBuf,
 /// settings, so warn.
 fn lock_data_dir(data_dir: &Path) -> Option<std::fs::File> {
     let path = data_dir.join(LOCK_FILE);
-    let file = match std::fs::File::create(&path) {
+    #[cfg(unix)]
+    let file = match rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDWR
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "cannot create the lock file");
+            return None;
+        }
+    };
+    #[cfg(not(unix))]
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&path)
+    {
         Ok(file) => file,
         Err(error) => {
             tracing::warn!(%error, path = %path.display(), "cannot create the lock file");
@@ -1985,6 +2006,19 @@ mod tests {
         remover.join().unwrap();
         let persisted = std::fs::read_to_string(&id_path).unwrap();
         assert_eq!(persisted.trim(), id.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_data_dir_refuses_symlinks_without_truncating_target() {
+        let dir = std::env::temp_dir().join(format!("vibecast-lock-sym-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim.txt");
+        std::fs::write(&target, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(LOCK_FILE)).unwrap();
+        assert!(lock_data_dir(&dir).is_none());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
