@@ -126,6 +126,7 @@ class CastReceiverService :
         val advertisement: PlayerAdvertisement,
         var state: RegistrationState = RegistrationState.PENDING,
         var retryTask: Runnable? = null,
+        val retryAttempt: Int = 0,
     )
 
     override fun onCreate() {
@@ -346,6 +347,7 @@ class CastReceiverService :
     private fun registerPlayer(
         playerId: String,
         advertisement: PlayerAdvertisement,
+        retryAttempt: Int = 0,
     ) {
         if (destroyed) return
         unregisterPlayer(playerId)
@@ -388,7 +390,7 @@ class CastReceiverService :
                     Log.e(TAG, "NSD unregistration failed: $errorCode")
                 }
             }
-        registrations[playerId] = PlayerRegistration(listener, advertisement)
+        registrations[playerId] = PlayerRegistration(listener, advertisement, retryAttempt = retryAttempt)
         nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
     }
 
@@ -414,18 +416,19 @@ class CastReceiverService :
         registration.state = RegistrationState.FAILED
         registration.retryTask?.let { mainHandler.removeCallbacks(it) }
         refreshRunningState()
+        val delayMs = (NSD_RETRY_MS shl registration.retryAttempt.coerceAtMost(4)).coerceAtMost(NSD_RETRY_MAX_MS)
         ReceiverLog.append(
             "NSD registration of ${registration.advertisement.name} failed ($errorCode); " +
-                "retrying in ${NSD_RETRY_MS / 1000}s",
+                "retrying in ${delayMs / 1000}s",
         )
         val retry =
             Runnable {
                 if (!destroyed && registrations[playerId] === registration) {
-                    registerPlayer(playerId, registration.advertisement)
+                    registerPlayer(playerId, registration.advertisement, registration.retryAttempt + 1)
                 }
             }
         registration.retryTask = retry
-        mainHandler.postDelayed(retry, NSD_RETRY_MS)
+        mainHandler.postDelayed(retry, delayMs)
     }
 
     private fun unregisterPlayer(playerId: String) {
@@ -584,8 +587,9 @@ class CastReceiverService :
         private const val RETRY_BASE_MS = 5_000L
         private const val RETRY_MAX_MS = 60_000L
 
-        // Failed NSD registrations, such as those over the system's limit.
+        // Failed NSD registrations: 30s, 60s, 120s, 240s, then capped at 300s.
         private const val NSD_RETRY_MS = 30_000L
+        private const val NSD_RETRY_MAX_MS = 300_000L
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, CastReceiverService::class.java))

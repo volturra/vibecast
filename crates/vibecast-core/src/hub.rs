@@ -2967,7 +2967,9 @@ impl DeviceHub {
         if let Some(value) = other_payload.as_ref() {
             if req_ok {
                 if let Some(handle) = req_handle {
-                    if (same_conn_others.len() + 1) * value.len() > MAX_SIBLING_BYTES {
+                    if !same_conn_others.is_empty()
+                        && (same_conn_others.len() + 1) * value.len() > MAX_SIBLING_BYTES
+                    {
                         same_conn_others = vec!["*"];
                     }
                     for sender in same_conn_others {

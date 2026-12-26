@@ -250,13 +250,17 @@ impl CommandSink {
         if let Some(pid) = pid {
             let _ = signal_group(pid, Signal::CONT);
             let _ = signal_group(pid, Signal::TERM);
+            let mut group_alive = true;
             for _ in 0..20 {
                 if !group_exists(pid) {
+                    group_alive = false;
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            let _ = signal_group(pid, Signal::KILL);
+            if group_alive && group_exists(pid) {
+                let _ = signal_group(pid, Signal::KILL);
+            }
             self.inner.lock().unwrap().pid = None;
         }
         let watcher = self.watcher.lock().unwrap().take();

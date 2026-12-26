@@ -224,7 +224,7 @@ impl Tv4PlayApi {
             .base(self.client.post(&self.config.graphql_url))
             .header("Client-Version", CLIENT_VERSION);
         if let Some(token) = access_token {
-            builder = builder.header("Authorization", format!("Bearer {token}"));
+            builder = builder.header("Authorization", sensitive_bearer(token));
         }
         let response = builder
             .json(&json!({"query": VIDEO_QUERY, "variables": {"id": asset_id}}))
@@ -268,7 +268,7 @@ impl Tv4PlayApi {
         };
         let mut builder = self.base(self.client.get(url));
         if let Some(token) = access_token {
-            builder = builder.header("x-jwt", format!("Bearer {token}"));
+            builder = builder.header("x-jwt", sensitive_bearer(token));
         }
         let response = builder.send().await?.error_for_status()?;
         read_json(response).await
@@ -366,6 +366,16 @@ async fn read_body(response: reqwest::Response) -> Result<Vec<u8>, Tv4Error> {
         .map_err(|_| Tv4Error::BodyRead)
 }
 
+fn sensitive_bearer(token: &str) -> reqwest::header::HeaderValue {
+    match reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+        Ok(mut value) => {
+            value.set_sensitive(true);
+            value
+        }
+        Err(_) => reqwest::header::HeaderValue::from_static(""),
+    }
+}
+
 async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, Tv4Error> {
     serde_json::from_slice(&read_body(response).await?).map_err(|_| Tv4Error::Decode)
 }
@@ -445,5 +455,12 @@ mod tests {
             url,
             "https://yospace.example/csm/builder/proxy.1,proxy.2.mpd?yo.p.si=abc&ss.sig=sig"
         );
+    }
+
+    #[test]
+    fn sensitive_bearer_marks_header_sensitive() {
+        let value = sensitive_bearer("secret-token");
+        assert!(value.is_sensitive());
+        assert_eq!(value.to_str().unwrap(), "Bearer secret-token");
     }
 }

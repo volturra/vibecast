@@ -946,7 +946,7 @@ pub async fn upnp_load_common(
     }
     let didl = build_didl_track(url, content_type, &metadata, protocol_info_extra);
     state.lock().unwrap().loaded = true;
-    soap_action(
+    if let Err(err) = soap_action(
         http,
         av_url,
         AV_TRANSPORT_URN,
@@ -957,7 +957,13 @@ pub async fn upnp_load_common(
             ("CurrentURIMetaData", &didl),
         ],
     )
-    .await?;
+    .await
+    {
+        if matches!(err, SoapError::Refused { .. }) {
+            state.lock().unwrap().loaded = false;
+        }
+        return Err(err.into());
+    }
 
     let clamped_start = clamp_non_negative(start_time);
     let mut pending_seek = (!autoplay && clamped_start > 0.0).then_some(clamped_start);
@@ -1484,5 +1490,43 @@ pub(crate) mod tests {
         st.pos.reset(60.0, false);
         poll(&mut st, "PAUSED_PLAYBACK", SONOS_LIKE);
         assert_eq!(st.pos.current(), 60.0);
+    }
+
+    #[tokio::test]
+    async fn upnp_load_common_clears_loaded_when_set_uri_is_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/xml\r\nContent-Length: 7\r\nConnection: close\r\n\r\n<err/> ";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let state = Arc::new(Mutex::new(UpnpState::default()));
+        let err = upnp_load_common(
+            &reqwest::Client::new(),
+            &format!("http://127.0.0.1:{}/av", addr.port()),
+            "http://192.168.1.10:8080/track.mp3",
+            "audio/mpeg",
+            true,
+            0.0,
+            SinkMetadata::default(),
+            "*",
+            UpnpTransportProfile {
+                seek_units: &["REL_TIME"],
+                enforce_buffering_timeout: false,
+            },
+            false,
+            &state,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("500"), "{err}");
+        assert!(!state.lock().unwrap().loaded);
+        server.abort();
     }
 }

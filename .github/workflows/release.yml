@@ -470,7 +470,7 @@ jobs:
           version='${{ needs.release-please.outputs.version }}'
           minor="${version%.*}"
           gh release upload "$tag" release/* --clobber
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
           docker buildx imagetools create \
             -t "$IMAGE_NAME:latest" \
             -t "$IMAGE_NAME:$minor" \
@@ -517,10 +517,13 @@ jobs:
             packaging/homebrew/vibecast.rb.tmpl > vibecast.rb
           cat vibecast.rb
       - name: Commit to tap via deploy key
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
         run: |
           set -euo pipefail
+          umask 077
           mkdir -p ~/.ssh
-          echo "${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}" > ~/.ssh/id_ed25519
+          printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           # GitHub's published host key (https://api.github.com/meta).
           echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" >> ~/.ssh/known_hosts
