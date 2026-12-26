@@ -1412,7 +1412,9 @@ impl MediaProcessor for FfmpegAudioProcessor {
         ctx: &ProcessingContext,
         media: PlaybackMedia,
     ) -> Result<PlaybackMedia, MediaProcessError> {
-        if !ctx.capabilities.is_audio_only() {
+        if !ctx.capabilities.is_audio_only()
+            || ctx.capabilities.platform == vibecast_sdk::Platform::Browser
+        {
             return Ok(media);
         }
         if media.streams.is_empty() {
@@ -4296,5 +4298,51 @@ mod tests {
             .unwrap();
             assert!(matches!(result, Downloaded::Manifest), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn browser_audio_only_bypasses_ffmpeg_processor() {
+        let proc = processor(FfmpegProcessorConfig::default()).await;
+        let browser_caps = PlayerCapabilities {
+            sink_kind: SinkKind::Audio,
+            platform: Platform::Browser,
+            drm: vec![vibecast_sdk::DrmCapability {
+                system: DrmSystem::Widevine,
+                security_level: None,
+            }],
+            audio_codecs: vec!["aac".into(), "opus".into()],
+            ..PlayerCapabilities::default()
+        };
+        let ctx = context("browser-sess", browser_caps);
+
+        let clear = PlaybackStream::url("http://cdn.example/book.m4a", "audio/mp4");
+        let mut drm_dash =
+            PlaybackStream::url("http://cdn.example/book.mpd", "application/dash+xml");
+        drm_dash.drm = Some(DrmInfo {
+            system: DrmSystem::Widevine,
+            license_url: "https://license.example/wv".into(),
+            headers: HashMap::new(),
+            server_certificate: None,
+            audio_robustness: Vec::new(),
+        });
+        let byte_source = PlaybackStream::byte_source(
+            Arc::new(TestByteSource {
+                data: bytes::Bytes::from_static(b"ID3"),
+                advertise_len: true,
+            }),
+            "audio/mpeg",
+        );
+
+        let media = PlaybackMedia::new(
+            "s-browser",
+            vec![clear.clone(), drm_dash.clone(), byte_source],
+            StreamType::Buffered,
+        );
+        let out = proc.process(&ctx, media).await.unwrap();
+        assert_eq!(out.streams.len(), 3);
+        assert_eq!(out.streams[0].source.as_url(), clear.source.as_url());
+        assert_eq!(out.streams[1].source.as_url(), drm_dash.source.as_url());
+        assert!(out.streams[1].drm.is_some());
+        assert!(matches!(out.streams[2].source, StreamSource::ByteSource(_)));
     }
 }

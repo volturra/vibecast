@@ -253,7 +253,13 @@ async function openPage({
 
   const window = {
     location: new URL(origin),
-    localStorage: { getItem: () => "tab-id", setItem() {} },
+    localStorage: {
+      getItem: () => "tab-id",
+      setItem: (k, v) => {
+        page.storageWrites = page.storageWrites || [];
+        page.storageWrites.push([k, v]);
+      },
+    },
     crypto: {},
     screen,
     devicePixelRatio: scale,
@@ -1215,4 +1221,66 @@ test("pending play rejection after stop does not retry muted", async () => {
   await settle();
   assert.equal(plays, 1);
   assert.equal(page.video.muted, false);
+});
+
+test("query params configure registration identity and audio capabilities without localStorage", async () => {
+  const page = await openPage({
+    origin:
+      "http://127.0.0.1:8010/?id=line-out&name=Living+Room&model=Chromecast+Audio&kind=audio",
+    drm: { "com.widevine.alpha": true },
+  });
+  const reg = page.reports("register")[0];
+  assert.equal(reg.player.playerId, "line-out");
+  assert.equal(reg.player.name, "Living Room");
+  assert.equal(reg.player.model, "Chromecast Audio");
+  assert.equal(reg.player.kind, "audio");
+  assert.equal(reg.player.capabilities.platform, "browser");
+  assert.deepEqual(reg.player.capabilities.drm, [{ system: "com.widevine.alpha" }]);
+  assert.deepEqual(reg.player.capabilities.audioCodecs, ["aac", "opus"]);
+  assert.equal(reg.player.capabilities.playbackRate, true);
+  assert.equal("videoCodecs" in reg.player.capabilities, false);
+  assert.equal("maxResolution" in reg.player.capabilities, false);
+  assert.equal("hdrFormats" in reg.player.capabilities, false);
+  assert.equal("frameRates" in reg.player.capabilities, false);
+  assert.equal("subtitleFormats" in reg.player.capabilities, false);
+  assert.equal(page.storageWrites, undefined);
+});
+
+test("fixedVolume pins volume, ignores volume commands, suppresses reports, and blocks autoplay mute", async () => {
+  const page = await openPage({
+    origin: "http://127.0.0.1:8010/?id=line-out&fixedVolume=1",
+  });
+  page.video.volume = 0.2;
+  page.video.muted = true;
+  await page.load("s1", ["https://cdn.example/a.mpd"], { autoplay: true }, 1);
+  page.loads.at(-1).resolve();
+  await settle();
+  assert.equal(page.video.volume, 1);
+  assert.equal(page.video.muted, false);
+
+  await page.command({ type: "volume", sessionId: "s1", level: 0.3, muted: true });
+  page.runTimeouts();
+  assert.equal(page.video.volume, 1);
+  assert.equal(page.video.muted, false);
+  assert.equal(page.reports("volume").length, 0);
+
+  page.video.dispatchEvent(new Event("volumechange"));
+  page.runTimeouts();
+  assert.equal(page.reports("volume").length, 0);
+
+  page.video.autoplayBlocked = true;
+  await page.command({ type: "play", sessionId: "s1" });
+  assert.equal(page.video.muted, false);
+});
+
+test("control characters in query params are ignored and fall back to defaults", async () => {
+  const page = await openPage({
+    origin: "http://127.0.0.1:8010/?id=bad%0Aid&name=Bad%09Name&model=Bad%1FModel&kind=invalid",
+  });
+  const reg = page.reports("register")[0];
+  assert.equal(reg.player.playerId, "tab-id");
+  assert.equal(reg.player.name, "Browser");
+  assert.equal("model" in reg.player, false);
+  assert.equal("kind" in reg.player, false);
+  assert.ok(Array.isArray(reg.player.capabilities.videoCodecs));
 });

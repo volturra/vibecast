@@ -90,6 +90,19 @@ pub trait PlayerObserver: Send + Sync {
     fn on_error(&self, _message: &str) {}
 }
 
+/// Optional hook that wraps a WebSocket player's command sink and report
+/// stream before its Cast receiver starts (e.g. external volume mirroring).
+pub trait PlayerDecorator: Send + Sync {
+    /// Optionally decorate a newly accepted WebSocket player's command sink and
+    /// report stream.
+    fn decorate(
+        &self,
+        registration: &PlayerRegistration,
+        player: Arc<dyn Player>,
+        reports: mpsc::Receiver<PlayerReport>,
+    ) -> (Arc<dyn Player>, mpsc::Receiver<PlayerReport>);
+}
+
 /// Eureka identity fields shared across every per-player receiver.
 pub(crate) struct EurekaConfig {
     pub manufacturer: String,
@@ -124,6 +137,7 @@ pub(crate) struct ManagerConfig {
     pub allow_loopback_proxy: bool,
     pub cert_rotation_poll: f64,
     pub observer: Option<Arc<dyn PlayerObserver>>,
+    pub player_decorator: Option<Arc<dyn PlayerDecorator>>,
 }
 
 /// Lifecycle control requests from in-process [`crate::SinkHandle`]s.
@@ -761,6 +775,13 @@ impl PlayerManager {
 
         let device_id = player_device_id(&self.config.installation_id, &player_id);
         let friendly_name = friendly_name(&registration.name);
+        let (player, reports) = match (!is_inproc)
+            .then_some(self.config.player_decorator.as_ref())
+            .flatten()
+        {
+            Some(decorator) => decorator.decorate(&registration, player, reports),
+            None => (player, reports),
+        };
         let capabilities = player_capabilities(registration.kind, registration.capabilities);
         let supports_video = capabilities.supports_video();
         let model = registration
@@ -1670,6 +1691,7 @@ pub(crate) mod tests {
                 allow_loopback_proxy: false,
                 cert_rotation_poll: 60.0,
                 observer,
+                player_decorator: None,
             },
             bundle.clone(),
         )
@@ -2224,5 +2246,67 @@ pub(crate) mod tests {
         assert!(rot.retry_backoff_secs.is_none());
         assert!(rot.retry_sleep.is_none());
         assert_eq!(manager.bundle.peer_cert_der, replacement.peer_cert_der);
+    }
+
+    #[tokio::test]
+    async fn player_decorator_runs_only_for_accepted_websocket_registrations() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingDecorator(Arc<AtomicUsize>);
+        impl PlayerDecorator for CountingDecorator {
+            fn decorate(
+                &self,
+                _registration: &PlayerRegistration,
+                player: Arc<dyn Player>,
+                reports: mpsc::Receiver<PlayerReport>,
+            ) -> (Arc<dyn Player>, mpsc::Receiver<PlayerReport>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                (player, reports)
+            }
+        }
+
+        let initial = valid_test_bundle();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut manager = test_manager(&initial, no_rotation(), None).await;
+        manager.config.player_decorator = Some(Arc::new(CountingDecorator(Arc::clone(&calls))));
+
+        // Accepted WebSocket registration -> decorated once.
+        register(&mut manager, registered("ws-1", 5).await);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
+        manager.on_spawn_done(outcome, false);
+
+        // Stale WebSocket registration -> rejected before decorating.
+        register(&mut manager, registered("ws-1", 4).await);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // In-process registration -> never decorated.
+        let (ack_tx, _ack_rx) = oneshot::channel();
+        let (_rtx, rrx) = mpsc::channel(1);
+        let settings = vibecast_settings::SettingsService::new(
+            vibecast_settings::SettingsCatalog::default(),
+            Arc::new(vibecast_settings::MemorySettingsPersistence::default()),
+        )
+        .await
+        .unwrap();
+        manager.start_registration(
+            true,
+            1 << 62,
+            5,
+            PlayerRegistration {
+                player_id: "inproc-1".into(),
+                name: "InProc".into(),
+                kind: SinkKindPayload::Audio,
+                model: None,
+                capabilities: PlayerCapabilitiesPayload::default(),
+            },
+            Arc::new(NoPlayer),
+            rrx,
+            settings.player("inproc-1".to_string()).unwrap(),
+            Some(ack_tx),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
+        manager.on_spawn_done(outcome, false);
     }
 }

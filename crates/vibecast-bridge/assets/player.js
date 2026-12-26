@@ -41,6 +41,43 @@
     settingsRequestSequence: 0,
   };
 
+  function cleanParam(params, key) {
+    const raw = params.get(key);
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    for (let i = 0; i < trimmed.length; i += 1) {
+      const code = trimmed.charCodeAt(i);
+      if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return null;
+    }
+    return trimmed;
+  }
+
+  function parsePageConfig() {
+    const config = {
+      id: null,
+      name: null,
+      model: null,
+      kind: null,
+      fixedVolume: false,
+    };
+    try {
+      const params = new URL(window.location.href).searchParams;
+      config.id = cleanParam(params, "id");
+      config.name = cleanParam(params, "name");
+      config.model = cleanParam(params, "model");
+      const kind = cleanParam(params, "kind")?.toLowerCase();
+      if (kind === "audio" || kind === "video") config.kind = kind;
+      const fixedVolume = cleanParam(params, "fixedVolume")?.toLowerCase();
+      config.fixedVolume = fixedVolume === "1" || fixedVolume === "true";
+    } catch {
+      /* keep defaults */
+    }
+    return config;
+  }
+
+  const pageConfig = parsePageConfig();
+
   // Matches `MAX_PLAYBACK_RATE` in `crates/vibecast-sdk/src/types.rs`.
   const MAX_PLAYBACK_RATE = 4.0;
   function isValidPlaybackRate(rate) {
@@ -215,6 +252,10 @@
   // ---------------------------------------------------------------------------
 
   function playerId() {
+    if (pageConfig.id !== null) {
+      app.playerId = pageConfig.id;
+      return app.playerId;
+    }
     if (app.playerId) return app.playerId;
 
     let id = null;
@@ -280,23 +321,35 @@
   }
 
   function buildRegisterFrame() {
+    const capabilities =
+      pageConfig.kind === "audio"
+        ? {
+            platform: "browser",
+            drm: app.drmSystems.map((system) => ({ system })),
+            audioCodecs: ["aac", "opus"],
+            playbackRate: true,
+          }
+        : {
+            platform: "browser",
+            drm: app.drmSystems.map((system) => ({ system })),
+            videoCodecs: detectVideoCodecs(),
+            audioCodecs: ["aac", "opus"],
+            maxResolution: screenResolution(),
+            hdrFormats: [],
+            frameRates: [24, 25, 30, 50, 60],
+            subtitleFormats: ["vtt", "ttml"],
+            playbackRate: true,
+          };
+    const player = {
+      playerId: playerId(),
+      name: pageConfig.name || "Browser",
+      capabilities,
+    };
+    if (pageConfig.model !== null) player.model = pageConfig.model;
+    if (pageConfig.kind !== null) player.kind = pageConfig.kind;
     return {
       type: "register",
-      player: {
-        playerId: playerId(),
-        name: "Browser",
-        capabilities: {
-          platform: "browser",
-          drm: app.drmSystems.map((system) => ({ system })),
-          videoCodecs: detectVideoCodecs(),
-          audioCodecs: ["aac", "opus"],
-          maxResolution: screenResolution(),
-          hdrFormats: [],
-          frameRates: [24, 25, 30, 50, 60],
-          subtitleFormats: ["vtt", "ttml"],
-          playbackRate: true,
-        },
-      },
+      player,
     };
   }
 
@@ -395,9 +448,16 @@
       idleReason === null ? playerState : playerState + " (" + idleReason + ")";
   }
 
+  function enforceFixedVolume() {
+    if (!pageConfig.fixedVolume) return;
+    if (videoEl.volume !== 1) videoEl.volume = 1;
+    if (videoEl.muted) videoEl.muted = false;
+  }
+
   // Report the element's volume, so the receiver shows the real level and
   // forwards receiver-level volume changes (phone keys, device slider) here.
   function sendVolumeReport() {
+    if (pageConfig.fixedVolume) return;
     if (!canSend() || app.activeSessionId === null) return;
     wsSend({
       type: "volume",
@@ -408,6 +468,7 @@
   }
 
   function scheduleVolumeReport() {
+    if (pageConfig.fixedVolume) return;
     if (app.volumeTimer !== null) return;
     app.volumeTimer = window.setTimeout(() => {
       app.volumeTimer = null;
@@ -870,6 +931,7 @@
       app.mediaReady &&
       isAutoplayBlocked(failure) &&
       !videoEl.muted &&
+      !pageConfig.fixedVolume &&
       app.shouldPlay
     ) {
       videoEl.muted = true;
@@ -1268,6 +1330,7 @@
     app.mediaReady = true;
     app.liveFailure = null;
     refreshTrackControls();
+    enforceFixedVolume();
     videoEl.playbackRate = app.playbackRate;
     applyHeldSeek();
 
@@ -1370,6 +1433,10 @@
       case "volume":
         pushLog("ws-recv", "<< volume level=" + command.level + " muted=" + command.muted, command);
         if (command.sessionId !== app.activeSessionId) return;
+        if (pageConfig.fixedVolume) {
+          enforceFixedVolume();
+          return;
+        }
         // The receiver repeats the mute state with every level change, so guess who
         // muted: a mute without a level change is probably a sender's choice. At
         // full volume it is probably a volume-up key, which changes nothing there.
@@ -1495,6 +1562,7 @@
 
   async function init() {
     resetSessionUi();
+    enforceFixedVolume();
     bindVideoEvents();
 
     const isSecure = window.isSecureContext;

@@ -13,7 +13,7 @@
 //! all players' receivers. Each receiver chooses a globally unique key, the
 //! `session_id` of a [`ProxyRegistrar`], for every load.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::IpAddr;
@@ -162,6 +162,8 @@ const MANIFEST_DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
 const REPLACED_MANIFEST_GRACE: Duration = Duration::from_secs(5);
 /// Close reason for a player whose id an in-process sink owns.
 const OWNED_IN_PROCESS: &str = "player id owned by an in-process sink";
+/// Close reason for a player id restricted to loopback connections.
+const LOOPBACK_ONLY_PLAYER: &str = "player id is restricted to loopback connections";
 const MANIFEST_PIECE_BYTES: usize = 64 * 1024;
 /// Upper bound on bytes read/buffered per HTTP media request or stream chunk. The
 /// client gets the first byte only when the whole chunk is there, and every open
@@ -214,6 +216,8 @@ struct BridgeState {
     /// Player ids currently owned by trusted in-process sinks (`register_sink`),
     /// mapped to their claimed epoch so WebSocket clients cannot hijack them.
     inproc_players: Arc<Mutex<HashMap<String, u64>>>,
+    /// Player ids restricted to loopback `/player` WebSocket connections.
+    loopback_only_players: Arc<HashSet<String>>,
     /// Open `/player` sockets, limited to [`MAX_WS_CONNECTIONS`] and, per client
     /// address, to [`MAX_WS_CONNECTIONS_PER_PEER`].
     players: PeerUsage,
@@ -300,6 +304,7 @@ impl PlayerBridge {
             epochs: Arc::new(AtomicU64::new(0)),
             current_epochs: Arc::new(Mutex::new(HashMap::new())),
             inproc_players: Arc::new(Mutex::new(HashMap::new())),
+            loopback_only_players: Arc::new(HashSet::new()),
             players: PeerUsage::default(),
             ping_interval: PING_INTERVAL,
             limits: ConnectionLimits::default(),
@@ -310,6 +315,14 @@ impl PlayerBridge {
             bind_host: Arc::from(host.as_str()),
             tasks: Mutex::new(None),
         }
+    }
+
+    /// Restrict the given player ids so only loopback `/player` WebSocket
+    /// connections may register them.
+    #[must_use]
+    pub fn with_loopback_only_players(mut self, players: HashSet<String>) -> Self {
+        self.state.loopback_only_players = Arc::new(players);
+        self
     }
 
     /// Claim `player_id` for an in-process sink so `/player` WebSocket clients
@@ -653,10 +666,11 @@ async fn ws_handler(
         )
             .into_response();
     };
+    let peer_is_loopback = peer.addr.is_loopback();
     peer.mark_upgraded();
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, slot))
+        .on_upgrade(move |socket| handle_socket(socket, state, slot, peer_is_loopback))
 }
 
 /// Send one frame; `false` when the socket failed or the player stopped reading.
@@ -830,7 +844,15 @@ async fn apply_settings_update(
     ServerMessage::SettingsUpdateResult(SettingsUpdateResultMessage::new(request_id, status, app))
 }
 
-async fn handle_socket(socket: WebSocket, state: BridgeState, _slot: Slot) {
+fn is_loopback_restriction_violated(
+    loopback_only_players: &HashSet<String>,
+    player_id: &str,
+    peer_is_loopback: bool,
+) -> bool {
+    !peer_is_loopback && loopback_only_players.contains(player_id)
+}
+
+async fn handle_socket(socket: WebSocket, state: BridgeState, _slot: Slot, peer_is_loopback: bool) {
     let (mut sink, mut stream) = socket.split();
 
     // The first frame must be a `register` client message within FIRST_FRAME_TIMEOUT.
@@ -853,6 +875,15 @@ async fn handle_socket(socket: WebSocket, state: BridgeState, _slot: Slot) {
     }
 
     let player_id = registration.player_id.clone();
+    if is_loopback_restriction_violated(&state.loopback_only_players, &player_id, peer_is_loopback)
+    {
+        tracing::warn!(
+            player_id,
+            "rejecting non-loopback registration for loopback-only player id"
+        );
+        close_superseded(&mut sink, LOOPBACK_ONLY_PLAYER).await;
+        return;
+    }
     let owned_in_process = |inproc: &HashMap<String, u64>| {
         let owned = inproc.contains_key(&player_id);
         if owned {
@@ -3764,6 +3795,40 @@ mod tests {
         );
         let event = tokio::time::timeout(Duration::from_millis(1500), events.recv()).await;
         assert!(event.is_err(), "quiet player was disconnected");
+        b.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_only_player_allows_loopback_and_rejects_non_loopback() {
+        let restricted: HashSet<String> = ["line-out".to_string()].into_iter().collect();
+        assert!(!is_loopback_restriction_violated(
+            &restricted,
+            "line-out",
+            true
+        ));
+        assert!(is_loopback_restriction_violated(
+            &restricted,
+            "line-out",
+            false
+        ));
+        assert!(!is_loopback_restriction_violated(
+            &restricted,
+            "other",
+            false
+        ));
+
+        let (b, mut events) = bridge().await;
+        let b = b.with_loopback_only_players(restricted);
+        b.start().await.expect("start");
+        let mut ws = connect(&b).await;
+        ws.send(WsMessage::Text(register_frame_with_id("line-out").into()))
+            .await
+            .unwrap();
+        let event = recv_event(&mut events).await;
+        assert!(matches!(
+            event,
+            PlayerEvent::Registered { registration, .. } if registration.player_id == "line-out"
+        ));
         b.stop().await;
     }
 }

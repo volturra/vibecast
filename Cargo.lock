@@ -3648,6 +3648,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "url",
  "vibecast-platform",
  "vibecast-player-api",
  "vibecast-processor-ffmpeg",
