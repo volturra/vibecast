@@ -154,7 +154,8 @@ pub fn redact_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let is_scheme = |s: &str| {
-        s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        s.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
             || s.get(..8)
                 .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
     };
