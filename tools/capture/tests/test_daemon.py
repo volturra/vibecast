@@ -1255,10 +1255,9 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
 
         import brotli
 
-        try:
-            from backports.zstd import compress as zstd_compress
-        except ImportError:
-            from zstandard import compress as zstd_compress
+        from mitm_addon import _load_zstd
+
+        zstd_compress = _load_zstd().compress
 
         router = SessionHttpRouter(ring_seconds=15.0)
         # Binary response must stream without buffering in RAM.
