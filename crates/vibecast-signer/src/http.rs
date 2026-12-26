@@ -1433,42 +1433,20 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_sec_fetch_site_header_is_rejected() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let signer = Arc::new(RemoteDonorSigner::new(
-            "127.0.0.1",
-            1,
-            Duration::from_secs(1),
-        ));
-        let app = create_router(Arc::new(HttpAppConfig {
-            signer,
-            auth_token: None,
-            cert_sync: Arc::new(CertSync::default()),
-        }));
-        let handle = axum_server::Handle::new();
-        let server_handle = handle.clone();
-        let server = tokio::spawn(serve_http(listener.into_std().unwrap(), app, server_handle));
-
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        stream
-            .write_all(
-                format!(
-                    "GET /health HTTP/1.1\r\n\
-                     Host: {addr}\r\n\
-                     Sec-Fetch-Site: none\r\n\
-                     Sec-Fetch-Site: cross-site\r\n\
-                     Connection: close\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let mut resp = String::new();
-        stream.read_to_string(&mut resp).await.unwrap();
+        let (addr, handle) = spawn_router(test_http_config(None, None));
+        let resp = send_raw_http(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Sec-Fetch-Site: none\r\n\
+                 Sec-Fetch-Site: cross-site\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        )
+        .await;
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
-
         handle.graceful_shutdown(Some(Duration::from_secs(1)));
-        server.await.unwrap().unwrap();
     }
 
     #[test]

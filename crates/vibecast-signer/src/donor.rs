@@ -524,19 +524,24 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn connect_falls_through_an_address_that_never_answers() {
-        // A listener with a full accept queue drops further SYNs.
-        let dead = tokio::net::TcpSocket::new_v4().unwrap();
-        dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let dead = dead.listen(1).unwrap();
-        let dead_addr = dead.local_addr().unwrap();
+    /// A listener with a full accept queue drops further SYNs.
+    async fn silent_listener() -> (SocketAddr, tokio::net::TcpListener, Vec<TcpStream>) {
+        let silent = tokio::net::TcpSocket::new_v4().unwrap();
+        silent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let silent = silent.listen(1).unwrap();
+        let addr = silent.local_addr().unwrap();
         let mut queued = Vec::new();
         while let Ok(conn) =
-            tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(dead_addr)).await
+            tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await
         {
             queued.push(conn.unwrap());
         }
+        (addr, silent, queued)
+    }
+
+    #[tokio::test]
+    async fn connect_falls_through_an_address_that_never_answers() {
+        let (dead_addr, _dead, _queued) = silent_listener().await;
 
         let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_addr = live.local_addr().unwrap();
@@ -580,17 +585,7 @@ mod tests {
     async fn connect_timeout_still_names_an_address_that_refused() {
         let refusing = tokio::net::TcpSocket::new_v4().unwrap();
         refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        // A listener with a full accept queue drops further SYNs.
-        let silent = tokio::net::TcpSocket::new_v4().unwrap();
-        silent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let silent = silent.listen(1).unwrap();
-        let silent_addr = silent.local_addr().unwrap();
-        let mut queued = Vec::new();
-        while let Ok(conn) =
-            tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(silent_addr)).await
-        {
-            queued.push(conn.unwrap());
-        }
+        let (silent_addr, _silent, _queued) = silent_listener().await;
 
         let addrs = [refusing.local_addr().unwrap(), silent_addr];
         let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
