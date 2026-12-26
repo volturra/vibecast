@@ -33,10 +33,10 @@ use vibecast_sdk::{
 pub use dash::{extract_audio_from_inline_mpd, extract_audio_from_inline_mpd_with_policy};
 pub use relay::{local_address_for, normalize_ip, GuardedListener, MediaRelayServer};
 pub use vibecast_audio_common::{
-    build_artwork_http_client, collect_stderr, drain_capped, embedded_bar_inset,
+    build_artwork_http_client, collect_stderr, confine_http, drain_capped, embedded_bar_inset,
     format_ffmpeg_headers, prepare_square_artwork, prepare_square_artwork_checked,
     prepare_square_artwork_checked_with_client, prepare_square_artwork_with_policy,
-    strip_proxy_env, ArtworkHttpClient, ArtworkPrepOutcome,
+    strip_proxy_env, ArtworkHttpClient, ArtworkPrepOutcome, AUDIO_STREAM_DEMUXERS,
 };
 
 /// Default platform labels treated as remote-pull targets requiring relay
@@ -243,10 +243,6 @@ fn needs_relay_with_platforms<S: AsRef<str>>(
         &capabilities.platform,
         Platform::Other(label) if label.eq_ignore_ascii_case("dlna")
     );
-    let is_command = matches!(
-        &capabilities.platform,
-        Platform::Other(label) if label.eq_ignore_ascii_case("command")
-    );
 
     if let Ok(parsed) = url::Url::parse(url) {
         if is_remote_pull {
@@ -256,8 +252,6 @@ fn needs_relay_with_platforms<S: AsRef<str>>(
             if is_dlna && parsed.scheme() == "https" {
                 return true;
             }
-        } else if is_command && has_request_headers {
-            return true;
         }
     }
 
@@ -577,7 +571,17 @@ impl FfmpegAudioProcessor {
             cmd.args(["-protocol_whitelist", "file"]);
             cmd.args(["-format_whitelist", AUDIO_FILE_DEMUXERS]);
         } else {
-            cmd.args(["-protocol_whitelist", "http,tcp", "-rw_timeout", "15000000"]);
+            // Route any unrewritten plain HTTP reference back to the proxy, and
+            // disallow demuxers such as `rtsp` that open raw `tcp`.
+            confine_http(&mut cmd, ffmpeg_input);
+            cmd.args([
+                "-protocol_whitelist",
+                "http,tcp",
+                "-format_whitelist",
+                AUDIO_STREAM_DEMUXERS,
+                "-rw_timeout",
+                "15000000",
+            ]);
         }
         cmd.args(["-i", ffmpeg_input, "-map", "0:a:0", "-vn"]);
         cmd.args(profile.codec_args());
@@ -1172,8 +1176,7 @@ impl MediaProcessor for FfmpegAudioProcessor {
 
         // 3. If any non-DRM audio stream plays directly without relay, filter out
         // relay-requiring streams (and, for remote-pull sinks, manifest-extracted
-        // URLs) so the sink, which plays the first stream, never gets an
-        // unplayable URL.
+        // URLs) so that the sink does not try URLs it cannot play.
         let remote_pull = self.is_remote_pull(&ctx.capabilities);
         let is_live = media.stream_type == StreamType::Live;
         let is_compatible = |s: &PlaybackStream| {
@@ -1403,6 +1406,17 @@ mod tests {
             "audio/mp4",
             true,
             &sonos
+        ));
+        // Its loopback proxy adds the headers.
+        let command = PlayerCapabilities {
+            platform: Platform::Other("command".into()),
+            ..sonos.clone()
+        };
+        assert!(!needs_relay(
+            "https://cdn.example/song.m4a",
+            "audio/mp4",
+            true,
+            &command
         ));
 
         assert!(matches!(

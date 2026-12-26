@@ -12,19 +12,35 @@ use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
 use tokio::time::{timeout_at, Instant};
 use url::Url;
+use vibecast_audio_common::strip_host_brackets;
+use xot::{Node, Xot};
 
 use crate::airplay::{AirPlayProtocol, AirPlayTarget};
-use crate::state::normalize_ip;
-use crate::upnp::{direct_child_text, visit_elements_named};
+use crate::state::{normalize_ip, truncated, SinkError};
+use crate::upnp::{
+    direct_child_text, fetch_description, visit_elements_named, MEDIA_RENDERER_PREFIX,
+};
 
 pub const RAOP_SERVICE: &str = "_raop._tcp.local.";
 pub const AIRPLAY_SERVICE: &str = "_airplay._tcp.local.";
 pub const DLNA_SEARCH_TARGET: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
 pub const SONOS_SEARCH_TARGET: &str = "urn:schemas-upnp-org:device:ZonePlayer:1";
 
+const ZONE_PLAYER_PREFIX: &str = "urn:schemas-upnp-org:device:ZonePlayer:";
+
+/// How many AirPlay services one search keeps.
+const MAX_MDNS_SERVICES: usize = 512;
+/// How many of them may have one address: a bridge offers many speakers.
+const MAX_MDNS_SERVICES_PER_ADDRESS: usize = 64;
 const SSDP_MULTICAST_V4: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
 const MAX_SSDP_LOCATIONS: usize = 32;
-const MAX_DESC_BYTES: usize = 256 * 1024;
+/// So that one responder cannot use up the locations of all others.
+const MAX_SSDP_LOCATIONS_PER_HOST: usize = 4;
+/// The name of an AirPlay speaker that states none.
+const UNNAMED_SPEAKER: &str = "AirPlay speaker";
+/// The longest name or model of a device. The daemon's config takes 200 bytes, but
+/// only 128 for the sink id that is made from the name.
+const MAX_LABEL_BYTES: usize = 100;
 
 /// Individual mDNS advertisement (`_raop._tcp` or `_airplay._tcp`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,28 +54,34 @@ pub struct AirPlayService {
 }
 
 impl AirPlayService {
-    /// Stable hardware identity derived from TXT records or RAOP `<mac>@` prefix.
+    /// The identity of the speaker (see [`service_device_id`]).
     #[must_use]
     pub fn device_id(&self) -> String {
         service_device_id(&self.service_type, &self.instance, &self.properties)
     }
 
-    /// Best human-readable speaker name from TXT records or mDNS instance label.
+    /// The speaker's name from its TXT records, else from its mDNS instance label.
+    /// `None` if neither has a printable one.
     #[must_use]
-    pub fn display_name(&self) -> String {
-        if let Some(explicit) = self
-            .properties
-            .get("name")
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.properties.get("fn").filter(|s| !s.is_empty()))
+    pub fn display_name(&self) -> Option<String> {
+        let txt = |key: &str| self.properties.get(key).map(|s| label(s));
+        let named = |name: &String| !name.is_empty();
+        if let Some(name) = txt("name")
+            .filter(named)
+            .or_else(|| txt("fn").filter(named))
         {
-            return explicit.clone();
+            return Some(name);
         }
-        let label = self.instance.split('.').next().unwrap_or(&self.instance);
-        label
-            .split_once('@')
-            .map_or(label, |(_, rhs)| rhs)
-            .to_string()
+        let instance = self
+            .instance
+            .strip_suffix(&self.service_type)
+            .and_then(|label| label.strip_suffix('.'))
+            .unwrap_or(&self.instance);
+        let name = match instance.split_once('@') {
+            Some((_, name)) if self.service_type == RAOP_SERVICE => name,
+            _ => instance,
+        };
+        Some(label(name)).filter(named)
     }
 
     /// True if advertised by virtual bridges like `aircast` / `airupnp`.
@@ -71,6 +93,7 @@ impl AirPlayService {
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         let host = self.host.to_ascii_lowercase();
+        let host = host.strip_suffix(".local").unwrap_or(&host);
         model == "aircast" || model == "airupnp" || host.ends_with("-aircast")
     }
 }
@@ -96,20 +119,35 @@ impl DiscoveredAirPlayDevice {
                 .is_some_and(AirPlayService::bridge_generated)
     }
 
-    /// Convert to [`AirPlayTarget`] matching `airplay_discovery.py::to_target`.
-    pub fn to_target(&self) -> Result<AirPlayTarget, String> {
+    /// Convert to an [`AirPlayTarget`], preferring the AirPlay service to RAOP. TXT
+    /// records that only the RAOP service has are kept: `cliairplay` may choose RAOP.
+    pub fn to_target(&self) -> Result<AirPlayTarget, SinkError> {
         let (service, protocol) = match (&self.airplay, &self.raop) {
             (Some(ap), _) => (ap, AirPlayProtocol::Auto),
             (None, Some(raop)) => (raop, AirPlayProtocol::Raop),
-            (None, None) => return Err("discovered device contains no usable service".to_string()),
+            (None, None) => return Err("discovered device contains no usable service".into()),
         };
+        if let Some(raop) = self.raop.as_ref().filter(|raop| raop.port != service.port) {
+            // `cliairplay` takes one port only.
+            tracing::warn!(
+                name = %self.name,
+                port = service.port,
+                raop_port = raop.port,
+                "speaker has RAOP on another port; if it does not play, set protocol = \"raop\" \
+                 and the RAOP port"
+            );
+        }
+        let mut txt = service.properties.clone();
+        for (key, value) in self.raop.iter().flat_map(|raop| &raop.properties) {
+            txt.entry(key.clone()).or_insert_with(|| value.clone());
+        }
         Ok(AirPlayTarget {
             host: service.address.clone(),
             port: service.port,
             protocol,
             device_id: self.device_id.clone(),
             name: self.name.clone(),
-            txt: service.properties.clone(),
+            txt,
             ..AirPlayTarget::default()
         })
     }
@@ -125,7 +163,7 @@ pub struct DiscoveredDlnaDevice {
     pub manufacturer: Option<String>,
 }
 
-/// Discovered Sonos ZonePlayer (`urn:schemas-upnp-org:device:ZonePlayer:*`).
+/// Discovered Sonos speaker (see [`parse_sonos_zone_player`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredSonosDevice {
     pub host: String,
@@ -151,7 +189,8 @@ fn format_colon_mac(compact_upper: &str) -> String {
     out
 }
 
-/// Normalize AirPlay/RAOP identity matching `airplay_discovery.py::service_device_id`.
+/// The identity of an AirPlay/RAOP service: its `deviceid` TXT record or the MAC in a
+/// RAOP instance name, else `mdns:<instance>`. A MAC is returned as `AA:BB:CC:DD:EE:FF`.
 #[must_use]
 pub fn service_device_id(
     service_type: &str,
@@ -197,19 +236,32 @@ pub fn merge_services(services: Vec<AirPlayService>) -> Vec<DiscoveredAirPlayDev
             .entry(device_id.clone())
             .or_insert_with(|| DiscoveredAirPlayDevice {
                 device_id,
-                name: service.display_name(),
+                name: String::new(),
                 raop: None,
                 airplay: None,
             });
+        if let Some(other) = entry.raop.as_ref().or(entry.airplay.as_ref()) {
+            if other.address != service.address {
+                tracing::warn!(
+                    device_id = ?entry.device_id,
+                    first = %other.address,
+                    second = %service.address,
+                    "two addresses advertise the same AirPlay device id"
+                );
+            }
+        }
         if service.service_type == AIRPLAY_SERVICE {
-            entry.name = service.display_name();
             entry.airplay = Some(service);
         } else if service.service_type == RAOP_SERVICE {
-            if entry.name.is_empty() {
-                entry.name = service.display_name();
-            }
             entry.raop = Some(service);
         }
+    }
+    for device in devices.values_mut() {
+        device.name = [&device.airplay, &device.raop]
+            .into_iter()
+            .flatten()
+            .find_map(AirPlayService::display_name)
+            .unwrap_or_else(|| UNNAMED_SPEAKER.to_string());
     }
 
     let mut result: Vec<DiscoveredAirPlayDevice> = devices.into_values().collect();
@@ -221,12 +273,13 @@ pub fn merge_services(services: Vec<AirPlayService>) -> Vec<DiscoveredAirPlayDev
     result
 }
 
-/// Browse `_raop._tcp.local.` and `_airplay._tcp.local.` via mDNS on a blocking
-/// thread so synchronous `mdns-sd` operations never block Tokio workers.
+/// Browse `_raop._tcp.local.` and `_airplay._tcp.local.` via mDNS for `timeout` (at
+/// least 200 ms). Leaves out speakers without a private IPv4 address, and those of bridges
+/// unless `include_virtual`.
 pub async fn discover_airplay(
     timeout: Duration,
     include_virtual: bool,
-) -> Result<Vec<DiscoveredAirPlayDevice>, String> {
+) -> Result<Vec<DiscoveredAirPlayDevice>, SinkError> {
     tokio::task::spawn_blocking(move || discover_airplay_blocking(timeout, include_virtual))
         .await
         .map_err(|e| format!("AirPlay mDNS discovery task failed: {e}"))?
@@ -235,7 +288,7 @@ pub async fn discover_airplay(
 fn discover_airplay_blocking(
     timeout: Duration,
     include_virtual: bool,
-) -> Result<Vec<DiscoveredAirPlayDevice>, String> {
+) -> Result<Vec<DiscoveredAirPlayDevice>, SinkError> {
     let mdns = ServiceDaemon::new().map_err(|e| format!("failed starting mDNS browser: {e}"))?;
     let raop_rx = mdns
         .browse(RAOP_SERVICE)
@@ -244,27 +297,19 @@ fn discover_airplay_blocking(
         .browse(AIRPLAY_SERVICE)
         .map_err(|e| format!("failed browsing {AIRPLAY_SERVICE}: {e}"))?;
 
-    let mut found: HashMap<(String, String), AirPlayService> = HashMap::new();
+    let mut found: BTreeMap<(String, String), AirPlayService> = BTreeMap::new();
     let deadline = std::time::Instant::now() + timeout.max(Duration::from_millis(200));
 
-    loop {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
+    while std::time::Instant::now() < deadline {
         let mut progressed = false;
-        while let Ok(event) = raop_rx.try_recv() {
-            progressed = true;
-            handle_mdns_event(RAOP_SERVICE, event, &mut found);
-        }
-        while let Ok(event) = airplay_rx.try_recv() {
-            progressed = true;
-            handle_mdns_event(AIRPLAY_SERVICE, event, &mut found);
+        for (service_type, rx) in [(RAOP_SERVICE, &raop_rx), (AIRPLAY_SERVICE, &airplay_rx)] {
+            if let Ok(event) = rx.try_recv() {
+                progressed = true;
+                handle_mdns_event(service_type, event, &mut found);
+            }
         }
         if !progressed {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
             std::thread::sleep(remaining.min(Duration::from_millis(50)));
         }
     }
@@ -285,13 +330,14 @@ fn discover_airplay_blocking(
 fn handle_mdns_event(
     service_type: &str,
     event: ServiceEvent,
-    found: &mut HashMap<(String, String), AirPlayService>,
+    found: &mut BTreeMap<(String, String), AirPlayService>,
 ) {
     match event {
         ServiceEvent::ServiceResolved(info) => {
             let fullname = info.get_fullname().to_string();
             let host = info.get_hostname().trim_end_matches('.').to_string();
             let port = info.get_port();
+            let key = (service_type.to_string(), fullname.clone());
             if port == 0 {
                 return;
             }
@@ -299,29 +345,30 @@ fn handle_mdns_event(
             let address = info
                 .get_addresses_v4()
                 .into_iter()
-                .map(IpAddr::V4)
-                .chain(
-                    info.get_addresses()
-                        .iter()
-                        .map(|scoped| scoped.to_ip_addr()),
-                )
-                .find(|ip| !vibecast_sdk::is_restricted_ip(*ip, false))
+                .find(Ipv4Addr::is_private)
                 .map(|ip| ip.to_string());
             let Some(address) = address else {
                 return;
             };
+            let same_address = || found.values().filter(|s| s.address == address).count();
+            if !found.contains_key(&key)
+                && (found.len() >= MAX_MDNS_SERVICES
+                    || same_address() >= MAX_MDNS_SERVICES_PER_ADDRESS)
+            {
+                return;
+            }
 
             let mut properties = BTreeMap::new();
             for prop in info.get_properties().iter() {
-                properties.insert(prop.key().to_string(), prop.val_str().to_string());
+                properties.insert(printable(prop.key()), printable(prop.val_str()));
             }
 
             found.insert(
-                (service_type.to_string(), fullname.clone()),
+                key,
                 AirPlayService {
                     service_type: service_type.to_string(),
-                    instance: fullname,
-                    host,
+                    instance: printable(&fullname),
+                    host: printable(&host),
                     address,
                     port,
                     properties,
@@ -335,12 +382,27 @@ fn handle_mdns_event(
     }
 }
 
+/// `raw` without surrounding whitespace, and with spaces for control characters: these
+/// texts come from devices and end up in a terminal and in the config.
+fn printable(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn label(raw: &str) -> String {
+    truncated(printable(raw).trim(), MAX_LABEL_BYTES)
+        .trim_end()
+        .to_string()
+}
+
 async fn discover_ssdp_common<T>(
     search_target: &str,
     timeout: Duration,
     parse_fn: impl Fn(&str, &str, IpAddr) -> Option<(String, T)> + Send + Sync + 'static,
     name_fn: impl Fn(&T) -> &str,
-) -> Result<Vec<T>, String>
+) -> Result<Vec<T>, SinkError>
 where
     T: Send + 'static,
 {
@@ -351,7 +413,7 @@ where
     }
 
     let http = build_discovery_http_client()?;
-    let sem = Arc::new(Semaphore::new(4));
+    let sem = Arc::new(Semaphore::new(8));
     let parser = Arc::new(parse_fn);
 
     let mut tasks = Vec::with_capacity(by_loc.len());
@@ -361,8 +423,18 @@ where
         let parser = Arc::clone(&parser);
         tasks.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.ok()?;
-            let xml = fetch_bounded_text(&http, &location).await?;
-            parser(&xml, &location, sender_ip)
+            let xml = match fetch_description(&http, &location).await {
+                Ok(xml) => xml,
+                Err(err) => {
+                    tracing::debug!(from = %sender_ip, %err, "UPnP description fetch failed");
+                    return None;
+                }
+            };
+            let device = parser(&xml, &location, sender_ip);
+            if device.is_none() {
+                tracing::debug!(from = %sender_ip, "UPnP description names no such device");
+            }
+            device
         }));
     }
 
@@ -383,7 +455,7 @@ where
 }
 
 /// Discover DLNA MediaRenderers via SSDP multicast + bounded XML description fetch.
-pub async fn discover_dlna(timeout: Duration) -> Result<Vec<DiscoveredDlnaDevice>, String> {
+pub async fn discover_dlna(timeout: Duration) -> Result<Vec<DiscoveredDlnaDevice>, SinkError> {
     discover_ssdp_common(
         DLNA_SEARCH_TARGET,
         timeout,
@@ -394,7 +466,7 @@ pub async fn discover_dlna(timeout: Duration) -> Result<Vec<DiscoveredDlnaDevice
 }
 
 /// Discover Sonos ZonePlayers via SSDP multicast + bounded XML description fetch.
-pub async fn discover_sonos(timeout: Duration) -> Result<Vec<DiscoveredSonosDevice>, String> {
+pub async fn discover_sonos(timeout: Duration) -> Result<Vec<DiscoveredSonosDevice>, SinkError> {
     discover_ssdp_common(
         SONOS_SEARCH_TARGET,
         timeout,
@@ -413,27 +485,18 @@ pub async fn discover_sonos(timeout: Duration) -> Result<Vec<DiscoveredSonosDevi
     .await
 }
 
-fn build_discovery_http_client() -> Result<reqwest::Client, String> {
+fn build_discovery_http_client() -> Result<reqwest::Client, SinkError> {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()
-        .map_err(|e| format!("failed building SSDP HTTP client: {e}"))
+        .map_err(|e| format!("failed building SSDP HTTP client: {e}").into())
 }
 
-async fn fetch_bounded_text(http: &reqwest::Client, location: &str) -> Option<String> {
-    let resp = http.get(location).send().await.ok()?;
-    if resp.status() != reqwest::StatusCode::OK {
-        return None;
-    }
-    let bytes = vibecast_sdk::read_body_bounded(resp, MAX_DESC_BYTES)
-        .await
-        .ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// Strict SSRF gate matching `dlna_discovery.py::description_location`.
+/// Return `location`, normalized, if it is an `http` URL without credentials whose host is
+/// the literal address of `sender`, and that is a private or link-local IPv4 address other
+/// than the cloud metadata address.
 #[must_use]
 pub fn validate_description_location(location: &str, sender: IpAddr) -> Option<String> {
     let trimmed = location.trim();
@@ -441,45 +504,40 @@ pub fn validate_description_location(location: &str, sender: IpAddr) -> Option<S
     if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
-    let host_ip: IpAddr = parsed.host_str()?.trim_matches(['[', ']']).parse().ok()?;
+    let host_ip: IpAddr = strip_host_brackets(parsed.host_str()?).parse().ok()?;
     let host_ip = normalize_ip(host_ip);
     let sender = normalize_ip(sender);
 
     if host_ip != sender || !is_local_lan_ip(host_ip) {
         return None;
     }
-    Some(trimmed.to_string())
+    // As parsed: that escapes control characters.
+    Some(parsed.to_string())
 }
 
 fn is_local_lan_ip(ip: IpAddr) -> bool {
     if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
         return false;
     }
+    // The search is IPv4 only. 169.254/16 is allowed but for the cloud metadata address.
     match ip {
         IpAddr::V4(v4) => {
-            // Explicitly block cloud metadata link-local host 169.254.169.254 even inside 169.254/16.
-            if v4 == Ipv4Addr::new(169, 254, 169, 254) {
-                return false;
-            }
-            v4.is_private() || v4.is_link_local()
+            v4 != Ipv4Addr::new(169, 254, 169, 254) && (v4.is_private() || v4.is_link_local())
         }
-        IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            is_ula || is_link_local
-        }
+        IpAddr::V6(_) => false,
     }
 }
 
 async fn ssdp_search(
     search_target: &str,
     duration: Duration,
-) -> Result<Vec<(String, IpAddr)>, String> {
+) -> Result<Vec<(String, IpAddr)>, SinkError> {
     let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
         .await
         .map_err(|e| format!("failed binding SSDP UDP socket: {e}"))?;
-    let mx = duration.as_secs().clamp(1, 5);
+    // Devices wait up to MX seconds, at least 1, before they answer. A search of 2 s or
+    // more leaves time for the last ones.
+    let mx = duration.as_secs().saturating_sub(1).clamp(1, 5);
     let probe = format!(
         "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: {mx}\r\nST: {search_target}\r\n\r\n"
     );
@@ -502,8 +560,14 @@ async fn ssdp_search(
             continue;
         };
         if let Some(validated) = validate_description_location(&loc_raw, peer.ip()) {
+            let sender = normalize_ip(peer.ip());
+            let from_sender = hits.iter().filter(|(_, ip)| *ip == sender).count();
+            if from_sender >= MAX_SSDP_LOCATIONS_PER_HOST {
+                tracing::debug!(%sender, "ignoring further UPnP devices of this host");
+                continue;
+            }
             if seen_locs.insert(validated.clone()) {
-                hits.push((validated, normalize_ip(peer.ip())));
+                hits.push((validated, sender));
                 if hits.len() >= MAX_SSDP_LOCATIONS {
                     break;
                 }
@@ -532,74 +596,60 @@ fn parse_ssdp_location(packet: &str) -> Option<String> {
     None
 }
 
-/// Parse a UPnP device description XML document for `MediaRenderer` devices.
+/// The text of `name` in a device description, unless it is missing or empty.
+fn child_label(xot: &Xot, node: Node, name: &str) -> Option<String> {
+    direct_child_text(xot, node, name)
+        .map(|text| label(&text))
+        .filter(|text| !text.is_empty())
+}
+
+/// Parse a UPnP device description for the first device that is a `MediaRenderer`.
 #[must_use]
 pub fn parse_dlna_renderer(xml: &str, location: &str) -> Option<DiscoveredDlnaDevice> {
     visit_elements_named(xml, "device", |xot, node| {
         let kind = direct_child_text(xot, node, "deviceType").unwrap_or_default();
-        if !kind.starts_with("urn:schemas-upnp-org:device:MediaRenderer:") {
+        if !kind.trim().starts_with(MEDIA_RENDERER_PREFIX) {
             return None;
         }
-        let friendly = direct_child_text(xot, node, "friendlyName")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "DLNA renderer".to_string());
-        let truncated_name: String = friendly.trim().chars().take(80).collect();
-        let udn = direct_child_text(xot, node, "UDN")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let device_id = udn.unwrap_or_else(|| location.to_string());
-        let model_name = direct_child_text(xot, node, "modelName")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let manufacturer = direct_child_text(xot, node, "manufacturer")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let device_id = direct_child_text(xot, node, "UDN")
+            .map(|s| printable(&s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| location.to_string());
         Some(DiscoveredDlnaDevice {
             device_id,
-            name: truncated_name,
+            name: child_label(xot, node, "friendlyName")
+                .unwrap_or_else(|| "DLNA renderer".to_string()),
             description_url: location.to_string(),
-            model_name,
-            manufacturer,
+            model_name: child_label(xot, node, "modelName"),
+            manufacturer: child_label(xot, node, "manufacturer"),
         })
     })
 }
 
-/// Parse a Sonos UPnP device description XML document for `ZonePlayer` speakers.
+/// Parse a UPnP device description for the first device that is a `ZonePlayer` or whose
+/// manufacturer is Sonos.
 #[must_use]
 pub fn parse_sonos_zone_player(xml: &str, host: &str) -> Option<DiscoveredSonosDevice> {
     visit_elements_named(xml, "device", |xot, node| {
         let kind = direct_child_text(xot, node, "deviceType").unwrap_or_default();
         let manufacturer = direct_child_text(xot, node, "manufacturer").unwrap_or_default();
-        if !(kind.starts_with("urn:schemas-upnp-org:device:ZonePlayer:")
+        if !(kind.trim().starts_with(ZONE_PLAYER_PREFIX)
             || manufacturer.to_ascii_lowercase().contains("sonos"))
         {
             return None;
         }
-        let room_name = direct_child_text(xot, node, "roomName")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let friendly = direct_child_text(xot, node, "friendlyName")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let name = room_name
-            .clone()
-            .or(friendly)
-            .unwrap_or_else(|| format!("Sonos ({host})"))
-            .chars()
-            .take(80)
-            .collect();
-        let model_name = direct_child_text(xot, node, "modelName")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let udn = direct_child_text(xot, node, "UDN")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        let room_name = child_label(xot, node, "roomName");
         Some(DiscoveredSonosDevice {
             host: host.to_string(),
-            name,
+            name: room_name
+                .clone()
+                .or_else(|| child_label(xot, node, "friendlyName"))
+                .unwrap_or_else(|| format!("Sonos ({host})")),
             room_name,
-            model_name,
-            udn,
+            model_name: child_label(xot, node, "modelName"),
+            udn: direct_child_text(xot, node, "UDN")
+                .map(|s| printable(&s))
+                .unwrap_or_default(),
         })
     })
 }
@@ -631,7 +681,6 @@ mod tests {
         };
 
         let mut bridge_props = BTreeMap::new();
-        bridge_props.insert("am".into(), "AirCast".into());
         bridge_props.insert("deviceid".into(), "112233445566".into());
         let bridge = AirPlayService {
             service_type: AIRPLAY_SERVICE.into(),
@@ -744,5 +793,139 @@ mod tests {
         assert_eq!(sonos.room_name.as_deref(), Some("Office"));
         assert_eq!(sonos.model_name.as_deref(), Some("Sonos Era 100"));
         assert_eq!(sonos.udn, "uuid:RINCON_ABCDEF12345601400");
+    }
+
+    #[test]
+    fn labels_from_devices_are_short_and_printable() {
+        let long = "\u{4e00}".repeat(300);
+        let xml = format!(
+            "<device><deviceType> urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>\
+             <friendlyName>Den\u{9b}1\nTV</friendlyName><modelName>{long}</modelName></device>"
+        );
+        let dlna = parse_dlna_renderer(&xml, "http://192.168.1.40/d.xml").unwrap();
+        assert_eq!(dlna.name, "Den 1 TV");
+        assert_eq!(dlna.model_name.unwrap().len(), 99);
+    }
+
+    #[test]
+    fn a_speaker_with_both_services_keeps_the_records_of_each() {
+        let service = |service_type: &str, instance: &str, txt: &[(&str, &str)]| AirPlayService {
+            service_type: service_type.into(),
+            instance: format!("{instance}.{service_type}"),
+            host: "speaker.local".into(),
+            address: "192.168.1.50".into(),
+            port: 7000,
+            properties: txt
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let id = ("deviceid", "AA:BB:CC:DD:EE:FF");
+        let merged = merge_services(vec![
+            service(
+                RAOP_SERVICE,
+                "AABBCCDDEEFF@Den",
+                &[("et", "0,1"), ("am", "old")],
+            ),
+            service(AIRPLAY_SERVICE, "Studio@Home", &[id, ("am", "new")]),
+        ]);
+        assert_eq!(merged[0].name, "Studio@Home");
+        let txt = merged[0].to_target().unwrap().txt;
+        assert_eq!((txt["et"].as_str(), txt["am"].as_str()), ("0,1", "new"));
+    }
+
+    #[test]
+    fn a_name_keeps_its_dots() {
+        let service = AirPlayService {
+            service_type: RAOP_SERVICE.into(),
+            instance: "AABBCCDDEEFF@Living Room 2.0._raop._tcp.local.".into(),
+            host: "speaker.local".into(),
+            address: "192.168.1.50".into(),
+            port: 7000,
+            properties: BTreeMap::new(),
+        };
+        assert_eq!(merge_services(vec![service])[0].name, "Living Room 2.0");
+    }
+
+    #[test]
+    fn a_speaker_without_a_usable_name_gets_one() {
+        let service = |instance: &str, name: &str| AirPlayService {
+            service_type: RAOP_SERVICE.into(),
+            instance: format!("{instance}._raop._tcp.local."),
+            host: "speaker.local".into(),
+            address: "192.168.1.50".into(),
+            port: 7000,
+            properties: BTreeMap::from([("fn".to_string(), name.to_string())]),
+        };
+        let name = |service| merge_services(vec![service])[0].name.clone();
+        assert_eq!(name(service("AABBCCDDEEFF@", "")), UNNAMED_SPEAKER);
+        assert_eq!(name(service("AABBCCDDEEFF@", "\u{1}")), UNNAMED_SPEAKER);
+        assert_eq!(name(service("AABBCCDDEEFF@Den", "\u{1}")), "Den");
+    }
+
+    #[test]
+    fn mdns_answers_need_a_port_and_a_private_address() {
+        let add = |addresses: &str, port: u16, found: &mut BTreeMap<_, _>| {
+            let info = mdns_sd::ServiceInfo::new(
+                AIRPLAY_SERVICE,
+                "Den",
+                "speaker.local.",
+                addresses,
+                port,
+                &[("model", "One\nTwo")][..],
+            )
+            .unwrap();
+            let event = ServiceEvent::ServiceResolved(Box::new(info.as_resolved_service()));
+            handle_mdns_event(AIRPLAY_SERVICE, event, found);
+        };
+        let found = |addresses: &str, port: u16| {
+            let mut found = BTreeMap::new();
+            add(addresses, port, &mut found);
+            found
+        };
+        let speakers = found("fd00::5,192.168.1.50", 7000);
+        let speaker = speakers.values().next().unwrap();
+        assert_eq!(speaker.address, "192.168.1.50");
+        assert_eq!(speaker.properties["model"], "One Two");
+        assert!(found("192.168.1.50", 0).is_empty());
+        assert!(found("203.0.113.5", 7000).is_empty());
+        assert!(found("127.0.0.1", 7000).is_empty());
+
+        // Hosts that advertise any number of services neither fill the memory nor keep
+        // the others out.
+        for (count, address, listed) in [
+            (MAX_MDNS_SERVICES, "192.168.1.9", false),
+            (MAX_MDNS_SERVICES_PER_ADDRESS, "192.168.1.50", false),
+            (MAX_MDNS_SERVICES_PER_ADDRESS, "192.168.1.9", true),
+        ] {
+            let service = AirPlayService {
+                address: address.into(),
+                ..speaker.clone()
+            };
+            let mut many: BTreeMap<_, _> = (0..count)
+                .map(|i| ((String::new(), i.to_string()), service.clone()))
+                .collect();
+            add("192.168.1.50", 7000, &mut many);
+            assert_eq!(many.len() > count, listed, "{count} at {address}");
+        }
+
+        let mut speakers = speakers;
+        let name = speakers.keys().next().unwrap().1.clone();
+        let removed = ServiceEvent::ServiceRemoved(AIRPLAY_SERVICE.into(), name);
+        handle_mdns_event(AIRPLAY_SERVICE, removed, &mut speakers);
+        assert!(speakers.is_empty());
+    }
+
+    #[test]
+    fn the_location_is_read_from_the_headers_only() {
+        let answer = "HTTP/1.1 200 OK\r\nlocation : http://192.168.1.5/d.xml \r\n\r\n";
+        let location = parse_ssdp_location(answer);
+        assert_eq!(location.as_deref(), Some("http://192.168.1.5/d.xml"));
+        let body = "HTTP/1.1 200 OK\r\nST: x\r\n\r\nLOCATION: http://192.168.1.5/d.xml";
+        assert_eq!(parse_ssdp_location(body), None);
+        assert_eq!(
+            parse_ssdp_location("LOCATION: http://192.168.1.5/d.xml"),
+            None
+        );
     }
 }
