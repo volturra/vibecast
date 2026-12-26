@@ -7,38 +7,61 @@ streams (``cast.jsonl`` + ``http.jsonl``) can be merged and ordered by
 ``(ts_unix_ms, layer_rank, seq)`` (keeping ``cast``/``meta`` before ``http``).
 
 This deliberately records sensitive data (auth flows, license/manifest
-requests). The addons write mode ``0600`` output to a git-ignored path and
-never touch any logging framework.
+requests). The addons write mode ``0600`` output and never touch any logging
+framework.
 """
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import io
 import json
+import sys
 import zlib
 from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
 from typing import Any, TextIO
 
-from common import close_file_safely, ensure_private_dir, open_private_append
+from common import (
+    close_file_safely,
+    ensure_private_dir,
+    json_text,
+    open_private_append,
+    sanitize_console,
+)
 
 #: Response/request bodies larger than this are summarized, not stored inline.
 _MAX_BODY_SIZE = 256 * 1024
 
+# Finding the next one copies the rest of the body. Real bodies have one or a few.
+_MAX_GZIP_MEMBERS = 100
+
 #: Default upper bound on total serialized bytes held in ``SessionHttpRouter._ring``.
 DEFAULT_RING_MAX_BYTES = 16 * 1024 * 1024
 
-_TEXTUAL_HINTS = ("json", "xml", "javascript", "x-www-form-urlencoded")
+_TEXTUAL_HINTS = ("json", "xml", "mpegurl", "javascript", "x-www-form-urlencoded")
+
+
+# Responses of these types need not end, so they are not held back to be recorded.
+_STREAM_TYPES = frozenset(
+    {
+        "text/event-stream",
+        "application/json-seq",
+        "application/ndjson",
+        "application/stream+json",
+        "application/x-ndjson",
+    }
+)
 
 
 def _is_textual(content_type: str) -> bool:
     base = content_type.split(";")[0].strip().lower()
     if base.startswith("text/"):
-        return True
-    if base in ("application/dash+xml", "application/vnd.apple.mpegurl"):
         return True
     return any(hint in base for hint in _TEXTUAL_HINTS)
 
@@ -59,7 +82,7 @@ def _decode_body(raw: bytes | None, content_type: str) -> Any:
     if "json" in content_type.split(";")[0].strip().lower():
         try:
             return json.loads(text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             pass
     return text
 
@@ -71,12 +94,15 @@ def _zlib_decompress_bounded(
     *,
     multi_member: bool = False,
 ) -> tuple[bytes, bool]:
-    """Bounded zlib/gzip decompression, optionally iterating multi-member gzip streams."""
+    """Bounded zlib/gzip decompression, optionally iterating multi-member gzip streams.
+
+    Returns ``(data, truncated)``; a body that was cut off is truncated too.
+    """
     cap = limit + 1
     chunks: list[bytes] = []
     total = 0
     remaining = raw
-    while True:
+    for _member in range(_MAX_GZIP_MEMBERS):
         dec = zlib.decompressobj(wbits)
         part = dec.decompress(remaining, cap - total)
         if part:
@@ -92,7 +118,8 @@ def _zlib_decompress_bounded(
         if multi_member and dec.unused_data[:2] == b"\x1f\x8b":
             remaining = dec.unused_data
             continue
-        return b"".join(chunks)[:limit], False
+        return b"".join(chunks)[:limit], not dec.eof
+    return b"".join(chunks)[:limit], True
 
 
 def _decompress_single_bounded(raw: bytes, enc: str, limit: int) -> tuple[bytes, bool]:
@@ -124,10 +151,13 @@ def _decompress_single_bounded(raw: bytes, enc: str, limit: int) -> tuple[bytes,
         out = b"".join(chunks)
         return out[:limit], len(out) > limit or not dec.is_finished()
     if enc == "zstd":
-        import zstandard
+        # mitmproxy brings one of these two, depending on its version.
+        try:
+            from backports.zstd import ZstdFile as open_zstd
+        except ImportError:
+            from zstandard import open as open_zstd
 
-        dctx = zstandard.ZstdDecompressor()
-        with dctx.stream_reader(io.BytesIO(raw)) as reader:
+        with open_zstd(io.BytesIO(raw)) as reader:
             out = reader.read(cap)
         return out[:limit], len(out) > limit
     raise ValueError(f"unsupported content-encoding: {enc!r}")
@@ -161,57 +191,51 @@ def _read_body_for_log(msg: Any, content_type: str) -> Any:
     if hasattr(headers, "get"):
         content_encoding = str(headers.get("content-encoding", "")).strip()
     is_compressed = bool(content_encoding and content_encoding.lower() != "identity")
-    if hasattr(msg, "raw_content"):
-        raw = msg.raw_content
-        if not raw:
-            if getattr(msg, "stream", False):
-                cl = headers.get("content-length") if hasattr(headers, "get") else None
-                kind = "_truncated" if _is_textual(content_type) else "_binary"
-                entry: dict[str, Any] = {kind: True, "streamed": True, "content_type": content_type}
-                if cl is not None:
-                    entry["content_length"] = cl
-                return entry
-            return None
-        if not _is_textual(content_type):
-            return {"_binary": True, "content_type": content_type, "size": len(raw)}
-        if is_compressed:
-            if len(raw) > _MAX_BODY_SIZE:
-                return {
-                    "_truncated": True,
-                    "compressed": True,
-                    "size": len(raw),
-                    "content_type": content_type,
-                }
-            try:
-                decoded, truncated = _decompress_bounded(raw, content_encoding, _MAX_BODY_SIZE)
-            except Exception as exc:  # noqa: BLE001 — preserve flow metadata on corrupt encoding
-                return {
-                    "_decode_error": True,
-                    "content_encoding": content_encoding,
-                    "content_type": content_type,
-                    "size": len(raw),
-                    "error": type(exc).__name__,
-                }
-            if truncated:
-                return {
-                    "_truncated": True,
-                    "compressed": True,
-                    "size": len(decoded),
-                    "content_type": content_type,
-                    "preview": decoded[:2048].decode("utf-8", errors="replace"),
-                }
-            return _decode_body(decoded, content_type)
-        return _decode_body(raw, content_type)
-    try:
-        content = msg.get_content()
-    except ValueError as exc:
-        return {
-            "_decode_error": True,
-            "content_encoding": content_encoding,
-            "content_type": content_type,
-            "error": type(exc).__name__,
-        }
-    return _decode_body(content, content_type)
+    raw = msg.raw_content
+    if not raw:
+        if getattr(msg, "stream", False):
+            cl = headers.get("content-length") if hasattr(headers, "get") else None
+            kind = "_truncated" if _is_textual(content_type) else "_binary"
+            entry: dict[str, Any] = {kind: True, "streamed": True, "content_type": content_type}
+            if cl is not None:
+                entry["content_length"] = cl
+            return entry
+        return None
+    if not _is_textual(content_type):
+        return {"_binary": True, "content_type": content_type, "size": len(raw)}
+    if is_compressed:
+        if len(raw) > _MAX_BODY_SIZE:
+            return {
+                "_truncated": True,
+                "compressed": True,
+                "size": len(raw),
+                "content_type": content_type,
+            }
+        try:
+            decoded, truncated = _decompress_bounded(raw, content_encoding, _MAX_BODY_SIZE)
+        except Exception as exc:  # noqa: BLE001 — preserve flow metadata on corrupt encoding
+            return {
+                "_decode_error": True,
+                "content_encoding": content_encoding,
+                "content_type": content_type,
+                "size": len(raw),
+                "error": type(exc).__name__,
+            }
+        if truncated:
+            entry = {
+                "_truncated": True,
+                "compressed": True,
+                "size": len(decoded),
+                "content_type": content_type,
+            }
+            if len(decoded) < _MAX_BODY_SIZE and "," not in content_encoding:
+                # Cut off by the server, or of too many gzip members: record what there is.
+                entry["body"] = _decode_body(decoded, content_type)
+            else:
+                entry["preview"] = decoded[:2048].decode("utf-8", errors="replace")
+            return entry
+        return _decode_body(decoded, content_type)
+    return _decode_body(raw, content_type)
 
 
 def _extract_client_ip(flow: Any) -> str | None:
@@ -253,13 +277,51 @@ def _build_http_entry_tail(flow: Any) -> tuple[str, int, str | None]:
     }
     if client_ip is not None:
         body["client_ip"] = client_ip
-    serialized = json.dumps(body, ensure_ascii=False, default=str)
+    serialized = json_text(body)
     # Strip leading '{' so each sink prepends its own monotonic "seq".
     return serialized[1:], ts_ms, client_ip
 
 
+def build_master(addon: Any, wg_port: int, ignore_hosts: Iterable[str]) -> Any:
+    """Build a mitmproxy master in WireGuard mode that feeds its flows to ``addon``."""
+    from mitmproxy import options
+    from mitmproxy.tools.dump import DumpMaster
+
+    opts = options.Options(mode=[f"wireguard@{wg_port}"], ignore_hosts=list(ignore_hosts))
+    master = DumpMaster(opts, with_termlog=False, with_dumper=False)
+    master.options.update(stream_large_bodies="1m")
+    # Otherwise it exits without a reason, such as a port in use.
+    master.addons.get("errorcheck").repeat_errors_on_stderr = True
+    master.addons.add(addon)
+    return master
+
+
+async def run_master(master: Any) -> str | None:
+    """Run ``master`` until it stops. Returns the error that ended it, if any."""
+    try:
+        await master.run()
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:  # noqa: BLE001 — includes SystemExit from mitmproxy ErrorCheck
+        error = f"{type(exc).__name__}: {exc}"
+        print(f"error: mitmproxy exited: {error}", file=sys.stderr, flush=True)
+        return error
+    return None
+
+
 def _format_seq_line(seq: int, tail_json: str) -> str:
     return f'{{"seq": {seq}, {tail_json}\n'
+
+
+class _FlowHooks:
+    """The hooks that every recorder needs, apart from the recording."""
+
+    def responseheaders(self, flow: Any) -> None:
+        _stream_non_textual_headers(flow)
+
+    def websocket_message(self, flow: Any) -> None:
+        # Not recorded, and mitmproxy would keep each one until the connection ends.
+        flow.websocket.messages.clear()
 
 
 def _stream_non_textual_headers(flow: Any) -> None:
@@ -267,19 +329,36 @@ def _stream_non_textual_headers(flow: Any) -> None:
     if response is None:
         return
     ct = response.headers.get("content-type", "")
-    if ct and not _is_textual(ct):
+    if ct and (ct.split(";")[0].strip().lower() in _STREAM_TYPES or not _is_textual(ct)):
         response.stream = True
 
 
 def _print_http_flow(request: Any, response: Any) -> None:
-    path = request.path.split("?", 1)[0]
-    print(
-        f"  http  {request.method:<6} [{response.status_code}]  {request.pretty_host}{path}",
-        flush=True,
-    )
+    # Omit the path because it can hold access tokens and reach the system journal.
+    method = sanitize_console(request.method)
+    host = sanitize_console(request.pretty_host)
+    print(f"  http  {method:<6} [{response.status_code}]  {host}", flush=True)
 
 
-class HttpJsonl:
+def _reports_errors(hook: Callable[[Any, Any], None]) -> Callable[[Any, Any], None]:
+    """Print a hook's errors: mitmproxy only logs them, and its log is off."""
+
+    @functools.wraps(hook)
+    def wrapper(self: Any, flow: Any) -> None:
+        try:
+            hook(self, flow)
+        except Exception as exc:  # noqa: BLE001 — one flow must not end the recording
+            reason = f": {exc.strerror}" if isinstance(exc, OSError) else ""
+            print(
+                f"warning: HTTP flow not recorded: {type(exc).__name__}{reason}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    return wrapper
+
+
+class HttpJsonl(_FlowHooks):
     """Writes each completed HTTP flow to ``http.jsonl``."""
 
     def __init__(self, path: Path) -> None:
@@ -288,11 +367,11 @@ class HttpJsonl:
         self._seq = count(1)
 
     def done(self) -> None:
-        close_file_safely(self._file, str(self._path))
+        # mitmproxy calls this when it stops, and so does the capture tool.
+        if not self._file.closed:
+            close_file_safely(self._file, str(self._path))
 
-    def responseheaders(self, flow: Any) -> None:
-        _stream_non_textual_headers(flow)
-
+    @_reports_errors
     def response(self, flow: Any) -> None:
         response = getattr(flow, "response", None)
         if response is None:
@@ -321,15 +400,15 @@ class _RingEntry:
     size_bytes: int
 
 
-class SessionHttpRouter:
+class SessionHttpRouter(_FlowHooks):
     """mitmproxy addon that buffers recent flows and records only during active sessions.
 
     Whenever no attached sink matches a flow (no session open, or excluded by a
-    sink's ``client_ip`` filter), traffic passes through mitmproxy normally and
-    the addon keeps only a bounded in-memory ring buffer (capped by age, entry
-    count, and serialized byte size). When a Cast session opens and calls
-    :meth:`attach`, matching buffered entries are flushed and removed from the ring
-    so subsequent sessions never replay already-recorded flows.
+    sink's ``client_ip`` filter), traffic passes through mitmproxy normally. The addon
+    then keeps only a bounded in-memory ring buffer (capped by age, entry count, and
+    serialized byte size), or nothing while :meth:`set_buffering` is off. When a Cast
+    session opens and calls :meth:`attach`, matching buffered entries are flushed and
+    removed from the ring so subsequent sessions never replay already-recorded flows.
     """
 
     def __init__(
@@ -344,10 +423,19 @@ class SessionHttpRouter:
         self._ring: deque[_RingEntry] = deque()
         self._ring_bytes = 0
         self._sinks: dict[str, _SessionSink] = {}
+        self._buffering = True
 
     @property
     def ring_bytes(self) -> int:
         return self._ring_bytes
+
+    def set_buffering(self, enabled: bool) -> None:
+        """Set whether to buffer flows for a session that starts later. Off also drops
+        the buffered ones."""
+        self._buffering = enabled
+        if not enabled:
+            self._ring.clear()
+            self._ring_bytes = 0
 
     def _prune(self, now_ms: int) -> None:
         cutoff = now_ms - self._ring_ms
@@ -405,9 +493,7 @@ class SessionHttpRouter:
         close_file_safely(sink.file, str(sink.path))
         return sink.written
 
-    def responseheaders(self, flow: Any) -> None:
-        _stream_non_textual_headers(flow)
-
+    @_reports_errors
     def response(self, flow: Any) -> None:
         response = getattr(flow, "response", None)
         if response is None:
@@ -419,7 +505,12 @@ class SessionHttpRouter:
             for sink in list(self._sinks.values())
             if sink.client_ip is None or sink.client_ip == client_ip
         ]
-        can_buffer = self._max_buffered > 0 and self._ring_ms > 0 and self._max_bytes > 0
+        can_buffer = (
+            self._buffering
+            and self._max_buffered > 0
+            and self._ring_ms > 0
+            and self._max_bytes > 0
+        )
         if not matching_sinks and not can_buffer:
             return
 

@@ -91,7 +91,16 @@
       <top>153</top>
       <width>12</width>
       <height>12</height>
+      <texture colordiffuse="FF78909B">white.png</texture>
+    </control>
+    <!-- Shown over the grey dot while connected. -->
+    <control type="image" id="13">
+      <left>1462</left>
+      <top>153</top>
+      <width>12</width>
+      <height>12</height>
       <texture colordiffuse="FF49D397">white.png</texture>
+      <visible>false</visible>
     </control>
     <control type="label" id="10">
       <left>1488</left>

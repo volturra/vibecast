@@ -1,7 +1,8 @@
 """Developer capture tool for reverse-engineering Google Cast apps.
 
 Sits between Cast senders (phones) and genuine receivers (e.g. an Onn 4K Pro or
-NVIDIA Shield), relaying every CastV2 message and logging it to ``cast.jsonl``.
+NVIDIA Shield), relaying CastV2 messages and logging them to ``cast.jsonl``. It
+answers device auth itself.
 In parallel it runs mitmproxy (as a library, in WireGuard mode) so a rooted
 receiver's decrypted HTTP/HTTPS egress is logged to ``http.jsonl``.
 
@@ -31,22 +32,27 @@ import ipaddress
 import json
 import os
 import pwd
-import re
 import shutil
 import signal
 import ssl
 import subprocess
 import sys
-import tempfile
 import zlib
+from collections.abc import Callable
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
 from typing import Any
 
-from auth import ExternalAuthBundle, build_tls_server_ctx
+from auth import (
+    ExternalAuthBundle,
+    ManifestAuthBundle,
+    check_auth_options,
+    warn_if_permissive,
+)
 from common import (
     CONNECTION_NAMESPACE as CONNECTION,
+    DEFAULT_MODEL,
     DEFAULT_WG_ADDRESS,
     DEFAULT_WG_CLIENT_IP,
     DEFAULT_WG_DNS,
@@ -56,7 +62,11 @@ from common import (
     RECEIVER_NAMESPACE as RECEIVER,
     close_file_safely,
     ensure_private_dir,
+    json_text,
+    normalize_device_id,
     open_private_append,
+    parse_upstream_spec,
+    sanitize_console,
 )
 from daemon import (
     DEFAULT_IGNORE_HOSTS,
@@ -64,15 +74,15 @@ from daemon import (
     DaemonNotRunningError,
     SessionTracker,
     ShadowConfig,
+    check_spoof_keys,
     list_sessions,
     merge_session,
-    parse_upstream_spec,
     render_systemd_unit,
     rpc_call,
+    start_cast_server,
+    teardown_tasks,
+    wait_server_closed,
 )
-
-_CONSOLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-_RESERVED_SPOOF_KEYS = frozenset({"deviceId", "deviceModel", "friendlyName"})
 
 _PRIMITIVES: Any = None
 
@@ -114,13 +124,11 @@ def _expand_for_home(path: Path, home: Path | None) -> Path:
     raw = str(path)
     if home is not None and (raw == "~" or raw.startswith("~/")):
         return home / raw[2:] if raw.startswith("~/") else home
-    return path.expanduser()
+    # Absolute, because the service runs in another directory.
+    return path.expanduser().absolute()
 
 
-def _sanitize_console(text: str) -> str:
-    return _CONSOLE_CONTROL_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
-
-
+_UPSTREAM_CONNECT_SECONDS = 10.0
 _MAX_FALLBACK_DECOMPRESS_BYTES = 1024 * 1024
 _MAX_UNKNOWN_PROTO_FIELDS = 16
 _MAX_VARINT_BYTES = 10
@@ -146,6 +154,8 @@ def _inspect_raw_cast_protobuf(body: bytes) -> tuple[int | None, int | None, dic
     raw_proto_version: int | None = None
     raw_payload_type: int | None = None
     unknown_fields: dict[str, Any] = {}
+    # One limit for the whole frame, or many small compressed fields could fill the memory.
+    budget = _MAX_FALLBACK_DECOMPRESS_BYTES
     pos = 0
     end = len(body)
 
@@ -186,7 +196,9 @@ def _inspect_raw_cast_protobuf(body: bytes) -> tuple[int | None, int | None, dic
             val_bytes = body[pos : pos + length]
             pos += length
             if field_num >= 8 and len(unknown_fields) < _MAX_UNKNOWN_PROTO_FIELDS:
-                unknown_fields[str(field_num)] = _decode_fallback_binary(val_bytes)
+                value, inflated_len = _decode_fallback_binary(val_bytes, budget)
+                unknown_fields[str(field_num)] = value
+                budget -= inflated_len
         elif wire_type == 5:
             if pos + 4 > end:
                 break
@@ -199,17 +211,20 @@ def _inspect_raw_cast_protobuf(body: bytes) -> tuple[int | None, int | None, dic
     return raw_proto_version, raw_payload_type, unknown_fields
 
 
-def _decode_fallback_binary(raw: bytes) -> Any:
-    """Decode a non-deviceauth binary payload (e.g. CastV2 v3 compressed/UTF-8 JSON)."""
+def _decode_fallback_binary(
+    raw: bytes, limit: int = _MAX_FALLBACK_DECOMPRESS_BYTES
+) -> tuple[Any, int]:
+    """Decode a non-deviceauth binary payload (e.g. CastV2 v3 compressed/UTF-8 JSON).
+
+    Inflates at most ``limit`` bytes. Returns the value and the number of bytes inflated.
+    """
+    inflated_len = 0
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         pass
     else:
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return text
+        return _json_or_text(text), 0
 
     wbits: int | None = None
     if raw.startswith(b"\x1f\x8b"):
@@ -220,31 +235,33 @@ def _decode_fallback_binary(raw: bytes) -> Any:
     if wbits is not None:
         try:
             decomp = zlib.decompressobj(wbits=wbits)
-            inflated = decomp.decompress(raw, _MAX_FALLBACK_DECOMPRESS_BYTES + 1)
-            if (
-                len(inflated) <= _MAX_FALLBACK_DECOMPRESS_BYTES
-                and not decomp.unconsumed_tail
-                and decomp.eof
-            ):
-                tail = decomp.flush()
-                if len(inflated) + len(tail) <= _MAX_FALLBACK_DECOMPRESS_BYTES:
-                    text = (inflated + tail).decode("utf-8")
-                    try:
-                        return json.loads(text)
-                    except json.JSONDecodeError:
-                        return text
+            inflated = decomp.decompress(raw, limit + 1)
+            inflated_len = min(len(inflated), limit)
+            if len(inflated) <= limit and decomp.eof:
+                return _json_or_text(inflated.decode("utf-8")), inflated_len
         except (zlib.error, UnicodeDecodeError):
             pass
 
-    return {"_binary_len": len(raw), "_binary_hex_prefix": raw[:32].hex()}
+    return {"_binary_len": len(raw), "_binary_hex_prefix": raw[:32].hex()}, inflated_len
+
+
+def _json_or_text(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return text
 
 
 def _decode_cast_frame(msg: Any, raw_frame: bytes | None = None) -> tuple[str, Any]:
     vc = load_primitives()
     payload_type = "binary" if msg.payload_type == vc.PayloadType.BINARY else "string"
     payload = json.loads(vc.decode_payload_json(msg))
-    if payload is None and msg.payload_binary and msg.namespace != DEVICE_AUTH:
-        payload = _decode_fallback_binary(bytes(msg.payload_binary))
+    if (
+        (payload is None or payload_type == "binary")
+        and msg.payload_binary
+        and msg.namespace != DEVICE_AUTH
+    ):
+        payload, _inflated_len = _decode_fallback_binary(bytes(msg.payload_binary))
     if (
         payload is None
         and msg.namespace != DEVICE_AUTH
@@ -290,9 +307,9 @@ def _build_cast_entry(
 def _print_cast_frame(
     direction: str, namespace: str, payload: Any, *, shadow_name: str | None = None
 ) -> None:
-    ns = _sanitize_console(namespace.removeprefix("urn:x-cast:"))
-    label = _sanitize_console(_cast_label(payload))
-    prefix = f"{_sanitize_console(shadow_name):<12} " if shadow_name is not None else ""
+    ns = sanitize_console(namespace.removeprefix("urn:x-cast:"))
+    label = sanitize_console(_cast_label(payload))
+    prefix = f"{sanitize_console(shadow_name):<12} " if shadow_name is not None else ""
     print(f"  cast  {prefix}{direction:<16} {ns:<28} {label}", flush=True)
 
 
@@ -302,18 +319,16 @@ def _print_cast_frame(
 
 
 def _cast_label(payload: Any) -> str:
-    """A concise one-line label for a decoded Cast payload (console output)."""
+    """A concise one-line label for a decoded Cast payload (console output).
+
+    Omits payload content because it can hold access tokens and reach the system journal.
+    """
     if isinstance(payload, dict):
-        return (
-            payload.get("type")
-            or payload.get("responseType")
-            or payload.get("_decoded")
-            or ",".join(payload.keys())
-            or "{}"
-        )
-    if isinstance(payload, str):
-        return payload[:40]
-    return "" if payload is None else str(payload)
+        for key in ("type", "responseType", "_decoded"):
+            if isinstance(payload.get(key), str) and payload[key]:
+                return payload[key][:40]
+        return ",".join(payload)[:80] or "{}"
+    return "" if payload is None else f"({type(payload).__name__})"
 
 
 class CastLog:
@@ -335,7 +350,7 @@ class CastLog:
             "ts_unix_ms": int(now.timestamp() * 1000),
             **entry,
         }
-        self._file.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        self._file.write(json_text(record) + "\n")
 
     def meta(self, event: str, **fields: Any) -> None:
         self._write({"layer": "meta", "event": event, **fields})
@@ -351,11 +366,6 @@ class CastLog:
 # ---------------------------------------------------------------------------
 # TLS contexts
 # ---------------------------------------------------------------------------
-
-
-def build_server_ctx(bundle: Any) -> ssl.SSLContext:
-    """Server context presenting the active peer certificate to senders."""
-    return build_tls_server_ctx(bundle.peer_cert_pem(), bundle.peer_key_pem())
 
 
 def build_client_ctx() -> ssl.SSLContext:
@@ -382,7 +392,10 @@ async def _frames(reader: asyncio.StreamReader):
             return
         buf += chunk
         while True:
-            parsed = vc.try_parse_frame(bytes(buf))
+            # Pass one frame at a time: the call copies its whole argument. A frame that
+            # is still incomplete goes as its length prefix, whose size limit is checked.
+            end = 4 + int.from_bytes(buf[:4], "big")
+            parsed = vc.try_parse_frame(bytes(buf[: end if len(buf) >= end else 4]))
             if parsed is None:
                 break
             raw_frame = bytes(buf[: parsed.consumed])
@@ -394,7 +407,7 @@ def _parse_obj(payload_utf8: str) -> dict[str, Any] | None:
     """Parse a string payload as a JSON object, or None if it isn't one."""
     try:
         data = json.loads(payload_utf8)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -458,14 +471,25 @@ class CastProxy:
         if self._tracker is not None:
             self._tracker.meta(event, **fields)
         elif self._log is not None:
-            self._log.meta(event, **fields)
+            try:
+                self._log.meta(event, **fields)
+            except OSError as exc:
+                self._warn_not_recorded(exc)
+
+    def _warn_not_recorded(self, exc: Exception) -> None:
+        target = self._tracker.shadow.name if self._tracker is not None else self._upstream
+        print(
+            f"warning: Cast capture recording failed for {target}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def _record_cast(
         self, conn_id: int, direction: str, msg: Any, raw_frame: bytes | None = None
     ) -> None:
-        if self._tracker is not None:
-            payload_type, payload = _decode_cast_frame(msg, raw_frame=raw_frame)
-            try:
+        try:
+            if self._tracker is not None:
+                payload_type, payload = _decode_cast_frame(msg, raw_frame=raw_frame)
                 self._tracker.cast_record(
                     conn_id,
                     direction,
@@ -475,17 +499,13 @@ class CastProxy:
                     payload_type,
                     payload,
                 )
-            except OSError as exc:
-                print(
-                    f"warning: Cast capture recording failed for {self._tracker.shadow.name}: {exc}",
-                    file=sys.stderr,
-                    flush=True,
+                _print_cast_frame(
+                    direction, msg.namespace, payload, shadow_name=self._tracker.shadow.name
                 )
-            _print_cast_frame(
-                direction, msg.namespace, payload, shadow_name=self._tracker.shadow.name
-            )
-        elif self._log is not None:
-            self._log.cast(conn_id, direction, msg, raw_frame=raw_frame)
+            elif self._log is not None:
+                self._log.cast(conn_id, direction, msg, raw_frame=raw_frame)
+        except Exception as exc:  # noqa: BLE001 — a frame that cannot be recorded is still relayed
+            self._warn_not_recorded(exc)
 
     async def handle_sender(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -498,12 +518,13 @@ class CastProxy:
             self._meta("sender_connected", connection_id=conn_id, peer=peer)
         self._active_writers.add(writer)
         try:
-            up_reader, up_writer = await asyncio.open_connection(
-                self._upstream, self._upstream_port, ssl=self._client_ctx
-            )
-        except OSError as exc:
+            async with asyncio.timeout(_UPSTREAM_CONNECT_SECONDS):
+                up_reader, up_writer = await asyncio.open_connection(
+                    self._upstream, self._upstream_port, ssl=self._client_ctx
+                )
+        except OSError as exc:  # TimeoutError too
             self._active_writers.discard(writer)
-            self._meta("upstream_connect_failed", connection_id=conn_id, error=str(exc))
+            self._meta("upstream_connect_failed", connection_id=conn_id, error=str(exc) or "timed out")
             if self._tracker is not None:
                 self._tracker.on_disconnect(conn_id)
             writer.close()
@@ -572,10 +593,10 @@ class CastProxy:
                 # Answer device auth here (harvested signature or vibecast-signer); the
                 # real receiver's response binds *its* cert and can't be relayed.
                 self._record_cast(conn_id, "sender_to_proxy", msg, raw_frame=raw_frame)
-                if hasattr(self._bundle, "device_auth_reply_async"):
-                    reply = await self._bundle.device_auth_reply_async(msg, vc)
-                else:
-                    reply = self._bundle.device_auth_reply(msg)
+                ssl_object = writer.get_extra_info("ssl_object")
+                reply = await self._bundle.device_auth_reply(
+                    msg, ssl_object.context if ssl_object is not None else None, vc
+                )
                 if reply is None:
                     continue
                 self._record_cast(conn_id, "proxy_to_sender", reply)
@@ -626,7 +647,8 @@ class CastProxy:
         data.update(changes)
         self._meta("device_info_rewritten", connection_id=conn_id, changes=changes)
         print(
-            "  edit  DEVICE_INFO  " + ", ".join(f"{k}={v!r}" for k, v in changes.items()),
+            "  edit  DEVICE_INFO  "
+            + sanitize_console(", ".join(f"{k}={v!r}" for k, v in changes.items())),
             flush=True,
         )
         return _with_payload(msg, data)
@@ -656,7 +678,7 @@ class CastProxy:
         self._meta("app_availability_rewritten", connection_id=conn_id, changed=changed)
         print(
             "  edit  APP_AVAILABILITY  "
-            + ", ".join(f"{a}:{s}->APP_AVAILABLE" for a, s in changed.items()),
+            + sanitize_console(", ".join(f"{a}:{s}->APP_AVAILABLE" for a, s in changed.items())),
             flush=True,
         )
         return _with_payload(msg, data)
@@ -689,13 +711,18 @@ class Tunnel:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def is_up(self) -> bool:
-        """Whether the tunnel interface is present (read-only; may need root)."""
+    def is_up(self) -> bool | None:
+        """Whether the tunnel interface is present (read-only; may need root).
+
+        None if the device did not say, for example because it refused root.
+        """
         try:
             out = self._adb("shell", "su", "-c", "ip -o addr show").stdout
         except (OSError, subprocess.SubprocessError):
-            return False
-        return self.tunnel_ip in out
+            return None
+        if not out.strip():
+            return None  # Every device has a loopback address.
+        return self.tunnel_ip in (word.split("/", 1)[0] for word in out.split())
 
     def status_dict(self) -> dict[str, Any]:
         reachable = self.adb_available()
@@ -726,13 +753,12 @@ def report_tunnel(tunnel: Tunnel, host_ip: str, wg_port: int) -> None:
     if not tunnel.adb_available():
         print("  · adb not reachable; make sure you have enabled the tunnel.")
         return
-    if tunnel.is_up():
+    up = tunnel.is_up()
+    if up:
         print(f"  ✓ WireGuard tunnel '{tunnel.tunnel}' detected up.")
-    else:
-        print(
-            f"  · Tunnel '{tunnel.tunnel}' not detected up — HTTP will be recorded "
-            "once you enable it."
-        )
+        return
+    state = "could not be checked" if up is None else "not detected up"
+    print(f"  · Tunnel '{tunnel.tunnel}' {state} — HTTP is recorded only while it is on.")
 
 
 # ---------------------------------------------------------------------------
@@ -757,12 +783,7 @@ def parse_spoof_items(items: list[str]) -> dict[str, Any]:
 def _make_device_info(
     device_id: str, model: str, friendly_name: str, spoof: dict[str, Any]
 ) -> dict[str, Any]:
-    reserved = sorted(_RESERVED_SPOOF_KEYS.intersection(spoof))
-    if reserved:
-        raise ValueError(
-            f"--spoof cannot override reserved identity field(s): {', '.join(reserved)}; "
-            "use --device-id, --model, or --friendly-name instead"
-        )
+    check_spoof_keys(spoof)
     return {
         **spoof,
         "deviceId": device_id,
@@ -806,29 +827,6 @@ def load_or_create_device_id(path: Path) -> str:
     return device_id
 
 
-def build_master(
-    http_path: Path,
-    wg_port: int,
-    *,
-    ignore_hosts: tuple[str, ...] = DEFAULT_IGNORE_HOSTS,
-) -> tuple[Any, Any]:
-    from mitmproxy import options
-    from mitmproxy.tools.dump import DumpMaster
-
-    from mitm_addon import HttpJsonl
-
-    opts = options.Options(
-        mode=[f"wireguard@{wg_port}"],
-        ignore_hosts=list(ignore_hosts),
-    )
-    master = DumpMaster(opts, with_termlog=False, with_dumper=False)
-    if hasattr(master, "options") and hasattr(master.options, "update"):
-        master.options.update(stream_large_bodies="1m")
-    addon = HttpJsonl(http_path)
-    master.addons.add(addon)
-    return master, addon
-
-
 # ---------------------------------------------------------------------------
 # Daemon + CLI subcommands
 # ---------------------------------------------------------------------------
@@ -852,16 +850,26 @@ def _add_auth_args(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         help=(
-            "PEM private key for the /identity cert; if omitted, the key comes from "
-            "/identity and --auth-token-file is required"
+            "PEM private key for the /identity cert. Required for vibecast-signer; omit only "
+            "with --auth-token-file when the signer's /identity returns the key"
         ),
     )
     parser.add_argument(
         "--auth-token-file",
         type=Path,
         default=None,
-        help="Bearer token file path for vibecast-signer (e.g. /var/lib/cast-bridge/signer.token)",
+        help=(
+            "Bearer token file (e.g. /var/lib/cast-bridge/signer.token); needed if "
+            "vibecast-signer runs with --token-file"
+        ),
     )
+
+
+def _load_auth_bundle_or_exit(args: argparse.Namespace, vc: Any, *, allow_default_certs: bool):
+    try:
+        return _load_auth_bundle(args, vc, allow_default_certs=allow_default_certs)
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
 
 
 def _load_auth_bundle(
@@ -869,16 +877,13 @@ def _load_auth_bundle(
     vc: Any,
     *,
     allow_default_certs: bool,
-) -> tuple[Any, ssl.SSLContext, Path | None, str | None]:
+) -> tuple[Any, Callable[[], ssl.SSLContext], Path | None, str | None]:
     auth_url = getattr(args, "auth_url", None)
     auth_tls_key = getattr(args, "auth_tls_key", None)
     auth_token_file = getattr(args, "auth_token_file", None)
     certs_arg = getattr(args, "certs", None)
 
-    if auth_url is not None and certs_arg is not None:
-        raise ValueError("cannot specify both --certs and --auth-url")
-    if auth_url is None and (auth_tls_key is not None or auth_token_file is not None):
-        raise ValueError("--auth-tls-key and --auth-token-file require --auth-url")
+    check_auth_options(certs_arg, auth_url, auth_tls_key, auth_token_file)
 
     if auth_url is not None:
         tls_key = auth_tls_key.expanduser() if auth_tls_key is not None else None
@@ -896,15 +901,39 @@ def _load_auth_bundle(
         certs_path = default_certs_path()
     else:
         raise ValueError("must specify either --certs or --auth-url")
-    bundle = vc.CertBundle.load(str(certs_path))
-    ssl_ctx = build_server_ctx(bundle)
-    return bundle, ssl_ctx, certs_path, None
+    warn_if_permissive(certs_path, "certificate manifest")
+    manifest = ManifestAuthBundle(lambda: vc.CertBundle.load(str(certs_path)))
+    return manifest, manifest.server_ssl_ctx, certs_path, None
+
+
+def _protect_mitmproxy_keys() -> None:
+    """mitmproxy writes its WireGuard private keys with the process umask."""
+    os.umask(0o077)
+    with contextlib.suppress(OSError):
+        os.chmod(Path.home() / ".mitmproxy" / "wireguard.conf", 0o600)
+
+
+async def _wait_for_tunnel_report(
+    tunnel: Tunnel, host_ip: str, wg_port: int, stop: asyncio.Event
+) -> None:
+    report_task = asyncio.create_task(asyncio.to_thread(report_tunnel, tunnel, host_ip, wg_port))
+    stop_task = asyncio.create_task(stop.wait())
+    done, pending = await asyncio.wait(
+        {report_task, stop_task},
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    for t in pending:
+        t.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    if report_task in done:
+        report_task.result()
 
 
 async def _run_daemon(args: argparse.Namespace) -> None:
     vc = load_primitives()
     state_dir, socket_path, out_dir = _resolve_paths(args)
-    bundle, ssl_ctx, certs_path, auth_url = _load_auth_bundle(
+    bundle, ssl_ctx, certs_path, auth_url = _load_auth_bundle_or_exit(
         args, vc, allow_default_certs=True
     )
     tunnel = Tunnel(args.tunnel, args.tunnel_ip, args.adb_serial)
@@ -977,20 +1006,7 @@ async def _run_daemon(args: argparse.Namespace) -> None:
         )
         if not args.no_http and not stop.is_set():
             host_ip = args.local_ip or local_ip_towards("1.1.1.1")
-            report_task = asyncio.create_task(
-                asyncio.to_thread(report_tunnel, tunnel, host_ip, args.wg_port)
-            )
-            stop_task = asyncio.create_task(stop.wait())
-            done, pending = await asyncio.wait(
-                {report_task, stop_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            if report_task in done:
-                report_task.result()
+            await _wait_for_tunnel_report(tunnel, host_ip, args.wg_port, stop)
         if not stop.is_set():
             await stop.wait()
     except KeyboardInterrupt:
@@ -1025,6 +1041,57 @@ def _add_control_socket_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_daemon_args(parser: argparse.ArgumentParser) -> None:
+    """The options of ``daemon``, which ``systemd-unit`` puts into the unit."""
+    parser.add_argument(
+        "--certs",
+        type=Path,
+        default=None,
+        help="Certificate manifest JSON path (default: ~/.vibecast/certs.json)",
+    )
+    _add_auth_args(parser)
+    _add_control_socket_args(parser)
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Session output dir root (default: <state-dir>/captures)",
+    )
+    parser.add_argument("--wg-port", type=int, default=51820, help="mitmproxy WireGuard listen port")
+    parser.add_argument("--no-http", action="store_true", help="Cast-only; skip mitmproxy + WireGuard")
+    parser.add_argument(
+        "--ignore-host",
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="Additional mitmproxy ignore_hosts regex for TLS passthrough (repeatable)",
+    )
+    parser.add_argument(
+        "--no-default-ignore-hosts",
+        action="store_true",
+        help="Disable default pinned Google host passthrough regexes",
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=15.0,
+        help=(
+            "Seconds to keep a session open after its last sender left, after a STOP, or "
+            "after the device reported the end of the app (default: 15)"
+        ),
+    )
+    parser.add_argument(
+        "--ring-seconds",
+        type=float,
+        default=15.0,
+        help="Pre-session HTTP ring buffer window in seconds (default: 15)",
+    )
+    parser.add_argument("--tunnel", default="wg_mitm", help="WireGuard tunnel name on the device")
+    parser.add_argument("--tunnel-ip", default=DEFAULT_WG_CLIENT_IP, help="Tunnel interface IP (for up-detection)")
+    parser.add_argument("--local-ip", default=None, help="This host's LAN IP for the WireGuard banner")
+    parser.add_argument("--adb-serial", default=None, help="Target adb serial (multi-device hosts)")
+
+
 def _build_cli_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="capture.py",
@@ -1037,50 +1104,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
     # daemon
     pd = sub.add_parser("daemon", help="Run the persistent multi-target capture daemon")
-    pd.add_argument(
-        "--certs",
-        type=Path,
-        default=None,
-        help="Certificate manifest JSON path (default: ~/.vibecast/certs.json)",
-    )
-    _add_auth_args(pd)
-    _add_control_socket_args(pd)
-    pd.add_argument(
-        "--out",
-        type=Path,
-        default=None,
-        help="Session output dir root (default: <state-dir>/captures)",
-    )
-    pd.add_argument("--wg-port", type=int, default=51820, help="mitmproxy WireGuard listen port")
-    pd.add_argument("--no-http", action="store_true", help="Cast-only; skip mitmproxy + WireGuard")
-    pd.add_argument(
-        "--ignore-host",
-        action="append",
-        default=[],
-        metavar="REGEX",
-        help="Additional mitmproxy ignore_hosts regex for TLS passthrough (repeatable)",
-    )
-    pd.add_argument(
-        "--no-default-ignore-hosts",
-        action="store_true",
-        help="Disable default pinned Google host passthrough regexes",
-    )
-    pd.add_argument(
-        "--idle-timeout",
-        type=float,
-        default=15.0,
-        help="Seconds to keep a session open after sender disconnect (default: 15)",
-    )
-    pd.add_argument(
-        "--ring-seconds",
-        type=float,
-        default=15.0,
-        help="Pre-session HTTP ring buffer window in seconds (default: 15)",
-    )
-    pd.add_argument("--tunnel", default="wg_mitm", help="WireGuard tunnel name on the device")
-    pd.add_argument("--tunnel-ip", default="10.0.0.1", help="Tunnel interface IP (for up-detection)")
-    pd.add_argument("--local-ip", default=None, help="This host's LAN IP for the WireGuard banner")
-    pd.add_argument("--adb-serial", default=None, help="Target adb serial (multi-device hosts)")
+    _add_daemon_args(pd)
 
     # add
     pa = sub.add_parser("add", help="Add and immediately start shadowing a Cast target")
@@ -1096,7 +1120,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         default=None,
         help="Advertised Cast name (default: '<name> [capture]')",
     )
-    pa.add_argument("--model", default="SHIELD Android TV", help="Advertised Cast model")
+    pa.add_argument("--model", default=DEFAULT_MODEL, help="Advertised Cast model")
     pa.add_argument("--device-id", default=None, help="Stable device id (default: generated UUID)")
     pa.add_argument(
         "--spoof",
@@ -1195,7 +1219,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         default=DEFAULT_WG_ADDRESS,
         help=(
             "Client tunnel address (CIDR); if changed, pass its bare IP to "
-            "`add --http --wg-client-ip` "
+            "`add --http --wg-client-ip` and `daemon --tunnel-ip` "
             f"(default: {DEFAULT_WG_ADDRESS})"
         ),
     )
@@ -1203,64 +1227,17 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
     # systemd-unit
     psu = sub.add_parser("systemd-unit", help="Print or write a systemd unit for the daemon")
-    psu.add_argument(
-        "--certs",
-        type=Path,
-        default=None,
-        help="Certificate manifest JSON path (default: <home>/.vibecast/certs.json; uses --user's home when set)",
-    )
-    _add_auth_args(psu)
-    psu.add_argument(
-        "--state-dir",
-        type=Path,
-        default=None,
-        help="Daemon state directory (default: $VIBECAST_CAPTURE_STATE_DIR or ~/.vibecast/capture; uses --user's home when set)",
-    )
-    psu.add_argument("--out", type=Path, default=None, help="Session output dir root")
-    psu.add_argument(
-        "--socket",
-        type=Path,
-        default=None,
-        help="Daemon Unix control socket path (default: <state-dir>/capture.sock)",
-    )
-    psu.add_argument("--wg-port", type=int, default=51820, help="mitmproxy WireGuard listen port")
-    psu.add_argument("--no-http", action="store_true", help="Cast-only daemon unit")
-    psu.add_argument(
-        "--ignore-host",
-        action="append",
-        default=[],
-        metavar="REGEX",
-        help="Additional mitmproxy ignore_hosts regex for TLS passthrough (repeatable)",
-    )
-    psu.add_argument(
-        "--no-default-ignore-hosts",
-        action="store_true",
-        help="Disable default pinned Google host passthrough regexes",
-    )
-    psu.add_argument(
-        "--idle-timeout",
-        type=float,
-        default=None,
-        help=(
-            "Seconds to keep a session open after STOP or after the last session sender "
-            "disconnects (default: daemon's 15)"
-        ),
-    )
-    psu.add_argument(
-        "--ring-seconds",
-        type=float,
-        default=None,
-        help="Pre-session HTTP ring buffer window in seconds (default: daemon's 15)",
-    )
-    psu.add_argument("--local-ip", default=None, help="Host LAN IP for the WireGuard banner")
-    psu.add_argument("--tunnel", default=None, help="WireGuard tunnel name on the device")
-    psu.add_argument("--tunnel-ip", default=None, help="Tunnel interface IP (for up-detection)")
-    psu.add_argument("--adb-serial", default=None, help="Target adb serial (multi-device hosts)")
+    _add_daemon_args(psu)
+    # The unit leaves out what is not given, so that the daemon's defaults apply.
+    psu.set_defaults(idle_timeout=None, ring_seconds=None, tunnel=None, tunnel_ip=None)
     psu.add_argument("--uv-bin", default="uv", help="Path to uv executable (default: resolved uv)")
     psu.add_argument(
         "--user",
         default=None,
-        help="Service User= (default: current user, keeping HOME and ~/.mitmproxy aligned)",
+        help=(
+            "Service User= (default: current user, keeping HOME and ~/.mitmproxy aligned). "
+            "The defaults of --certs and --state-dir and a leading ~ then mean its home"
+        ),
     )
     psu.add_argument("--write", type=Path, default=None, help="Write unit file to this path")
 
@@ -1271,6 +1248,7 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
     cmd = args.command
     if cmd == "daemon":
         with contextlib.suppress(KeyboardInterrupt):
+            _protect_mitmproxy_keys()
             asyncio.run(_run_daemon(args))
         return
 
@@ -1365,6 +1343,8 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
                 print(f"  tunnel:   adb not reachable ({tunnel.get('tunnel')})")
             elif tunnel.get("up"):
                 print(f"  tunnel:   {tunnel.get('tunnel')} UP ({tunnel.get('tunnel_ip')})")
+            elif tunnel.get("up") is None:
+                print(f"  tunnel:   {tunnel.get('tunnel')} unknown (the check needs root on the device)")
             else:
                 print(f"  tunnel:   {tunnel.get('tunnel')} down (enable manually on device)")
         return
@@ -1405,7 +1385,11 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
         return
 
     if cmd == "export-device-bundle":
-        from device_bundle import DEFAULT_EXCLUDE_CIDRS, export_device_bundle
+        from device_bundle import (
+            DEFAULT_EXCLUDE_CIDRS,
+            endpoint_in_tunnel,
+            export_device_bundle,
+        )
 
         excludes = tuple(args.exclude_cidr) if args.exclude_cidr else DEFAULT_EXCLUDE_CIDRS
         try:
@@ -1422,21 +1406,27 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
         print(
             f"Exported device bundle:\n"
             f"  Magisk CA module: {result['magisk_zip']} ({result['cert_name']})\n"
-            f"  WireGuard config: {result['wg_conf']} (mode 0600)"
+            f"  WireGuard config: {result['wg_conf']} (mode 0600)\n"
+            "  Note: the tunnel carries only IPv4. On a network with IPv6, apps can bypass it."
         )
+        if endpoint_in_tunnel(args.endpoint, excludes):
+            print(
+                "  Warning: the tunnel also takes the traffic to the LAN of --endpoint, so "
+                "Cast stops working while it is on. Pass --exclude-cidr with your LAN subnet."
+            )
         client_ip = str(ipaddress.ip_interface(args.address.strip()).ip)
         if client_ip != DEFAULT_WG_CLIENT_IP:
             print(
-                f"  Note: pass --wg-client-ip {client_ip} to `add --http`; "
-                f"it defaults to {DEFAULT_WG_CLIENT_IP}."
+                f"  Note: pass --wg-client-ip {client_ip} to `add --http` and "
+                f"--tunnel-ip {client_ip} to `daemon`; both default to {DEFAULT_WG_CLIENT_IP}."
             )
         return
 
     if cmd == "systemd-unit":
-        if args.auth_url is not None and args.certs is not None:
-            sys.exit("error: cannot specify both --certs and --auth-url")
-        if args.auth_url is None and (args.auth_tls_key is not None or args.auth_token_file is not None):
-            sys.exit("error: --auth-tls-key and --auth-token-file require --auth-url")
+        try:
+            check_auth_options(args.certs, args.auth_url, args.auth_tls_key, args.auth_token_file)
+        except ValueError as exc:
+            sys.exit(f"error: {exc}")
         user = args.user or getpass.getuser()
         target_home: Path | None = None
         if args.user:
@@ -1460,9 +1450,11 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
                 )
         else:
             home_dir = Path.home()
-            state_dir = (args.state_dir or default_state_dir()).expanduser()
+            state_dir = _expand_for_home(args.state_dir or default_state_dir(), None)
             certs_path = (
-                None if args.auth_url is not None else (args.certs or default_certs_path()).expanduser()
+                None
+                if args.auth_url is not None
+                else _expand_for_home(args.certs or default_certs_path(), None)
             )
         auth_tls_key = (
             _expand_for_home(args.auth_tls_key, target_home) if args.auth_tls_key else None
@@ -1477,7 +1469,11 @@ def _handle_subcommand(args: argparse.Namespace) -> None:
         exec_bin: Path | None = None
         if args.uv_bin == "uv" and launcher.is_file() and os.access(launcher, os.X_OK):
             exec_bin = launcher
-        uv_bin = shutil.which(args.uv_bin) or args.uv_bin
+        found_uv = shutil.which(args.uv_bin)
+        # Absolute, because the service runs in another directory.
+        uv_bin = found_uv or args.uv_bin
+        if "/" in uv_bin:
+            uv_bin = str(Path(uv_bin).absolute())
         try:
             unit = render_systemd_unit(
                 capture_dir=capture_dir,
@@ -1540,13 +1536,18 @@ def parse_legacy_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--model",
-        default="SHIELD Android TV",
+        default=DEFAULT_MODEL,
         help="Device model shown to senders — mDNS 'md' AND DEVICE_INFO deviceModel. "
         "Set e.g. 'Chromecast' so apps that hide other models still discover it.",
     )
-    p.add_argument("--device-id", default=None, help="Stable device id (default: persisted)")
+    p.add_argument(
+        "--device-id",
+        default=None,
+        help="Stable device id (default: persisted in --out; two captures that run at once "
+        "need different ones)",
+    )
     p.add_argument("--tunnel", default="wg_mitm", help="WireGuard tunnel name on the device")
-    p.add_argument("--tunnel-ip", default="10.0.0.1", help="Tunnel interface IP (for up-detection)")
+    p.add_argument("--tunnel-ip", default=DEFAULT_WG_CLIENT_IP, help="Tunnel interface IP (for up-detection)")
     p.add_argument("--wg-port", type=int, default=51820, help="mitmproxy WireGuard listen port")
     p.add_argument("--adb-serial", default=None, help="Target adb serial (multi-device hosts)")
     p.add_argument("--local-ip", default=None, help="This host's LAN IP (default: auto-detected)")
@@ -1577,8 +1578,7 @@ def parse_legacy_args() -> argparse.Namespace:
 
 async def amain(args: argparse.Namespace) -> None:
     vc = load_primitives()
-    # The attached context is the one refresh() hot-swaps on signer rotation, so serve it.
-    bundle, ssl_ctx, _certs_path, _auth_url = _load_auth_bundle(
+    bundle, ssl_ctx, _certs_path, _auth_url = _load_auth_bundle_or_exit(
         args, vc, allow_default_certs=False
     )
 
@@ -1592,7 +1592,9 @@ async def amain(args: argparse.Namespace) -> None:
 
     host_ip = args.local_ip or local_ip_towards(args.upstream)
     friendly_name = args.friendly_name or args.upstream
-    device_id = args.device_id or load_or_create_device_id(args.out / "device_id")
+    device_id = normalize_device_id(
+        args.device_id or load_or_create_device_id(args.out / "device_id")
+    )
 
     cast_log.meta(
         "capture_start",
@@ -1601,11 +1603,6 @@ async def amain(args: argparse.Namespace) -> None:
         capture_http=not args.no_http,
         cert_digest=bundle.cert_digest_md5(),
     )
-
-    advertiser = vc.CastAdvertiser.start(
-        friendly_name, args.model, device_id, LISTEN_HOST, args.listen_port
-    )
-    print(f'mDNS: advertising "{friendly_name}" (model {args.model})')
 
     device_info = build_device_info(args, device_id, friendly_name)
     cast_log.meta("device_info_identity", identity=device_info)
@@ -1626,44 +1623,38 @@ async def amain(args: argparse.Namespace) -> None:
         available_apps,
         args.all_available,
     )
-    if callable(ssl_ctx):
-        ssl_provider = ssl_ctx
-
-        async def _dispatch_tls(
-            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-        ) -> None:
-            try:
-                await writer.start_tls(ssl_provider(), ssl_handshake_timeout=15.0)
-            except (OSError, ssl.SSLError, TimeoutError):
-                writer.close()
-                with contextlib.suppress(OSError, ssl.SSLError):
-                    await writer.wait_closed()
-                return
-            await proxy.handle_sender(reader, writer)
-
-        server = await asyncio.start_server(
-            _dispatch_tls, host=LISTEN_HOST, port=args.listen_port, ssl=None
-        )
-    else:
-        server = await asyncio.start_server(
-            proxy.handle_sender, host=LISTEN_HOST, port=args.listen_port, ssl=ssl_ctx
-        )
+    client_tasks: set[asyncio.Task[Any]] = set()
+    try:
+        server = await start_cast_server(proxy, ssl_ctx, args.listen_port, client_tasks)
+    except OSError as exc:
+        cast_log.close()
+        sys.exit(f"error: cannot listen on port {args.listen_port}: {exc}")
+    advertiser = vc.CastAdvertiser.start(
+        friendly_name, args.model, device_id, LISTEN_HOST, args.listen_port
+    )
+    print(f'mDNS: advertising "{friendly_name}" (model {args.model})')
 
     master: Any = None
     addon: Any = None
-    master_task: asyncio.Task[None] | None = None
-    if not args.no_http:
-        master, addon = build_master(http_path, args.wg_port)
-        master_task = asyncio.create_task(master.run())
-        report_tunnel(Tunnel(args.tunnel, args.tunnel_ip, args.adb_serial), host_ip, args.wg_port)
-
-    print(f'\nReady. Cast to "{friendly_name}" from your sender. Ctrl-C to stop.\n')
-
+    master_task: asyncio.Task[str | None] | None = None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
+    if not args.no_http:
+        from mitm_addon import HttpJsonl, build_master, run_master
+
+        addon = HttpJsonl(http_path)
+        master = build_master(addon, args.wg_port, DEFAULT_IGNORE_HOSTS)
+        master_task = asyncio.create_task(run_master(master))
+        master_task.add_done_callback(lambda _task: stop.set())
+        # In a thread: it waits for adb, and senders can connect already.
+        tunnel = Tunnel(args.tunnel, args.tunnel_ip, args.adb_serial)
+        await _wait_for_tunnel_report(tunnel, host_ip, args.wg_port, stop)
+
+    print(f'\nReady. Cast to "{friendly_name}" from your sender. Ctrl-C to stop.\n')
+
     try:
         await stop.wait()
     except KeyboardInterrupt:
@@ -1671,19 +1662,22 @@ async def amain(args: argparse.Namespace) -> None:
 
     print("\nShutting down…")
     server.close()
-    with contextlib.suppress(Exception):
-        await server.wait_closed()
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(proxy.close_clients(), timeout=3.0)
+    await teardown_tasks(list(client_tasks), "client")
+    await wait_server_closed(server, "Cast")
     if master is not None:
         master.shutdown()
     if master_task is not None:
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await master_task
+        await asyncio.wait({master_task}, timeout=5.0)
     if addon is not None:
         addon.done()
     advertiser.stop()
-    cast_log.meta("capture_end")
+    proxy._meta("capture_end")
     cast_log.close()
     print(f"Saved to {session_dir}")
+    if master_task is not None and master_task.done() and master_task.result():
+        sys.exit("error: HTTP capture failed; see the mitmproxy error above")
 
 
 def _subcommand_names() -> frozenset[str]:
@@ -1702,6 +1696,7 @@ def main() -> None:
         _handle_subcommand(args)
         return
     args = parse_legacy_args()
+    _protect_mitmproxy_keys()
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(amain(args))
 

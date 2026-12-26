@@ -35,6 +35,7 @@ jobs:
       android: ${{ steps.filter.outputs.android }}
       docker: ${{ steps.filter.outputs.docker }}
       kodi: ${{ steps.filter.outputs.kodi }}
+      tools: ${{ steps.filter.outputs.tools }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -47,8 +48,9 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
-              # A bridge test compares it with the wire protocol.
+              # A bridge test compares them with the wire protocol.
               - 'kodi/service.vibecast/service.py'
+              - 'kodi/service.vibecast/protocol.py'
               - 'rustfmt.toml'
               - 'rust-toolchain.toml'
               - '.config/nextest.toml'
@@ -66,6 +68,20 @@ jobs:
               - '.github/workflows/ci.yml'
             kodi:
               - 'kodi/**'
+              - '.github/workflows/ci.yml'
+            # The capture tool runs on bindings of these crates.
+            tools:
+              - 'tools/**'
+              - 'crates/vibecast-primitives-ffi/**'
+              - 'crates/vibecast-proto/**'
+              - 'crates/vibecast-security/**'
+              - 'crates/vibecast-discovery/**'
+              - 'crates/vibecast-net/**'
+              - 'vendor/**'
+              - 'rust-toolchain.toml'
+              - 'crates/uniffi-bindgen/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
               - '.github/workflows/ci.yml'
             docker:
               - 'Dockerfile'
@@ -200,6 +216,30 @@ jobs:
       - name: unit tests
         run: python3 -m unittest discover -s kodi/service.vibecast/tests
 
+  tools:
+    needs: changes
+    if: needs.changes.outputs.tools == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: rust-tools
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5 # v2.87.19
+        with:
+          tool: uv
+      - name: generate the bindings
+        run: tools/capture/regenerate-bindings.sh
+      - name: capture tests
+        working-directory: tools/capture
+        run: uv run --locked python -m unittest discover -s tests
+      - name: castreg tests
+        run: python3 -m unittest discover -s tools/castreg/tests
+
   docker-build:
     # Validates the from-source Dockerfile recipe (amd64, no push). Scoped to
     # Docker files only — the release image is assembled from prebuilt binaries
@@ -226,7 +266,7 @@ jobs:
   # a PR the way individually-required, path-filtered checks would.
   ci-success:
     if: always()
-    needs: [changes, fmt-clippy, test, msrv, deny, android, kodi, docker-build]
+    needs: [changes, fmt-clippy, test, msrv, deny, android, kodi, tools, docker-build]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any required job did not succeed

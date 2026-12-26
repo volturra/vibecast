@@ -134,7 +134,7 @@
           <default>auto</default>
           <constraints>
             <options>
-              <option label="30061">auto</option>
+              <option label="30088">auto</option>
               <option label="30081">L1</option>
               <option label="30082">L2</option>
               <option label="30083">L3</option>
@@ -149,7 +149,7 @@
           <default>auto</default>
           <constraints>
             <options>
-              <option label="30061">auto</option>
+              <option label="30088">auto</option>
               <option label="30084">1.4</option>
               <option label="30085">2.2</option>
               <option label="30086">none</option>

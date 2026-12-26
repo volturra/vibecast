@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import datetime
 import hashlib
 import http.client
@@ -137,6 +138,77 @@ class _MockSignerServer:
         self._thread.join(timeout=2.0)
 
 
+class TestManifestAuth(unittest.TestCase):
+    def test_certificate_follows_the_manifest(self) -> None:
+        def _bundle(cn: str) -> mock.Mock:
+            key, cert, _der = _make_key_and_cert(cn)
+            bundle = mock.Mock()
+            bundle.peer_cert_pem.return_value = cert
+            bundle.peer_key_pem.return_value = key
+            bundle.device_auth_reply.return_value = cn
+            return bundle
+
+        old, new = _bundle("old"), _bundle("new")
+        load = mock.Mock(return_value=old)
+        with mock.patch.object(auth.time, "time", return_value=0.0) as now:
+            manifest = auth.ManifestAuthBundle(load)
+            old_ctx = manifest.server_ssl_ctx()
+
+            load.side_effect = OSError("unreadable")
+            now.return_value = 700.0
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertIs(manifest.server_ssl_ctx(), old_ctx)
+
+            load.side_effect = None
+            load.return_value = new
+            now.return_value = 701.0
+            self.assertIs(manifest.server_ssl_ctx(), old_ctx)
+            now.return_value = 1400.0
+            new_ctx = manifest.server_ssl_ctx()
+            self.assertIsNot(new_ctx, old_ctx)
+
+            def reply(ctx: ssl.SSLContext) -> object:
+                return asyncio.run(manifest.device_auth_reply(None, ctx, None))
+
+            # A connection made with the old certificate needs the old signature.
+            self.assertEqual(reply(old_ctx), "old")
+            self.assertEqual(reply(new_ctx), "new")
+
+
+class TestAuthOptions(unittest.TestCase):
+    def test_a_wrong_combination_of_options_is_a_clean_error(self) -> None:
+        for argv in (
+            ["--auth-token-file", "t", "--certs", "c"],
+            ["--auth-url", "http://127.0.0.1:1", "--certs", "c"],
+            ["--auth-url", "http://10.0.30.2:1"],
+        ):
+            args = cap._build_cli_parser().parse_args(["daemon", *argv])
+            with self.assertRaisesRegex(SystemExit, "^error: "):
+                cap._load_auth_bundle_or_exit(args, mock.Mock(), allow_default_certs=True)
+
+    def test_a_manifest_that_others_can_read_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            certs = Path(tmp) / "certs.json"
+            certs.write_text("{}")
+            args = cap._build_cli_parser().parse_args(["daemon", "--certs", str(certs)])
+            for mode, warned in ((0o644, True), (0o600, False)):
+                certs.chmod(mode)
+                err = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(err),
+                    mock.patch.object(cap, "ManifestAuthBundle"),
+                ):
+                    cap._load_auth_bundle(args, mock.Mock(), allow_default_certs=True)
+                self.assertEqual("permissive" in err.getvalue(), warned)
+
+    def test_no_private_key_stays_behind_after_a_failed_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tempfile, "tempdir", tmp):
+            with mock.patch.object(auth.os, "fchmod", side_effect=[None, OSError(28, "full")]):
+                with self.assertRaises(OSError):
+                    auth.load_cert_chain_pem(mock.Mock(), b"cert", b"key")
+            self.assertEqual(os.listdir(tmp), [])
+
+
 class TestExternalAuth(unittest.TestCase):
     def test_normalize_loopback_base_url(self) -> None:
         self.assertEqual(
@@ -166,7 +238,6 @@ class TestExternalAuth(unittest.TestCase):
 
     def test_connect_sign_rotation_and_key_modes(self) -> None:
         key_pem, cert1_pem, cert1_der = _make_key_and_cert("cast-donor-1")
-        _key2, cert2_pem, cert2_der = _make_key_and_cert("cast-donor-2")
         # Pair cert2 with same key_pem to mirror real Cast donor rotation.
         now = datetime.datetime.now(datetime.UTC)
         priv_key = serialization.load_pem_private_key(key_pem, password=None)
@@ -204,8 +275,6 @@ class TestExternalAuth(unittest.TestCase):
                     signer.url, tls_key=key_file, token_file=tok_file
                 )
                 self.assertEqual(bundle.cert_digest_md5(), md5_1)
-                self.assertEqual(bundle.cert_sha256(), sha1)
-
                 ctx1 = bundle.server_ssl_ctx()
                 self.assertIsInstance(ctx1, ssl.SSLContext)
 
@@ -220,7 +289,7 @@ class TestExternalAuth(unittest.TestCase):
                     destination_id="receiver-0",
                     payload_binary=b"nonce-123",
                 )
-                reply = asyncio.run(bundle.device_auth_reply_async(challenge, fake_vc))
+                reply = asyncio.run(bundle.device_auth_reply(challenge, ctx1, fake_vc))
                 self.assertEqual(reply.source_id, "receiver-0")
                 self.assertEqual(reply.destination_id, "sender-0")
                 self.assertEqual(reply.namespace, "urn:x-cast:com.google.cast.tp.deviceauth")
@@ -232,13 +301,13 @@ class TestExternalAuth(unittest.TestCase):
                 signer.next_cert_pem = cert2_pem
                 signer.rotate_next_sign = True
                 with self.assertRaises(RuntimeError) as ctx_409:
-                    bundle.sign_challenge(b"nonce-456")
+                    bundle.sign_challenge(b"nonce-456", ctx1)
                 self.assertIn("409", str(ctx_409.exception))
-                self.assertEqual(bundle.cert_sha256(), sha2)
+                self.assertEqual(bundle.cert_digest_md5(), hashlib.md5(cert2_der).hexdigest())
                 ctx2 = bundle.server_ssl_ctx()
                 self.assertIsNot(ctx2, ctx1)
 
-                reply2 = bundle.sign_challenge(b"nonce-789")
+                reply2 = bundle.sign_challenge(b"nonce-789", ctx2)
                 self.assertEqual(reply2, b"signed:nonce-789")
                 self.assertEqual(signer.seen_sign_payloads[-1]["expected_tls_cert_sha256"], sha2)
             finally:
@@ -254,7 +323,7 @@ class TestExternalAuth(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     auth.ExternalAuthBundle.connect(signer_with_key.url)
                 b2 = auth.ExternalAuthBundle.connect(signer_with_key.url, token_file=tok2)
-                self.assertEqual(b2.cert_sha256(), sha1)
+                self.assertEqual(b2.cert_digest_md5(), md5_1)
             finally:
                 signer_with_key.stop()
 
@@ -293,7 +362,7 @@ class TestExternalAuth(unittest.TestCase):
                     bundle = auth.ExternalAuthBundle.connect(
                         f"http://localhost:{port}", tls_key=key_file, token_file=tok_file
                     )
-                self.assertEqual(bundle.peer_cert_pem(), cert_pem)
+                self.assertIsInstance(bundle.server_ssl_ctx(), ssl.SSLContext)
             finally:
                 signer.stop()
 
@@ -339,6 +408,33 @@ class TestExternalAuth(unittest.TestCase):
                 certs_path=Path("/var/lib/cast-bridge/certs.json"),
                 auth_url="http://127.0.0.1:8011",
             )
+
+    def test_new_connections_get_a_rotated_certificate(self) -> None:
+        old, new = object(), object()
+        with (
+            mock.patch.object(auth.time, "time", return_value=1000.0) as now,
+            mock.patch.object(auth.ExternalAuthBundle, "_fetch_identity") as fetch,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            fetch.return_value = auth._SignerIdentity(old, b"1", b"k")
+            bundle = auth.ExternalAuthBundle.connect("http://127.0.0.1:1")
+            fetch.return_value = auth._SignerIdentity(new, b"2", b"k")
+            self.assertIs(bundle.server_ssl_ctx(), old)
+            now.return_value += 60
+            self.assertIs(bundle.server_ssl_ctx(), new)
+            # A signer that is down leaves the certificate in use.
+            now.return_value += 60
+            fetch.side_effect = OSError("refused")
+            self.assertIs(bundle.server_ssl_ctx(), new)
+            # Each connection gets the signature for the certificate it was opened with.
+            for ctx, cert in ((old, b"1"), (new, b"2")):
+                with mock.patch.object(bundle, "_http_request") as request:
+                    request.return_value = (200, b'{"response_b64": "eA=="}')
+                    bundle.sign_challenge(b"c", ctx)
+                self.assertEqual(
+                    json.loads(request.call_args.args[2])["expected_tls_cert_sha256"],
+                    hashlib.sha256(cert).hexdigest(),
+                )
 
     def test_rotation_prevents_tls_session_resumption(self) -> None:
         key_pem, cert1_pem, cert1_der = _make_key_and_cert("cast-donor-1")
@@ -416,7 +512,7 @@ class TestExternalAuth(unittest.TestCase):
                             signer.next_cert_pem = cert2_pem
                             signer.rotate_next_sign = True
                             with self.assertRaises(RuntimeError):
-                                bundle.sign_challenge(b"rotate")
+                                bundle.sign_challenge(b"rotate", None)
                             peer2, _, reused = await asyncio.to_thread(_connect, sess)
                             return peer1, peer2, reused
                         finally:
@@ -429,6 +525,58 @@ class TestExternalAuth(unittest.TestCase):
                     self.assertFalse(reused)
                 finally:
                     signer.stop()
+
+
+class TestExternalAuthRefreshSerialization(unittest.TestCase):
+    def test_concurrent_refresh_is_serialized(self) -> None:
+        key_pem, cert1_pem, cert1_der = _make_key_and_cert("c1")
+        _, cert2_pem, cert2_der = _make_key_and_cert("c2")
+        ctx1 = mock.MagicMock()
+        id1 = auth._SignerIdentity(ssl_ctx=ctx1, cert_der=cert1_der, key_pem=key_pem)
+        id2 = auth._SignerIdentity(ssl_ctx=ctx1, cert_der=cert2_der, key_pem=key_pem)
+        bundle = object.__new__(auth.ExternalAuthBundle)
+        bundle._lock = threading.Lock()
+        bundle._refresh_lock = threading.Lock()
+        bundle._identities = (id1, id1)
+        bundle._checked_at = 0.0
+
+        entered = threading.Event()
+        release = threading.Event()
+        second_started = threading.Event()
+        active = 0
+        max_active = 0
+        calls = 0
+        count_lock = threading.Lock()
+
+        def fake_fetch() -> auth._SignerIdentity:
+            nonlocal active, max_active, calls
+            with count_lock:
+                calls += 1
+                my_call = calls
+                active += 1
+                max_active = max(max_active, active)
+            if my_call == 1:
+                entered.set()
+                release.wait(timeout=5)
+            else:
+                second_started.set()
+            with count_lock:
+                active -= 1
+            return id2
+
+        bundle._fetch_identity_with_retry = fake_fetch  # type: ignore[method-assign]
+        t1 = threading.Thread(target=bundle.refresh)
+        t2 = threading.Thread(target=bundle.refresh)
+        t1.start()
+        self.assertTrue(entered.wait(timeout=5))
+        t2.start()
+        self.assertFalse(second_started.wait(timeout=0.05))
+        release.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertTrue(second_started.is_set())
+        self.assertEqual(max_active, 1)
+        self.assertIs(bundle._identities[0], id2)
 
 
 if __name__ == "__main__":

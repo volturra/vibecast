@@ -21,6 +21,8 @@ cargo run -p uniffi-bindgen -- generate \
   --language python \
   --out-dir "$here/generated"
 
-# The generated module loads the native library from its own directory.
-cp "$target/debug/$lib" "$here/generated/"
+# The generated module loads the native library from its own directory. Replace the
+# file instead of writing into it: a running daemon has it mapped.
+cp "$target/debug/$lib" "$here/generated/$lib.new"
+mv -f "$here/generated/$lib.new" "$here/generated/$lib"
 echo "Wrote bindings + $lib to $here/generated/"

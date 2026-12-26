@@ -4,7 +4,9 @@ import base64
 import datetime
 import ipaddress
 import json
+import os
 import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -176,7 +178,7 @@ class TestDeviceBundle(unittest.TestCase):
 
     def test_cert_subject_hash_old_matches_openssl(self) -> None:
         cert_pem = _make_self_signed_cert()
-        computed = db.cert_subject_hash_old(cert_pem)
+        computed = db._parse_cert_and_hash(cert_pem)[0]
         proc = subprocess.run(
             ["openssl", "x509", "-subject_hash_old", "-noout"],
             input=cert_pem,
@@ -185,6 +187,140 @@ class TestDeviceBundle(unittest.TestCase):
         )
         expected = proc.stdout.decode("ascii").strip()
         self.assertEqual(computed, expected)
+
+    def test_removing_the_module_removes_only_its_own_user_ca(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "cacerts-added"
+            module = root / "module"
+            cert_name = db.build_magisk_ca_zip(_make_self_signed_cert(), root / "module.zip")
+            with zipfile.ZipFile(root / "module.zip") as zf:
+                zf.extractall(module)
+            script = (module / "uninstall.sh").read_text()
+            self.assertIn("/data/misc/user/0/cacerts-added/", script)
+            (module / "uninstall.sh").write_text(
+                script.replace("/data/misc/user/0/cacerts-added", str(store))
+            )
+            own = (module / "certs_der" / cert_name).read_bytes()
+            for installed, stays in ((own, False), (b"another CA", True)):
+                store.mkdir(exist_ok=True)
+                (store / cert_name).write_bytes(installed)
+                (store / "0badcafe.0").write_bytes(own)
+                subprocess.run(["sh", str(module / "uninstall.sh")], check=True)
+                self.assertEqual((store / cert_name).exists(), stays)
+                self.assertTrue((store / "0badcafe.0").exists())
+
+    def test_module_keeps_another_ca_with_the_same_subject(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            user_dir = root / "user"
+            store = user_dir / "cacerts-added"
+            module = root / "module"
+            cert_name = db.build_magisk_ca_zip(_make_self_signed_cert(), root / "module.zip")
+            with zipfile.ZipFile(root / "module.zip") as zf:
+                zf.extractall(module)
+            own = (module / "certs_der" / cert_name).read_bytes()
+            first, second = store / cert_name, store / f"{cert_name[:-2]}.1"
+            uninstall = module / "uninstall.sh"
+            uninstall.write_text(
+                uninstall.read_text().replace("/data/misc/user/0", str(user_dir))
+            )
+            script = (module / "post-fs-data.sh").read_text()
+            install = (
+                "chown() { :; }\nrestorecon() { :; }\n"
+                + script[: script.index("\ninstall_user_certs\n")]
+            )
+            install = install.replace("/data/misc/user/0", str(user_dir)).replace(
+                'MODDIR="${0%/*}"', f'MODDIR="{module}"'
+            )
+
+            def run_install() -> None:
+                subprocess.run(["sh", "-c", install + "\ninstall_user_certs"], check=True)
+
+            store.mkdir(parents=True)
+            first.write_bytes(b"another CA")
+            outside = root / "outside"
+            outside.write_bytes(b"")
+            (store / f"{second.name}.new").symlink_to(outside)
+            run_install()
+            run_install()
+            self.assertEqual(outside.read_bytes(), b"")
+            self.assertEqual(first.read_bytes(), b"another CA")
+            self.assertEqual(second.read_bytes(), own)
+            subprocess.run(["sh", str(uninstall)], check=True)
+            self.assertEqual([p.name for p in store.iterdir()], [cert_name])
+
+            # The other CA came later: Android must still find it.
+            first.write_bytes(own)
+            second.write_bytes(b"another CA")
+            subprocess.run(["sh", str(uninstall)], check=True)
+            self.assertEqual(first.read_bytes(), b"")
+            self.assertEqual(second.read_bytes(), b"another CA")
+
+    def test_stage_holds_the_stock_cas_and_the_one_of_the_module(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module, stage, stock = root / "module", root / "stage", root / "stock"
+            cert_name = db.build_magisk_ca_zip(_make_self_signed_cert(), root / "module.zip")
+            with zipfile.ZipFile(root / "module.zip") as zf:
+                zf.extractall(module)
+            stock.mkdir()
+            (stock / "11111111.0").write_bytes(b"stock")
+            script = (module / "service.sh").read_text()
+            script = (
+                script[: script.index("# Android looks for CAs")]
+                .replace("/data/adb/vibecast-cacerts", str(stage))
+                .replace("/apex/com.android.conscrypt", str(root / "apex"))
+                .replace("/system/etc/security/cacerts", str(stock))
+                .replace('MODDIR="${0%/*}"', f'MODDIR="{module}"')
+            )
+            run = "chown() { :; }\nchcon() { :; }\nmount() { :; }\n" + script + "\nstage_certs"
+
+            subprocess.run(["sh", "-c", run], check=True)
+            self.assertEqual({p.name for p in stage.iterdir()}, {"11111111.0", cert_name})
+            # A CA that the stock store no longer has goes, and one that changed is updated.
+            (stage / "22222222.0").write_bytes(b"gone")
+            (stage / cert_name).write_bytes(b"old")
+            subprocess.run(["sh", "-c", run], check=True)
+            self.assertEqual({p.name for p in stage.iterdir()}, {"11111111.0", cert_name})
+            self.assertEqual(
+                (stage / cert_name).read_bytes(), (module / "certs" / cert_name).read_bytes()
+            )
+            # Never write through a symlink.
+            target = root / "target"
+            shutil.move(stage, target)
+            stage.symlink_to(target)
+            (target / cert_name).write_bytes(b"old")
+            self.assertNotEqual(subprocess.run(["sh", "-c", run], check=False).returncode, 0)
+            self.assertEqual((target / cert_name).read_bytes(), b"old")
+
+    def test_installing_over_a_module_removes_its_ca(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "cacerts-added"
+            store.mkdir()
+            for name in ("modules", "modules_update"):
+                cert_name = db.build_magisk_ca_zip(_make_self_signed_cert(), root / "module.zip")
+                with zipfile.ZipFile(root / "module.zip") as zf:
+                    zf.extractall(root / name / "ca")
+            old = (root / "modules/ca/certs_der" / cert_name).read_bytes()
+            new = (root / "modules_update/ca/certs_der" / cert_name).read_bytes()
+            self.assertNotEqual(old, new)
+            (store / cert_name).write_bytes(old)
+            (store / f"{cert_name[:-2]}.1").write_bytes(b"another CA")
+            for script in (root / "modules_update/ca").glob("*.sh"):
+                script.write_text(
+                    script.read_text()
+                    .replace("/data/misc/user/0/cacerts-added", str(store))
+                    .replace("/data/adb/modules/", f"{root}/modules/")
+                )
+            subprocess.run(
+                ["sh", "-c", "set_perm_recursive() { :; }\n. \"$MODPATH/customize.sh\""],
+                env={**os.environ, "MODPATH": str(root / "modules_update/ca")},
+                check=True,
+            )
+            self.assertEqual((store / cert_name).read_bytes(), b"")
+            self.assertEqual((store / f"{cert_name[:-2]}.1").read_bytes(), b"another CA")
 
     def test_build_magisk_ca_zip_layout_hardening_and_shell_syntax(self) -> None:
         cert_pem = _make_self_signed_cert()
@@ -202,6 +338,7 @@ class TestDeviceBundle(unittest.TestCase):
                     "customize.sh",
                     "post-fs-data.sh",
                     "service.sh",
+                    "uninstall.sh",
                     f"certs/{cert_name}",
                     f"certs_der/{cert_name}",
                     f"system/etc/security/cacerts/{cert_name}",
@@ -233,13 +370,9 @@ class TestDeviceBundle(unittest.TestCase):
                 self.assertIn('STAGE="/data/adb/vibecast-cacerts"', service_sh)
                 self.assertNotIn("/data/local/tmp", service_sh)
                 self.assertIn("mode=0755,uid=0,gid=0", service_sh)
-                self.assertIn('[ ! -L "$STAGE" ]', service_sh)
                 self.assertIn('STAGE_META="/data/adb/vibecast-cacerts.source-apex"', service_sh)
                 self.assertNotIn('$STAGE/.source-apex', service_sh)
-                self.assertIn('cmp -s "$cert" "$STAGE/${cert##*/}"', service_sh)
-                self.assertIn("prune_stale_stage_certs", service_sh)
-                self.assertNotIn('rm -f "$STAGE"/*.0', service_sh)
-                # W4-SPEC-1: run the /proc sweep against this host's procfs; it must visit
+                # Run the /proc sweep against this host's procfs; it must visit
                 # live processes (procfs reports st_size 0 for every cmdline).
                 loop_start = service_sh.index("for pid_dir in /proc/[0-9]*")
                 loop_end = service_sh.index("\ndone\n", loop_start) + len("\ndone\n")
@@ -247,10 +380,9 @@ class TestDeviceBundle(unittest.TestCase):
                 visited = subprocess.run(
                     ["sh", "-c", sweep], capture_output=True, text=True, check=True
                 ).stdout.split()
-                self.assertIn("1", visited)
+                self.assertIn(str(os.getpid()), visited)
                 self.assertIn('${NS_ID#*[}', service_sh)
                 self.assertNotIn("tr -d '[]'", service_sh)
-                self.assertIn("stage_has_module_certs", service_sh)
                 self.assertLess(
                     service_sh.index("/apex/com.android.conscrypt@*/cacerts"),
                     service_sh.index('if [ -d "$APEX_DIR" ]'),
@@ -261,6 +393,7 @@ class TestDeviceBundle(unittest.TestCase):
                     "customize.sh",
                     "post-fs-data.sh",
                     "service.sh",
+                    "uninstall.sh",
                 ):
                     info = zf.getinfo(script)
                     mode = (info.external_attr >> 16) & 0o777
@@ -303,6 +436,9 @@ class TestDeviceBundle(unittest.TestCase):
                 db.export_device_bundle(mitm_dir, "invalid-endpoint", out_dir)
             self.assertFalse((out_dir / "vibecast-mitm-ca-magisk.zip").exists())
 
+            # mitmproxy leaves its private keys readable by others.
+            self.assertEqual((mitm_dir / "wireguard.conf").stat().st_mode & 0o777, 0o600)
+
             # Pre-existing symlink out_dir must be refused.
             sym_out = root / "sym_bundle"
             real_dir = root / "real_dir"
@@ -343,6 +479,42 @@ class TestDeviceBundle(unittest.TestCase):
             fresh_out = root / "fresh_bundle"
             db.export_device_bundle(mitm_dir, "10.0.30.21:51820", fresh_out)
             self.assertEqual(stat.S_IMODE(fresh_out.stat().st_mode), 0o700)
+
+
+class TestUninstallScriptSafety(unittest.TestCase):
+    def test_uninstall_skips_symlinks_and_non_numeric_suffixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mod_dir = root / "mod"
+            certs_dir = mod_dir / "certs_der"
+            user_dir = root / "data" / "misc" / "user" / "0"
+            user_cacerts = user_dir / "cacerts-added"
+            outside = root / "outside_secret"
+            certs_dir.mkdir(parents=True)
+            user_cacerts.mkdir(parents=True)
+
+            cert_bytes = b"public-der-ca-bytes"
+            (certs_dir / "deadbeef.0").write_bytes(cert_bytes)
+            outside.write_bytes(cert_bytes)
+            (user_cacerts / "deadbeef.0").symlink_to(outside)
+            (user_cacerts / "deadbeef.0.new").write_bytes(cert_bytes)
+            (user_cacerts / "deadbeef.1").write_bytes(cert_bytes)
+            (user_cacerts / "deadbeef.2").write_bytes(b"other-ca")
+
+            script = db._UNINSTALL_SH.replace("/data/misc/user/0", str(user_dir))
+            proc = subprocess.run(
+                ["sh", "-s", "--", str(mod_dir)],
+                input=script,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(outside.read_bytes(), cert_bytes)
+            self.assertEqual((user_cacerts / "deadbeef.0.new").read_bytes(), cert_bytes)
+            # Slot .1 matches and has slot .2 after it, so it is truncated to 0 bytes.
+            self.assertEqual((user_cacerts / "deadbeef.1").read_bytes(), b"")
+            self.assertEqual((user_cacerts / "deadbeef.2").read_bytes(), b"other-ca")
 
 
 if __name__ == "__main__":

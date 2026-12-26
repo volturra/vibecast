@@ -21,6 +21,7 @@ import socket
 import ssl
 import struct
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -32,35 +33,41 @@ from pathlib import Path
 from typing import Any, TextIO
 from uuid import uuid4
 
+from auth import check_auth_options, normalize_loopback_base_url
 from common import (
+    CONNECTION_NAMESPACE,
+    DEFAULT_MODEL,
     DEFAULT_WG_CLIENT_IP,
     DEVICE_AUTH_NAMESPACE,
     DISCOVERY_NAMESPACE,
     LISTEN_HOST,
+    MULTIZONE_NAMESPACE,
     RECEIVER_NAMESPACE,
     atomic_temp_file,
     atomic_write_private,
     close_file_safely,
     ensure_private_dir,
+    json_text,
+    normalize_device_id,
     open_private_append,
-    parse_host_port,
-    parse_upstream_spec,
     validate_upstream,
 )
-from mitm_addon import SessionHttpRouter
+from mitm_addon import SessionHttpRouter, build_master, run_master
 
 INFRA_NAMESPACES = frozenset(
     {
-        "urn:x-cast:com.google.cast.tp.connection",
+        CONNECTION_NAMESPACE,
         "urn:x-cast:com.google.cast.tp.heartbeat",
         DEVICE_AUTH_NAMESPACE,
         DISCOVERY_NAMESPACE,
+        MULTIZONE_NAMESPACE,
         RECEIVER_NAMESPACE,
     }
 )
 
 _RESERVED_SPOOF_KEYS = frozenset({"deviceId", "deviceModel", "friendlyName"})
 _MAX_META_JSON_BYTES = 64 * 1024
+_MAX_PRELAUNCH_BYTES = 4 * 1024 * 1024
 
 DEFAULT_IGNORE_HOSTS: tuple[str, ...] = (
     r"^clients[0-9]*\.google\.com:443$",
@@ -71,6 +78,16 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _APP_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_RPC_BYTES = 1024 * 1024
+
+
+def check_spoof_keys(spoof: dict[str, Any]) -> None:
+    """Raise ``ValueError`` if ``spoof`` has fields that have options of their own."""
+    reserved = sorted(_RESERVED_SPOOF_KEYS.intersection(spoof))
+    if reserved:
+        raise ValueError(
+            f"spoof cannot override reserved identity field(s): {', '.join(reserved)}; "
+            "use --device-id, --model, or --friendly-name instead"
+        )
 
 
 class DaemonNotRunningError(RuntimeError):
@@ -114,7 +131,7 @@ class ShadowConfig:
     upstream: str
     upstream_port: int = 8009
     friendly_name: str = ""
-    model: str = "SHIELD Android TV"
+    model: str = DEFAULT_MODEL
     device_id: str = field(default_factory=lambda: uuid4().hex)
     spoof: dict[str, Any] = field(default_factory=dict)
     available: list[str] = field(default_factory=list)
@@ -127,16 +144,10 @@ class ShadowConfig:
         self.upstream, self.upstream_port = validate_upstream(self.upstream, self.upstream_port)
         if not self.friendly_name:
             self.friendly_name = f"{self.name} [capture]"
-        if not self.device_id:
-            self.device_id = uuid4().hex
+        self.device_id = normalize_device_id(str(self.device_id or uuid4().hex))
         if not isinstance(self.spoof, dict):
             raise ValueError("spoof must be a dict")
-        reserved = sorted(_RESERVED_SPOOF_KEYS.intersection(self.spoof))
-        if reserved:
-            raise ValueError(
-                f"spoof cannot override reserved identity field(s): {', '.join(reserved)}; "
-                "use --device-id, --model, or --friendly-name instead"
-            )
+        check_spoof_keys(self.spoof)
         if not isinstance(self.available, list) or not all(
             isinstance(item, str) for item in self.available
         ):
@@ -190,7 +201,7 @@ class ShadowConfig:
             upstream=raw_upstream,
             upstream_port=raw_port,
             friendly_name=data.get("friendly_name") or "",
-            model=data.get("model") or "SHIELD Android TV",
+            model=data.get("model") or DEFAULT_MODEL,
             device_id=data.get("device_id") or uuid4().hex,
             spoof=dict(spoof),
             available=list(available),
@@ -256,6 +267,7 @@ def _index_jsonl(path: Path, source_idx: int) -> list[tuple[int, int, int, int, 
     if not path.is_file():
         return []
     entries: list[tuple[int, int, int, int, int]] = []
+    unreadable = 0
     with path.open("rb") as fh:
         while True:
             offset = fh.tell()
@@ -268,14 +280,21 @@ def _index_jsonl(path: Path, source_idx: int) -> list[tuple[int, int, int, int, 
             try:
                 obj = json.loads(text)
             except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
+                obj = None
             if not isinstance(obj, dict):
+                unreadable += 1
                 continue
             ts_ms = _safe_int(obj.get("ts_unix_ms", 0))
             layer_rank = 0 if obj.get("layer") in ("cast", "meta") else 1
             seq = _safe_int(obj.get("seq", 0))
             # Keep exact byte offset so readline() replays the original JSONL bytes.
             entries.append((ts_ms, layer_rank, seq, source_idx, offset))
+    if unreadable:
+        print(
+            f"warning: {path}: {unreadable} unreadable record(s) left out of the timeline",
+            file=sys.stderr,
+            flush=True,
+        )
     return entries
 
 
@@ -318,8 +337,10 @@ def _extract_app_trigger(
 ) -> tuple[str | None, bool, bool]:
     """Classify a Cast message for session lifecycle tracking.
 
-    Returns ``(app_id, is_launch, is_stop)``. Non-infrastructure namespaces always
-    return ``("", False, False)``.
+    Returns ``(app_id, is_launch, is_stop)``. ``app_id`` is the app that a LAUNCH asks
+    for, or that a receiver status shows as running while a sender is connected. It is
+    "" for a message on a namespace of an app, which does not say which app that is, and
+    None for all else, also for a STOP.
     """
     if namespace not in INFRA_NAMESPACES:
         return ("", False, False)
@@ -332,19 +353,42 @@ def _extract_app_trigger(
     if msg_type == "STOP":
         return (None, False, True)
     if msg_type == "RECEIVER_STATUS" and active_connections > 0:
-        status = payload.get("status")
-        if isinstance(status, dict):
-            apps = status.get("applications")
-            if isinstance(apps, list):
-                for app in apps:
-                    if not isinstance(app, dict):
-                        continue
-                    if app.get("isIdleScreen"):
-                        continue
-                    app_id = app.get("appId")
-                    if isinstance(app_id, str) and app_id:
-                        return (app_id, False, False)
+        app = _running_app(payload)
+        if app is not None:
+            return (app[0], False, False)
     return (None, False, False)
+
+
+def _running_app(payload: dict[str, Any]) -> tuple[str, Any] | None:
+    """Return the app id and Cast session id of the first app in a ``RECEIVER_STATUS``
+    that is not the idle screen, or None."""
+    status = payload.get("status")
+    apps = status.get("applications") if isinstance(status, dict) else None
+    for app in apps if isinstance(apps, list) else ():
+        if isinstance(app, dict) and not app.get("isIdleScreen"):
+            app_id = app.get("appId")
+            if isinstance(app_id, str) and app_id:
+                return app_id, app.get("sessionId")
+    return None
+
+
+def _is_launch_error(namespace: str, payload: Any) -> bool:
+    return (
+        namespace == RECEIVER_NAMESPACE
+        and isinstance(payload, dict)
+        and payload.get("type") == "LAUNCH_ERROR"
+    )
+
+
+def _shows_no_app(namespace: str, payload: Any) -> bool:
+    """Whether a Cast message is a receiver status without a running app."""
+    return (
+        namespace == RECEIVER_NAMESPACE
+        and isinstance(payload, dict)
+        and payload.get("type") == "RECEIVER_STATUS"
+        and isinstance(payload.get("status"), dict)
+        and _extract_app_trigger(namespace, payload, 1)[0] is None
+    )
 
 
 @dataclass
@@ -357,6 +401,13 @@ class _ActiveSession:
     cast_seq: Any = field(default_factory=lambda: count(1))
     cast_count: int = 0
     http_attached: bool = False
+    # The device reported this app as running, or its LAUNCH as failed. Until then, its
+    # status messages can still be about the time before the LAUNCH.
+    app_seen: bool = False
+    # The device then reported that no app runs, or that the LAUNCH failed.
+    app_ended: bool = False
+    # The device refused the LAUNCH. Traffic of an app is then not about this session.
+    launch_failed: bool = False
 
 
 class SessionTracker:
@@ -364,7 +415,8 @@ class SessionTracker:
 
     Infrastructure-only LAN probes (``CONNECT``, ``GET_STATUS``, ``PING``/``PONG``,
     ``GET_APP_AVAILABILITY``, ``DEVICE_AUTH``, ``DEVICE_INFO``) stay in a bounded
-    in-memory ring buffer and never create empty session directories.
+    in-memory ring buffer and never create empty session directories. A receiver status
+    opens a session only the first time that it shows a run of an app.
     """
 
     def __init__(
@@ -390,10 +442,14 @@ class SessionTracker:
         self._merge_executor = merge_executor
         self._rotation_times: deque[float] = deque()
         self._last_rotation_warn = 0.0
-        self._prelaunch: deque[dict[str, Any]] = deque()
+        # (ts_unix_ms, JSON text) of each record: decoded payloads take far more memory.
+        self._prelaunch: deque[tuple[int, str]] = deque()
+        self._prelaunch_bytes = 0
         self._connections: set[int] = set()
         self._session_conn_ids: set[int] = set()
         self._session: _ActiveSession | None = None
+        # The run of an app that the device reported last.
+        self._reported_app: tuple[str, Any] | None = None
         self._idle_handle: asyncio.TimerHandle | None = None
         self._merge_tasks: set[asyncio.Future[Any]] = set()
 
@@ -422,10 +478,12 @@ class SessionTracker:
     def _prune_prelaunch(self, now_ms: int) -> None:
         cutoff = now_ms - self._prelaunch_ms
         while self._prelaunch and (
-            int(self._prelaunch[0].get("ts_unix_ms", 0)) < cutoff
+            self._prelaunch[0][0] < cutoff
             or len(self._prelaunch) > self._prelaunch_max
+            or self._prelaunch_bytes > _MAX_PRELAUNCH_BYTES
         ):
-            self._prelaunch.popleft()
+            _ts_ms, text = self._prelaunch.popleft()
+            self._prelaunch_bytes -= len(text)
 
     def _cancel_idle(self) -> None:
         if self._idle_handle is not None:
@@ -445,13 +503,15 @@ class SessionTracker:
     def _buffer_record(self, record: dict[str, Any]) -> None:
         if self._prelaunch_max <= 0:
             return
-        self._prelaunch.append(record)
-        self._prune_prelaunch(int(record["ts_unix_ms"]))
+        text = json_text(record)
+        self._prelaunch.append((record["ts_unix_ms"], text))
+        self._prelaunch_bytes += len(text)
+        self._prune_prelaunch(record["ts_unix_ms"])
 
     def _write_to_session(self, sess: _ActiveSession, record: dict[str, Any]) -> None:
         out = dict(record)
         out["seq"] = next(sess.cast_seq)
-        sess.cast_file.write(json.dumps(out, ensure_ascii=False, default=str) + "\n")
+        sess.cast_file.write(json_text(out) + "\n")
         sess.cast_count += 1
 
     def _can_rotate(self) -> bool:
@@ -517,8 +577,8 @@ class SessionTracker:
             )
             now_ms = int(now.timestamp() * 1000)
             self._prune_prelaunch(now_ms)
-            for item in self._prelaunch:
-                self._write_to_session(sess, item)
+            for _ts_ms, text in self._prelaunch:
+                self._write_to_session(sess, json.loads(text))
             cast_fh.flush()
 
             if self.shadow.capture_http and self.http_router is not None:
@@ -543,6 +603,7 @@ class SessionTracker:
             raise
 
         self._prelaunch.clear()
+        self._prelaunch_bytes = 0
         self._session = sess
         self._session_conn_ids.clear()
         if conn_id is not None:
@@ -557,15 +618,18 @@ class SessionTracker:
             return self._open_session(app_id, conn_id=conn_id)
         except BaseException:
             self._buffer_record(record)
+            if record["namespace"] == RECEIVER_NAMESPACE:
+                # So that the next status of this run tries again.
+                self._reported_app = None
             raise
 
     def _finalize_session_files(self, directory: Path, meta: dict[str, Any]) -> None:
-        merge_session(directory)
         atomic_write_private(
             directory / "meta.json",
-            json.dumps(meta, indent=2, ensure_ascii=False).encode("utf-8"),
+            json_text(meta, indent=2).encode("utf-8"),
             0o600,
         )
+        merge_session(directory)
 
     def close_active(self) -> dict[str, Any] | None:
         """Close the active session (if any), detach HTTP, and merge timeline/meta.
@@ -643,7 +707,12 @@ class SessionTracker:
         self._connections.discard(conn_id)
         self._session_conn_ids.discard(conn_id)
         self.meta("sender_disconnected", connection_id=conn_id)
-        if self._session is not None and not self._session_conn_ids:
+        # A pending close keeps its time: other senders may come and go.
+        if (
+            self._session is not None
+            and not self._session_conn_ids
+            and self._idle_handle is None
+        ):
             self._schedule_idle_close()
 
     def meta(self, event: str, **fields: Any) -> None:
@@ -657,7 +726,14 @@ class SessionTracker:
             **fields,
         }
         if self._session is not None:
-            self._write_to_session(self._session, record)
+            try:
+                self._write_to_session(self._session, record)
+            except OSError as exc:
+                print(
+                    f"warning: Cast capture recording failed for {self.shadow.name}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         else:
             self._buffer_record(record)
 
@@ -689,42 +765,88 @@ class SessionTracker:
         app_id, is_launch, is_stop = _extract_app_trigger(
             namespace, payload, len(self._connections)
         )
+        seen_before = self._reported_app
+        if app_id and not is_launch:
+            self._reported_app = _running_app(payload)
+        elif _shows_no_app(namespace, payload):
+            self._reported_app = None
 
         if self._session is None:
-            if app_id is not None:
+            if app_id and not is_launch and self._reported_app == seen_before:
+                # Only a probe, for example, after the senders of the app have left.
+                self._buffer_record(record)
+            elif app_id is not None:
+                if not app_id and seen_before is not None:
+                    app_id = seen_before[0]
                 sess = self._open_or_buffer(app_id or "app", record, conn_id=conn_id)
+                sess.app_seen = bool(app_id) and not is_launch
                 self._write_to_session(sess, record)
             else:
                 self._buffer_record(record)
             return
 
-        if is_launch and app_id and app_id != self._session.app_id:
+        if (
+            app_id
+            and app_id != self._session.app_id
+            and (is_launch or self._session.app_seen)
+        ):
             if self._can_rotate():
                 self.close_active()
                 sess = self._open_or_buffer(app_id, record, conn_id=conn_id)
+                sess.app_seen = not is_launch
                 self._write_to_session(sess, record)
                 return
-            self._session_conn_ids.add(conn_id)
-            self._cancel_idle()
+            if is_launch:
+                self._session_conn_ids.add(conn_id)
+                self._session.app_ended = self._session.launch_failed = False
+                self._cancel_idle()
             self._write_to_session(self._session, record)
             return
 
         if self._session.app_id == "app" and app_id and app_id != "app":
             self._session.app_id = app_id
+        if not is_launch and app_id and app_id == self._session.app_id:
+            self._session.app_seen = True
+            self._session.launch_failed = False
+            if self._session.app_ended:
+                # The app runs again, for every sender: which one started it is unknown.
+                self._session.app_ended = False
+                self._session_conn_ids |= self._connections
+                self._cancel_idle()
+        elif is_launch:
+            self._session.app_seen = self._session.app_ended = False
+            self._session.launch_failed = False
 
-        self._write_to_session(self._session, record)
-        if is_stop:
-            # STOP ends the app for every sender.
+        launch_failed = not self._session.app_seen and _is_launch_error(namespace, payload)
+        if launch_failed:
+            # No status will ever name the app of this session.
+            self._session.app_seen = self._session.launch_failed = True
+
+        # Only the first report: later ones must not put the close off.
+        no_app = (
+            self._session.app_seen
+            and not self._session.app_ended
+            and (launch_failed or _shows_no_app(namespace, payload))
+        )
+        if no_app:
+            self._session.app_ended = True
+        if is_stop or no_app:
+            # The app ends for every sender.
             self._session_conn_ids.clear()
             self._schedule_idle_close()
-        elif direction == "sender_to_device" and (is_launch or app_id == ""):
+        elif direction == "sender_to_device" and (
+            is_launch or (app_id == "" and not self._session.launch_failed)
+        ):
             # Only a sender's LAUNCH or app-namespace traffic joins it to the session;
             # heartbeats, receiver status and device replies do not.
             self._session_conn_ids.add(conn_id)
+            self._session.app_ended = False
             self._cancel_idle()
+        # Last, because a full disk makes it fail.
+        self._write_to_session(self._session, record)
 
 
-async def _teardown_tasks(
+async def teardown_tasks(
     tasks: list[asyncio.Task[Any]],
     label: str,
     timeout: float = 3.0,
@@ -755,13 +877,55 @@ async def _teardown_tasks(
             )
 
 
-async def _wait_server_closed(server: asyncio.AbstractServer, label: str, timeout: float = 3.0) -> None:
+async def wait_server_closed(
+    server: asyncio.AbstractServer, label: str, timeout: float = 3.0
+) -> None:
     try:
         await asyncio.wait_for(server.wait_closed(), timeout=timeout)
     except TimeoutError:
         print(f"warning: timed out waiting for {label} server to close", file=sys.stderr, flush=True)
     except Exception as exc:  # noqa: BLE001 — keep tearing down remaining resources
         print(f"warning: {label} server close failed: {exc}", file=sys.stderr, flush=True)
+
+
+async def start_cast_server(
+    proxy: Any,
+    ssl_ctx: Callable[[], ssl.SSLContext] | None,
+    port: int,
+    client_tasks: set[asyncio.Task[Any]],
+) -> asyncio.Server:
+    """Accept senders for ``proxy``, tracking their tasks in ``client_tasks``.
+
+    ``ssl_ctx`` is called for each connection, because the certificate changes over time.
+    """
+
+    async def _serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        client_tasks.add(task)
+        try:
+            if ssl_ctx is not None:
+                # The first bytes of the handshake must wait for start_tls.
+                writer.transport.pause_reading()
+                try:
+                    # In a thread: it can read files or ask the signer.
+                    ctx = await asyncio.to_thread(ssl_ctx)
+                    await writer.start_tls(ctx, ssl_handshake_timeout=15.0)
+                except (OSError, ssl.SSLError, TimeoutError) as exc:
+                    peer = writer.get_extra_info("peername")
+                    print(
+                        f"warning: TLS handshake with {peer} failed: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    writer.close()
+                    with contextlib.suppress(OSError, ssl.SSLError):
+                        await writer.wait_closed()
+                    return
+            await proxy.handle_sender(reader, writer)
+        finally:
+            client_tasks.discard(task)
+
+    return await asyncio.start_server(_serve, host=LISTEN_HOST, port=port)
 
 
 class ShadowRuntime:
@@ -772,7 +936,7 @@ class ShadowRuntime:
         config: ShadowConfig,
         tracker: SessionTracker,
         proxy_factory: Callable[[ShadowConfig, SessionTracker], Any],
-        ssl_ctx: ssl.SSLContext | Callable[[], ssl.SSLContext] | None,
+        ssl_ctx: Callable[[], ssl.SSLContext] | None,
         advertiser_factory: Callable[[str, str, str, str, int], Any],
         *,
         effective_capture_http: bool = False,
@@ -790,47 +954,49 @@ class ShadowRuntime:
         self._stop_lock = asyncio.Lock()
         self.listen_port: int | None = None
 
-    async def _dispatch_client(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        task = asyncio.current_task()
-        if task is not None:
-            self._client_tasks.add(task)
-        try:
-            if callable(self._ssl_ctx):
-                try:
-                    await writer.start_tls(self._ssl_ctx(), ssl_handshake_timeout=15.0)
-                except (OSError, ssl.SSLError, TimeoutError):
-                    writer.close()
-                    with contextlib.suppress(OSError, ssl.SSLError):
-                        await writer.wait_closed()
-                    return
-            await self._proxy.handle_sender(reader, writer)
-        finally:
-            if task is not None:
-                self._client_tasks.discard(task)
-
     async def start(self) -> None:
         self._proxy = self._proxy_factory(self.config, self.tracker)
-        server = await asyncio.start_server(
-            self._dispatch_client,
-            host=LISTEN_HOST,
-            port=0,
-            ssl=None if callable(self._ssl_ctx) else self._ssl_ctx,
-        )
+        server = await start_cast_server(self._proxy, self._ssl_ctx, 0, self._client_tasks)
         sock = server.sockets[0]
         port = int(sock.getsockname()[1])
-        try:
-            advertiser = self._advertiser_factory(
+        # In a thread: it waits for the mDNS responder, and other shadows are relaying.
+        starting = asyncio.ensure_future(
+            asyncio.to_thread(
+                self._advertiser_factory,
                 self.config.friendly_name,
                 self.config.model,
                 self.config.device_id,
                 LISTEN_HOST,
                 port,
             )
+        )
+        try:
+            advertiser = await asyncio.shield(starting)
         except BaseException:
-            server.close()
-            await _wait_server_closed(server, f"shadow {self.config.name} rollback")
+            # If cancelled, the thread goes on, and must not leave an advertisement.
+            def _stop_late(fut: asyncio.Future[Any]) -> None:
+                if fut.cancelled() or fut.exception() is not None:
+                    return
+                with contextlib.suppress(Exception):
+                    fut.result().stop()
+
+            stopped = False
+            try:
+                with contextlib.suppress(Exception):
+                    advertiser = await asyncio.shield(starting)
+                    stopped = True
+                    await asyncio.to_thread(advertiser.stop)
+            except BaseException:
+                if not stopped:
+                    starting.add_done_callback(
+                        lambda fut: threading.Thread(
+                            target=_stop_late, args=(fut,), daemon=True
+                        ).start()
+                    )
+            finally:
+                server.close()
+                with contextlib.suppress(BaseException):
+                    await wait_server_closed(server, f"shadow {self.config.name} rollback")
             raise
         self._server = server
         self._advertiser = advertiser
@@ -839,15 +1005,15 @@ class ShadowRuntime:
     async def stop(self, *, wait_merges: bool = True) -> None:
         async with self._stop_lock:
             if self._advertiser is not None:
+                advertiser, self._advertiser = self._advertiser, None
                 try:
-                    self._advertiser.stop()
+                    await asyncio.to_thread(advertiser.stop)
                 except Exception as exc:  # noqa: BLE001 — keep tearing down remaining resources
                     print(
                         f"warning: advertiser stop failed for {self.config.name}: {exc}",
                         file=sys.stderr,
                         flush=True,
                     )
-                self._advertiser = None
             if self._server is not None:
                 self._server.close()
             if self._proxy is not None and hasattr(self._proxy, "close_clients"):
@@ -865,9 +1031,9 @@ class ShadowRuntime:
                         file=sys.stderr,
                         flush=True,
                     )
-            await _teardown_tasks(list(self._client_tasks), f"shadow {self.config.name} client")
+            await teardown_tasks(list(self._client_tasks), f"shadow {self.config.name} client")
             if self._server is not None:
-                await _wait_server_closed(self._server, f"shadow {self.config.name}")
+                await wait_server_closed(self._server, f"shadow {self.config.name}")
                 self._server = None
             self.tracker.close_active()
         if wait_merges:
@@ -928,7 +1094,7 @@ class CaptureDaemon:
         certs_path: Path | None = None,
         auth_url: str | None = None,
         proxy_factory: Callable[[ShadowConfig, SessionTracker], Any],
-        ssl_ctx: ssl.SSLContext | Callable[[], ssl.SSLContext] | None,
+        ssl_ctx: Callable[[], ssl.SSLContext] | None,
         advertiser_factory: Callable[[str, str, str, str, int], Any],
         wg_port: int = 51820,
         no_http: bool = False,
@@ -989,10 +1155,7 @@ class CaptureDaemon:
 
     def _acquire_instance_lock(self) -> None:
         lock_path = self.state_dir / "daemon.lock"
-        flags = os.O_CREAT | os.O_RDWR
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(lock_path, flags, 0o600)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1013,19 +1176,36 @@ class CaptureDaemon:
             with contextlib.suppress(OSError):
                 os.close(fd)
 
+    def _claim_socket_path(self) -> None:
+        """Remove the socket that a daemon left behind, unless one still listens on it:
+        with another state directory, it does not hold our instance lock."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1.0)
+            try:
+                probe.connect(str(self.socket_path))
+            except (FileNotFoundError, ConnectionRefusedError):
+                self.socket_path.unlink(missing_ok=True)
+                return
+        raise RuntimeError(f"another daemon listens on {self.socket_path}")
+
+    def _update_buffering(self) -> None:
+        self.http_router.set_buffering(any(cfg.capture_http for cfg in self._configs.values()))
+
     async def _run_master(self, master: Any, ready: asyncio.Event | None = None) -> None:
         try:
-            await master.run()
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:  # noqa: BLE001 — includes SystemExit from mitmproxy ErrorCheck
-            self._master_error = f"{type(exc).__name__}: {exc}"
-            print(f"error: mitmproxy exited: {self._master_error}", file=sys.stderr, flush=True)
+            self._master_error = await run_master(master)
         finally:
             if ready is not None:
                 ready.set()
 
     def _validate_loaded_configs(self) -> None:
+        if len({cfg.device_id for cfg in self._configs.values()}) < len(self._configs):
+            print(
+                f"warning: two shadows in {self.state_dir} have the same device id; "
+                "senders see only one of them",
+                file=sys.stderr,
+                flush=True,
+            )
         if self.no_http:
             return
         http_shadows = [name for name, cfg in sorted(self._configs.items()) if cfg.capture_http]
@@ -1058,7 +1238,7 @@ class CaptureDaemon:
         self._acquire_instance_lock()
 
         try:
-            self.socket_path.unlink(missing_ok=True)
+            self._claim_socket_path()
 
             self._started_at = time.monotonic()
             self._master_error = None
@@ -1068,9 +1248,12 @@ class CaptureDaemon:
                 )
             self._configs = self.store.load()
             self._validate_loaded_configs()
+            self._update_buffering()
             for cfg in self._configs.values():
                 await self._start_runtime(cfg)
 
+            # Again: another daemon can have started meanwhile.
+            self._claim_socket_path()
             prev_umask = os.umask(0o077)
             try:
                 self._rpc_server = await asyncio.start_unix_server(
@@ -1084,18 +1267,8 @@ class CaptureDaemon:
             os.chmod(self.socket_path, 0o600)
 
             if start_mitm and not self.no_http:
-                from mitmproxy import options
-                from mitmproxy.tools.dump import DumpMaster
-
-                opts = options.Options(
-                    mode=[f"wireguard@{self.wg_port}"],
-                    ignore_hosts=list(self.ignore_hosts),
-                )
                 ready = asyncio.Event()
-                master = DumpMaster(opts, with_termlog=False, with_dumper=False)
-                if hasattr(master, "options") and hasattr(master.options, "update"):
-                    master.options.update(stream_large_bodies="1m")
-                master.addons.add(self.http_router)
+                master = build_master(self.http_router, self.wg_port, self.ignore_hosts)
                 master.addons.add(_MitmReadyAddon(ready))
                 self._master = master
                 self._master_task = asyncio.create_task(self._run_master(master, ready))
@@ -1112,9 +1285,9 @@ class CaptureDaemon:
     async def stop(self) -> None:
         if self._rpc_server is not None:
             self._rpc_server.close()
-        await _teardown_tasks(list(self._rpc_tasks), "rpc")
+        await teardown_tasks(list(self._rpc_tasks), "rpc")
         if self._rpc_server is not None:
-            await _wait_server_closed(self._rpc_server, "rpc")
+            await wait_server_closed(self._rpc_server, "rpc")
             self._rpc_server = None
         if self._socket_bound and self._lock_fd is not None:
             if self.socket_path.exists() or self.socket_path.is_symlink():
@@ -1122,8 +1295,12 @@ class CaptureDaemon:
                     self.socket_path.unlink()
             self._socket_bound = False
 
-        for runtime in list(self._runtimes.values()) + list(self._stopping_runtimes):
-            await runtime.stop()
+        await asyncio.gather(
+            *(
+                runtime.stop()
+                for runtime in list(self._runtimes.values()) + list(self._stopping_runtimes)
+            )
+        )
         self._runtimes.clear()
         self._stopping_runtimes.clear()
 
@@ -1221,7 +1398,7 @@ class CaptureDaemon:
                             response = await self.dispatch(req)
                         except Exception as exc:  # noqa: BLE001 — return stringified error over RPC
                             response = {"ok": False, "error": str(exc)}
-            writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+            writer.write((json_text(response) + "\n").encode("utf-8"))
             await writer.drain()
         except (TimeoutError, OSError, asyncio.CancelledError):
             pass
@@ -1239,11 +1416,13 @@ class CaptureDaemon:
             async with self._lock:
                 if cfg.name in self._configs:
                     return {"ok": False, "error": f"shadow {cfg.name!r} already exists"}
+                for name, other in self._configs.items():
+                    if other.device_id == cfg.device_id:
+                        return {"ok": False, "error": f"shadow {name!r} has this device id"}
                 if cfg.capture_http:
                     unavail = self._http_unavailable_reason()
                     if unavail is not None:
                         return {"ok": False, "error": f"cannot enable --http: {unavail}"}
-                if cfg.capture_http:
                     existing_http = [
                         name for name, other in self._configs.items() if other.capture_http
                     ]
@@ -1266,6 +1445,7 @@ class CaptureDaemon:
                     await runtime.stop()
                     self._stopping_runtimes.discard(runtime)
                     raise
+                self._update_buffering()
                 return {"ok": True, "shadow": runtime.status_dict()}
 
         if cmd == "remove":
@@ -1279,6 +1459,7 @@ class CaptureDaemon:
                 new_configs.pop(name, None)
                 self.store.save(new_configs)
                 self._configs = new_configs
+                self._update_buffering()
                 runtime = self._runtimes.pop(name, None)
                 if runtime is not None:
                     # Leave in _stopping_runtimes if cancelled so CaptureDaemon.stop() finalizes it.
@@ -1339,7 +1520,12 @@ class CaptureDaemon:
         return {"ok": False, "error": f"unknown command: {cmd!r}"}
 
 
-def rpc_call(socket_path: Path, payload: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+_RPC_TIMEOUT_SECONDS = 10.0
+# The daemon replies after it has merged the last session, which can be large.
+_REMOVE_TIMEOUT_SECONDS = 600.0
+
+
+def rpc_call(socket_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     """Send one JSON-line request to the running capture daemon over Unix socket."""
     path = Path(socket_path)
     if not path.exists():
@@ -1348,7 +1534,9 @@ def rpc_call(socket_path: Path, payload: dict[str, Any], timeout: float = 10.0) 
             "Start it with `uv run capture.py daemon`."
         )
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
+    sock.settimeout(
+        _REMOVE_TIMEOUT_SECONDS if payload.get("cmd") == "remove" else _RPC_TIMEOUT_SECONDS
+    )
     try:
         try:
             sock.connect(str(path))
@@ -1433,12 +1621,9 @@ def render_systemd_unit(
     description: str = "vibecast Cast/HTTPS capture daemon",
 ) -> str:
     """Render a systemd unit file for ``uv run capture.py daemon`` or a standalone launcher."""
-    if certs_path is not None and auth_url is not None:
-        raise ValueError("cannot specify both certs_path and auth_url")
+    check_auth_options(certs_path, auth_url, auth_tls_key, auth_token_file)
     if certs_path is None and auth_url is None:
         raise ValueError("must specify either certs_path or auth_url")
-    if auth_url is None and (auth_tls_key is not None or auth_token_file is not None):
-        raise ValueError("auth_tls_key and auth_token_file require auth_url")
 
     if exec_bin is not None:
         args = [
@@ -1453,8 +1638,6 @@ def render_systemd_unit(
             "daemon",
         ]
     if auth_url is not None:
-        from auth import normalize_loopback_base_url
-
         _host, _port, canonical_url = normalize_loopback_base_url(auth_url)
         args.extend(["--auth-url", _check_systemd_value(canonical_url, "auth_url", exec_arg=True)])
         if auth_tls_key is not None:

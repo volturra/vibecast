@@ -1,14 +1,16 @@
 """Android 14+ Magisk system-CA module and WireGuard client profile exporter.
 
 Packages mitmproxy's generated CA certificate (``mitmproxy-ca-cert.pem``) into
-a Magisk module that injects it into both ``/apex/com.android.conscrypt/cacerts``
-(Android 14+) and ``/system/etc/security/cacerts``, and renders a ready-to-import
+a Magisk module that injects it into ``/apex/com.android.conscrypt/cacerts``
+(Android 14+), ``/system/etc/security/cacerts`` and the user CA store (until the
+module is removed), and renders a ready-to-import
 ``wg_mitm.conf`` profile from mitmproxy's JSON ``wireguard.conf``.
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -32,9 +34,8 @@ from common import (
 )
 
 DEFAULT_EXCLUDE_CIDRS: tuple[str, ...] = ("10.0.0.0/8",)
-DEFAULT_MODULE_ID = "vibecast_mitm_ca"
+MODULE_ID = "vibecast_mitm_ca"
 
-_MODULE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 _UPDATE_BINARY = """#!/sbin/sh
 umask 022
@@ -59,9 +60,12 @@ _CUSTOMIZE_SH = """# Set permissions for packaged certificates.
 set_perm_recursive "$MODPATH/system/etc/security/cacerts" 0 0 0755 0644
 set_perm_recursive "$MODPATH/certs" 0 0 0755 0644
 set_perm_recursive "$MODPATH/certs_der" 0 0 0755 0644
+# Remove the CA of the installed version from the user store: it can differ from this
+# one, and no later script would know it. The next boot installs this one.
+sh "$MODPATH/uninstall.sh" "/data/adb/modules/${MODPATH##*/}"
 """
 
-_STAGE_HELPER_SH = """STAGE="/data/adb/vibecast-cacerts"
+_CERT_HELPER_SH = """STAGE="/data/adb/vibecast-cacerts"
 STAGE_META="/data/adb/vibecast-cacerts.source-apex"
 APEX_DIR="/apex/com.android.conscrypt/cacerts"
 
@@ -145,14 +149,23 @@ stage_certs() {
   fix_stage_perms
   return 0
 }
-"""
 
-_POST_FS_DATA_SH = (
-    """#!/system/bin/sh
-MODDIR="${0%/*}"
-"""
-    + _STAGE_HELPER_SH
-    + """
+# Android looks for CAs with the same subject, such as those of two mitmproxy
+# installations, at <hash>.0, <hash>.1 and so on. An empty file is a deleted CA.
+user_cert_slot() {
+  base="${1##*/}"
+  n=0
+  while [ "$n" -lt 10 ]; do
+    slot="$USER_CACERTS/${base%.*}.$n"
+    if [ ! -s "$slot" ] || cmp -s "$1" "$slot"; then
+      echo "$slot"
+      return 0
+    fi
+    n=$((n + 1))
+  done
+  return 1
+}
+
 install_user_certs() {
   USER_DIR="/data/misc/user/0"
   USER_CACERTS="$USER_DIR/cacerts-added"
@@ -164,9 +177,13 @@ install_user_certs() {
   chmod 0755 "$USER_CACERTS"
   for cert in "$MODDIR/certs_der"/*.0; do
     [ -f "$cert" ] || continue
-    dst="$USER_CACERTS/${cert##*/}"
+    dst="$(user_cert_slot "$cert")" || continue
     [ ! -L "$dst" ] || continue
-    cp -f "$cert" "$dst" || continue
+    if ! cmp -s "$cert" "$dst"; then
+      # Remove it first: cp would write through a symlink.
+      rm -f "$dst.new"
+      cp "$cert" "$dst.new" && mv -f "$dst.new" "$dst" || continue
+    fi
     chown 1000:1000 "$dst"
     chmod 0644 "$dst"
   done
@@ -174,7 +191,14 @@ install_user_certs() {
     || chcon -R u:object_r:misc_user_data_file:s0 "$USER_CACERTS" 2>/dev/null \
     || true
 }
+"""
 
+_POST_FS_DATA_SH = (
+    """#!/system/bin/sh
+MODDIR="${0%/*}"
+"""
+    + _CERT_HELPER_SH
+    + """
 install_user_certs
 
 stage_certs || exit 0
@@ -186,7 +210,7 @@ _SERVICE_SH = (
     """#!/system/bin/sh
 MODDIR="${0%/*}"
 """
-    + _STAGE_HELPER_SH
+    + _CERT_HELPER_SH
     + """
 # Wait up to 60s for Android boot to complete so zygote and APEX mounts are ready.
 i=0
@@ -197,28 +221,6 @@ while [ "$i" -lt 60 ]; do
   sleep 1
   i=$((i + 1))
 done
-
-install_user_certs() {
-  USER_DIR="/data/misc/user/0"
-  USER_CACERTS="$USER_DIR/cacerts-added"
-  [ -d "$MODDIR/certs_der" ] || return 0
-  [ -d "$USER_DIR" ] && [ ! -L "$USER_DIR" ] || return 0
-  [ ! -L "$USER_CACERTS" ] || return 0
-  mkdir -p "$USER_CACERTS" || return 0
-  chown 1000:1000 "$USER_CACERTS"
-  chmod 0755 "$USER_CACERTS"
-  for cert in "$MODDIR/certs_der"/*.0; do
-    [ -f "$cert" ] || continue
-    dst="$USER_CACERTS/${cert##*/}"
-    [ ! -L "$dst" ] || continue
-    cp -f "$cert" "$dst" || continue
-    chown 1000:1000 "$dst"
-    chmod 0644 "$dst"
-  done
-  restorecon -R "$USER_CACERTS" 2>/dev/null \
-    || chcon -R u:object_r:misc_user_data_file:s0 "$USER_CACERTS" 2>/dev/null \
-    || true
-}
 
 install_user_certs
 
@@ -242,10 +244,8 @@ bind_ns() {
     *" $NS_ID "*) return 0 ;;
   esac
   SEEN_NS="$SEEN_NS $NS_ID"
-  if grep -q " $APEX_DIR " "/proc/$PID/mountinfo" 2>/dev/null; then
-    if grep -q " $APEX_DIR .* tmpfs " "/proc/$PID/mountinfo" 2>/dev/null; then
-      return 0
-    fi
+  if grep -q " $APEX_DIR .* tmpfs " "/proc/$PID/mountinfo" 2>/dev/null; then
+    return 0
   fi
   nsenter --mount="$NS_LINK" -- /system/bin/mount --bind "$STAGE" "$APEX_DIR" 2>/dev/null || true
 }
@@ -266,6 +266,36 @@ done
 exit 0
 """
 )
+
+
+# Magisk runs this when it removes the module, and customize.sh runs it with the
+# directory of the version that a new one replaces. The user store is the only place
+# outside the module where the CA survives a reboot.
+_UNINSTALL_SH = """#!/system/bin/sh
+MODDIR="${1:-${0%/*}}"
+USER_CACERTS="/data/misc/user/0/cacerts-added"
+USER_DIR="${USER_CACERTS%/*}"
+[ ! -L "$USER_DIR" ] && [ ! -L "$USER_CACERTS" ] && [ -d "$USER_CACERTS" ] || exit 0
+for cert in "$MODDIR/certs_der"/*.0; do
+  [ -f "$cert" ] || continue
+  base="${cert##*/}"
+  for dst in "/data/misc/user/0/cacerts-added/${base%.*}".*; do
+    [ ! -L "$dst" ] && [ -f "$dst" ] || continue
+    suffix="${dst##*.}"
+    case "$suffix" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    cmp -s "$cert" "$dst" || continue
+    if [ -e "${dst%.*}.$((suffix + 1))" ]; then
+      # Android stops at the first missing number, but skips an empty file.
+      : > "$dst"
+    else
+      rm -f "$dst"
+    fi
+  done
+done
+exit 0
+"""
 
 
 def compute_allowed_ips(
@@ -311,6 +341,19 @@ def _validate_endpoint(endpoint: str) -> str:
     if ":" in host:
         return f"[{host}]:{port}"
     return f"{host}:{port}"
+
+
+def endpoint_in_tunnel(endpoint: str, exclude_cidrs: Sequence[str]) -> bool:
+    """Whether the tunnel takes the LAN of ``endpoint`` with it, as far as its address
+    tells. Cast and mDNS would then not reach the device."""
+    host, _port = parse_host_port(endpoint, require_port=True)
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return address.is_private and not any(
+        address in ipaddress.IPv4Network(cidr.strip(), strict=False) for cidr in exclude_cidrs
+    )
 
 
 def _validate_address(address: str) -> str:
@@ -380,12 +423,6 @@ def _parse_cert_and_hash(cert_pem: bytes) -> tuple[str, bytes, bytes]:
     return f"{val:08x}", cert.public_bytes(Encoding.PEM), cert.public_bytes(Encoding.DER)
 
 
-def cert_subject_hash_old(cert_pem: bytes) -> str:
-    """Compute OpenSSL ``-subject_hash_old`` (8 lowercase hex chars) for a PEM cert."""
-    cert_hash, _clean_pem, _cert_der = _parse_cert_and_hash(cert_pem)
-    return cert_hash
-
-
 def _zip_add_bytes(zf: zipfile.ZipFile, name: str, data: bytes, mode: int = 0o644) -> None:
     info = zipfile.ZipInfo(name)
     info.compress_type = zipfile.ZIP_DEFLATED
@@ -393,22 +430,19 @@ def _zip_add_bytes(zf: zipfile.ZipFile, name: str, data: bytes, mode: int = 0o64
     zf.writestr(info, data)
 
 
-def build_magisk_ca_zip(
-    cert_pem: bytes,
-    out_zip: Path,
-    module_id: str = DEFAULT_MODULE_ID,
-) -> str:
-    """Write a Magisk module ZIP installing ``cert_pem`` into Android 14+ Conscrypt APEX, Chrome 140+ user CA store (``cacerts-added``), and legacy ``/system/etc/security/cacerts``.
+def build_magisk_ca_zip(cert_pem: bytes, out_zip: Path) -> str:
+    """Write a Magisk module ZIP that installs ``cert_pem`` on the device.
+
+    Targets: the Android 14+ Conscrypt APEX, the user CA store (``cacerts-added``, for
+    Chrome 140+) and legacy ``/system/etc/security/cacerts``.
 
     Returns the installed certificate filename (``<hash>.0``).
     """
-    if not _MODULE_ID_RE.match(module_id):
-        raise ValueError(f"invalid Magisk module id: {module_id!r}")
     cert_hash, clean_cert_pem, cert_der = _parse_cert_and_hash(cert_pem)
     cert_name = f"{cert_hash}.0"
 
     module_prop = (
-        f"id={module_id}\n"
+        f"id={MODULE_ID}\n"
         "name=vibecast mitmproxy System CA\n"
         "version=v1.0\n"
         "versionCode=1\n"
@@ -436,6 +470,7 @@ def build_magisk_ca_zip(
             _zip_add_bytes(zf, "customize.sh", _CUSTOMIZE_SH.encode("utf-8"), 0o755)
             _zip_add_bytes(zf, "post-fs-data.sh", _POST_FS_DATA_SH.encode("utf-8"), 0o755)
             _zip_add_bytes(zf, "service.sh", _SERVICE_SH.encode("utf-8"), 0o755)
+            _zip_add_bytes(zf, "uninstall.sh", _UNINSTALL_SH.encode("utf-8"), 0o755)
             _zip_add_bytes(zf, f"certs/{cert_name}", clean_cert_pem, 0o644)
             _zip_add_bytes(zf, f"certs_der/{cert_name}", cert_der, 0o644)
             _zip_add_bytes(zf, f"system/etc/security/cacerts/{cert_name}", clean_cert_pem, 0o644)
@@ -460,8 +495,12 @@ def export_device_bundle(
             "Missing mitmproxy material: "
             + ", ".join(missing)
             + ". Run `uv run capture.py daemon` (without `--no-http`) or "
-            "`uv run mitmdump --mode wireguard` once on the capture host first."
+            "`(umask 077; uv run mitmdump --mode wireguard)` once on the capture host first."
         )
+
+    # mitmproxy creates this file of private keys with the umask of its caller.
+    with contextlib.suppress(OSError):
+        wg_json_path.chmod(0o600)
 
     # Validate and render WireGuard config + cert before writing any output file.
     wg_text = render_wireguard_client_conf(

@@ -4,13 +4,16 @@ import asyncio
 import contextlib
 import io
 import json
+import os
 import shutil
+import socket
 import stat
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -18,7 +21,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import daemon as dm  # noqa: E402
-from mitm_addon import SessionHttpRouter, close_file_safely  # noqa: E402
+from common import parse_host_port, parse_upstream_spec  # noqa: E402
+from mitm_addon import SessionHttpRouter, build_master, close_file_safely  # noqa: E402
 
 
 def _fake_flow(
@@ -38,14 +42,18 @@ def _fake_flow(
             pretty_host=host,
             path=path,
             headers={"content-type": "application/json"},
-            get_content=lambda: b'{"ok":true}',
+            raw_content=b'{"ok":true}',
         ),
         response=SimpleNamespace(
             status_code=status,
             headers={"content-type": "application/json"},
-            get_content=lambda: resp_body,
+            raw_content=resp_body,
         ),
     )
+
+
+def _fake_addons(add) -> SimpleNamespace:
+    return SimpleNamespace(add=add, get=lambda _name: SimpleNamespace())
 
 
 class _FakeAdvertiser:
@@ -148,19 +156,19 @@ class TestTargetStoreAndHelpers(unittest.TestCase):
                 dm.ShadowConfig(name="x", upstream="10.0.30.40", spoof={"deviceId": "a"})
 
     def test_validation_and_parse_upstream(self) -> None:
-        self.assertEqual(dm.parse_upstream_spec("10.0.30.40"), ("10.0.30.40", 8009))
-        self.assertEqual(dm.parse_upstream_spec("10.0.30.40:8012"), ("10.0.30.40", 8012))
-        self.assertEqual(dm.parse_upstream_spec("[::1]:8009"), ("::1", 8009))
-        self.assertEqual(dm.parse_host_port("[::1]:51820", require_port=True), ("::1", 51820))
+        self.assertEqual(parse_upstream_spec("10.0.30.40"), ("10.0.30.40", 8009))
+        self.assertEqual(parse_upstream_spec("10.0.30.40:8012"), ("10.0.30.40", 8012))
+        self.assertEqual(parse_upstream_spec("[::1]:8009"), ("::1", 8009))
+        self.assertEqual(parse_host_port("[::1]:51820", require_port=True), ("::1", 51820))
         for bad_name in ("", "../escape", "has space", "-dash"):
             with self.assertRaises(ValueError):
                 dm.validate_shadow_name(bad_name)
         with self.assertRaises(ValueError):
-            dm.parse_upstream_spec("10.0.30.40:70000")
+            parse_upstream_spec("10.0.30.40:70000")
         with self.assertRaises(ValueError):
-            dm.parse_upstream_spec("10.0.30.40\x7f:8009")
+            parse_upstream_spec("10.0.30.40\x7f:8009")
         with self.assertRaises(ValueError):
-            dm.parse_host_port("::1:51820", require_port=True)
+            parse_host_port("::1:51820", require_port=True)
         with self.assertRaises(ValueError):
             dm.ShadowConfig.from_dict(
                 {"name": "bad", "upstream": "10.0.30.40", "upstream_port": True}
@@ -170,7 +178,7 @@ class TestTargetStoreAndHelpers(unittest.TestCase):
                 {"name": "bad", "upstream": "10.0.30.40", "upstream_port": 8009.5}
             )
         with self.assertRaises(ValueError):
-            dm.parse_upstream_spec("10.0.30.40:٠١")
+            parse_upstream_spec("10.0.30.40:٠١")
         with self.assertRaises(ValueError):
             dm.ShadowConfig.from_dict(
                 {"name": "bad", "upstream": "10.0.30.40", "capture_http": "false"}
@@ -442,20 +450,14 @@ class TestSessionHttpRouterAndTracker(unittest.TestCase):
             )
 
     def test_http_router_skips_eager_serialize_and_decompression(self) -> None:
-        calls = 0
-
-        def _fail_get_content() -> bytes:
-            nonlocal calls
-            calls += 1
-            raise AssertionError("get_content() should not have been called")
-
-        # No sink and buffering disabled -> skip _build_http_entry_tail completely.
+        # No session and nothing to buffer for: the flow is not even serialized.
         router_off = SessionHttpRouter(ring_seconds=0.0, max_buffered=10, max_bytes=1024)
-        flow_off = _fake_flow()
-        flow_off.request.get_content = _fail_get_content
-        flow_off.response.get_content = _fail_get_content
-        router_off.response(flow_off)
-        self.assertEqual(calls, 0)
+        router_idle = SessionHttpRouter()
+        router_idle.set_buffering(False)
+        with mock.patch("mitm_addon._build_http_entry_tail") as build:
+            router_off.response(_fake_flow())
+            router_idle.response(_fake_flow())
+        build.assert_not_called()
 
         # Non-textual and oversized compressed payloads must skip decompression.
         with tempfile.TemporaryDirectory() as tmp:
@@ -470,7 +472,6 @@ class TestSessionHttpRouterAndTracker(unittest.TestCase):
                 "content-encoding": "gzip",
             }
             bin_flow.response.raw_content = b"\x1f\x8b" + b"x" * 100
-            bin_flow.response.get_content = _fail_get_content
             router.response(bin_flow)
 
             big_flow = _fake_flow(url="https://api.example/huge.json", peer_ip="10.0.0.1")
@@ -479,10 +480,8 @@ class TestSessionHttpRouterAndTracker(unittest.TestCase):
                 "content-encoding": "br",
             }
             big_flow.response.raw_content = b"z" * (300 * 1024)
-            big_flow.response.get_content = _fail_get_content
             router.response(big_flow)
             router.detach("s1")
-            self.assertEqual(calls, 0)
 
             rows = [json.loads(line) for line in http_path.read_text().splitlines()]
             self.assertTrue(rows[0]["response_body"]["_binary"])
@@ -882,6 +881,10 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
                 {"cmd": "add", "shadow": {"name": "onn", "upstream": "10.0.30.40"}}
             )
             rt = daemon._runtimes["onn"]
+            # Name, model, id, bind address and port, as CastAdvertiser.start takes them.
+            advertised = rt._advertiser.args
+            self.assertEqual(len(advertised), 5)
+            self.assertEqual(advertised[3:], ("0.0.0.0", rt.listen_port))
             rt.tracker.on_connect(1, "10.0.10.50:12345")
             rt.tracker.cast_record(
                 1,
@@ -1035,7 +1038,8 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
 
             class _SlowFailMaster:
                 def __init__(self, opts, with_termlog=False, with_dumper=False) -> None:
-                    self.addons = SimpleNamespace(add=lambda addon: None)
+                    self.options = SimpleNamespace(update=lambda **kw: None)
+                    self.addons = _fake_addons(lambda addon: None)
 
                 async def run(self) -> None:
                     await asyncio.sleep(0.12)
@@ -1067,7 +1071,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
 
         import capture as cap
 
-        # _teardown_tasks logs unexpected non-CancelledError exceptions.
+        # teardown_tasks logs unexpected non-CancelledError exceptions.
         async def _boom() -> None:
             raise RuntimeError("boom during teardown")
 
@@ -1075,7 +1079,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         stderr_buf = io.StringIO()
         with redirect_stderr(stderr_buf):
-            await dm._teardown_tasks([task], "test")
+            await dm.teardown_tasks([task], "test")
         self.assertIn("boom during teardown", stderr_buf.getvalue())
 
         # CastProxy.handle_sender cancelled during open_connection closes writer and calls on_disconnect.
@@ -1200,7 +1204,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             )
             with (
                 mock.patch.object(cap, "load_primitives", return_value=fake_vc),
-                mock.patch.object(cap, "build_server_ctx", return_value=None),
+                mock.patch.object(cap, "ManifestAuthBundle"),
                 mock.patch.object(cap, "CaptureDaemon", _FakeDaemon),
                 mock.patch.object(cap, "report_tunnel", _slow_report),
                 mock.patch.object(loop, "add_signal_handler", _fake_add_sig),
@@ -1250,7 +1254,11 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
         import gzip
 
         import brotli
-        import zstandard
+
+        try:
+            from backports.zstd import compress as zstd_compress
+        except ImportError:
+            from zstandard import compress as zstd_compress
 
         router = SessionHttpRouter(ring_seconds=15.0)
         # Binary response must stream without buffering in RAM.
@@ -1280,7 +1288,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             ("gzip", gzip.compress(bomb)),
             ("deflate", zlib.compress(bomb)),
             ("br", brotli.compress(bomb)),
-            ("zstd", zstandard.ZstdCompressor().compress(bomb)),
+            ("zstd", zstd_compress(bomb)),
         ):
             self.assertLess(len(payload), 64 * 1024)
             with tempfile.TemporaryDirectory() as tmp:
@@ -1360,8 +1368,8 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(tracker.active_session_info)
             self.assertTrue(
                 any(
-                    r.get("layer") == "cast" and r.get("payload", {}).get("type") == "LAUNCH"
-                    for r in tracker._prelaunch
+                    json.loads(text).get("payload", {}).get("type") == "LAUNCH"
+                    for _ts_ms, text in tracker._prelaunch
                 )
             )
 
@@ -1379,7 +1387,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
                         updated={},
                         update=lambda **kw: self.options.updated.update(kw),
                     )
-                    self.addons = SimpleNamespace(add=lambda a: self._addons.append(a))
+                    self.addons = _fake_addons(self._addons.append)
                     self._stop = asyncio.Event()
 
                 async def run(self) -> None:
@@ -1527,7 +1535,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             )
             with (
                 mock.patch.object(cap, "load_primitives", return_value=fake_vc),
-                mock.patch.object(cap, "build_server_ctx", return_value=None),
+                mock.patch.object(cap, "ManifestAuthBundle"),
                 mock.patch.object(cap, "CaptureDaemon", _SlowStartDaemon),
                 mock.patch.object(loop, "add_signal_handler", lambda sig, cb: registered.update({sig: cb})),
             ):
@@ -1654,6 +1662,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch.object(sys, "argv", ["capture.py", "--certs", "c.json", "--upstream", "1.2.3.4"]),
             mock.patch.object(cap, "amain", new=mock.AsyncMock()) as m_amain,
+            mock.patch.object(cap, "_protect_mitmproxy_keys"),
         ):
             cap.main()
             m_amain.assert_awaited_once()
@@ -1710,7 +1719,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_w4_lows_sync(self) -> None:
+    def test_helpers_and_command_line(self) -> None:
         import gzip
         import io
         import socket as std_socket
@@ -1723,18 +1732,18 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
         from common import DEFAULT_WG_CLIENT_IP, ensure_private_dir
         from mitm_addon import _decompress_bounded
 
-        # W1-SEC-L3: capture_http=True defaults wg_client_ip to 10.0.0.1.
+        # capture_http=True defaults wg_client_ip to 10.0.0.1.
         cfg_http = dm.ShadowConfig(name="onn", upstream="10.0.30.40", capture_http=True)
         self.assertEqual(cfg_http.wg_client_ip, DEFAULT_WG_CLIENT_IP)
 
-        # W3-ARCH-L1: reserved spoof keys rejected by ShadowConfig and _make_device_info.
+        # reserved spoof keys rejected by ShadowConfig and _make_device_info.
         for bad_key in ("deviceId", "deviceModel", "friendlyName"):
             with self.assertRaises(ValueError):
                 dm.ShadowConfig(name="onn", upstream="10.0.30.40", spoof={bad_key: "x"})
             with self.assertRaises(ValueError):
                 cap._make_device_info("id", "model", "name", {bad_key: "x"})
 
-        # W3-SEC-L1: _print_cast_frame escapes ANSI/control chars.
+        # _print_cast_frame escapes ANSI/control chars.
         buf = io.StringIO()
         with redirect_stdout(buf):
             cap._print_cast_frame(
@@ -1748,7 +1757,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("\x07", out)
         self.assertIn("\\x1b", out)
 
-        # W3-BUG-L3: stacked encodings (gzip, br) and multi-member gzip streams.
+        # stacked encodings (gzip, br) and multi-member gzip streams.
         multi_gz = gzip.compress(b"hello ") + gzip.compress(b"world")
         data, trunc = _decompress_bounded(multi_gz, "gzip", 1024)
         self.assertEqual((data, trunc), (b"hello world", False))
@@ -1760,7 +1769,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(trunc3)
         self.assertEqual(len(data3), 128)
 
-        # W1-EDGE-L3: merge_session on empty existing directory raises FileNotFoundError.
+        # merge_session on empty existing directory raises FileNotFoundError.
         with tempfile.TemporaryDirectory() as tmp:
             empty_dir = Path(tmp) / "empty_sess"
             empty_dir.mkdir()
@@ -1768,7 +1777,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
                 dm.merge_session(empty_dir)
             self.assertFalse((empty_dir / "timeline.jsonl").exists())
 
-            # W2-PERF-L2: list_sessions lists the session but ignores a meta.json over 64 KiB.
+            # list_sessions lists the session but ignores a meta.json over 64 KiB.
             sess_dir = Path(tmp) / "sessions"
             s_ok = sess_dir / "20260101_000001_onn_a"
             s_big = sess_dir / "20260101_000002_onn_b"
@@ -1781,7 +1790,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_id["20260101_000001_onn_a"]["app_id"], "ok")
             self.assertNotIn("app_id", by_id["20260101_000002_onn_b"])
 
-            # W2-SEC-L2: ensure_private_dir refuses symlinks and regular files.
+            # ensure_private_dir refuses symlinks and regular files.
             reg = Path(tmp) / "file"
             reg.write_text("x", encoding="utf-8")
             with self.assertRaises(NotADirectoryError):
@@ -1791,7 +1800,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(OSError):
                 ensure_private_dir(sym)
 
-            # W3-EDGE-L5: _open_session allocates unique _1 directory atomically.
+            # _open_session allocates unique _1 directory atomically.
             tracker = dm.SessionTracker(
                 dm.ShadowConfig(name="onn", upstream="10.0.30.40"), Path(tmp) / "out"
             )
@@ -1805,7 +1814,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(s1.directory, s2.directory)
             self.assertTrue(s2.directory.name.endswith("_1"))
 
-        # W3-EDGE-L4: rpc_call still reads JSON error reply when sendall raises BrokenPipeError.
+        # rpc_call still reads JSON error reply when sendall raises BrokenPipeError.
         with tempfile.TemporaryDirectory() as tmp:
             sock_path = Path(tmp) / "fake.sock"
             sock_path.write_text("", encoding="utf-8")
@@ -1834,11 +1843,11 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(resp["ok"])
             self.assertEqual(resp["error"], "request too large")
 
-        # W1-DRY-L3: _subcommand_names() tracks parser subcommands dynamically.
+        # _subcommand_names() tracks parser subcommands dynamically.
         self.assertIn("daemon", cap._subcommand_names())
         self.assertIn("systemd-unit", cap._subcommand_names())
 
-        # W1-DRY-L4: build_master() passes ignore_hosts and stream_large_bodies="1m".
+        # build_master() passes ignore_hosts and stream_large_bodies="1m".
         with tempfile.TemporaryDirectory() as tmp:
             seen_opts: dict[str, Any] = {}
 
@@ -1848,14 +1857,14 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
                     self.options = SimpleNamespace(
                         update=lambda **kw: seen_opts.update(kw),
                     )
-                    self.addons = SimpleNamespace(add=lambda addon: addon.done())
+                    self.addons = _fake_addons(lambda addon: None)
 
             with mock.patch("mitmproxy.tools.dump.DumpMaster", _StubMaster):
-                cap.build_master(Path(tmp) / "http.jsonl", 51820)
+                build_master(object(), 51820, dm.DEFAULT_IGNORE_HOSTS)
             self.assertEqual(seen_opts["ignore_hosts"], list(dm.DEFAULT_IGNORE_HOSTS))
             self.assertEqual(seen_opts["stream_large_bodies"], "1m")
 
-        # W2-BUG-L7 + W2-ARCH-L6: systemd-unit --user expands ~ against user's home and forwards flags.
+        # systemd-unit --user expands ~ against user's home and forwards flags.
         fake_pw = SimpleNamespace(pw_dir="/home/alice")
         args_su = cap._build_cli_parser().parse_args(
             [
@@ -1901,16 +1910,16 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--tunnel-ip 10.0.0.2", unit_txt)
         self.assertIn("--adb-serial ABC123", unit_txt)
 
-    async def test_w4_lows_async(self) -> None:
+    async def test_session_end_and_worker_threads(self) -> None:
         import threading
 
-        tmp = tempfile.mkdtemp(prefix="vc_w4_")
+        tmp = tempfile.mkdtemp(prefix="vc_end_")
         try:
             root = Path(tmp)
             certs = root / "certs.json"
             certs.write_text("{}", encoding="utf-8")
 
-            # W2-BUG-L8: STOP from session conn schedules idle close even with idle second conn.
+            # STOP from session conn schedules idle close even with idle second conn.
             tracker = dm.SessionTracker(
                 dm.ShadowConfig(name="onn", upstream="10.0.30.40"),
                 root / "c1",
@@ -1940,7 +1949,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             tracker.close_active()
             await tracker.wait_pending_merges()
 
-            # W3-EDGE-L3: cancelling wait_pending_merges preserves pending merge task.
+            # cancelling wait_pending_merges preserves pending merge task.
             gate = threading.Event()
             entered = threading.Event()
             t2 = dm.SessionTracker(
@@ -1976,7 +1985,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
                 await t2.wait_pending_merges()
                 self.assertEqual(len(t2._merge_tasks), 0)
 
-            # W3-PERF-L2 + W3-PERF-L3 + W2-ARCH-L5: dedicated merge executor, remove releases lock
+            # dedicated merge executor, remove releases lock
             # before wait_pending_merges finishes, and executor shuts down on stop().
             daemon = dm.CaptureDaemon(
                 state_dir=root / "state",
@@ -2017,7 +2026,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
                 rm_resp = await asyncio.wait_for(rm_task, timeout=2.0)
                 self.assertTrue(rm_resp["ok"])
 
-            # W2-PERF-L2: dispatch("sessions") offloads list_sessions to a worker thread.
+            # dispatch("sessions") offloads list_sessions to a worker thread.
             seen_thread = threading.current_thread().ident
             worker_threads: list[int | None] = []
 
@@ -2036,7 +2045,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     async def test_stop_idle_close_survives_infra_frames_and_idle_peers(self) -> None:
-        # W4-SPEC-2: after STOP, the device's idle RECEIVER_STATUS reply, heartbeats from an
+        # after STOP, the device's idle RECEIVER_STATUS reply, heartbeats from an
         # idle peer, and a new probe connection must not keep the session open.
         rx = "urn:x-cast:com.google.cast.receiver"
         hb = "urn:x-cast:com.google.cast.tp.heartbeat"
@@ -2079,7 +2088,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_gzip_trailing_padding_decodes(self) -> None:
-        # W4-BUG-1: bytes after the last gzip member that are not a gzip header are ignored.
+        # bytes after the last gzip member that are not a gzip header are ignored.
         import gzip
 
         from mitm_addon import _decompress_bounded
@@ -2090,7 +2099,7 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_decompress_bounded(two, "gzip", 1024), (b"ab", False))
 
     def test_systemd_unit_escapes_backslashes_in_exec_args(self) -> None:
-        # W4-EDGE-1: systemd C-unescapes ExecStart= words, so regex backslashes are doubled.
+        # systemd C-unescapes ExecStart= words, so regex backslashes are doubled.
         unit = dm.render_systemd_unit(
             capture_dir=Path("/opt/cap"),
             certs_path=Path("/home/alice/.vibecast/certs.json"),
@@ -2100,8 +2109,21 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(r"--ignore-host '^foo\\.bar:443$$'", unit)
 
+    def test_systemd_unit_paths_are_absolute(self) -> None:
+        import capture as cap
+
+        args = cap._build_cli_parser().parse_args(
+            ["systemd-unit", "--certs", "certs.json", "--state-dir", "state", "--out", "out",
+             "--uv-bin", "./bin/uv"]
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cap._handle_subcommand(args)
+        for name in ("certs.json", "state", "out", "bin/uv"):
+            self.assertIn(str(Path.cwd() / name), out.getvalue())
+
     def test_export_device_bundle_warns_on_non_default_address(self) -> None:
-        # W4-SPEC-3: a non-default --address tells the user which --wg-client-ip to pass.
+        # a non-default --address tells the user which --wg-client-ip to pass.
         import io
         from contextlib import redirect_stdout
 
@@ -2118,42 +2140,817 @@ class TestCaptureDaemonRpc(unittest.IsolatedAsyncioTestCase):
                 redirect_stdout(buf),
             ):
                 cap._handle_subcommand(args)
+            self.assertNotIn("Warning", buf.getvalue())
             self.assertEqual("--wg-client-ip 10.0.0.5" in buf.getvalue(), expect)
+            self.assertEqual("--tunnel-ip 10.0.0.5" in buf.getvalue(), expect)
+
+        for endpoint, extra, warned in (
+            ("192.168.2.3:51820", [], True),
+            ("192.168.2.3:51820", ["--exclude-cidr", "192.168.2.0/24"], False),
+            ("capture.example:51820", [], False),
+        ):
+            args = cap._build_cli_parser().parse_args(
+                ["export-device-bundle", "--endpoint", endpoint, *extra]
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch("device_bundle.export_device_bundle", return_value=fake),
+                redirect_stdout(buf),
+            ):
+                cap._handle_subcommand(args)
+            self.assertEqual("Warning" in buf.getvalue(), warned, endpoint)
 
 
-class TestLegacyAuthContext(unittest.TestCase):
-    def test_legacy_server_uses_the_context_refresh_hot_swaps(self) -> None:
+class TestLegacyCapture(unittest.TestCase):
+    def test_senders_get_the_current_certificate_and_do_not_block_shutdown(self) -> None:
+        import socket
+        import ssl
+
         import capture as cap
+        from auth import build_tls_server_ctx
+        from test_auth import _make_key_and_cert
 
-        class _Stop(Exception):
-            pass
+        certs = [_make_key_and_cert("one"), _make_key_and_cert("two")]
+        contexts = [build_tls_server_ctx(cert, key) for key, cert, _der in certs]
+        remaining = list(contexts)
+        connect = asyncio.open_connection
+        start_server = cap.start_cast_server
+        servers: list[asyncio.Server] = []
 
-        attached_ctx = object()
+        async def _start(*args: object) -> asyncio.Server:
+            servers.append(await start_server(*args))  # type: ignore[arg-type]
+            return servers[-1]
+
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        async def _hang(*_args: object, **_kwargs: object) -> None:
+            await asyncio.Event().wait()
+
+        async def _run(args: object) -> None:
+            handlers: dict[int, object] = {}
+            loop = asyncio.get_running_loop()
+            with mock.patch.object(
+                loop, "add_signal_handler", lambda sig, cb: handlers.update({sig: cb})
+            ):
+                task = asyncio.create_task(cap.amain(args))  # type: ignore[arg-type]
+                while not servers:
+                    self.assertFalse(task.done())
+                    await asyncio.sleep(0.01)
+            port = servers[0].sockets[0].getsockname()[1]
+            writers = []
+            for _key, _cert, der in certs:
+                _reader, writer = await connect("127.0.0.1", port, ssl=client_ctx)
+                writers.append(writer)
+                peer = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+                self.assertEqual(peer, der)
+            handlers[cap.signal.SIGINT]()  # type: ignore[operator]
+            _done, pending = await asyncio.wait({task}, timeout=8.0)
+            for writer in writers:
+                writer.close()
+            task.cancel()
+            self.assertFalse(pending, "a connected sender blocked the shutdown")
+            await task
+
         bundle = mock.Mock()
         bundle.cert_digest_md5.return_value = "00"
-        vc = mock.Mock()
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
                 sys,
                 "argv",
                 ["capture.py", "--auth-url", "http://127.0.0.1:8011", "--upstream", "10.0.30.40",
-                 "--out", tmp, "--local-ip", "10.0.30.2", "--no-http"],
+                 "--out", tmp, "--local-ip", "10.0.30.2", "--no-http",
+                 "--listen-port", "0"],
+            ),
+            mock.patch.object(cap, "start_cast_server", _start),
+            mock.patch.object(cap, "load_primitives", return_value=mock.Mock()),
+            mock.patch.object(
+                cap,
+                "_load_auth_bundle",
+                return_value=(bundle, lambda: remaining.pop(0), None, "u"),
+            ),
+            mock.patch.object(cap.asyncio, "open_connection", _hang),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            asyncio.run(_run(cap.parse_legacy_args()))
+
+    def test_a_port_in_use_is_a_clean_error_and_is_not_advertised(self) -> None:
+        import capture as cap
+
+        vc = mock.Mock()
+        bundle = mock.Mock()
+        bundle.cert_digest_md5.return_value = "00"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            socket.socket() as sock,
+            mock.patch.object(cap, "load_primitives", return_value=vc),
+            mock.patch.object(cap, "_load_auth_bundle", return_value=(bundle, None, None, "u")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            sock.bind(("0.0.0.0", 0))
+            sock.listen()
+            argv = ["capture.py", "--auth-url", "http://127.0.0.1:8011", "--upstream",
+                    "10.0.30.40", "--out", tmp, "--local-ip", "10.0.30.2", "--no-http",
+                    "--device-id", "ab-cd", "--listen-port", str(sock.getsockname()[1])]
+            with mock.patch.object(sys, "argv", argv):
+                with self.assertRaisesRegex(SystemExit, "^error: cannot listen on port"):
+                    asyncio.run(cap.amain(cap.parse_legacy_args()))
+            vc.CastAdvertiser.start.assert_not_called()
+
+            # As mDNS advertises it.
+            argv[-1] = "0"
+            vc.CastAdvertiser.start.side_effect = RuntimeError("stop here")
+            with mock.patch.object(sys, "argv", argv):
+                with self.assertRaisesRegex(RuntimeError, "stop here"):
+                    asyncio.run(cap.amain(cap.parse_legacy_args()))
+            self.assertEqual(vc.CastAdvertiser.start.call_args.args[2], "abcd")
+
+    def test_mitmproxy_failure_ends_the_capture_in_order(self) -> None:
+        import capture as cap
+
+        class _FailingMaster:
+            async def run(self) -> None:
+                raise SystemExit(1)
+
+            def shutdown(self) -> None:
+                pass
+
+        bundle = mock.Mock()
+        bundle.cert_digest_md5.return_value = "00"
+        vc = mock.Mock()
+        server = mock.Mock(wait_closed=mock.AsyncMock())
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                sys,
+                "argv",
+                ["capture.py", "--auth-url", "http://127.0.0.1:8011", "--upstream", "10.0.30.40",
+                 "--out", tmp, "--local-ip", "10.0.30.2"],
+            ),
+            mock.patch.object(cap, "load_primitives", return_value=vc),
+            mock.patch.object(cap, "_load_auth_bundle", return_value=(bundle, None, None, "u")),
+            mock.patch.object(cap, "start_cast_server", new=mock.AsyncMock(return_value=server)),
+            mock.patch.object(cap, "report_tunnel"),
+            mock.patch("mitm_addon.build_master", return_value=_FailingMaster()),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(SystemExit, "HTTP capture failed"):
+                asyncio.run(cap.amain(cap.parse_legacy_args()))
+            [log] = Path(tmp).glob("*/cast.jsonl")
+            self.assertIn("capture_end", log.read_text(encoding="utf-8"))
+        vc.CastAdvertiser.start.return_value.stop.assert_called_once()
+
+    def test_http_log_can_be_closed_twice(self) -> None:
+        # mitmproxy calls done() when it stops, and amain calls it again.
+        from mitm_addon import HttpJsonl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = HttpJsonl(Path(tmp) / "http.jsonl")
+            addon.done()
+            addon.done()
+
+    def test_mitmproxy_keys_are_private(self) -> None:
+        import capture as cap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / ".mitmproxy" / "wireguard.conf"
+            conf.parent.mkdir()
+            conf.write_text("{}")
+            conf.chmod(0o644)
+            before = os.umask(0o022)
+            try:
+                with mock.patch.dict(os.environ, {"HOME": tmp}):
+                    cap._protect_mitmproxy_keys()
+                new = Path(tmp) / "new"
+                new.write_text("key")
+            finally:
+                os.umask(before)
+            self.assertEqual(stat.S_IMODE(conf.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(new.stat().st_mode), 0o600)
+
+    def test_tunnel_is_up_only_for_its_own_address(self) -> None:
+        import capture as cap
+
+        tunnel = cap.Tunnel("wg0", "10.0.0.1", None)
+        for inet, up in (("10.0.0.1/32", True), ("10.0.0.12/32", False), ("110.0.0.1/32", False)):
+            with mock.patch.object(
+                tunnel,
+                "_adb",
+                return_value=SimpleNamespace(stdout=f"5: wg0    inet {inet} scope global wg0"),
             ):
-                args = cap.parse_legacy_args()
+                self.assertIs(tunnel.is_up(), up)
+        # Root was refused.
+        with mock.patch.object(tunnel, "_adb", return_value=SimpleNamespace(stdout="")):
+            self.assertIsNone(tunnel.is_up())
+            out = io.StringIO()
             with (
-                mock.patch.object(cap, "load_primitives", return_value=vc),
-                mock.patch.object(
-                    cap, "_load_auth_bundle", return_value=(bundle, attached_ctx, None, "u")
-                ),
-                mock.patch.object(cap, "build_server_ctx", return_value=object()),
-                mock.patch.object(
-                    cap.asyncio, "start_server", new=mock.AsyncMock(side_effect=_Stop)
-                ) as m_start,
-                contextlib.redirect_stdout(io.StringIO()),
-                self.assertRaises(_Stop),
+                contextlib.redirect_stdout(out),
+                mock.patch.object(tunnel, "adb_available", return_value=True),
             ):
-                asyncio.run(cap.amain(args))
-        self.assertIs(m_start.await_args.kwargs["ssl"], attached_ctx)
+                cap.report_tunnel(tunnel, "10.0.30.2", 51820)
+            self.assertIn("could not be checked", out.getvalue())
+
+
+class TestCapturedInput(unittest.IsolatedAsyncioTestCase):
+    """Frames and flows from senders, devices and apps, in shapes that real ones never have."""
+
+    MEDIA = "urn:x-cast:com.google.cast.media"
+    HEARTBEAT = "urn:x-cast:com.google.cast.tp.heartbeat"
+
+    def _tracker(self, tmp: str, **kwargs: object) -> dm.SessionTracker:
+        shadow = dm.ShadowConfig(name="onn", upstream="10.0.30.40")
+        return dm.SessionTracker(shadow, Path(tmp) / "c", **kwargs)  # type: ignore[arg-type]
+
+    @staticmethod
+    def _launch(tracker: dm.SessionTracker) -> None:
+        tracker.cast_record(
+            1, "sender_to_device", "s1", "receiver-0",
+            "urn:x-cast:com.google.cast.receiver", "string",
+            {"type": "LAUNCH", "appId": "APP1"},
+        )
+
+    def _rows(self, tmp: str) -> list[dict]:
+        [path] = (Path(tmp) / "c").glob("*/cast.jsonl")
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    async def test_a_frame_that_cannot_be_recorded_is_still_relayed(self) -> None:
+        import capture as cap
+
+        vc = cap.load_primitives()
+        frames = b"".join(
+            vc.serialize_frame(
+                vc.CastMessage(
+                    protocol_version=0, source_id="s", destination_id="d", namespace=self.MEDIA,
+                    payload_type=vc.PayloadType.STRING, payload_utf8=text, payload_binary=None,
+                )
+            )
+            for text in ('{"type": 5}', '{"type": ["a"]}', '{"type": "\\ud800"}', '{"type": "OK"}')
+        )
+        writer = mock.Mock()
+        writer.drain = mock.AsyncMock()
+        sent: list[bytes] = []
+        writer.write = sent.append
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = mock.Mock()
+            broken.shadow.name = "onn"
+            broken.cast_record.side_effect = RuntimeError("broken")
+            working = self._tracker(tmp)
+            for tracker in (working, broken):
+                sent.clear()
+                reader = asyncio.StreamReader()
+                reader.feed_data(frames)
+                reader.feed_eof()
+                proxy = cap.CastProxy(mock.Mock(), "10.0.30.40", 8009, tracker=tracker)
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    await proxy._upstream_to_sender(1, reader, writer)
+                self.assertEqual(b"".join(sent), frames)
+            working.close_active()
+            await working.wait_pending_merges()
+
+    async def test_oversized_frame_is_refused_from_its_length(self) -> None:
+        import capture as cap
+
+        vc = cap.load_primitives()
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"\xff\xff\xff\xff" + b"x" * 100)
+        with self.assertRaises(vc.PrimitivesError):
+            async for _frame in cap._frames(reader):
+                self.fail("no frame is complete")
+
+    async def test_unencodable_text_reaches_the_session_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp)
+            tracker.cast_record(1, "sender_to_device", "s1", "d", self.HEARTBEAT, "string",
+                                {"type": "\ud800"})
+            self._launch(tracker)
+            tracker.close_active()
+            self.assertIn("\ud800", [r.get("payload", {}).get("type") for r in self._rows(tmp)
+                                     if isinstance(r.get("payload"), dict)])
+            await tracker.wait_pending_merges()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "http.jsonl"
+            router = SessionHttpRouter()
+            router.attach("s", path, client_ip="10.0.0.1")
+            flow = _fake_flow(url="https://api.example/x", peer_ip="10.0.0.1")
+            flow.response.headers = {"x-name": b"caf\xe9".decode("utf-8", "surrogateescape")}
+            router.response(flow)
+            router.detach("s")
+            self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), 1)
+
+    async def test_prelaunch_buffer_has_a_byte_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp)
+            for i in range(50):
+                tracker.cast_record(1, "sender_to_device", "s1", "d", self.HEARTBEAT, "string",
+                                    {"n": i, "fill": "x" * 1_000_000})
+            self._launch(tracker)
+            tracker.close_active()
+            kept = [r["payload"]["n"] for r in self._rows(tmp) if "n" in (r.get("payload") or {})]
+            self.assertLess(len(kept), 5)
+            self.assertEqual(kept[-1], 49)
+            await tracker.wait_pending_merges()
+
+    async def test_multizone_frames_do_not_open_a_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp)
+            tracker.cast_record(1, "sender_to_device", "s1", "receiver-0",
+                                "urn:x-cast:com.google.cast.multizone", "string",
+                                {"type": "GET_STATUS"})
+            self.assertIsNone(tracker.active_session_info)
+
+    async def test_other_disconnects_do_not_delay_the_idle_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp, idle_timeout=0.2)
+            tracker.on_connect(1, "10.0.10.1:1111")
+            self._launch(tracker)
+            tracker.on_disconnect(1)
+            for conn_id in range(2, 8):
+                await asyncio.sleep(0.1)
+                tracker.on_connect(conn_id, "10.0.10.2:2222")
+                tracker.on_disconnect(conn_id)
+            self.assertIsNone(tracker.active_session_info)
+            await tracker.wait_pending_merges()
+
+    async def test_full_disk_does_not_stop_the_session_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp, idle_timeout=0.05)
+            tracker.on_connect(1, "10.0.10.1:1111")
+            self._launch(tracker)
+            with (
+                mock.patch.object(tracker, "_write_to_session", side_effect=OSError("ENOSPC")),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                tracker.on_connect(2, "10.0.10.2:2222")
+                with self.assertRaises(OSError):
+                    tracker.cast_record(1, "sender_to_device", "s1", "receiver-0",
+                                        "urn:x-cast:com.google.cast.receiver", "string",
+                                        {"type": "STOP"})
+                await asyncio.sleep(0.2)
+                self.assertIsNone(tracker.active_session_info)
+            await tracker.wait_pending_merges()
+
+    @staticmethod
+    def _status(*app_ids: str) -> dict:
+        return {
+            "type": "RECEIVER_STATUS",
+            "status": {"applications": [{"appId": app_id} for app_id in app_ids]},
+        }
+
+    def _device_status(self, tracker: dm.SessionTracker, *app_ids: str) -> None:
+        tracker.cast_record(
+            1, "device_to_sender", "receiver-0", "*",
+            "urn:x-cast:com.google.cast.receiver", "string", self._status(*app_ids),
+        )
+
+    async def test_session_follows_the_app_that_the_device_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp, idle_timeout=0.05)
+            tracker.on_connect(1, "10.0.10.1:1111")
+            self._device_status(tracker, "OLD")
+            self.assertEqual(tracker.active_session_info["app_id"], "OLD")
+            self._launch(tracker)
+            # Still about the time before the LAUNCH.
+            self._device_status(tracker, "OLD")
+            self._device_status(tracker)
+            self.assertEqual(tracker.active_session_info["app_id"], "APP1")
+            self._device_status(tracker, "APP1")
+            # Started by a sender that does not use the proxy.
+            self._device_status(tracker, "OTHER")
+            self.assertEqual(tracker.active_session_info["app_id"], "OTHER")
+            # The app ends and starts again.
+            self._device_status(tracker)
+            self._device_status(tracker, "OTHER")
+            # Another sender comes and goes.
+            tracker.on_connect(2, "10.0.10.2:2222")
+            tracker.on_disconnect(2)
+            await asyncio.sleep(0.2)
+            self.assertEqual(tracker.active_session_info["app_id"], "OTHER")
+            # Another app starts after the end of this one.
+            self._device_status(tracker)
+            self._device_status(tracker, "NEXT")
+            self.assertEqual(tracker.active_session_info["app_id"], "NEXT")
+            # The app ended on the device, with the sender still connected.
+            for _ in range(8):
+                self._device_status(tracker)
+                await asyncio.sleep(0.02)
+            self.assertIsNone(tracker.active_session_info)
+            await tracker.wait_pending_merges()
+
+    async def test_probes_of_a_running_app_open_one_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp, idle_timeout=0.01)
+            for conn_id in range(1, 4):
+                tracker.on_connect(conn_id, "10.0.10.1:1111")
+                self._device_status(tracker, "APP1")
+                tracker.on_disconnect(conn_id)
+                await asyncio.sleep(0.05)
+            self.assertEqual(len(list(Path(tmp).rglob("cast.jsonl"))), 1)
+            self.assertIsNone(tracker.active_session_info)
+            # A sender that joins the running app gets a session named after it.
+            tracker.on_connect(5, "10.0.10.1:1111")
+            tracker.cast_record(
+                5, "sender_to_device", "sender-0", "web-1",
+                "urn:x-cast:com.google.cast.media", "string", {"type": "GET_STATUS"},
+            )
+            self.assertEqual(tracker.active_session_info["app_id"], "APP1")
+            tracker.close_active()
+            # The app ends and starts again.
+            self._device_status(tracker)
+            self._device_status(tracker, "APP1")
+            self.assertEqual(tracker.active_session_info["app_id"], "APP1")
+            tracker.close_active()
+            await tracker.wait_pending_merges()
+
+    async def test_failed_launch_does_not_keep_its_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp, idle_timeout=0.05)
+            tracker.on_connect(1, "10.0.10.1:1111")
+
+            def fail_launch() -> None:
+                self._launch(tracker)
+                tracker.cast_record(
+                    1, "device_to_sender", "receiver-0", "*",
+                    "urn:x-cast:com.google.cast.receiver", "string",
+                    {"type": "LAUNCH_ERROR", "reason": "NOT_FOUND"},
+                )
+
+            fail_launch()
+            self._device_status(tracker, "OLD")
+            self.assertEqual(tracker.active_session_info["app_id"], "OLD")
+            fail_launch()
+            await asyncio.sleep(0.2)
+            self.assertIsNone(tracker.active_session_info)
+            await tracker.wait_pending_merges()
+
+    def test_remove_waits_longer_than_other_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                server.bind(str(path))
+                server.listen()
+
+                def answer_slowly() -> None:
+                    for _ in range(2):
+                        conn, _addr = server.accept()
+                        with conn, contextlib.suppress(OSError):
+                            time.sleep(0.3)
+                            conn.sendall(b'{"ok": true}\n')
+
+                thread = threading.Thread(target=answer_slowly, daemon=True)
+                thread.start()
+                with mock.patch.object(dm, "_RPC_TIMEOUT_SECONDS", 0.05):
+                    with self.assertRaisesRegex(RuntimeError, "timed out"):
+                        dm.rpc_call(path, {"cmd": "list"})
+                    self.assertEqual(dm.rpc_call(path, {"cmd": "remove"}), {"ok": True})
+                thread.join()
+
+    def test_unrecorded_flow_is_reported(self) -> None:
+        flow = _fake_flow(url="https://api.example/tok3n", peer_ip="10.0.0.1")
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(err):
+            router = SessionHttpRouter()
+            router.attach("s", Path(tmp) / "http.jsonl", client_ip="10.0.0.1")
+            with mock.patch.object(router, "_write_tail", side_effect=OSError(28, "No space")):
+                router.response(flow)
+            router.detach("s")
+        self.assertIn("No space", err.getvalue())
+        self.assertNotIn("tok3n", err.getvalue())
+
+    def test_device_id_has_no_dashes(self) -> None:
+        config = dm.ShadowConfig(name="onn", upstream="10.0.30.40", device_id="ab-cd")
+        self.assertEqual(config.device_id, "abcd")
+
+    def test_unusual_json_bodies_are_recorded_as_text(self) -> None:
+        for body in ("[" * 200_000, "9" * 5000):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "http.jsonl"
+                router = SessionHttpRouter()
+                router.attach("s", path, client_ip="10.0.0.1")
+                flow = _fake_flow(url="https://api.example/x", peer_ip="10.0.0.1")
+                flow.response.headers = {"content-type": "application/json"}
+                flow.response.raw_content = body.encode()
+                router.response(flow)
+                router.detach("s")
+                row = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(row["response_body"], body)
+
+    def test_console_shows_no_paths_and_no_control_characters(self) -> None:
+        flow = _fake_flow(url="https://api.example/tok3n/seg", peer_ip="10.0.0.1")
+        flow.request.pretty_host = "a\x1b]0;x\x07"
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
+            router = SessionHttpRouter()
+            router.attach("s", Path(tmp) / "http.jsonl", client_ip="10.0.0.1")
+            router.response(flow)
+            router.detach("s")
+        self.assertIn("a\\x1b", out.getvalue())
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertNotIn("tok3n", out.getvalue())
+
+    def test_available_apps_are_reported_as_available(self) -> None:
+        import capture as cap
+
+        vc = cap.load_primitives()
+
+        def rewrite(payload: dict, **options: object) -> dict:
+            proxy = cap.CastProxy(mock.Mock(), "10.0.30.40", 8009, **options)  # type: ignore[arg-type]
+            msg = vc.CastMessage(
+                protocol_version=0, source_id="receiver-0", destination_id="s",
+                namespace="urn:x-cast:com.google.cast.receiver",
+                payload_type=vc.PayloadType.STRING, payload_utf8=json.dumps(payload),
+                payload_binary=None,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                return json.loads(proxy._rewrite_app_availability(1, msg).payload_utf8)
+
+        reply = {
+            "responseType": "GET_APP_AVAILABILITY",
+            "requestId": 7,
+            "availability": {"A": "APP_UNAVAILABLE", "B": "APP_UNAVAILABLE"},
+        }
+        one = {**reply, "availability": {"A": "APP_AVAILABLE", "B": "APP_UNAVAILABLE"}}
+        both = {**reply, "availability": {"A": "APP_AVAILABLE", "B": "APP_AVAILABLE"}}
+        self.assertEqual(rewrite(reply), reply)
+        self.assertEqual(rewrite(reply, available_apps={"A"}), one)
+        self.assertEqual(rewrite(reply, all_apps_available=True), both)
+        other = {"type": "RECEIVER_STATUS", "availability": {"A": "APP_UNAVAILABLE"}}
+        self.assertEqual(rewrite(other, all_apps_available=True), other)
+
+    async def test_a_device_that_does_not_answer_ends_the_connection(self) -> None:
+        import capture as cap
+
+        async def _hang(*_args: object, **_kwargs: object) -> None:
+            await asyncio.Event().wait()
+
+        writer = mock.Mock()
+        proxy = cap.CastProxy(mock.Mock(), "10.0.30.40", 8009)
+        with (
+            mock.patch.object(cap, "_UPSTREAM_CONNECT_SECONDS", 0.01),
+            mock.patch.object(cap.asyncio, "open_connection", _hang),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            await asyncio.wait_for(proxy.handle_sender(mock.Mock(), writer), timeout=2.0)
+        writer.close.assert_called()
+
+    async def test_an_app_message_does_not_keep_the_session_of_a_refused_app(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp, idle_timeout=0.05)
+            tracker.on_connect(1, "10.0.10.1:1111")
+            self._launch(tracker)
+            tracker.cast_record(
+                1, "device_to_sender", "receiver-0", "*",
+                "urn:x-cast:com.google.cast.receiver", "string", {"type": "LAUNCH_ERROR"},
+            )
+            tracker.cast_record(
+                1, "sender_to_device", "s1", "web-1", self.MEDIA, "string", {"type": "GET_STATUS"}
+            )
+            await asyncio.sleep(0.2)
+            self.assertIsNone(tracker.active_session_info)
+            await tracker.wait_pending_merges()
+
+    async def test_a_status_opens_the_session_that_failed_to_open_before(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp)
+            tracker.on_connect(1, "10.0.10.1:1111")
+            with mock.patch.object(tracker, "_open_session", side_effect=OSError(28, "full")):
+                with self.assertRaises(OSError):
+                    self._device_status(tracker, "APP1")
+            self._device_status(tracker, "APP1")
+            self.assertEqual(tracker.active_session_info["app_id"], "APP1")
+            tracker.close_active()
+            await tracker.wait_pending_merges()
+
+    def test_metadata_survives_a_failed_merge_and_lost_records_are_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            tracker = self._tracker(tmp)
+            with mock.patch.object(dm, "merge_session", side_effect=OSError(28, "full")):
+                with contextlib.suppress(OSError), contextlib.redirect_stderr(io.StringIO()):
+                    tracker._finalize_session_files(directory, {"app_id": "APP1"})
+            self.assertEqual(json.loads((directory / "meta.json").read_text())["app_id"], "APP1")
+
+            (directory / "cast.jsonl").write_text('{"ts_ms": 1}\n{"ts_ms": 2, "cut\n[]\n')
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                dm.merge_session(directory)
+            self.assertIn("2 unreadable record(s)", err.getvalue())
+
+    async def test_a_failed_handshake_is_reported(self) -> None:
+        import ssl
+
+        from test_auth import _make_key_and_cert
+
+        key, cert, _der = _make_key_and_cert("one")
+        from auth import build_tls_server_ctx
+
+        tasks: set[asyncio.Task[None]] = set()
+        ctx = build_tls_server_ctx(cert, key)
+        server = await dm.start_cast_server(mock.Mock(), lambda: ctx, 0, tasks)
+        port = server.sockets[0].getsockname()[1]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(b"GET / HTTP/1.1\r\n\r\n")
+            with contextlib.suppress(OSError, ssl.SSLError):
+                await asyncio.wait_for(reader.read(), timeout=2.0)
+            writer.close()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        server.close()
+        self.assertIn("handshake", err.getvalue())
+
+    def test_a_socket_that_another_daemon_listens_on_stays(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.sock"
+            daemon = dm.CaptureDaemon(
+                state_dir=Path(tmp) / "state", out_dir=Path(tmp) / "out", socket_path=path,
+                certs_path=Path(tmp) / "certs.json", proxy_factory=_FakeProxy, ssl_ctx=None,
+                advertiser_factory=_FakeAdvertiser, no_http=True,
+            )
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                server.bind(str(path))
+                server.listen()
+                with self.assertRaisesRegex(RuntimeError, "another daemon"):
+                    asyncio.run(daemon.start(start_mitm=False))
+                self.assertTrue(path.exists())
+
+    async def test_advertising_does_not_hold_up_the_relays(self) -> None:
+        starting = threading.Event()
+        release = threading.Event()
+        stopped = threading.Event()
+
+        class _SlowAdvertiser:
+            def __init__(self, *_args: object) -> None:
+                starting.set()
+                release.wait(5.0)
+
+            def stop(self) -> None:
+                stopped.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = dm.CaptureDaemon(
+                state_dir=Path(tmp) / "state", out_dir=Path(tmp) / "out",
+                socket_path=Path(tmp) / "s.sock", certs_path=Path(tmp) / "certs.json",
+                proxy_factory=_FakeProxy, ssl_ctx=None, advertiser_factory=_SlowAdvertiser,
+                no_http=True,
+            )
+            await daemon.start(start_mitm=False)
+            adding = asyncio.create_task(
+                daemon.dispatch({"cmd": "add", "shadow": {"name": "a", "upstream": "10.0.30.40"}})
+            )
+            self.assertTrue(await asyncio.to_thread(starting.wait, 5.0))
+            self.assertFalse(adding.done())
+            # Cancelled while it starts: the advertisement must not stay.
+            adding.cancel()
+            await asyncio.sleep(0.05)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await adding
+            self.assertTrue(stopped.is_set())
+            shadow = {"name": "b", "upstream": "10.0.30.41", "device_id": "ab-cd"}
+            self.assertTrue((await daemon.dispatch({"cmd": "add", "shadow": shadow}))["ok"])
+            self.assertFalse(daemon.http_router._buffering)
+            reply = await daemon.dispatch(
+                {"cmd": "add", "shadow": {**shadow, "name": "c", "device_id": "abcd"}}
+            )
+            self.assertIn("'b' has this device id", reply["error"])
+            await daemon.dispatch({"cmd": "remove", "name": "b"})
+
+            # Cancelled when the advertiser has just started.
+            stopped.clear()
+            runtime = dm.ShadowRuntime(
+                dm.ShadowConfig(name="d", upstream="10.0.30.42"), mock.Mock(), _FakeProxy, None,
+                _SlowAdvertiser,
+            )
+
+            async def finish_then_cancel(starting: asyncio.Future) -> None:
+                await starting
+                raise asyncio.CancelledError
+
+            with mock.patch.object(dm.asyncio, "shield", finish_then_cancel):
+                with self.assertRaises(asyncio.CancelledError):
+                    await runtime.start()
+            self.assertTrue(await asyncio.to_thread(stopped.wait, 5.0))
+            await daemon.stop()
+
+    async def test_flows_are_kept_only_while_a_shadow_records_http(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "state").mkdir()
+            dm.TargetStore(Path(tmp) / "state" / "targets.json").save(
+                {
+                    "a": dm.ShadowConfig(
+                        name="a", upstream="10.0.30.40", capture_http=True, device_id="x"
+                    ),
+                    "b": dm.ShadowConfig(name="b", upstream="10.0.30.41", device_id="x"),
+                }
+            )
+            daemon = dm.CaptureDaemon(
+                state_dir=Path(tmp) / "state", out_dir=Path(tmp) / "out",
+                socket_path=Path(tmp) / "s.sock", certs_path=Path(tmp) / "certs.json",
+                proxy_factory=_FakeProxy, ssl_ctx=None, advertiser_factory=_FakeAdvertiser,
+                no_http=True,
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                await daemon.start(start_mitm=False)
+            self.assertIn("same device id", err.getvalue())
+            daemon.http_router.response(_fake_flow())
+            self.assertGreater(daemon.http_router.ring_bytes, 0)
+            await daemon.dispatch({"cmd": "remove", "name": "a"})
+            self.assertEqual(daemon.http_router.ring_bytes, 0)
+            daemon.http_router.response(_fake_flow())
+            self.assertEqual(daemon.http_router.ring_bytes, 0)
+            await daemon.stop()
+
+    async def test_an_app_that_runs_after_a_refused_launch_keeps_its_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = self._tracker(tmp, idle_timeout=0.05)
+            tracker.on_connect(1, "10.0.10.1:1111")
+            self._launch(tracker)
+            tracker.cast_record(
+                1, "device_to_sender", "receiver-0", "*",
+                "urn:x-cast:com.google.cast.receiver", "string", {"type": "LAUNCH_ERROR"},
+            )
+            self._device_status(tracker, "APP1")
+            tracker.on_connect(2, "10.0.10.2:2222")
+            tracker.cast_record(
+                2, "sender_to_device", "s2", "web-1", self.MEDIA, "string", {"type": "LOAD"}
+            )
+            tracker.on_disconnect(1)
+            await asyncio.sleep(0.2)
+            self.assertEqual(tracker.active_session_info["app_id"], "APP1")
+            tracker.close_active()
+            await tracker.wait_pending_merges()
+
+    def test_websocket_messages_are_not_kept(self) -> None:
+        flow = SimpleNamespace(websocket=SimpleNamespace(messages=[b"one"]))
+        SessionHttpRouter().websocket_message(flow)
+        self.assertEqual(flow.websocket.messages, [])
+
+    def test_cut_off_and_many_part_gzip_bodies(self) -> None:
+        import gzip
+
+        from mitm_addon import _decompress_bounded, _read_body_for_log
+
+        body = os.urandom(3000).hex().encode()
+        msg = SimpleNamespace(
+            headers={"content-encoding": "gzip"}, raw_content=gzip.compress(body)[:-100]
+        )
+        entry = _read_body_for_log(msg, "text/plain")
+        self.assertTrue(entry["_truncated"])
+        self.assertTrue(body.decode().startswith(entry["body"]))
+        self.assertGreater(len(entry["body"]), 2048)
+
+        # Only responses can be endless.
+        request = SimpleNamespace(headers={}, raw_content=b'{"event": 1}\n{"event": 2}\n')
+        self.assertEqual(
+            _read_body_for_log(request, "application/x-ndjson"), '{"event": 1}\n{"event": 2}\n'
+        )
+
+        many = gzip.compress(b"") * 13_000
+        with mock.patch("mitm_addon.zlib.decompressobj", wraps=zlib.decompressobj) as members:
+            self.assertEqual(_decompress_bounded(many, "gzip", 1024), (b"", True))
+        self.assertLess(members.call_count, 1000)
+
+    def test_console_shows_no_cast_payload_content(self) -> None:
+        import capture as cap
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for payload in ("s3cret", ["auth", "s3cret"], {"type": {"t": "s3cret"}}):
+                cap._print_cast_frame("->", "urn:x-cast:app", payload)
+            cap._print_cast_frame("->", "urn:x-cast:app", {"type": "LOAD", "t": "s3cret"})
+            cap._print_cast_frame("->", "urn:x-cast:app", {"_decoded": "AuthChallenge", "x": 1})
+        self.assertNotIn("s3cret", out.getvalue())
+        self.assertIn("LOAD", out.getvalue())
+        self.assertRegex(out.getvalue(), r"AuthChallenge\s*\n")
+
+    def test_event_streams_reach_the_app_at_once(self) -> None:
+        for content_type in ("text/event-stream", "application/x-ndjson; charset=utf-8"):
+            flow = SimpleNamespace(
+                response=SimpleNamespace(headers={"content-type": content_type}, stream=False)
+            )
+            SessionHttpRouter().responseheaders(flow)
+            self.assertTrue(flow.response.stream, content_type)
+
+    def test_hls_playlists_are_recorded_as_text(self) -> None:
+        for content_type in (
+            "application/vnd.apple.mpegurl",
+            "application/x-mpegURL",
+            "audio/mpegurl",
+            "application/dash+xml",
+        ):
+            flow = SimpleNamespace(
+                response=SimpleNamespace(headers={"content-type": content_type}, stream=False)
+            )
+            SessionHttpRouter().responseheaders(flow)
+            self.assertFalse(flow.response.stream, content_type)
 
 
 class TestCastPayloadDecodingAndConnectDowngrade(unittest.TestCase):
@@ -2251,6 +3048,14 @@ class TestCastPayloadDecodingAndConnectDowngrade(unittest.TestCase):
         )
         self.assertEqual(payload, {"type": "MEDIA_STATUS", "status": []})
 
+        # The normal shape: frames typed BINARY.
+        for data in (raw_json, gzip.compress(raw_json)):
+            pt, payload = cap._decode_cast_frame(
+                _make_bin("urn:x-cast:com.google.cast.media", data, vc.PayloadType.BINARY)
+            )
+            self.assertEqual(pt, "binary")
+            self.assertEqual(payload, {"type": "MEDIA_STATUS", "status": []})
+
         opaque = bytes(range(200, 240))
         pt, payload = cap._decode_cast_frame(
             _make_bin("urn:x-cast:com.google.cast.media", opaque)
@@ -2319,6 +3124,21 @@ class TestCastPayloadDecodingAndConnectDowngrade(unittest.TestCase):
             + extra
         )
         return struct.pack(">I", len(body)) + body
+
+    def test_unknown_fields_share_one_decompression_limit(self) -> None:
+        import zlib
+
+        import capture as cap
+
+        vc = cap.load_primitives()
+        part = zlib.compress(b"A" * (400 * 1024))
+        frame = self._build_raw_cast_frame(
+            namespace="urn:x-cast:com.google.cast.media",
+            payload_type=2,
+            extra=b"".join(self._pb_bytes(field, part) for field in range(8, 15)),
+        )
+        _pt, payload = cap._decode_cast_frame(vc.try_parse_frame(frame).message, raw_frame=frame)
+        self.assertLessEqual(len(json.dumps(payload)), 1024 * 1024 + 2048)
 
     def test_decode_cast_frame_raw_protobuf_fallback(self) -> None:
         import gzip
@@ -2416,6 +3236,9 @@ class TestCastPayloadDecodingAndConnectDowngrade(unittest.TestCase):
             async def drain(self) -> None:
                 return None
 
+            def get_extra_info(self, _name: str) -> None:
+                return None
+
         async def _run() -> None:
             # Frame with unknown field 8 (must pass through bit-for-bit in both directions).
             raw_ext = self._build_raw_cast_frame(
@@ -2448,20 +3271,34 @@ class TestCastPayloadDecodingAndConnectDowngrade(unittest.TestCase):
                 )
             )
 
+            # A device auth challenge that the bundle cannot decode gets no reply.
+            auth_frame = vc.serialize_frame(
+                vc.CastMessage(
+                    protocol_version=0,
+                    source_id="sender-1",
+                    destination_id="receiver-0",
+                    namespace="urn:x-cast:com.google.cast.tp.deviceauth",
+                    payload_type=vc.PayloadType.BINARY,
+                    payload_utf8=None,
+                    payload_binary=b"\xff",
+                )
+            )
+
             proxy = cap.CastProxy(
-                mock.Mock(),
+                SimpleNamespace(device_auth_reply=mock.AsyncMock(return_value=None)),
                 "10.0.30.40",
                 8009,
                 device_info={"friendlyName": "onn [capture]"},
             )
 
             s_reader = asyncio.StreamReader()
-            s_reader.feed_data(raw_ext + connect_frame)
+            s_reader.feed_data(auth_frame + raw_ext + connect_frame)
             s_reader.feed_eof()
             s_writer = _FakeWriter()
             up_writer = _FakeWriter()
             await proxy._sender_to_upstream(1, s_reader, s_writer, up_writer)
 
+            self.assertEqual(s_writer.writes, [])
             self.assertEqual(len(up_writer.writes), 2)
             self.assertEqual(up_writer.writes[0], raw_ext)
             rewritten_connect = vc.try_parse_frame(up_writer.writes[1])
@@ -2485,6 +3322,66 @@ class TestCastPayloadDecodingAndConnectDowngrade(unittest.TestCase):
                 json.loads(rewritten_devinfo.message.payload_utf8)["friendlyName"],
                 "onn [capture]",
             )
+
+        asyncio.run(_run())
+
+
+class TestWave1Regressions(unittest.TestCase):
+    def test_rotation_cap_probe_receiver_status_does_not_cancel_idle_close(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                shadow = dm.ShadowConfig(name="onn", upstream="10.0.30.40")
+                tracker = dm.SessionTracker(shadow, Path(tmp), idle_timeout=10.0)
+                tracker._can_rotate = lambda: False  # type: ignore[method-assign]
+                tracker.on_connect(1, "10.0.10.50:12345")
+                tracker.cast_record(
+                    1,
+                    "sender_to_device",
+                    "sender-0",
+                    "receiver-0",
+                    dm.RECEIVER_NAMESPACE,
+                    "string",
+                    {"type": "LAUNCH", "appId": "APP1"},
+                )
+                tracker.cast_record(
+                    1,
+                    "device_to_sender",
+                    "receiver-0",
+                    "sender-0",
+                    dm.RECEIVER_NAMESPACE,
+                    "string",
+                    {
+                        "type": "RECEIVER_STATUS",
+                        "status": {"applications": [{"appId": "APP1", "sessionId": "s1"}]},
+                    },
+                )
+                tracker.cast_record(
+                    1,
+                    "sender_to_device",
+                    "sender-0",
+                    "receiver-0",
+                    dm.RECEIVER_NAMESPACE,
+                    "string",
+                    {"type": "STOP", "sessionId": "s1"},
+                )
+                self.assertIsNotNone(tracker._idle_handle)
+                tracker.on_connect(99, "10.0.10.99:54321")
+                tracker.cast_record(
+                    99,
+                    "device_to_sender",
+                    "receiver-0",
+                    "sender-99",
+                    dm.RECEIVER_NAMESPACE,
+                    "string",
+                    {
+                        "type": "RECEIVER_STATUS",
+                        "status": {"applications": [{"appId": "APP2", "sessionId": "s2"}]},
+                    },
+                )
+                self.assertNotIn(99, tracker._session_conn_ids)
+                self.assertIsNotNone(tracker._idle_handle)
+                tracker.close_active()
+                await tracker.wait_pending_merges()
 
         asyncio.run(_run())
 

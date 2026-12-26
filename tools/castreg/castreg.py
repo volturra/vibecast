@@ -8,16 +8,16 @@ whitelist. This is the same registry a real Chromecast queries at
 `clients3.google.com/cast/chromecast/device/app?...&a=<appId>` before launching
 an app.
 
-Handy for identifying appIds captured by `tools/capture` (e.g. `cast.jsonl`
-`GET_APP_AVAILABILITY` / `LAUNCH` messages) and for finding an app's receiver
-URL. Pure standard library — run with `python3 castreg.py ...` or
+Identifies appIds captured by `tools/capture` (e.g. `cast.jsonl`
+`GET_APP_AVAILABILITY` / `LAUNCH` messages) and finds an app's receiver URL.
+Pure standard library — run with `python3 castreg.py ...` or
 `uv run castreg.py ...`.
 
 Examples::
 
     python3 castreg.py app CA5E8412            # -> Netflix + receiver URL
     python3 castreg.py app 6313CF39 --raw      # full JSON
-    python3 castreg.py scan                    # probe well-known/known appIds
+    python3 castreg.py scan                    # probe the built-in appIds
     python3 castreg.py baseconfig              # device base config
 
 Note: the registry returns an app's config regardless of the querying device;
@@ -28,11 +28,13 @@ Shield, for instance, can report an app unavailable without querying here).
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 REGISTRY_URL = "https://clients3.google.com/cast/chromecast/device/app"
 BASECONFIG_URL = "https://clients3.google.com/cast/chromecast/device/baseconfig"
@@ -50,8 +52,8 @@ DEFAULT_DEVICE = {
     "at": "1",
 }
 
-# Confirmed / well-known appIds for `scan`. `scan` prints whatever the registry
-# reports, so the comments are just hints — not authoritative.
+# Default appIds for `scan`. The names are hints: `scan` prints what the registry
+# reports.
 KNOWN_APPS: dict[str, str] = {
     "CC1AD845": "Default Media Receiver",
     "233637DE": "YouTube",
@@ -84,7 +86,17 @@ def fetch_json(url: str, params: dict[str, str]) -> dict:
     body = body.lstrip()
     if body.startswith(")]}'"):
         body = body[4:]
-    return json.loads(body)
+    data = json.loads(body)
+    if not isinstance(data, dict):
+        raise ValueError("the reply is not a JSON object")
+    return data
+
+
+def _printable(value: object) -> str:
+    """``value`` as text that cannot control the terminal."""
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode() for ch in str(value)
+    )
 
 
 def resolve_app(appid: str, args: argparse.Namespace) -> dict:
@@ -92,13 +104,17 @@ def resolve_app(appid: str, args: argparse.Namespace) -> dict:
 
 
 def _print_app(data: dict) -> None:
-    whitelisting = data.get("whitelisting", {})
-    print(f"  appId         {data.get('app_id')}")
-    print(f"  name          {data.get('display_name')}")
-    print(f"  receiver_url  {data.get('url')}")
-    print(f"  uses_ipc      {data.get('uses_ipc')}")
-    print(f"  bg_mode       {data.get('background_mode_enabled')}")
-    print(f"  features      {whitelisting.get('enabled_features')}")
+    whitelisting = data.get("whitelisting")
+    features = whitelisting.get("enabled_features") if isinstance(whitelisting, dict) else None
+    for label, value in (
+        ("appId", data.get("app_id")),
+        ("name", data.get("display_name")),
+        ("receiver_url", data.get("url")),
+        ("uses_ipc", data.get("uses_ipc")),
+        ("bg_mode", data.get("background_mode_enabled")),
+        ("features", features),
+    ):
+        print(f"  {label:<12}  {_printable(value)}")
 
 
 def cmd_app(args: argparse.Namespace) -> int:
@@ -107,11 +123,11 @@ def cmd_app(args: argparse.Namespace) -> int:
     except urllib.error.HTTPError as error:
         print(f"registry returned HTTP {error.code} for {args.appid.upper()}", file=sys.stderr)
         return 1
-    except (urllib.error.URLError, json.JSONDecodeError) as error:
+    except (OSError, http.client.HTTPException, ValueError) as error:
         print(f"lookup failed: {error}", file=sys.stderr)
         return 1
     if args.raw:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
+        print(json.dumps(data, indent=2))
     else:
         _print_app(data)
     return 0
@@ -119,38 +135,41 @@ def cmd_app(args: argparse.Namespace) -> int:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     appids = args.appid or list(KNOWN_APPS)
+
+    def lookup(appid: str) -> dict:
+        try:
+            return resolve_app(appid, args)
+        except Exception as error:  # noqa: BLE001 — report per-app, keep scanning
+            return {"_error": str(error)}
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lookup, appids))
+    status = 1 if all("_error" in data for data in results) else 0
     if args.json:
-        out = {}
-        for appid in appids:
-            try:
-                out[appid.upper()] = resolve_app(appid, args)
-            except Exception as error:  # noqa: BLE001 — report per-app, keep scanning
-                out[appid.upper()] = {"_error": str(error)}
-        print(json.dumps(out, indent=2, ensure_ascii=False))
-        return 0
+        out = {appid.upper(): data for appid, data in zip(appids, results)}
+        print(json.dumps(out, indent=2))
+        return status
     print(f"{'appId':<10}  {'name':<28}  receiver_url")
     print(f"{'-' * 10}  {'-' * 28}  {'-' * 40}")
-    for appid in appids:
-        try:
-            data = resolve_app(appid, args)
-            name = str(data.get("display_name") or "?")
-            url = str(data.get("url") or "")
-        except Exception as error:  # noqa: BLE001
-            name, url = f"<error: {error}>", ""
-        print(f"{appid.upper():<10}  {name:<28}  {url}")
-    return 0
+    for appid, data in zip(appids, results):
+        if "_error" in data:
+            name, url = f"<error: {data['_error']}>", ""
+        else:
+            name, url = data.get("display_name") or "?", data.get("url") or ""
+        print(f"{appid.upper():<10}  {_printable(name):<28}  {_printable(url)}")
+    return status
 
 
 def cmd_baseconfig(args: argparse.Namespace) -> int:
     try:
         data = fetch_json(BASECONFIG_URL, _device_params(args))
-    except (urllib.error.URLError, json.JSONDecodeError) as error:
+    except (OSError, http.client.HTTPException, ValueError) as error:
         print(f"lookup failed: {error}", file=sys.stderr)
         return 1
     if args.raw:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
+        print(json.dumps(data, indent=2))
     else:
-        print("keys:", ", ".join(sorted(data.keys())))
+        print("keys:", _printable(", ".join(sorted(data))))
     return 0
 
 
