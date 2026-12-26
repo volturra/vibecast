@@ -32,14 +32,32 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     /// The config file was not valid TOML / violated the schema.
-    #[error("parsing {path}")]
+    #[error("parsing {path}: {reason}")]
     Parse {
         /// Config file path.
         path: String,
-        /// Underlying deserialization error.
-        #[source]
-        source: toml::de::Error,
+        /// Where and why, without the file's text: it may hold a misplaced secret.
+        reason: String,
     },
+}
+
+/// Describe a TOML error without the source line and values that its own text quotes.
+fn describe_toml_error(error: &toml::de::Error, text: &str) -> String {
+    let start = error.span().map_or(0, |span| span.start);
+    let line = text.bytes().take(start).filter(|&b| b == b'\n').count() + 1;
+    let names_keys_only = ["missing field", "unknown field", "duplicate key"]
+        .iter()
+        .any(|prefix| error.message().starts_with(prefix));
+    let what = if names_keys_only {
+        error.message().to_owned()
+    } else {
+        // The part after this names what is allowed, not what was found.
+        match error.message().rsplit_once(", expected ") {
+            Some((_, expected)) => format!("invalid TOML or value, expected {expected}"),
+            None => "invalid TOML or value".to_owned(),
+        }
+    };
+    format!("line {line}: {what}")
 }
 
 /// Top-level receiver configuration.
@@ -78,7 +96,8 @@ pub struct AuthConfig {
     /// Loopback HTTP base URL for `provider = "external"` (e.g. `http://127.0.0.1:8011`).
     pub url: Option<String>,
     /// Local PEM private-key path matching the external TLS cert (relative paths
-    /// resolve from the data dir).
+    /// resolve from the data dir). Required unless the bridge sends `tls_key_pem`
+    /// (`vibecast-signer` does not); accepting `tls_key_pem` requires `token_file`.
     pub tls_key: Option<String>,
     /// File holding the shared bearer token sent to the external bridge
     /// (relative paths resolve from the data dir).
@@ -87,15 +106,26 @@ pub struct AuthConfig {
     pub allow_cert_mismatch: bool,
 }
 
+impl AuthConfig {
+    /// Whether any external-bridge option is set (requiring `provider = "external"`).
+    #[must_use]
+    pub fn has_external_fields(&self) -> bool {
+        self.url.is_some()
+            || self.tls_key.is_some()
+            || self.token_file.is_some()
+            || self.allow_cert_mismatch
+    }
+}
+
 /// `[device]` section.
 ///
-/// The per-player friendly name and output resolution are no longer configured
-/// here: each player supplies its own name (vibecast appends `[vibecast]`) and
-/// its capabilities (including max resolution) when it registers.
+/// Each player supplies its own name (vibecast appends `[vibecast]`) and
+/// capabilities (including max resolution) when it registers, so neither is
+/// configured here.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceConfig {
-    /// Device model string (reported by every player's receiver).
+    /// Default device model, for players that do not report their own.
     pub model: String,
     /// Manufacturer reported in eureka_info.
     pub manufacturer: String,
@@ -104,8 +134,12 @@ pub struct DeviceConfig {
     /// Country code reported in eureka_info.
     pub country_code: String,
     /// Certificate bundle path (relative paths resolve from the data dir).
+    /// [`run`](crate::run) ignores this field and reads
+    /// [`PlatformInputs::certs_path`](crate::PlatformInputs::certs_path); bindings
+    /// that use `device.certs` must resolve it into `PlatformInputs::certs_path`.
     pub certs: String,
     /// Eureka device-capability flags (reused from the discovery crate).
+    /// `display_supported` has no effect: the kind of each player decides it.
     pub capabilities: DeviceCapabilities,
 }
 
@@ -124,7 +158,7 @@ impl Default for DeviceConfig {
 
 /// `[network]` section.
 ///
-/// Each per-player receiver binds OS-assigned CastV2/eureka ports (advertised
+/// Each per-player receiver binds OS-assigned ports (the CastV2 one is advertised
 /// over mDNS), so only the shared player-bridge port is configured here.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -133,9 +167,11 @@ pub struct NetworkConfig {
     pub bind_host: String,
     /// Player bridge port (players connect here to register).
     pub player_port: u16,
-    /// HTTP client timeout (seconds).
+    /// HTTP client timeout (seconds). The default replaces a value below 0.001;
+    /// the maximum is 24 hours.
     pub http_timeout: f64,
-    /// Certificate-rotation poll interval (seconds, at most 1800).
+    /// Certificate-rotation poll interval (seconds). The default replaces a value
+    /// below 1, so this cannot turn polling off; the maximum is 1800.
     pub cert_rotation_poll: f64,
 }
 
@@ -154,11 +190,12 @@ impl Default for NetworkConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VolumeConfig {
-    /// Initial level in `[0.0, 1.0]`.
+    /// Initial level in `[0.0, 1.0]`. The default replaces a value outside it, here
+    /// and in `step_interval`.
     pub level: f64,
     /// Whether the receiver starts muted.
     pub muted: bool,
-    /// Volume step granularity.
+    /// Volume step granularity in `[0.0, 1.0]`.
     pub step_interval: f64,
 }
 
@@ -201,7 +238,8 @@ impl Default for CastConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CastDeviceCapabilities {
-    /// Display output supported.
+    /// Display output supported. Has no effect in the config: the kind of each
+    /// player (video or audio) decides it.
     pub display_supported: bool,
     /// Hi-res audio supported.
     pub hi_res_audio_supported: bool,
@@ -237,7 +275,7 @@ impl Config {
         match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
                 path: path.display().to_string(),
-                source,
+                reason: describe_toml_error(&source, &text),
             }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(source) => Err(ConfigError::Read {
@@ -285,6 +323,31 @@ mod tests {
     #[test]
     fn unknown_top_level_key_is_rejected() {
         assert!(toml::from_str::<Config>("[bogus]\nx = 1\n").is_err());
+    }
+
+    #[test]
+    fn a_parse_error_names_the_line_but_quotes_nothing() {
+        let dir = std::env::temp_dir().join(format!("vibecast-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        for (text, expected) in [
+            ("[auth]\ntoken = hunter2\n", "line 2: "),
+            (
+                "[network]\nplayer_port = \"hunter2\"\n",
+                "line 2: invalid TOML or value, expected u16",
+            ),
+            ("[auth]\nprovider = \"hunter2\"\n", "`external`"),
+            (
+                "\n[auth]\npassword = \"hunter2\"\n",
+                "line 3: unknown field `password`",
+            ),
+        ] {
+            std::fs::write(dir.join("config.toml"), text).unwrap();
+            let error = Config::load(&dir).unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(shown.contains(expected), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

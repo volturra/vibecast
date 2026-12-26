@@ -26,31 +26,38 @@ use vibecast_security::{
     CertificateStore, SecurityError,
 };
 
-use crate::PlatformError;
+use crate::{error_chain, PlatformError};
 
 const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_AUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Source of active TLS certificate material and optional dynamic challenge signing.
+///
+/// Give each server an instance of its own: [`refresh`](Self::refresh) reports a change
+/// only once.
 #[async_trait]
 pub trait IdentityProvider: Send + Sync + std::fmt::Debug {
-    /// Current active certificate bundle (TLS peer cert/key + fallback device auth).
+    /// Current active certificate bundle (TLS peer cert/key, and device-auth
+    /// signatures that are used only when [`signer`](Self::signer) returns `None`).
     fn active_bundle(&self) -> CertificateBundle;
 
     /// Optional dynamic device-auth signer overriding static bundle signatures.
     fn signer(&self) -> Option<Arc<dyn DeviceAuthSigner>>;
 
-    /// Optional signal fired when an immediate identity refresh is requested
-    /// (for example when an external bridge reports certificate rotation).
+    /// Optional signal that requests an identity refresh, for example when an external
+    /// bridge reports certificate rotation. While a failed refresh waits for its next
+    /// try, at most 30 s, the signal does not start one sooner.
     fn rotation_notify(&self) -> Option<Arc<Notify>>;
 
     /// Whether this provider manages and updates CRL bytes alongside rotated
-    /// certificate bundles (e.g. external identity providers).
+    /// certificate bundles (e.g. external identity providers). If not, Google's
+    /// current CRL replaces the one in the bundle.
     fn manages_crl(&self) -> bool {
         false
     }
 
-    /// Refresh identity material if needed; returns `Some(new_bundle)` when rotated.
+    /// Refresh identity material if needed; returns `Some(new_bundle)` when the
+    /// certificate or the CRL changed.
     async fn refresh(&self) -> Result<Option<CertificateBundle>, PlatformError>;
 }
 
@@ -99,9 +106,11 @@ impl IdentityProvider for ManifestIdentityProvider {
 pub struct ExternalAuthConfig {
     /// Loopback HTTP base URL (e.g. `http://127.0.0.1:8011`).
     pub url: String,
-    /// Optional local PEM private-key file paired with the bridge's TLS cert.
+    /// Local PEM private-key file paired with the bridge's TLS cert. Required unless
+    /// the bridge sends `tls_key_pem`, which requires a bearer token.
     pub tls_key: Option<PathBuf>,
-    /// Optional path to a bearer token file re-read across rotations.
+    /// Optional path to a bearer token file, re-read before every `/sign` request
+    /// and identity refresh.
     pub token_file: Option<PathBuf>,
     /// Optional static shared bearer token sent in `Authorization: Bearer ...`
     /// (used when `token_file` is `None`).
@@ -113,7 +122,7 @@ pub struct ExternalAuthConfig {
 impl std::fmt::Debug for ExternalAuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExternalAuthConfig")
-            .field("url", &self.url)
+            .field("url", &normalize_loopback_base_url(&self.url).ok())
             .field("tls_key", &self.tls_key)
             .field("has_token_file", &self.token_file.is_some())
             .field(
@@ -125,7 +134,8 @@ impl std::fmt::Debug for ExternalAuthConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Not `Debug`: it may hold a private key.
+#[derive(Deserialize)]
 struct ExternalIdentityResponse {
     tls_cert_pem: String,
     #[serde(default)]
@@ -176,7 +186,7 @@ impl ExternalAuthClient {
         url: Url,
         token: Option<&str>,
     ) -> reqwest::RequestBuilder {
-        let mut builder = self.http.request(method, url).timeout(AUTH_REQUEST_TIMEOUT);
+        let mut builder = self.http.request(method, url);
         if let Some(tok) = token {
             builder = builder.bearer_auth(tok);
         }
@@ -238,14 +248,16 @@ fn build_loopback_http_client() -> Result<reqwest::Client, PlatformError> {
 }
 
 impl ExternalIdentityProvider {
-    /// Validate `config`, fetch initial identity material from `GET /identity`
-    /// over a hardened loopback-only HTTP client (`no_proxy`, loopback DNS,
-    /// no redirects, no cookies), and construct a ready-to-use provider.
+    /// Validate `config` and fetch the first identity from `GET /identity`. Connects to
+    /// loopback addresses only, and ignores proxies and redirects.
     pub async fn connect(config: ExternalAuthConfig) -> Result<Self, PlatformError> {
         let http = build_loopback_http_client()?;
         let base_url = normalize_loopback_base_url(&config.url)?;
         if let Some(key_path) = config.tls_key.as_deref() {
             warn_if_permissive_secret_file(key_path, "external auth TLS key").await;
+        }
+        if let Some(token_path) = config.token_file.as_deref() {
+            warn_if_permissive_secret_file(token_path, "external auth token file").await;
         }
         let auth = ExternalAuthClient {
             http,
@@ -312,19 +324,19 @@ impl IdentityProvider for ExternalIdentityProvider {
             token.as_deref(),
         )
         .await?;
-        // Validate ServerConfig construction before committing the rotated bundle.
-        let _ = server_config_for_bundle(&next)?;
-        let mut guard = self
-            .bundle
-            .write()
-            .expect("identity bundle rwlock poisoned");
-        if guard.peer_cert_der == next.peer_cert_der
-            && guard.peer_key_pem == next.peer_key_pem
-            && guard.crl == next.crl
+        let current = self.active_bundle();
+        if current.peer_cert_der == next.peer_cert_der
+            && current.peer_key_pem == next.peer_key_pem
+            && current.crl == next.crl
         {
             return Ok(None);
         }
-        *guard = next.clone();
+        // Validate ServerConfig construction before committing the rotated bundle.
+        let _ = server_config_for_bundle(&next)?;
+        *self
+            .bundle
+            .write()
+            .expect("identity bundle rwlock poisoned") = next.clone();
         Ok(Some(next))
     }
 }
@@ -375,6 +387,7 @@ impl DeviceAuthSigner for ExternalHttpSigner {
             {
                 Ok(resp) => resp,
                 Err(error) => {
+                    let error = error_chain(&error.without_url());
                     tracing::warn!(%error, "external device-auth signer request failed");
                     return Err(AuthErrorType::InternalError);
                 }
@@ -414,11 +427,14 @@ impl DeviceAuthSigner for ExternalHttpSigner {
 
 async fn read_json_bounded<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, String> {
     let buf = read_body_bounded(response, MAX_AUTH_RESPONSE_BYTES).await?;
-    serde_json::from_slice(&buf).map_err(|e| e.to_string())
+    // The error's own text can quote a value, which may be a key or a signature.
+    serde_json::from_slice(&buf).map_err(|e| {
+        let (line, column) = (e.line(), e.column());
+        format!("syntax error or unexpected value at line {line}, column {column}")
+    })
 }
 
 async fn read_token_file(path: &Path) -> Result<String, PlatformError> {
-    warn_if_permissive_secret_file(path, "external auth token file").await;
     let raw = tokio::fs::read_to_string(path).await.map_err(|err| {
         PlatformError::AuthProvider(format!(
             "reading external auth token file {}: {err}",
@@ -447,7 +463,7 @@ async fn resolve_bearer_token(
     }
 }
 
-async fn warn_if_permissive_secret_file(path: &Path, label: &str) {
+pub(crate) async fn warn_if_permissive_secret_file(path: &Path, label: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -457,7 +473,7 @@ async fn warn_if_permissive_secret_file(path: &Path, label: &str) {
                 tracing::warn!(
                     path = %path.display(),
                     mode = format_args!("{mode:03o}"),
-                    "{label} is readable by group/others; recommend chmod 0600"
+                    "{label} is accessible to group/others; recommend chmod 0600"
                 );
             }
         }
@@ -469,37 +485,38 @@ async fn warn_if_permissive_secret_file(path: &Path, label: &str) {
 fn normalize_loopback_base_url(raw: &str) -> Result<Url, PlatformError> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed)
-        .map_err(|err| PlatformError::AuthProvider(format!("invalid auth URL `{raw}`: {err}")))?;
+        // Without the URL, which may hold a password.
+        .map_err(|err| PlatformError::AuthConfig(format!("invalid auth URL: {err}")))?;
     if parsed.scheme() != "http" {
-        return Err(PlatformError::AuthProvider(
+        return Err(PlatformError::AuthConfig(
             "external auth URL must use http://".into(),
         ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(PlatformError::AuthProvider(
+        return Err(PlatformError::AuthConfig(
             "external auth URL must not contain credentials".into(),
         ));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(PlatformError::AuthProvider(
+        return Err(PlatformError::AuthConfig(
             "external auth URL must not contain a query or fragment".into(),
         ));
     }
     if !matches!(parsed.path(), "" | "/") {
-        return Err(PlatformError::AuthProvider(
+        return Err(PlatformError::AuthConfig(
             "external auth URL must not contain a path".into(),
         ));
     }
     let host = parsed
         .host()
-        .ok_or_else(|| PlatformError::AuthProvider("external auth URL missing host".into()))?;
+        .ok_or_else(|| PlatformError::AuthConfig("external auth URL missing host".into()))?;
     let host_repr = match host {
         url::Host::Domain(domain) => domain.to_string(),
         url::Host::Ipv4(ip) => ip.to_string(),
         url::Host::Ipv6(ip) => format!("[{ip}]"),
     };
     if !is_loopback_host_str(&host_repr) {
-        return Err(PlatformError::AuthProvider(
+        return Err(PlatformError::AuthConfig(
             "external auth URL host must be loopback".into(),
         ));
     }
@@ -508,7 +525,7 @@ fn normalize_loopback_base_url(raw: &str) -> Result<Url, PlatformError> {
         None => format!("http://{host_repr}/"),
     };
     Url::parse(&canonical)
-        .map_err(|err| PlatformError::AuthProvider(format!("invalid canonical auth URL: {err}")))
+        .map_err(|err| PlatformError::AuthConfig(format!("invalid canonical auth URL: {err}")))
 }
 
 async fn fetch_external_bundle_with_retry(
@@ -541,7 +558,10 @@ async fn fetch_external_bundle(
         .request(reqwest::Method::GET, url.clone(), bearer_token)
         .send()
         .await
-        .map_err(|err| PlatformError::AuthProvider(format!("request to `{url}` failed: {err}")))?;
+        .map_err(|err| {
+            let err = error_chain(&err.without_url());
+            PlatformError::AuthProvider(format!("request to `{url}` failed: {err}"))
+        })?;
     let status = response.status();
     if !status.is_success() {
         return Err(PlatformError::AuthProvider(format!(
@@ -560,17 +580,19 @@ async fn fetch_external_bundle(
             ))
         })?,
         None => {
+            let key = body.tls_key_pem.ok_or_else(|| {
+                PlatformError::AuthConfig(
+                    "external auth requires `auth.tls_key`, as the bridge sends no `tls_key_pem`"
+                        .into(),
+                )
+            })?;
             if bearer_token.is_none() {
-                return Err(PlatformError::AuthProvider(
-                    "receiving `tls_key_pem` over HTTP requires a bearer token (`token_file` or `bearer_token`)"
+                return Err(PlatformError::AuthConfig(
+                    "receiving `tls_key_pem` over HTTP requires a bearer token (`token_file`)"
                         .into(),
                 ));
             }
-            body.tls_key_pem.map(String::into_bytes).ok_or_else(|| {
-                PlatformError::AuthProvider(
-                    "external auth requires local `tls_key` or `tls_key_pem` from /identity".into(),
-                )
-            })?
+            key.into_bytes()
         }
     };
     let crl = body
@@ -655,6 +677,48 @@ mod tests {
         key_pem: String,
     }
 
+    async fn error_for_reply(body: &'static str) -> String {
+        let app = Router::new().route("/identity", get(move || async move { body }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let error = ExternalIdentityProvider::connect(ExternalAuthConfig {
+            url,
+            tls_key: None,
+            token_file: None,
+            bearer_token: Some("token".into()),
+            allow_cert_mismatch: false,
+        })
+        .await
+        .unwrap_err();
+        server.abort();
+        format!("{error} {error:?}")
+    }
+
+    #[tokio::test]
+    async fn errors_quote_neither_the_reply_nor_a_password_in_the_url() {
+        // A reply encoded twice: one JSON string that holds the object.
+        for body in [
+            r#""{\"tls_key_pem\":\"hunter2\"}""#,
+            r#"{"tls_cert_pem":["hunter2"]}"#,
+        ] {
+            let shown = error_for_reply(body).await;
+            assert!(shown.contains("line 1"), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        }
+        let url = "http://user:hunter2@127.0.0.1:99999";
+        let error = normalize_loopback_base_url(url).unwrap_err();
+        assert!(!format!("{error:?}").contains("hunter2"));
+        let config = ExternalAuthConfig {
+            url: url.into(),
+            tls_key: None,
+            token_file: None,
+            bearer_token: None,
+            allow_cert_mismatch: false,
+        };
+        assert!(!format!("{config:?}").contains("hunter2"));
+    }
+
     fn authorized(headers: &HeaderMap, expected: &str) -> bool {
         let Some(val) = headers.get(header::AUTHORIZATION) else {
             return false;
@@ -719,6 +783,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_key_read_during_a_rotation_of_the_bridge_is_tried_again() {
+        crate::install_default_crypto_provider();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let (old_pem, ..) = make_self_signed("old", &rcgen::KeyPair::generate().unwrap());
+        let (new_pem, key_pem, new_der) = make_self_signed("new", &key);
+        let path = std::env::temp_dir().join(format!("vibecast-key-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, key_pem).unwrap();
+        let replies = Arc::new(std::sync::Mutex::new(vec![new_pem, old_pem]));
+        let app = Router::new().route(
+            "/identity",
+            get(move || {
+                let pem = replies.lock().unwrap().pop().unwrap();
+                async move { Json(serde_json::json!({ "tls_cert_pem": pem })) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let provider = ExternalIdentityProvider::connect(ExternalAuthConfig {
+            url,
+            tls_key: Some(path.clone()),
+            token_file: None,
+            bearer_token: None,
+            allow_cert_mismatch: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(provider.active_bundle().peer_cert_der, new_der);
+        server.abort();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn external_provider_connects_signs_rotates_and_rejects_mismatched_key() {
         crate::install_default_crypto_provider();
         let key = rcgen::KeyPair::generate().unwrap();
@@ -774,6 +871,25 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(key_without_token, PlatformError::AuthProvider(_)));
+        // The mock answers 401 before the key matters, so serve one that does not ask.
+        let open = Router::new().route(
+            "/identity",
+            get(|| async { r#"{"tls_cert_pem":"c","tls_key_pem":"k"}"# }),
+        );
+        let open_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_url = format!("http://{}", open_listener.local_addr().unwrap());
+        let open_server = tokio::spawn(async move { axum::serve(open_listener, open).await });
+        let refused = ExternalIdentityProvider::connect(ExternalAuthConfig {
+            url: open_url,
+            tls_key: None,
+            token_file: None,
+            bearer_token: None,
+            allow_cert_mismatch: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("requires a bearer token"));
+        open_server.abort();
 
         let provider = ExternalIdentityProvider::connect(ExternalAuthConfig {
             url: format!("http://{addr}"),

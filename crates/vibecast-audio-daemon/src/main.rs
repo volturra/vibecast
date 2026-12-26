@@ -632,6 +632,27 @@ fn apply_cli_overrides(args: &Args, cfg: &mut AudioDaemonConfig) -> anyhow::Resu
     if args.auth_allow_cert_mismatch {
         cfg.auth.allow_cert_mismatch = true;
     }
+    let cli_auth = vibecast_platform::AuthConfig {
+        provider: vibecast_platform::AuthProviderKind::Manifest,
+        url: args.auth_url.clone(),
+        tls_key: cfg
+            .auth
+            .tls_key
+            .clone()
+            .filter(|_| args.auth_tls_key.is_some()),
+        token_file: cfg
+            .auth
+            .token_file
+            .clone()
+            .filter(|_| args.auth_token_file.is_some()),
+        allow_cert_mismatch: args.auth_allow_cert_mismatch,
+    };
+    anyhow::ensure!(
+        !cli_auth.has_external_fields()
+            || cfg.auth.provider == vibecast_platform::AuthProviderKind::External,
+        "--auth-url, --auth-tls-key, --auth-token-file and --auth-allow-cert-mismatch \
+         need --auth-provider external"
+    );
     Ok(())
 }
 
@@ -728,11 +749,24 @@ fn toml_quote(s: &str) -> String {
 }
 
 fn init_tracing(log_level: Option<&str>) {
-    let filter = match log_level {
-        Some(level) => EnvFilter::new(level),
-        None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    let env = std::env::var("RUST_LOG").ok();
+    let spec = log_level.or(env.as_deref());
+    let (filter, error) = match EnvFilter::try_new(vibecast_platform::log_directives(spec)) {
+        Ok(filter) => (filter, None),
+        Err(error) => (
+            EnvFilter::new(vibecast_platform::log_directives(None)),
+            Some(error),
+        ),
     };
     tracing_subscriber::fmt().with_env_filter(filter).init();
+    if let Some(error) = error {
+        let source = if log_level.is_some() {
+            "--log-level"
+        } else {
+            "RUST_LOG"
+        };
+        tracing::warn!(%error, source, "ignoring invalid log filter");
+    }
 }
 
 fn default_data_dir() -> PathBuf {

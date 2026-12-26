@@ -2,7 +2,7 @@
 //!
 //! Android 15+ devices ship 16 KB pages, and Play requires 16 KB-aligned
 //! native libraries (enforced since Nov 2025). NDK r28+ defaults to this, so
-//! these link args are belt-and-suspenders for older/other linkers.
+//! these link args matter only for older or other linkers.
 //!
 //! No UniFFI scaffolding is generated here: `vibecast-ffi` is a pure
 //! proc-macro crate (`uniffi::setup_scaffolding!()`), which needs no build.rs

@@ -11,7 +11,7 @@ publish.workspace = true
 [features]
 # Advertise each per-player receiver over mDNS from Rust. Off by default so
 # bindings with native discovery (the FFI facade) never link `mdns-sd`; the
-# desktop `vibecast-cli` opts in.
+# desktop `vibecast-cli` and `vibecast-audio-daemon` opt in.
 mdns = ["vibecast-receiver/mdns"]
 
 [dependencies]
@@ -36,7 +36,7 @@ vibecast-apps-audible = { path = "../vibecast-apps-audible" }
 vibecast-apps-default-media = { path = "../vibecast-apps-default-media" }
 
 tokio = { workspace = true }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
