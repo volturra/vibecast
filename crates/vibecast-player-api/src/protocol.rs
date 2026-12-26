@@ -1,8 +1,13 @@
 //! WebSocket wire protocol between the bridge and external players.
 //!
-//! [`PlayerCommand`] flows bridge → player; [`PlayerReport`] flows player →
-//! bridge. Both are `#[serde(tag = "type")]` enums with camelCase field names
-//! on the wire.
+//! [`ServerMessage`] frames flow bridge → player and [`ClientMessage`] frames
+//! player → bridge. Each frame is a JSON object with a `type` and camelCase field
+//! names.
+//!
+//! A client that sends an `Origin` header when it opens `/player`, as browsers and
+//! some WebSocket libraries do, must address the bridge by IP address, as
+//! `localhost`, by a `.local` name or by its configured bind host. The bridge
+//! refuses other names, because a web page could make them point at it.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,8 +40,10 @@ pub struct DrmPayload {
     /// Key system.
     pub system: DrmSystem,
     /// License acquisition URL (rewritten to the bridge proxy by the coordinator).
+    /// Its host may be wrong for the player: see [`PlaybackStreamPayload::url`].
     pub license_url: String,
-    /// Extra headers the player should attach to license requests.
+    /// Extra headers the player should attach to license requests. Empty when the
+    /// license URL is a bridge URL: the proxy adds the headers itself.
     #[serde(default)]
     pub headers: HashMap<String, String>,
     /// Optional base64-encoded DRM server certificate (e.g. Widevine service cert).
@@ -59,6 +66,17 @@ pub struct DrmPayload {
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackStreamPayload {
     /// Manifest / media URL.
+    ///
+    /// Bridge URLs name the bridge's bind host, or loopback when it binds all
+    /// interfaces:
+    /// - `/manifest/` and `/license/` are followed by a key starting with the
+    ///   session id.
+    /// - `/media/` is followed by a random 32-character lowercase hex token and
+    ///   `/b{n}` (not the session id).
+    ///
+    /// A player on another machine must replace their host and port with those it
+    /// opened `/player` with, and use `http` (`https` if it opened `/player` with
+    /// `wss`).
     pub url: String,
     /// MIME type.
     pub content_type: String,
@@ -67,6 +85,7 @@ pub struct PlaybackStreamPayload {
     pub drm: Option<DrmPayload>,
     /// HTTP headers the player must send on the stream's media (segment)
     /// requests. The manifest is fetched through the proxy, which applies them.
+    /// The browser player cannot override `User-Agent`, so it omits that one.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
 }
@@ -144,8 +163,8 @@ pub enum PlayerCommand {
         /// Owning session id.
         session_id: String,
         /// Identifies this load within its session (ids start again at 1 in the
-        /// next one, so 0 is never used). The player echoes it in the state and error reports about
-        /// this media.
+        /// next one, so 0 is never used). The player echoes it in the state and
+        /// error reports about this media.
         load_id: u64,
         /// Media to load.
         media: PlaybackMediaPayload,
@@ -214,13 +233,9 @@ impl PlayerCommand {
     }
 }
 
-/// A report sent from the primary player back to the bridge.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(
-    tag = "type",
-    rename_all = "lowercase",
-    rename_all_fields = "camelCase"
-)]
+/// What a player reports about its playback to its own receiver. On the wire it is
+/// the [`ClientMessage`] variant of the same name.
+#[derive(Debug, Clone, PartialEq)]
 pub enum PlayerReport {
     /// Player state update.
     State {
@@ -229,17 +244,13 @@ pub enum PlayerReport {
         /// Current playback state.
         player_state: PlayerState,
         /// Current position in seconds.
-        #[serde(default)]
         current_time: f64,
         /// Total duration in seconds, if known.
-        #[serde(default)]
         duration: Option<f64>,
         /// Reason for entering IDLE, if applicable.
-        #[serde(default)]
         idle_reason: Option<IdleReason>,
         /// The load this report is about. Without it the receiver cannot tell a
         /// late report about replaced media from one about its replacement.
-        #[serde(default)]
         load_id: Option<u64>,
     },
     /// Playback of this load failed for good. The receiver releases the load's
@@ -252,7 +263,6 @@ pub enum PlayerReport {
         /// Human-readable message.
         message: String,
         /// The load this error is about; see [`Self::State`].
-        #[serde(default)]
         load_id: Option<u64>,
     },
     /// The player's actual output volume (e.g. read back from the device or
@@ -273,7 +283,6 @@ pub enum PlayerReport {
     Volume {
         /// Owning session id, or `None` for a device-level report (e.g.
         /// initial output level read at sink connect).
-        #[serde(default)]
         session_id: Option<String>,
         /// Level in `[0.0, 1.0]`.
         level: f64,
@@ -282,18 +291,10 @@ pub enum PlayerReport {
     },
 }
 
-impl PlayerReport {
-    /// The session this report concerns, or `None` for device-level reports.
-    #[must_use]
-    pub fn session_id(&self) -> Option<&str> {
-        match self {
-            PlayerReport::State { session_id, .. } | PlayerReport::Error { session_id, .. } => {
-                Some(session_id)
-            }
-            PlayerReport::Volume { session_id, .. } => session_id.as_deref(),
-        }
-    }
-}
+/// WebSocket close code sent to a player whose id belongs to a newer connection or
+/// to an in-process sink. Reconnecting would evict the newer connection in turn, or
+/// be refused.
+pub const CLOSE_CODE_SUPERSEDED: u16 = 4001;
 
 /// Maximum byte length for registration identifiers (`player_id`).
 pub const MAX_PLAYER_ID_LEN: usize = 128;
@@ -308,9 +309,14 @@ fn has_control_chars(value: &str) -> bool {
     value.chars().any(char::is_control)
 }
 
-fn clean_token_list(list: &mut Vec<String>, field: &'static str) -> Result<(), &'static str> {
+/// A [`PlayerRegistration`] breaks a rule of [`normalize_and_validate_registration`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct InvalidRegistration(pub &'static str);
+
+fn clean_token_list(list: &mut Vec<String>, err: &'static str) -> Result<(), InvalidRegistration> {
     if list.len() > MAX_CAPABILITY_LIST_LEN {
-        return Err(field);
+        return Err(InvalidRegistration(err));
     }
     let mut cleaned = Vec::with_capacity(list.len());
     for raw in list.drain(..) {
@@ -319,7 +325,7 @@ fn clean_token_list(list: &mut Vec<String>, field: &'static str) -> Result<(), &
             continue;
         }
         if trimmed.len() > MAX_CAPABILITY_TOKEN_LEN || has_control_chars(trimmed) {
-            return Err(field);
+            return Err(InvalidRegistration(err));
         }
         cleaned.push(trimmed.to_owned());
     }
@@ -331,10 +337,10 @@ fn normalize_required_field(
     value: &mut String,
     max_len: usize,
     err: &'static str,
-) -> Result<(), &'static str> {
+) -> Result<(), InvalidRegistration> {
     let trimmed = value.trim().to_owned();
     if trimmed.is_empty() || trimmed.len() > max_len || has_control_chars(&trimmed) {
-        return Err(err);
+        return Err(InvalidRegistration(err));
     }
     *value = trimmed;
     Ok(())
@@ -344,11 +350,11 @@ fn normalize_optional_field(
     slot: &mut Option<String>,
     max_len: usize,
     err: &'static str,
-) -> Result<(), &'static str> {
+) -> Result<(), InvalidRegistration> {
     if let Some(raw) = slot.take() {
         let trimmed = raw.trim();
         if trimmed.len() > max_len || has_control_chars(trimmed) {
-            return Err(err);
+            return Err(InvalidRegistration(err));
         }
         if !trimmed.is_empty() {
             *slot = Some(trimmed.to_owned());
@@ -357,10 +363,12 @@ fn normalize_optional_field(
     Ok(())
 }
 
-/// Trim, sanitize, and validate a [`PlayerRegistration`] (shared by `/player` WS and `register_sink`).
+/// Trim the texts of a [`PlayerRegistration`], drop blank optional ones, and check
+/// the rest: `player_id`, `name` and each DRM `system` must not be blank, no text may
+/// hold a control character, and the `MAX_*` limits of this module apply.
 pub fn normalize_and_validate_registration(
     reg: &mut PlayerRegistration,
-) -> Result<(), &'static str> {
+) -> Result<(), InvalidRegistration> {
     normalize_required_field(&mut reg.player_id, MAX_PLAYER_ID_LEN, "invalid player_id")?;
     normalize_required_field(&mut reg.name, MAX_PLAYER_LABEL_LEN, "invalid player name")?;
     normalize_optional_field(&mut reg.model, MAX_PLAYER_LABEL_LEN, "invalid player model")?;
@@ -375,7 +383,7 @@ pub fn normalize_and_validate_registration(
         "invalid capabilities.hdcpLevel",
     )?;
     if reg.capabilities.drm.len() > MAX_CAPABILITY_LIST_LEN {
-        return Err("invalid capabilities.drm");
+        return Err(InvalidRegistration("invalid capabilities.drm"));
     }
     for drm in &mut reg.capabilities.drm {
         normalize_required_field(
@@ -390,7 +398,7 @@ pub fn normalize_and_validate_registration(
         )?;
     }
     if reg.capabilities.frame_rates.len() > MAX_CAPABILITY_LIST_LEN {
-        return Err("invalid capabilities.frameRates");
+        return Err(InvalidRegistration("invalid capabilities.frameRates"));
     }
     clean_token_list(&mut reg.capabilities.video_codecs, "invalid videoCodecs")?;
     clean_token_list(&mut reg.capabilities.audio_codecs, "invalid audioCodecs")?;
@@ -471,6 +479,12 @@ pub struct SettingPayload {
     pub default: SettingValue,
     pub value: SettingValue,
     pub writable: bool,
+    /// Smallest value an `integer` or `number` setting accepts, if it has a limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<SettingValue>,
+    /// Largest value an `integer` or `number` setting accepts, if it has a limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<SettingValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<SettingOptionPayload>,
 }
@@ -533,6 +547,10 @@ pub enum ClientMessage {
         expected_revision: u64,
         changes: BTreeMap<String, Option<SettingValue>>,
     },
+    /// Carries nothing. A client that cannot see WebSocket pings (a browser page)
+    /// sends it so that writing to a dead connection fails and closes the socket.
+    #[serde(rename = "ping")]
+    Ping,
 }
 
 impl ClientMessage {
@@ -573,7 +591,7 @@ impl ClientMessage {
                 level,
                 muted,
             }),
-            Self::Register { .. } | Self::SettingsUpdate { .. } => None,
+            Self::Register { .. } | Self::SettingsUpdate { .. } | Self::Ping => None,
         }
     }
 }
@@ -585,12 +603,6 @@ pub enum ServerMessage {
     Playback(PlayerCommand),
     SettingsSnapshot(SettingsSnapshotMessage),
     SettingsUpdateResult(SettingsUpdateResultMessage),
-}
-
-impl From<PlayerCommand> for ServerMessage {
-    fn from(command: PlayerCommand) -> Self {
-        Self::Playback(command)
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -719,39 +731,51 @@ mod tests {
 
     #[test]
     fn state_report_parses_camel_case() {
-        let report: PlayerReport = serde_json::from_value(json!({
+        let message: ClientMessage = serde_json::from_value(json!({
             "type": "state",
             "sessionId": "s1",
             "playerState": "PLAYING",
-            "currentTime": 21.5
+            "currentTime": 21.5,
+            "loadId": 3
         }))
         .unwrap();
-        match report {
-            PlayerReport::State {
-                session_id,
-                player_state,
-                current_time,
-                ..
-            } => {
-                assert_eq!(session_id, "s1");
-                assert_eq!(player_state, PlayerState::Playing);
-                assert_eq!(current_time, 21.5);
-            }
-            other => panic!("expected state report, got {other:?}"),
-        }
+        assert_eq!(
+            message.into_report(),
+            Some(PlayerReport::State {
+                session_id: "s1".into(),
+                player_state: PlayerState::Playing,
+                current_time: 21.5,
+                duration: None,
+                idle_reason: None,
+                load_id: Some(3),
+            })
+        );
     }
 
     #[test]
     fn error_report_parses() {
-        let report: PlayerReport = serde_json::from_value(json!({
+        let message: ClientMessage = serde_json::from_value(json!({
             "type": "error",
             "sessionId": "s1",
             "code": "LOAD_FAILED",
             "message": "boom"
         }))
         .unwrap();
-        assert!(matches!(report, PlayerReport::Error { .. }));
-        assert_eq!(report.session_id(), Some("s1"));
+        assert_eq!(
+            message.into_report(),
+            Some(PlayerReport::Error {
+                session_id: "s1".into(),
+                code: "LOAD_FAILED".into(),
+                message: "boom".into(),
+                load_id: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_ping_frame_parses_and_reports_nothing() {
+        let message: ClientMessage = serde_json::from_value(json!({ "type": "ping" })).unwrap();
+        assert_eq!(message.into_report(), None);
     }
 
     #[test]

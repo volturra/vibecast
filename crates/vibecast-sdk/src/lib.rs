@@ -100,9 +100,9 @@ pub use license::{LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRout
 pub use net::{
     build_hardened_http_client, build_same_host_http_client, filter_resolved_addrs,
     format_url_host, hardened_client_builder, is_loopback_host_str, is_loopback_ip,
-    is_restricted_ip, parse_byte_range, read_body_bounded, try_read_body_bounded,
-    validate_outbound_dns, validate_outbound_parsed_url, validate_outbound_url, BodyError,
-    SsrfSafeResolver,
+    is_restricted_ip, is_wildcard_host_str, parse_byte_range, read_body_bounded,
+    try_read_body_bounded, validate_outbound_dns, validate_outbound_parsed_url,
+    validate_outbound_url, BodyError, SsrfSafeResolver,
 };
 pub use nulls::null_as_default;
 pub use pipeline::{
@@ -254,7 +254,8 @@ pub trait AppSession: Send + Sync {
     ///
     /// Runs beside the other callbacks, so it can overtake messages that arrived
     /// before the `LOAD`. When another load or a stop supersedes it, the hub
-    /// drops its future at an `.await`.
+    /// drops its future at an `.await`; the hub starts the call for a newer
+    /// `LOAD` after that.
     async fn resolve_media(
         &self,
         ctx: &AppContext,

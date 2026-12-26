@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -727,6 +727,7 @@ impl SettingsService {
                     persisted,
                     watchers: BTreeMap::new(),
                 }),
+                handles: Mutex::default(),
             }),
         })
     }
@@ -750,8 +751,8 @@ impl SettingsService {
             return Err(SettingsServiceError::EmptyPlayerId);
         }
         Ok(PlayerSettings {
+            player_id: self.inner.player_handle(player_id),
             inner: self.inner.clone(),
-            player_id,
         })
     }
 }
@@ -809,7 +810,8 @@ impl HostSettings {
 #[derive(Clone)]
 pub struct PlayerSettings {
     inner: Arc<ServiceInner>,
-    player_id: String,
+    /// Shared by all handles for the player; see [`ServiceInner::handles`].
+    player_id: Arc<str>,
 }
 
 impl PlayerSettings {
@@ -884,7 +886,16 @@ struct ServiceInner {
     catalog: Arc<SettingsCatalog>,
     persistence: Arc<dyn SettingsPersistence>,
     state: AsyncMutex<ServiceState>,
+    /// The players that have a [`PlayerSettings`], such as the connected ones.
+    handles: Mutex<BTreeMap<String, Weak<str>>>,
 }
+
+/// How many players' settings are stored. Unauthenticated LAN clients choose
+/// their own player ids, so past this a new player replaces one that is not in
+/// use (see [`evict_players`]). A flood of new ids can therefore drop the stored
+/// preferences of every player that is offline; refusing new players instead would lock them out
+/// until someone edits the file.
+const MAX_STORED_PLAYERS: usize = 256;
 
 struct ServiceState {
     persisted: PersistedSettings,
@@ -898,6 +909,33 @@ struct WatchKey {
 }
 
 impl ServiceInner {
+    /// The shared id of the player's handles.
+    fn player_handle(&self, player_id: String) -> Arc<str> {
+        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = handles.get(&player_id).and_then(Weak::upgrade) {
+            return handle;
+        }
+        handles.retain(|_, handle| handle.strong_count() > 0);
+        let handle: Arc<str> = player_id.as_str().into();
+        handles.insert(player_id, Arc::downgrade(&handle));
+        handle
+    }
+
+    /// The players with a live [`PlayerSettings`] or settings reader.
+    fn players_in_use(&self, state: &mut ServiceState) -> BTreeSet<String> {
+        prune_watchers(state);
+        let readers = state
+            .watchers
+            .keys()
+            .filter_map(|key| key.player_id.clone());
+        let handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+        let handles = handles
+            .iter()
+            .filter(|(_, handle)| handle.strong_count() > 0)
+            .map(|(player_id, _)| player_id.clone());
+        readers.chain(handles).collect()
+    }
+
     async fn reader(
         &self,
         app_id: &str,
@@ -968,6 +1006,11 @@ impl ServiceInner {
         }
 
         let mut proposed = state.persisted.clone();
+        if player_id.is_some_and(|id| !proposed.players.contains_key(id))
+            && proposed.players.len() >= MAX_STORED_PLAYERS
+        {
+            evict_players(&mut proposed, &self.players_in_use(&mut state));
+        }
         proposed.revision = proposed
             .revision
             .checked_add(1)
@@ -1125,6 +1168,28 @@ fn publish_app(
         if let Some(sender) = state.watchers.get_mut(&key) {
             sender.send_replace(snapshot);
         }
+    }
+}
+
+/// Make room for one more player by forgetting players that are not `in_use`: first
+/// those without any overrides, then the least recently changed.
+fn evict_players(persisted: &mut PersistedSettings, in_use: &BTreeSet<String>) {
+    let excess = (persisted.players.len() + 1).saturating_sub(MAX_STORED_PLAYERS);
+    let mut candidates: Vec<_> = persisted
+        .players
+        .iter()
+        .filter(|(player_id, _)| !in_use.contains(*player_id))
+        .map(|(player_id, apps)| {
+            (
+                apps.values().any(|settings| !settings.values.is_empty()),
+                apps.values().map(|settings| settings.revision).max(),
+                player_id.clone(),
+            )
+        })
+        .collect();
+    candidates.sort_unstable();
+    for (_, _, player_id) in candidates.into_iter().take(excess) {
+        persisted.players.remove(&player_id);
     }
 }
 
@@ -1460,6 +1525,73 @@ mod tests {
                 actual: 2
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn stored_players_are_bounded() {
+        let (service, persistence) = service().await;
+        let set = |id: String, value: &'static str| {
+            let player = service.player(id).unwrap();
+            async move {
+                let revision = player.reader("app").await.unwrap().snapshot().revision();
+                player
+                    .compare_and_set_value("app", revision, QUALITY, value.to_owned())
+                    .await
+            }
+        };
+        for index in 0..MAX_STORED_PLAYERS {
+            set(format!("player-{index}"), "high").await.unwrap();
+        }
+        // Connected, but nothing reads its settings now.
+        let _in_use = service.player("player-0").unwrap();
+        // A player without overrides goes first, then the least recently changed.
+        let reset = service.player("player-9").unwrap();
+        let revision = reset.reader("app").await.unwrap().snapshot().revision();
+        reset
+            .compare_and_set(
+                "app",
+                revision,
+                vec![SettingMutation::Reset {
+                    key: QUALITY.as_str().to_owned(),
+                }],
+            )
+            .await
+            .unwrap();
+        drop(reset);
+        for (new, evicted) in [("new-a", "player-9"), ("new-b", "player-1")] {
+            set(new.to_owned(), "high").await.unwrap();
+            let players = persistence.state().players;
+            assert_eq!(players.len(), MAX_STORED_PLAYERS);
+            assert!(players.contains_key(new) && !players.contains_key(evicted));
+            assert!(players.contains_key("player-0"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_file_with_too_many_players_shrinks_to_the_limit() {
+        let (service, persistence) = service().await;
+        let player = service.player("player").unwrap();
+        let set = |player: PlayerSettings| async move {
+            player
+                .compare_and_set_value("app", 0, QUALITY, "high".to_owned())
+                .await
+                .unwrap();
+        };
+        set(player).await;
+        let mut stored = persistence.state();
+        let apps = stored.players["player"].clone();
+        for index in 0..MAX_STORED_PLAYERS + 10 {
+            stored.players.insert(format!("old-{index}"), apps.clone());
+        }
+        let persistence = Arc::new(MemorySettingsPersistence::default());
+        persistence.save(&stored).await.unwrap();
+        let service = SettingsService::new(service.catalog().clone(), persistence.clone())
+            .await
+            .unwrap();
+        set(service.player("new").unwrap()).await;
+        let players = persistence.state().players;
+        assert_eq!(players.len(), MAX_STORED_PLAYERS);
+        assert!(players.contains_key("new"));
     }
 
     #[tokio::test]

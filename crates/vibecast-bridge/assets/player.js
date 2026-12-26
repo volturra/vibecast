@@ -2,23 +2,39 @@
   const app = {
     ws: null,
     reconnectTimer: null,
+    volumeTimer: null,
     activeSessionId: null,
-    pendingPlaybackRate: null,
     player: null,
     playerId: null,
-    // The load the video element is playing, echoed in reports about it. Set
-    // only once a load succeeds, so until then a late report about the
-    // previous media still names the previous load.
+    // The active session's latest load, echoed in its state and error reports.
     activeLoadId: 0,
     lastStateKey: "",
     autoplayMuted: false,
+    // LOAD/STOP run one at a time on this chain; each new one bumps the
+    // generation and interrupts the one that is running.
+    lifecycle: Promise.resolve(),
+    generation: 0,
+    loading: false,
+    // True while the element holds the active session's media. Only then do
+    // the element's state and errors describe that session.
+    mediaReady: false,
+    // What the session last asked for, so that a late retry does not undo a pause.
+    shouldPlay: false,
+    // The start position the running load asked for.
+    startTime: 0,
+    seekWhenLoaded: null,
+    // The speed the session asked for; loading a stream resets the element's.
+    playbackRate: 1,
+    rejectLoad: null,
+    // Where and since when a live stream stands still with failing segments.
+    liveFailure: null,
+    streamHeaders: {},
+    drmSystems: [],
     connected: false,
     settingsReady: false,
     settingsApps: [],
     pendingSettings: new Map(),
     settingsRequestSequence: 0,
-    loading: false,
-    loadSequence: 0,
   };
 
   // Matches `MAX_PLAYBACK_RATE` in `crates/vibecast-sdk/src/types.rs`.
@@ -45,49 +61,47 @@
   const btnClear = document.getElementById("btn-clear");
   const settingsEl = document.getElementById("settings-apps");
   const settingsStateEl = document.getElementById("settings-state");
+  const IDLE_TITLE = titleEl.textContent;
+  const IDLE_SUBTITLE = subtitleEl.textContent;
 
   // ---------------------------------------------------------------------------
   // Shaka error code lookup
   // ---------------------------------------------------------------------------
 
-  const SHAKA_ERROR_NAMES = {
-    1001: "BAD_HTTP_STATUS",
-    1002: "HTTP_ERROR",
-    1003: "TIMEOUT",
-    6001: "REQUESTED_KEY_SYSTEM_CONFIG_UNAVAILABLE",
-    6002: "FAILED_TO_CREATE_CDM",
-    6003: "FAILED_TO_ATTACH_TO_VIDEO",
-    6004: "INVALID_SERVER_CERTIFICATE",
-    6005: "FAILED_TO_CREATE_SESSION",
-    6006: "FAILED_TO_GENERATE_LICENSE_REQUEST",
-    6007: "LICENSE_REQUEST_FAILED",
-    6008: "LICENSE_RESPONSE_REJECTED",
-    6010: "ENCRYPTED_CONTENT_WITHOUT_DRM_INFO",
-    6012: "NO_LICENSE_SERVER_GIVEN",
-    6013: "OFFLINE_SESSION_REMOVED",
-    6014: "EXPIRED",
-    6015: "SERVER_CERTIFICATE_REQUEST_FAILED",
-    6016: "INIT_DATA_TRANSFORM_ERROR",
-    6017: "SERVER_CERTIFICATE_REQUIRED",
-  };
+  // The key of `value` in one of Shaka's enums.
+  function enumName(values, value) {
+    return Object.keys(values).find((name) => values[name] === value);
+  }
 
-  const SHAKA_CATEGORY_NAMES = {
-    1: "NETWORK", 2: "TEXT", 3: "MEDIA", 4: "MANIFEST",
-    5: "STREAMING", 6: "DRM", 7: "PLAYER", 8: "CAST",
-    9: "STORAGE", 10: "ADS",
-  };
+  // How long a live stream may stand still while its segment requests fail.
+  const LIVE_FAILURE_LIMIT_MS = 60000;
 
+  // Close code the bridge sends when another connection took over this player id.
+  const CLOSE_CODE_SUPERSEDED = 4001;
+
+  const PING_INTERVAL_MS = 15000;
+
+  const PANEL_SIDES = [720, 1080, 1280, 1440, 1920, 2160, 2560, 3840];
+
+  // Chrome's page zoom levels below 100%.
+  const ZOOM_LEVELS = [1 / 4, 1 / 3, 1 / 2, 2 / 3, 3 / 4, 4 / 5, 9 / 10];
+
+  // Dragging a volume slider changes the level many times a second, and the
+  // receiver tells every sender about each report.
+  const VOLUME_REPORT_INTERVAL_MS = 200;
+
+  // The receiver takes levels this close for equal too.
+  const VOLUME_EPSILON = 0.001;
+
+  // Error `data` can hold request URLs with CDN tokens: it stays in the on-page
+  // log (`detail`) and out of this message, which is sent to the server.
   function formatShakaError(detail) {
     if (!detail || typeof detail !== "object") return String(detail);
     const code = detail.code;
     const category = detail.category;
-    const codeName = SHAKA_ERROR_NAMES[code] || "UNKNOWN";
-    const catName = SHAKA_CATEGORY_NAMES[category] || "CAT_" + category;
-    let msg = catName + "." + codeName + " (" + code + ")";
-    if (Array.isArray(detail.data) && detail.data.length > 0) {
-      msg += " data=" + JSON.stringify(detail.data);
-    }
-    return msg;
+    const codeName = enumName(shaka.util.Error.Code, code) || "UNKNOWN";
+    const catName = enumName(shaka.util.Error.Category, category) || "CAT_" + category;
+    return catName + "." + codeName + " (" + code + ")";
   }
 
   // ---------------------------------------------------------------------------
@@ -95,6 +109,10 @@
   // ---------------------------------------------------------------------------
 
   const MAX_LOG_LINES = 500;
+
+  function errorMessage(error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 
   function ts() {
     return new Date().toLocaleTimeString("en-GB", { hour12: false });
@@ -231,8 +249,33 @@
     return out.length ? out : ["h264"];
   }
 
-  function buildRegisterFrame() {
+  // The page zoom if it is below 100%, else 1. The window's outer size does not
+  // follow the zoom, and its frame makes the ratio slightly inexact.
+  function zoomedOut() {
+    const zoom = window.outerWidth / window.innerWidth;
+    if (!(zoom > 0 && zoom < 0.95)) return 1;
+    const distance = (level) => Math.abs(level - zoom);
+    return ZOOM_LEVELS.reduce((a, b) => (distance(b) < distance(a) ? b : a));
+  }
+
+  // The screen in physical pixels, landscape. `window.screen` holds whole CSS
+  // pixels, so scaling back can miss a panel's size by up to one of them, and
+  // apps choose a quality tier by exact sizes. Chrome counts page zoom in
+  // `devicePixelRatio` but not in `screen`, so undo zooming out. Zooming in
+  // registers more than the panel has, which only costs bandwidth.
+  function screenResolution() {
     const screen = window.screen || {};
+    const ratio = window.devicePixelRatio || 1;
+    const scale = Math.max(1, ratio / zoomedOut());
+    const sides = [screen.width || 1920, screen.height || 1080].map((css) => {
+      const pixels = css * scale;
+      const panel = PANEL_SIDES.find((side) => Math.abs(side - pixels) < scale);
+      return panel || Math.round(pixels);
+    });
+    return { width: Math.max(...sides), height: Math.min(...sides) };
+  }
+
+  function buildRegisterFrame() {
     return {
       type: "register",
       player: {
@@ -240,13 +283,10 @@
         name: "Browser",
         capabilities: {
           platform: "browser",
-          drm: [{ system: "com.widevine.alpha" }, { system: "org.w3.clearkey" }],
+          drm: app.drmSystems.map((system) => ({ system })),
           videoCodecs: detectVideoCodecs(),
           audioCodecs: ["aac", "opus"],
-          maxResolution: {
-            width: screen.width || 1920,
-            height: screen.height || 1080,
-          },
+          maxResolution: screenResolution(),
           hdrFormats: [],
           frameRates: [24, 25, 30, 50, 60],
           subtitleFormats: ["vtt", "ttml"],
@@ -254,29 +294,6 @@
         },
       },
     };
-  }
-
-  // ---------------------------------------------------------------------------
-  // DRM key system helpers
-  // ---------------------------------------------------------------------------
-
-  function toKeySystem(system) {
-    const normalized = (system || "").trim().toLowerCase();
-    if (!normalized) return null;
-    if (normalized === "widevine" || normalized === "com.widevine.alpha") {
-      return "com.widevine.alpha";
-    }
-    if (
-      normalized === "clearkey" ||
-      normalized === "org.w3.clearkey" ||
-      normalized === "com.w3.clearkey"
-    ) {
-      return "org.w3.clearkey";
-    }
-    if (normalized === "playready" || normalized === "com.microsoft.playready") {
-      return "com.microsoft.playready";
-    }
-    return system;
   }
 
   // ---------------------------------------------------------------------------
@@ -303,15 +320,16 @@
     pushLog("ws-send", ">> " + payload.type, logPayload);
   }
 
-  function sendError(code, message, loadId = app.activeLoadId) {
-    if (!canSend() || app.activeSessionId === null) return;
-    wsSend({
-      type: "error",
-      sessionId: app.activeSessionId,
-      loadId,
-      code,
-      message,
-    });
+  // Report a fatal error. The receiver tears the session's media down, so the
+  // element's state must not be reported for it afterwards.
+  function failSession(sessionId, code, message) {
+    app.mediaReady = false;
+    app.loading = false;
+    app.shouldPlay = false;
+    videoEl.pause();
+    if (!canSend()) return;
+    wsSend({ type: "error", sessionId, loadId: app.activeLoadId, code, message });
+    stateEl.textContent = "IDLE (ERROR)";
   }
 
   function sendStateReport(
@@ -323,8 +341,15 @@
   ) {
     if (!canSend()) return;
 
-    const currentTime = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
-    const duration = Number.isFinite(videoEl.duration) ? videoEl.duration : null;
+    let currentTime = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+    // Shaka gives a live stream's element a finite placeholder duration.
+    const isLive = app.player !== null && app.player.isLive();
+    let duration = Number.isFinite(videoEl.duration) && !isLive ? videoEl.duration : null;
+    if (app.loading && sessionId === app.activeSessionId) {
+      // The element still holds the previous item.
+      currentTime = app.seekWhenLoaded ?? app.startTime;
+      duration = null;
+    }
     const roundedTime = Math.round(currentTime * 10) / 10;
     const roundedDuration = duration === null ? "none" : String(Math.round(duration * 10) / 10);
     const key = [sessionId, playerState, idleReason || "none", roundedTime, roundedDuration].join("|");
@@ -359,8 +384,16 @@
     });
   }
 
+  function scheduleVolumeReport() {
+    if (app.volumeTimer !== null) return;
+    app.volumeTimer = window.setTimeout(() => {
+      app.volumeTimer = null;
+      sendVolumeReport();
+    }, VOLUME_REPORT_INTERVAL_MS);
+  }
+
   function sendCurrentState(force = false) {
-    if (app.activeSessionId === null || app.loading) return;
+    if (app.activeSessionId === null || !app.mediaReady) return;
 
     if (videoEl.ended) {
       sendStateReport(app.activeSessionId, "IDLE", "FINISHED", force);
@@ -414,58 +447,82 @@
     return "browser-settings-" + Date.now() + "-" + app.settingsRequestSequence;
   }
 
-  function settingControl(setting, disabled) {
-    let control;
-    if (setting.kind === "choice") {
-      control = document.createElement("select");
-      for (const option of Array.isArray(setting.options) ? setting.options : []) {
-        const optionEl = document.createElement("option");
-        optionEl.value = option.value;
-        optionEl.textContent = option.label;
-        control.appendChild(optionEl);
-      }
-      control.value = String(setting.value);
-    } else if (setting.kind === "boolean") {
-      control = document.createElement("input");
-      control.type = "checkbox";
-      control.checked = setting.value === true;
-      control.className = "settings-toggle-input";
-    } else {
-      control = document.createElement("input");
-      control.type = setting.kind === "string" ? "text" : "number";
-      if (setting.kind === "integer") control.step = "1";
-      if (setting.kind === "number") control.step = "any";
-      control.value = setting.value === null || setting.value === undefined ? "" : setting.value;
-    }
-    control.disabled = disabled;
+  function inputElement(type) {
+    const control = document.createElement("input");
+    control.type = type;
     return control;
   }
 
-  function settingValue(setting, control) {
-    switch (setting.kind) {
-      case "choice":
-      case "string":
-        return control.value;
-      case "boolean":
-        return control.checked;
-      case "integer":
-        return Number.parseInt(control.value, 10);
-      case "number":
-        return Number(control.value);
-      default:
-        return undefined;
-    }
+  function numberControl(setting, step) {
+    const control = inputElement("number");
+    control.step = step;
+    control.required = true;
+    if (setting.min !== undefined) control.min = setting.min;
+    if (setting.max !== undefined) control.max = setting.max;
+    control.value = setting.value;
+    return control;
   }
 
-  function submitSetting(appSettings, setting, value) {
-    if (
+  // An empty input has no value; Number("") would make it 0.
+  function numberValue(control) {
+    return control.value.trim() === "" ? undefined : Number(control.value);
+  }
+
+  // How to show and read each kind of setting. A value of `undefined` is invalid.
+  const SETTING_KINDS = {
+    choice: {
+      control: (setting) => {
+        const control = document.createElement("select");
+        setOptions(control, setting.options, setting.value);
+        return control;
+      },
+      value: (control) => control.value,
+    },
+    boolean: {
+      control: (setting) => {
+        const control = inputElement("checkbox");
+        control.checked = setting.value;
+        control.className = "settings-toggle-input";
+        return control;
+      },
+      value: (control) => control.checked,
+    },
+    string: {
+      control: (setting) => {
+        const control = inputElement("text");
+        control.value = setting.value;
+        return control;
+      },
+      value: (control) => control.value,
+    },
+    integer: {
+      control: (setting) => numberControl(setting, "1"),
+      value: (control) => {
+        const value = numberValue(control);
+        return Number.isSafeInteger(value) ? value : undefined;
+      },
+    },
+    number: {
+      control: (setting) => numberControl(setting, "any"),
+      value: (control) => {
+        const value = numberValue(control);
+        return Number.isFinite(value) ? value : undefined;
+      },
+    },
+  };
+
+  // Whether the setting cannot be changed now, or never.
+  function isLocked(appSettings, setting) {
+    return (
       setting.writable === false ||
       !app.connected ||
       !app.settingsReady ||
-      !canSend() ||
       app.pendingSettings.has(appSettings.appKey)
-    ) return;
-    if (value === undefined || (typeof value === "number" && !Number.isFinite(value))) return;
+    );
+  }
+
+  function submitSetting(appSettings, setting, value) {
+    if (isLocked(appSettings, setting) || !canSend() || value === undefined) return;
 
     const requestId = settingsRequestId();
     app.pendingSettings.set(appSettings.appKey, requestId);
@@ -479,7 +536,7 @@
     renderSettings();
   }
 
-  function renderSetting(appSettings, setting, pending) {
+  function renderSetting(appSettings, setting) {
     const row = document.createElement("form");
     row.className = "setting-row";
 
@@ -496,20 +553,16 @@
 
     const actions = document.createElement("div");
     actions.className = "setting-actions";
-    const supported = ["choice", "boolean", "string", "integer", "number"].includes(
-      setting.kind,
-    );
-    if (!supported) {
+    const kind = SETTING_KINDS[setting.kind];
+    if (!kind) {
       const unsupported = document.createElement("span");
       unsupported.className = "setting-unsupported";
       unsupported.textContent = "Unsupported type: " + setting.kind;
       actions.appendChild(unsupported);
     } else {
-      const readOnly = setting.writable === false;
-      const control = settingControl(
-        setting,
-        readOnly || !app.connected || !app.settingsReady || pending,
-      );
+      const locked = isLocked(appSettings, setting);
+      const control = kind.control(setting);
+      control.disabled = locked;
       const controlId = "setting-" + appSettings.appKey + "-" + setting.key;
       control.id = controlId;
       label.htmlFor = controlId;
@@ -531,7 +584,7 @@
       apply.type = "submit";
       apply.className = "setting-apply";
       apply.textContent = "Apply";
-      apply.disabled = readOnly || !app.connected || !app.settingsReady || pending;
+      apply.disabled = locked;
       actions.appendChild(apply);
 
       const reset = document.createElement("button");
@@ -539,14 +592,14 @@
       reset.className = "setting-reset";
       reset.textContent = "Reset";
       reset.title = "Reset to " + String(setting.default);
-      reset.disabled = readOnly || !app.connected || !app.settingsReady || pending;
+      reset.disabled = locked;
       reset.addEventListener("click", () => submitSetting(appSettings, setting, null));
       actions.appendChild(reset);
 
       row.addEventListener("submit", (event) => {
         event.preventDefault();
         if (!row.reportValidity()) return;
-        submitSetting(appSettings, setting, settingValue(setting, control));
+        submitSetting(appSettings, setting, kind.value(control));
       });
     }
 
@@ -591,8 +644,8 @@
       header.append(heading, revision);
       section.appendChild(header);
 
-      for (const setting of Array.isArray(appSettings.settings) ? appSettings.settings : []) {
-        section.appendChild(renderSetting(appSettings, setting, pending));
+      for (const setting of appSettings.settings) {
+        section.appendChild(renderSetting(appSettings, setting));
       }
       settingsEl.appendChild(section);
     }
@@ -758,80 +811,112 @@
     refreshTrackControls();
   });
 
+  // Undo a mute the page applied to get past autoplay blocking. A mute the user
+  // or a sender chose stays.
+  function clearAutoplayMute() {
+    if (app.autoplayMuted) videoEl.muted = false;
+    app.autoplayMuted = false;
+  }
+
   function resetSessionUi() {
     videoEl.controls = false;
-    app.autoplayMuted = false;
     sessionEl.textContent = "-";
-    titleEl.textContent = "Waiting for LOAD";
-    subtitleEl.textContent =
-      "Open this page on your playback device. It registers over /player.";
+    titleEl.textContent = IDLE_TITLE;
+    subtitleEl.textContent = IDLE_SUBTITLE;
     stateEl.textContent = "IDLE";
     resetTrackControls();
   }
 
   function isAutoplayBlocked(error) {
-    if (error && typeof error === "object" && "name" in error) {
-      if (String(error.name) === "NotAllowedError") return true;
-    }
-    const message = error instanceof Error ? error.message : String(error);
-    const normalized = message.toLowerCase();
-    return normalized.includes("not allowed") || normalized.includes("permission");
+    return error?.name === "NotAllowedError";
   }
 
-  async function safePlay(options = {}) {
-    const allowMutedFallback = Boolean(options.allowMutedFallback);
+  // Start playback; resolves to whether it started. A pause or a newer command
+  // interrupting play(), or an autoplay block, leaves the media paused; any other
+  // failure is fatal to the session.
+  async function safePlay(sessionId) {
+    const generation = app.generation;
+    let failure = null;
     try {
       await videoEl.play();
-      return true;
     } catch (error) {
-      if (allowMutedFallback && isAutoplayBlocked(error) && !videoEl.muted) {
-        const originalMuted = videoEl.muted;
-        videoEl.muted = true;
-        try {
-          await videoEl.play();
-          app.autoplayMuted = true;
-          pushLog("info", "Autoplay blocked with sound; resumed muted");
-          return true;
-        } catch {
-          videoEl.muted = originalMuted;
-        }
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      pushLog("err", "Playback start blocked: " + message);
-      // A pause that interrupts play() and an autoplay block leave the media
-      // loaded; an error would end it.
-      if (error?.name !== "AbortError" && !isAutoplayBlocked(error)) {
-        sendError("PLAYBACK_PLAY_FAILED", message);
-      }
-      return false;
+      failure = error;
     }
+    if (
+      generation === app.generation &&
+      app.mediaReady &&
+      isAutoplayBlocked(failure) &&
+      !videoEl.muted &&
+      app.shouldPlay
+    ) {
+      videoEl.muted = true;
+      app.autoplayMuted = true;
+      try {
+        await videoEl.play();
+        failure = null;
+        pushLog("info", "Autoplay blocked with sound; resumed muted");
+      } catch (error) {
+        failure = error;
+        if (generation === app.generation) clearAutoplayMute();
+      }
+    }
+    if (failure === null) return true;
+
+    const message = errorMessage(failure);
+    if (
+      generation !== app.generation ||
+      !app.mediaReady ||
+      (failure && failure.name === "AbortError")
+    ) {
+      pushLog("info", "Playback start interrupted: " + message);
+    } else if (isAutoplayBlocked(failure)) {
+      pushLog("err", "Playback start blocked: " + message);
+    } else {
+      pushLog("err", "Playback start failed: " + message);
+      failSession(sessionId, "PLAYBACK_PLAY_FAILED", message);
+    }
+    return false;
   }
 
   // ---------------------------------------------------------------------------
   // DRM configuration
   // ---------------------------------------------------------------------------
 
-  function configureDrm(player, drm) {
+  // The bridge builds its proxy URLs from its bind address, which may not be the
+  // origin this page was opened at. Rebase them; other URLs pass through. The
+  // receiver's proxy key starts with the session id, but media has a random token.
+  function bridgeUrl(raw, sessionId) {
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      return raw;
+    }
+    const isProxied =
+      ["/license/", "/manifest/"].some((route) => url.pathname.startsWith(route + sessionId)) ||
+      /^\/media\/[0-9a-f]{32}\/b\d+$/.test(url.pathname);
+    return isProxied ? window.location.origin + url.pathname + url.search : raw;
+  }
+
+  function configureDrm(player, drm, sessionId) {
+    // configure() merges, so an empty object would keep the previous stream's
+    // servers; `undefined` restores the default.
     player.configure({
-      drm: { servers: {}, advanced: {}, clearKeys: {} },
-      manifest: { dash: { keySystemsByURI: {} } },
+      drm: { servers: undefined, advanced: undefined },
+      manifest: { dash: { keySystemsByURI: undefined } },
     });
 
     if (!drm || !drm.licenseUrl) {
       pushLog("info", "  drm: none (clear content)");
-      return true;
+      return;
     }
 
-    const keySystem = toKeySystem(drm.system);
-    if (!keySystem) {
-      pushLog("err", "  drm: unsupported key system: " + String(drm.system));
-      return false;
-    }
-
-    pushLog("info", "  drm: " + keySystem + " -> " + drm.licenseUrl);
+    const keySystem = drm.system;
+    const licenseUrl = bridgeUrl(drm.licenseUrl, sessionId);
+    pushLog("info", "  drm: " + keySystem + " -> " + licenseUrl);
 
     const servers = {};
-    servers[keySystem] = drm.licenseUrl;
+    servers[keySystem] = licenseUrl;
     const keySystemsByURI = {};
     if (keySystem === "org.w3.clearkey") {
       keySystemsByURI["urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e"] = "org.w3.clearkey";
@@ -865,10 +950,9 @@
     }
 
     player.configure({
-      drm: { servers, advanced, clearKeys: {} },
+      drm: { servers, advanced },
       manifest: { dash: { keySystemsByURI } },
     });
-    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -892,7 +976,10 @@
     TYPE_NAMES[RequestType.CONTENT_STEERING] = "STEERING";
 
     net.registerRequestFilter(function (type, request) {
-      if (type === RequestType.SEGMENT) return;
+      if (type === RequestType.SEGMENT) {
+        Object.assign(request.headers, app.streamHeaders);
+        return;
+      }
       const typeName = TYPE_NAMES[type] || String(type);
       const uri = Array.isArray(request.uris) ? request.uris[0] : "?";
       const bodyLen = request.body ? request.body.byteLength : 0;
@@ -922,7 +1009,32 @@
   // Player lifecycle
   // ---------------------------------------------------------------------------
 
-  async function stopPlayback(sessionId, idleReason) {
+  // Headers the stream's CDN requires on segment requests. Browsers do not let a
+  // page reliably set User-Agent, and trying can fail the CORS preflight.
+  function segmentHeaders(stream) {
+    const entries = Object.entries((stream && stream.headers) || {});
+    const allowed = entries.filter(([name]) => name.toLowerCase() !== "user-agent");
+    if (allowed.length < entries.length) {
+      pushLog("info", "  headers: this browser player cannot send the stream's User-Agent");
+    }
+    return Object.fromEntries(allowed);
+  }
+
+  // Queue a LOAD/STOP job, interrupting the one that is running.
+  function runLifecycle(job) {
+    app.generation += 1;
+    const generation = app.generation;
+    app.mediaReady = false;
+    if (app.rejectLoad !== null) app.rejectLoad(new Error("Superseded by a newer command."));
+    videoEl.pause(); // Rejects a pending play().
+    const run = app.lifecycle.then(() => job(() => generation !== app.generation));
+    app.lifecycle = run.catch(() => {});
+    return run;
+  }
+
+  // Tear down the element's media and report `sessionId` idle, unless a newer
+  // LOAD already reuses that session.
+  async function stopPlayback(sessionId, loadId, idleReason) {
     if (app.player !== null) {
       try {
         await app.player.unload();
@@ -933,15 +1045,36 @@
 
     videoEl.pause();
     videoEl.controls = false;
-    app.autoplayMuted = false;
+    clearAutoplayMute();
     videoEl.removeAttribute("src");
     videoEl.load();
     app.lastStateKey = "";
     resetTrackControls();
 
-    if (sessionId !== null) {
-      sendStateReport(sessionId, "IDLE", idleReason, true);
+    if (sessionId !== null && sessionId !== app.activeSessionId) {
+      sendStateReport(sessionId, "IDLE", idleReason, true, loadId);
     }
+  }
+
+  // Whether a segment request of a live stream failed, which may succeed later.
+  function isLiveSegmentFailure(player, error) {
+    const { BAD_HTTP_STATUS, HTTP_ERROR, TIMEOUT } = shaka.util.Error.Code;
+    return player.isLive() && [BAD_HTTP_STATUS, HTTP_ERROR, TIMEOUT].includes(error?.code);
+  }
+
+  // Shaka stops streaming after a failed segment request unless told to go on.
+  function retryLiveStream(player, error) {
+    if (!app.mediaReady || !isLiveSegmentFailure(player, error)) return;
+    const now = Date.now();
+    const position = videoEl.currentTime;
+    if (app.liveFailure === null || videoEl.paused || app.liveFailure.position !== position) {
+      app.liveFailure = { since: now, position };
+    }
+    if (now - app.liveFailure.since < LIVE_FAILURE_LIMIT_MS) {
+      player.retryStreaming();
+      return;
+    }
+    failSession(app.activeSessionId, "SHAKA_" + String(error.code), formatShakaError(error));
   }
 
   async function ensurePlayer() {
@@ -959,11 +1092,20 @@
       const detail = event && event.detail ? event.detail : null;
       const formatted = formatShakaError(detail);
       pushLog("err", "Shaka error: " + formatted, detail);
-      // Shaka keeps playing and retries after a recoverable error.
+      // Shaka keeps retrying after a recoverable error.
       if (detail && detail.severity === shaka.util.Error.Severity.RECOVERABLE) return;
+      if (app.rejectLoad !== null) {
+        app.rejectLoad(detail);
+        return;
+      }
+      if (app.activeSessionId === null || !app.mediaReady) return;
+      // Shaka calls `failureCallback` next.
+      if (isLiveSegmentFailure(player, detail)) return;
       const code = detail && typeof detail.code === "number" ? detail.code : "unknown";
-      const message = detail && detail.message ? detail.message : formatted;
-      sendError("SHAKA_" + String(code), message);
+      failSession(app.activeSessionId, "SHAKA_" + String(code), formatted);
+    });
+    player.configure({
+      streaming: { failureCallback: (error) => retryLiveStream(player, error) },
     });
     for (const eventName of [
       "trackschanged",
@@ -983,134 +1125,144 @@
   // Load handler
   // ---------------------------------------------------------------------------
 
-  async function handleLoad(command) {
+  function handleLoad(command) {
+    const previousSessionId = app.activeSessionId;
+    const previousLoadId = app.activeLoadId;
+    app.activeSessionId = command.sessionId;
+    app.activeLoadId = command.loadId;
+    app.loading = true;
+    app.startTime =
+      command.media && Number.isFinite(command.media.startTime) ? command.media.startTime : 0;
+    app.shouldPlay = !command.media || command.media.autoplay !== false;
+    app.seekWhenLoaded = null;
+    app.playbackRate =
+      command.media && isValidPlaybackRate(command.media.playbackRate)
+        ? command.media.playbackRate
+        : 1;
+    return runLifecycle(async (superseded) => {
+      if (previousSessionId !== null && previousSessionId !== command.sessionId) {
+        await stopPlayback(previousSessionId, previousLoadId, "INTERRUPTED");
+      }
+      if (superseded()) return;
+      try {
+        await loadMedia(command, superseded);
+      } catch (error) {
+        if (superseded()) return;
+        const message = errorMessage(error);
+        pushLog("err", "Load failed: " + message);
+        failSession(command.sessionId, "PLAYBACK_LOAD_FAILED", message);
+      }
+    });
+  }
+
+  // Load one stream, failing also on a fatal error event or an interruption.
+  async function loadStream(player, stream, url, startTime) {
+    app.streamHeaders = segmentHeaders(stream);
+    const failed = new Promise((_, reject) => {
+      app.rejectLoad = reject;
+    });
+    try {
+      await Promise.race([player.load(url, startTime, stream.contentType || undefined), failed]);
+    } finally {
+      app.rejectLoad = null;
+    }
+  }
+
+  async function loadMedia(command, superseded) {
     const media = command.media;
     const streams = media && Array.isArray(media.streams) ? media.streams : [];
-    if (streams.length === 0) {
-      pushLog("err", "Load rejected: no streams in command", command);
-      sendError("PLAYBACK_INVALID_LOAD", "Missing streams in load command.", command.loadId);
-      return;
-    }
-
-    const firstStream = streams[0];
-    const firstUrl =
-      firstStream && typeof firstStream.url === "string" ? firstStream.url : "";
+    const firstUrl = streams[0] && typeof streams[0].url === "string" ? streams[0].url : "";
     if (!firstUrl) {
-      pushLog("err", "Load rejected: first stream has no URL", command);
-      sendError("PLAYBACK_INVALID_LOAD", "First stream has no URL.", command.loadId);
+      pushLog("err", "Load rejected: no stream URL in command", command);
+      failSession(
+        command.sessionId,
+        "PLAYBACK_INVALID_LOAD",
+        streams.length === 0 ? "Missing streams in load command." : "First stream has no URL.",
+      );
       return;
     }
 
-    const loadSeq = ++app.loadSequence;
-    app.loading = true;
-    const previousSessionId = app.activeSessionId;
-    if (previousSessionId === command.sessionId) {
-      app.pendingPlaybackRate = null;
-      // Unload the previous item silently so its timestamp/interval ticks
-      // cannot leak onto the replacement media's BUFFERING/PLAYING reports.
-      await stopPlayback(null, null);
-      if (app.loadSequence !== loadSeq) return;
-    } else if (previousSessionId !== null) {
-      await stopPlayback(previousSessionId, "INTERRUPTED");
-      if (app.loadSequence !== loadSeq) return;
-      app.pendingPlaybackRate = null;
-    } else {
-      app.pendingPlaybackRate = null;
-    }
-    // Load ids restart with each session.
-    if (previousSessionId !== command.sessionId) app.activeLoadId = 0;
-
-    app.activeSessionId = command.sessionId;
     app.lastStateKey = "";
-    app.autoplayMuted = false;
+    clearAutoplayMute();
     videoEl.controls = true;
-    videoEl.muted = false;
     sessionEl.textContent = command.sessionId;
     titleEl.textContent = media.title || firstUrl;
-    subtitleEl.textContent = media.subtitle || firstStream.contentType || firstUrl;
+    subtitleEl.textContent = media.subtitle || streams[0].contentType || firstUrl;
 
-    try {
-      const player = await ensurePlayer();
-      if (app.loadSequence !== loadSeq) return;
-      sendStateReport(command.sessionId, "BUFFERING", null, true, command.loadId);
-      const startTime = Number.isFinite(media.startTime) ? media.startTime : 0;
+    const player = await ensurePlayer();
+    if (superseded()) return;
+    sendStateReport(command.sessionId, "BUFFERING", null, true);
+    // A live stream without a start position starts at the live edge, which
+    // Shaka picks only when given no start time.
+    const startTime = media.streamType === "LIVE" && app.startTime <= 0 ? null : app.startTime;
+    // A quality picked for the previous item turned adaptation off.
+    player.configure({ abr: { enabled: true } });
 
-      pushLog("info", "Loading " + streams.length + " stream(s), startTime=" + startTime);
+    pushLog("info", "Loading " + streams.length + " stream(s), startTime=" + startTime);
 
-      let loaded = false;
-      let lastErrorMessage = "No stream candidates could be loaded.";
+    let loaded = false;
+    let lastErrorMessage = "No stream candidates could be loaded.";
 
-      for (let i = 0; i < streams.length; i += 1) {
-        const stream = streams[i];
-        const streamUrl = stream && typeof stream.url === "string" ? stream.url : "";
-        if (!streamUrl) continue;
+    for (let i = 0; i < streams.length; i += 1) {
+      const stream = streams[i];
+      if (!stream || typeof stream.url !== "string" || !stream.url) continue;
+      const drm = stream.drm || null;
 
-        const streamType =
-          stream && typeof stream.contentType === "string" ? stream.contentType : "";
-        const drm = stream && typeof stream === "object" ? stream.drm || null : null;
+      pushLog("info", "Stream " + (i + 1) + "/" + streams.length + ": " + (stream.contentType || "(no mime)"), {
+        contentType: stream.contentType,
+        drmSystem: drm && typeof drm.system === "string" ? drm.system : null,
+      });
 
-        pushLog("info", "Stream " + (i + 1) + "/" + streams.length + ": " + (streamType || "(no mime)"), {
-          contentType: streamType,
-          drmSystem: drm && typeof drm.system === "string" ? drm.system : null,
-        });
-
-        if (!configureDrm(player, drm)) {
-          lastErrorMessage = "Unsupported DRM key system for stream " + (i + 1);
-          pushLog("err", lastErrorMessage);
-          continue;
-        }
-
-        try {
-          await player.load(streamUrl, startTime, streamType || undefined);
-          if (app.loadSequence !== loadSeq) return;
-          app.activeLoadId = command.loadId;
-          pushLog("info", "Stream " + (i + 1) + " loaded OK");
-          refreshTrackControls();
-          loaded = true;
-          break;
-        } catch (error) {
-          if (app.loadSequence !== loadSeq) return;
-          const detail = error && typeof error === "object" && "code" in error ? error : null;
-          if (detail) {
-            lastErrorMessage = formatShakaError(detail);
-            pushLog("err", "Stream " + (i + 1) + " failed: " + lastErrorMessage, detail);
-          } else {
-            lastErrorMessage = error instanceof Error ? error.message : String(error);
-            pushLog("err", "Stream " + (i + 1) + " failed: " + lastErrorMessage);
-          }
+      configureDrm(player, drm, command.sessionId);
+      try {
+        // First end the previous item's segment requests: the request filter would
+        // give them the headers of this one.
+        await player.unload();
+        if (superseded()) return;
+        await loadStream(player, stream, bridgeUrl(stream.url, command.sessionId), startTime);
+        if (superseded()) return;
+        pushLog("info", "Stream " + (i + 1) + " loaded OK");
+        loaded = true;
+        break;
+      } catch (error) {
+        if (superseded()) return;
+        const detail = error && typeof error === "object" && "code" in error ? error : null;
+        if (detail) {
+          lastErrorMessage = formatShakaError(detail);
+          pushLog("err", "Stream " + (i + 1) + " failed: " + lastErrorMessage, detail);
+        } else {
+          lastErrorMessage = errorMessage(error);
+          pushLog("err", "Stream " + (i + 1) + " failed: " + lastErrorMessage);
         }
       }
-
-      if (app.loadSequence !== loadSeq) return;
-      if (!loaded) throw new Error(lastErrorMessage);
-
-      const initialRate = isValidPlaybackRate(media.playbackRate) ? media.playbackRate : 1.0;
-      const targetRate = isValidPlaybackRate(app.pendingPlaybackRate)
-        ? app.pendingPlaybackRate
-        : initialRate;
-      app.pendingPlaybackRate = null;
-      videoEl.playbackRate = targetRate;
-
-      if (media.autoplay === false) {
-        videoEl.pause();
-        app.loading = false;
-        sendStateReport(command.sessionId, "PAUSED", null, true);
-        sendVolumeReport();
-        return;
-      }
-
-      const started = await safePlay({ allowMutedFallback: true });
-      if (app.loadSequence !== loadSeq) return;
-      app.loading = false;
-      sendStateReport(command.sessionId, started ? "PLAYING" : "PAUSED", null, true);
-      sendVolumeReport();
-    } catch (error) {
-      if (app.loadSequence !== loadSeq) return;
-      app.loading = false;
-      const message = error instanceof Error ? error.message : String(error);
-      pushLog("err", "Load failed: " + message);
-      sendError("PLAYBACK_LOAD_FAILED", message, command.loadId);
     }
+
+    if (!loaded) throw new Error(lastErrorMessage);
+
+    app.loading = false;
+    app.mediaReady = true;
+    app.liveFailure = null;
+    refreshTrackControls();
+    videoEl.playbackRate = app.playbackRate;
+    if (app.seekWhenLoaded !== null) videoEl.currentTime = app.seekWhenLoaded;
+
+    const started = app.shouldPlay && (await safePlay(command.sessionId));
+    if (superseded() || !app.mediaReady) return;
+    // Not started, but not paused: a newer PLAY is still starting it.
+    if (started || !videoEl.paused) sendCurrentState(true);
+    else sendStateReport(command.sessionId, "PAUSED", null, true);
+    sendVolumeReport();
+  }
+
+  function handleStop(sessionId) {
+    const loadId = app.activeLoadId;
+    app.activeSessionId = null;
+    app.loading = false;
+    app.shouldPlay = false;
+    return runLifecycle(async () => {
+      await stopPlayback(sessionId, loadId, "CANCELLED");
+      if (app.activeSessionId === null) resetSessionUi();
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1129,7 +1281,7 @@
         try {
           replaceSettingsSnapshot(command);
         } catch (error) {
-          pushLog("err", error instanceof Error ? error.message : String(error));
+          pushLog("err", errorMessage(error));
         }
         break;
       case "settingsUpdateResult":
@@ -1140,7 +1292,7 @@
         try {
           applySettingsResult(command);
         } catch (error) {
-          pushLog("err", error instanceof Error ? error.message : String(error));
+          pushLog("err", errorMessage(error));
         }
         break;
       case "load":
@@ -1155,13 +1307,20 @@
       case "play":
         pushLog("ws-recv", "<< play", command);
         if (command.sessionId !== app.activeSessionId) return;
-        await safePlay({ allowMutedFallback: true });
-        // The receiver may already show PLAYING; correct it if that failed.
-        sendCurrentState(true);
+        app.shouldPlay = true;
+        if (app.loading) {
+          sendStateReport(command.sessionId, "BUFFERING", null, true);
+          return;
+        }
+        if (!app.mediaReady) return;
+        await safePlay(command.sessionId);
+        if (command.sessionId === app.activeSessionId) sendCurrentState(true);
         break;
       case "pause":
         pushLog("ws-recv", "<< pause", command);
         if (command.sessionId !== app.activeSessionId) return;
+        if (!app.loading && !app.mediaReady) return;
+        app.shouldPlay = false;
         videoEl.pause();
         sendStateReport(command.sessionId, "PAUSED", null, true);
         break;
@@ -1169,32 +1328,29 @@
         pushLog("ws-recv", "<< seek position=" + command.position, command);
         if (command.sessionId !== app.activeSessionId) return;
         if (Number.isFinite(command.position)) {
-          videoEl.currentTime = command.position;
+          if (app.loading) app.seekWhenLoaded = command.position;
+          else videoEl.currentTime = command.position;
         }
         sendCurrentState(true);
         break;
       case "stop":
         pushLog("ws-recv", "<< stop", command);
         if (command.sessionId !== app.activeSessionId) return;
-        {
-          const stopSeq = ++app.loadSequence;
-          app.loading = false;
-          const sessionId = app.activeSessionId;
-          await stopPlayback(sessionId, "CANCELLED");
-          if (app.loadSequence !== stopSeq) return;
-          app.activeSessionId = null;
-          app.pendingPlaybackRate = null;
-          resetSessionUi();
-        }
+        await handleStop(command.sessionId);
         break;
       case "volume":
         pushLog("ws-recv", "<< volume level=" + command.level + " muted=" + command.muted, command);
         if (command.sessionId !== app.activeSessionId) return;
+        // The receiver repeats the mute state with every level change, so guess who
+        // muted: a mute without a level change is probably a sender's choice. At
+        // full volume it is probably a volume-up key, which changes nothing there.
+        if (Math.abs(command.level - videoEl.volume) < VOLUME_EPSILON && command.level < 1) {
+          app.autoplayMuted = false;
+        }
         if (Number.isFinite(command.level)) {
           videoEl.volume = Math.max(0, Math.min(1, command.level));
         }
         videoEl.muted = Boolean(command.muted);
-        if (!videoEl.muted) app.autoplayMuted = false;
         sendCurrentState(true);
         // Confirm the command, even if nothing changed.
         sendVolumeReport();
@@ -1203,8 +1359,8 @@
         pushLog("ws-recv", "<< playbackrate rate=" + command.rate, command);
         if (command.sessionId !== app.activeSessionId) return;
         if (isValidPlaybackRate(command.rate)) {
-          app.pendingPlaybackRate = command.rate;
-          videoEl.playbackRate = command.rate;
+          app.playbackRate = command.rate;
+          if (app.mediaReady) videoEl.playbackRate = command.rate;
         }
         sendCurrentState(true);
         break;
@@ -1246,7 +1402,7 @@
       try {
         const command = JSON.parse(event.data);
         void handleCommand(command).catch((error) => {
-          pushLog("err", "Command failed: " + (error instanceof Error ? error.message : String(error)));
+          pushLog("err", "Command failed: " + errorMessage(error));
         });
       } catch {
         pushLog("err", "Malformed WS payload: " + event.data.slice(0, 200));
@@ -1257,9 +1413,22 @@
       socket.close();
     });
 
-    socket.addEventListener("close", () => {
+    socket.addEventListener("close", (event) => {
       if (app.ws === socket) app.ws = null;
       setConnected(false);
+      // The receiver that owned the session is gone, so no sender could stop it.
+      if (app.activeSessionId !== null) void handleStop(app.activeSessionId);
+      if (event.code === CLOSE_CODE_SUPERSEDED) {
+        // Reconnecting would evict the tab that took over, which would do the
+        // same in turn.
+        pushLog("err", "Another tab took over this player. Reload this page to use it here.");
+        // A queued or running stop writes these texts too.
+        void app.lifecycle.then(() => {
+          titleEl.textContent = "Player active in another tab";
+          subtitleEl.textContent = "Reload this page to use it here.";
+        });
+        return;
+      }
       pushLog("info", "WebSocket disconnected, reconnecting in 1.5s...");
 
       if (app.reconnectTimer !== null) return;
@@ -1276,15 +1445,15 @@
 
   function bindVideoEvents() {
     videoEl.addEventListener("playing", () => sendCurrentState(true));
-    videoEl.addEventListener("volumechange", sendVolumeReport);
+    videoEl.addEventListener("volumechange", () => {
+      if (!videoEl.muted) app.autoplayMuted = false;
+      scheduleVolumeReport();
+    });
     videoEl.addEventListener("pause", () => sendCurrentState(true));
     videoEl.addEventListener("waiting", () => sendCurrentState(true));
     videoEl.addEventListener("seeking", () => sendCurrentState(true));
     videoEl.addEventListener("seeked", () => sendCurrentState(true));
-    videoEl.addEventListener("ended", () => {
-      if (app.activeSessionId === null || app.loading) return;
-      sendStateReport(app.activeSessionId, "IDLE", "FINISHED", true);
-    });
+    videoEl.addEventListener("ended", () => sendCurrentState(true));
   }
 
   // ---------------------------------------------------------------------------
@@ -1305,7 +1474,7 @@
       await ensurePlayer();
       pushLog("info", "Shaka " + shaka.Player.version + " initialized");
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       titleEl.textContent = "Player initialization failed";
       subtitleEl.textContent = message;
       pushLog("err", message);
@@ -1325,15 +1494,21 @@
         const unsupported = systems
           .filter(function (ks) { return !drm[ks]; })
           .join(", ");
+        app.drmSystems = ["com.widevine.alpha", "org.w3.clearkey"].filter((ks) => drm[ks]);
         pushLog("info", "DRM supported: " + (summary || "none"));
         if (unsupported) pushLog("info", "DRM unavailable: " + unsupported);
       }
     } catch (error) {
-      pushLog("err", "DRM probe failed: " + (error instanceof Error ? error.message : String(error)));
+      pushLog("err", "DRM probe failed: " + errorMessage(error));
     }
 
     connectWebSocket();
     window.setInterval(() => sendCurrentState(false), 1000);
+    // An idle page sends nothing else, and would never notice that the
+    // connection died without a close.
+    window.setInterval(() => {
+      if (canSend()) app.ws.send(JSON.stringify({ type: "ping" }));
+    }, PING_INTERVAL_MS);
   }
 
   void init();

@@ -10,7 +10,9 @@ use http::HeaderValue;
 use reqwest::Url;
 use url::Host;
 
-pub use vibecast_net::{format_url_host, is_loopback_host_str, is_loopback_ip, is_restricted_ip};
+pub use vibecast_net::{
+    format_url_host, is_loopback_host_str, is_loopback_ip, is_restricted_ip, is_wildcard_host_str,
+};
 
 /// Parse and validate an untrusted media/manifest URL (`http`/`https`, no
 /// embedded credentials, non-restricted host/IP).

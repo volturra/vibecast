@@ -178,6 +178,25 @@ class DrmConfigTests(unittest.TestCase):
                 "Y2VydA==",
             )
 
+    def test_escapes_pipe_in_drm_legacy_license_url(self):
+        service = self._make_service()
+        item = FakeListItem()
+        ok, err = service._configure_drm(
+            item,
+            {
+                "system": "com.widevine.alpha",
+                "licenseUrl": "https://lic.example/wv?a=1|X-Injected=2",
+                "headers": {"X-Test": "1"},
+            },
+            "sess-1",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        self.assertEqual(
+            item.properties["inputstream.adaptive.drm_legacy"],
+            "com.widevine.alpha|https://lic.example/wv?a=1%7CX-Injected=2|X-Test=1",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

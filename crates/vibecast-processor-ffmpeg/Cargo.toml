@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 vibecast-audio-common = { path = "../vibecast-audio-common" }
+vibecast-player-api = { path = "../vibecast-player-api" }
 vibecast-sdk = { path = "../vibecast-sdk" }
 
 async-trait = { workspace = true }
