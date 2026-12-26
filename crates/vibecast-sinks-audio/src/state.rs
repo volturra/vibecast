@@ -536,6 +536,8 @@ struct DriverSession {
     known_volume: Option<(f64, bool)>,
     preparing_load: bool,
     load_gen: u64,
+    /// The receiver's id for the latest LOAD, echoed in reports about it.
+    load_id: Option<u64>,
     load_notify: Arc<Notify>,
 }
 
@@ -699,12 +701,12 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                                 if snap.state == PlayerState::Idle {
                                     guard.active_session_id = None;
                                 }
-                                Some(session_id)
+                                Some((session_id, guard.load_id))
                             } else {
                                 None
                             }
                         };
-                        if let Some(session_id) = emit_session {
+                        if let Some((session_id, load_id)) = emit_session {
                             tracing::debug!(
                                 session_id = %session_id,
                                 state = ?snap.state,
@@ -712,7 +714,7 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                                 current_time = snap.current_time,
                                 "audio output state changed"
                             );
-                            send_state_report(&w.reports, session_id, snap).await;
+                            send_state_report(&w.reports, session_id, load_id, snap).await;
                         }
                     }
                     _ = ticker.tick() => {
@@ -727,15 +729,15 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                                 &mut w.vol_poll_task,
                             );
                         }
-                        let (session_id, preparing) = {
+                        let (session_id, load_id, preparing) = {
                             let guard = w.session.lock().unwrap();
-                            (guard.active_session_id.clone(), guard.preparing_load)
+                            (guard.active_session_id.clone(), guard.load_id, guard.preparing_load)
                         };
                         if !preparing {
                             if let Some(session_id) = session_id {
                                 let snap = w.backend.status();
                                 if snap.state != PlayerState::Idle {
-                                    send_state_report(&w.reports, session_id, snap).await;
+                                    send_state_report(&w.reports, session_id, load_id, snap).await;
                                 } else {
                                     let should_emit = {
                                         let mut guard = w.session.lock().unwrap();
@@ -752,6 +754,7 @@ impl<B: AudioBackend + 'static> SinkDriver<B> {
                                         send_state_report(
                                             &w.reports,
                                             session_id,
+                                            load_id,
                                             PlaybackSnapshot {
                                                 state: PlayerState::Idle,
                                                 ..snap
@@ -829,14 +832,15 @@ async fn fail_load_task<B: AudioBackend + 'static>(
     code: &str,
     err: &str,
 ) {
-    let (should_emit, notify) = {
+    let (should_emit, notify, load_id) = {
         let mut guard = session.lock().unwrap();
+        let load_id = guard.load_id;
         if guard.load_gen == my_gen {
             guard.active_session_id = None;
             guard.preparing_load = false;
-            (true, Some(Arc::clone(&guard.load_notify)))
+            (true, Some(Arc::clone(&guard.load_notify)), load_id)
         } else {
-            (false, None)
+            (false, None, load_id)
         }
     };
     if let Some(n) = notify {
@@ -844,7 +848,7 @@ async fn fail_load_task<B: AudioBackend + 'static>(
     }
     if should_emit {
         let _ = backend.stop().await;
-        emit_error(reports, session_id, code, err).await;
+        emit_error(reports, session_id, load_id, code, err).await;
     }
 }
 
@@ -860,7 +864,11 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
         volume,
     } = w;
     match command {
-        PlayerCommand::Load { session_id, media } => {
+        PlayerCommand::Load {
+            session_id,
+            load_id,
+            media,
+        } => {
             abort_ctrl_queue(ctrl_queue, ctrl_task).await;
             abort_and_join(load_task).await;
             abort_and_join(vol_poll_task).await;
@@ -879,7 +887,7 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
                 };
                 notify.notify_waiters();
                 let _ = backend.stop().await;
-                emit_error(reports, &session_id, "LOAD_ERROR", msg).await;
+                emit_error(reports, &session_id, Some(load_id), "LOAD_ERROR", msg).await;
                 return;
             }
             let stream = media.streams.first().cloned().unwrap();
@@ -888,6 +896,7 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
             let (my_gen, need_vol_init, vol_gen) = {
                 let mut guard = session.lock().unwrap();
                 guard.load_gen = guard.load_gen.wrapping_add(1);
+                guard.load_id = Some(load_id);
                 // Re-report the output level: the receiver may have changed
                 // its level while no media was loaded.
                 guard.known_volume = None;
@@ -928,6 +937,7 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
                     current_time: start_time,
                     duration: metadata.duration,
                     idle_reason: None,
+                    load_id: Some(load_id),
                 })
                 .await;
 
@@ -1070,8 +1080,9 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
             );
         }
         PlayerCommand::Stop { session_id } => {
-            let (matches_session, notify) = {
+            let (matches_session, load_id, unapplied_volume, notify) = {
                 let mut guard = session.lock().unwrap();
+                let load_id = guard.load_id;
                 if guard.active_session_id.as_deref() == Some(&session_id) {
                     guard.load_gen = guard.load_gen.wrapping_add(1);
                     guard.active_session_id = None;
@@ -1079,9 +1090,15 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
                     if guard.volume_session_id.as_deref() == Some(&session_id) {
                         guard.volume_session_id = None;
                     }
-                    (true, Some(Arc::clone(&guard.load_notify)))
+                    let unapplied = guard.pending_volume.take();
+                    (
+                        true,
+                        load_id,
+                        unapplied.map(|level| (level, guard.volume_gen)),
+                        Some(Arc::clone(&guard.load_notify)),
+                    )
                 } else {
-                    (false, None)
+                    (false, load_id, None, None)
                 }
             };
             if let Some(n) = notify {
@@ -1092,6 +1109,14 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
             }
             abort_ctrl_queue(ctrl_queue, ctrl_task).await;
             abort_and_join(load_task).await;
+            if let Some(((level, muted), gen)) = unapplied_volume {
+                // The LOAD had not applied it yet. With no `last_command` it is
+                // never due, so it waits for the session's next LOAD.
+                volume.batch = VolumeBatch {
+                    pending: Some(VolumeWrite::new(session_id.clone(), level, muted, gen)),
+                    ..VolumeBatch::default()
+                };
+            }
             if let Err(err) = backend.stop().await {
                 tracing::warn!(%err, session_id = %session_id, "backend stop reported error");
             }
@@ -1099,6 +1124,7 @@ async fn handle_command<B: AudioBackend + 'static>(w: &mut WorkerState<B>, comma
             send_state_report(
                 reports,
                 session_id,
+                load_id,
                 PlaybackSnapshot {
                     state: PlayerState::Idle,
                     idle_reason: Some(IdleReason::Cancelled),
@@ -1308,6 +1334,7 @@ fn abort_and_join_nonblocking(task: &mut Option<JoinHandle<()>>) {
 async fn send_state_report(
     reports: &mpsc::Sender<PlayerReport>,
     session_id: String,
+    load_id: Option<u64>,
     snap: PlaybackSnapshot,
 ) {
     let _ = reports
@@ -1317,6 +1344,7 @@ async fn send_state_report(
             current_time: snap.current_time.max(0.0),
             duration: snap.duration,
             idle_reason: snap.idle_reason,
+            load_id,
         })
         .await;
 }
@@ -1493,15 +1521,15 @@ async fn handle_ctrl_command_error<B: AudioBackend>(
     session: &Arc<Mutex<DriverSession>>,
     err: &str,
 ) {
-    let still_current = session
-        .lock()
-        .unwrap()
-        .clear_if_ready_gen(session_id, cmd_gen);
+    let (still_current, load_id) = {
+        let mut guard = session.lock().unwrap();
+        (guard.clear_if_ready_gen(session_id, cmd_gen), guard.load_id)
+    };
     if !still_current {
         return;
     }
     let _ = backend.stop().await;
-    emit_error(reports, session_id, "PLAYBACK_COMMAND_FAILED", err).await;
+    emit_error(reports, session_id, load_id, "PLAYBACK_COMMAND_FAILED", err).await;
 }
 
 async fn report_backend_status<B: AudioBackend>(
@@ -1511,13 +1539,13 @@ async fn report_backend_status<B: AudioBackend>(
     cmd_gen: u64,
     session: &Arc<Mutex<DriverSession>>,
 ) {
-    if !session
-        .lock()
-        .unwrap()
-        .matches_ready_gen(session_id, cmd_gen)
-    {
-        return;
-    }
+    let load_id = {
+        let guard = session.lock().unwrap();
+        if !guard.matches_ready_gen(session_id, cmd_gen) {
+            return;
+        }
+        guard.load_id
+    };
     let snap = backend.status();
     if snap.state == PlayerState::Idle {
         session
@@ -1525,15 +1553,22 @@ async fn report_backend_status<B: AudioBackend>(
             .unwrap()
             .clear_if_ready_gen(session_id, cmd_gen);
     }
-    send_state_report(reports, session_id.to_string(), snap).await;
+    send_state_report(reports, session_id.to_string(), load_id, snap).await;
 }
 
-async fn emit_error(reports: &mpsc::Sender<PlayerReport>, session_id: &str, code: &str, msg: &str) {
+async fn emit_error(
+    reports: &mpsc::Sender<PlayerReport>,
+    session_id: &str,
+    load_id: Option<u64>,
+    code: &str,
+    msg: &str,
+) {
     let _ = reports
         .send(PlayerReport::Error {
             session_id: session_id.to_string(),
             code: code.to_string(),
             message: msg.to_string(),
+            load_id,
         })
         .await;
 }
@@ -1725,6 +1760,7 @@ mod tests {
 
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s1".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -1767,6 +1803,7 @@ mod tests {
         let driver2 = SinkDriver::start(Arc::clone(&fast), tx2).await;
         driver2
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s2".into(),
                 media: make_media("http://192.168.1.50/b.mp3"),
             })
@@ -1891,6 +1928,7 @@ mod tests {
 
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s-race".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -1996,6 +2034,7 @@ mod tests {
 
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s-ctrl-err".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -2090,6 +2129,7 @@ mod tests {
 
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s-race-fail".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -2200,6 +2240,7 @@ mod tests {
 
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s-seq".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -2380,6 +2421,7 @@ mod tests {
         let fail_driver = SinkDriver::start(Arc::clone(&fail_backend), ftx).await;
         fail_driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s-fail".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -2514,6 +2556,7 @@ mod tests {
 
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s-cap".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -2759,6 +2802,7 @@ mod tests {
         let (driver, rx) = start_connected(backend).await;
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s1".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -3015,6 +3059,7 @@ mod tests {
         // must not reach s2's output.
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s2".into(),
                 media: make_media("http://192.168.1.50/b.mp3"),
             })
@@ -3069,6 +3114,7 @@ mod tests {
             .await;
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s1".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -3158,6 +3204,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s2".into(),
                 media: make_media("http://192.168.1.50/b.mp3"),
             })
@@ -3167,6 +3214,7 @@ mod tests {
             .expect("s2's LOAD reads the output level");
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s1".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -3215,6 +3263,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_volume_set_during_a_stopped_load_is_applied_by_the_next_load() {
+        let backend = VolumeBackend::with_volume(0.2);
+        let (driver, mut rx) = start_connected(&backend).await;
+        let load = |load_id| PlayerCommand::Load {
+            load_id,
+            session_id: "s1".into(),
+            media: make_media("http://192.168.1.50/a.mp3"),
+        };
+        backend
+            .hold_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        driver.send(load(1)).await;
+        tokio::time::timeout(Duration::from_secs(2), backend.read_started.notified())
+            .await
+            .expect("LOAD reads the starting volume");
+        send_volume(&driver, "s1", 0.6).await;
+        driver
+            .send(PlayerCommand::Stop {
+                session_id: "s1".into(),
+            })
+            .await;
+        // Every report names the load it is about.
+        loop {
+            if let PlayerReport::State {
+                player_state,
+                load_id,
+                ..
+            } = rx.recv().await.unwrap()
+            {
+                assert_eq!(load_id, Some(1));
+                if player_state == PlayerState::Idle {
+                    break;
+                }
+            }
+        }
+        backend
+            .hold_reads
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        driver.send(load(2)).await;
+        wait_for_set(&backend, (0.6, false)).await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            PlayerReport::State {
+                load_id: Some(2),
+                ..
+            }
+        ));
+
+        driver.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn volume_set_during_starting_level_read_is_applied_after_it() {
         let backend = VolumeBackend::with_volume(0.2);
         let (driver, mut rx) = start_connected(&backend).await;
@@ -3223,6 +3324,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s1".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -3266,6 +3368,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s1".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })
@@ -3277,6 +3380,7 @@ mod tests {
         // The user picks another track before the first read answers.
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s1".into(),
                 media: make_media("http://192.168.1.50/b.mp3"),
             })
@@ -3324,6 +3428,7 @@ mod tests {
         // new LOAD in the same session re-reports the real one.
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s1".into(),
                 media: make_media("http://192.168.1.50/b.mp3"),
             })
@@ -3443,6 +3548,7 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         driver
             .send(PlayerCommand::Load {
+                load_id: 1,
                 session_id: "s1".into(),
                 media: make_media("http://192.168.1.50/a.mp3"),
             })

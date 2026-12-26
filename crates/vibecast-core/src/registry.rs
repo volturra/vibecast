@@ -1,4 +1,4 @@
-//! App registry and the proxy-registration seam.
+//! App registry.
 
 use std::collections::HashMap;
 use std::sync::Arc;

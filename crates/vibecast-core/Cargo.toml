@@ -25,10 +25,10 @@ reqwest.workspace = true
 http.workspace = true
 bytes.workspace = true
 uuid.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 vibecast-security = { path = "../vibecast-security" }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
-futures-util.workspace = true
 wiremock = "0.6"

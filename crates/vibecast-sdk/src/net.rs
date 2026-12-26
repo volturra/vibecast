@@ -188,7 +188,35 @@ pub fn build_hardened_http_client(
     max_redirects: usize,
     timeout: Duration,
 ) -> Result<reqwest::Client, reqwest::Error> {
+    build_client(user_agent, allow_loopback, max_redirects, timeout, false)
+}
+
+/// [`build_hardened_http_client`] for requests whose headers must not reach
+/// another host: a redirect to a different scheme, host or port fails.
+pub fn build_same_host_http_client(
+    user_agent: Option<&str>,
+    allow_loopback: bool,
+    max_redirects: usize,
+    timeout: Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
+    build_client(user_agent, allow_loopback, max_redirects, timeout, true)
+}
+
+fn build_client(
+    user_agent: Option<&str>,
+    allow_loopback: bool,
+    max_redirects: usize,
+    timeout: Duration,
+    same_host: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        let first = attempt.previous().first();
+        if same_host && first.is_some_and(|url| url.origin() != attempt.url().origin()) {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "redirect to another host",
+            ));
+        }
         if let Err(reason) = validate_outbound_parsed_url(attempt.url(), allow_loopback) {
             return attempt.error(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -218,26 +246,47 @@ pub fn build_hardened_http_client(
     builder.build()
 }
 
-/// Stream a `reqwest::Response` body up to `max_bytes`, failing if either the
-/// declared `Content-Length` or accumulated streamed bytes exceed the limit.
+/// Why [`try_read_body_bounded`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum BodyError {
+    /// The body is larger than the given number of bytes.
+    #[error("response exceeded {0}-byte limit")]
+    TooLarge(usize),
+    /// The connection failed or timed out part-way. Carries no URL, which may hold a token.
+    #[error("body read failed: {0}")]
+    Read(#[source] reqwest::Error),
+}
+
+/// [`try_read_body_bounded`] for callers that only report the failure's text.
 pub async fn read_body_bounded(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    try_read_body_bounded(response, max_bytes)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// Stream a `reqwest::Response` body up to `max_bytes`, failing if either the
+/// declared `Content-Length` or accumulated streamed bytes exceed the limit.
+pub async fn try_read_body_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyError> {
     if response
         .content_length()
         .is_some_and(|len| len > max_bytes as u64)
     {
-        return Err(format!("response exceeded {max_bytes}-byte limit"));
+        return Err(BodyError::TooLarge(max_bytes));
     }
     let mut buf = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|err| format!("body read failed: {err}"))?
+        .map_err(|err| BodyError::Read(err.without_url()))?
     {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("response stream exceeded {max_bytes}-byte limit"));
+            return Err(BodyError::TooLarge(max_bytes));
         }
         buf.extend_from_slice(&chunk);
     }

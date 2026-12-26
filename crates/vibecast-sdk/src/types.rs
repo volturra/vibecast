@@ -304,7 +304,8 @@ pub struct PlaybackMedia {
     /// `(0.0,` [`MAX_PLAYBACK_RATE`]`]`, falling back to a valid
     /// `LoadRequest::playback_rate`, or to `1.0` when neither is valid.
     pub playback_rate: Option<f64>,
-    /// App-specific data echoed to senders (`None` = omit).
+    /// App-specific data echoed to senders (`None` = omit). Any device on the
+    /// network can read it, so it is no place for credentials.
     pub custom_data: Option<Value>,
 }
 
@@ -343,9 +344,9 @@ impl PlaybackMedia {
 pub struct PlaybackState {
     /// Content identifier copied from the hub's current media when this update
     /// is emitted (`None` if no media is loaded or its id is empty or
-    /// whitespace-only; URL-backed streams without an explicit id fall back to
-    /// the stream URL). Because
-    /// player state reports do not carry a per-load id, this can reflect a
+    /// whitespace-only; media without an explicit id falls back to the id of the
+    /// sender's `LOAD`, then to the URL the player streams, without its query).
+    /// A player whose reports do not name their load can make this reflect a
     /// newly started `LOAD` when an older report arrives late.
     pub content_id: Option<String>,
     /// Playback state.

@@ -3881,6 +3881,8 @@ dependencies = [
 name = "vibecast-receiver"
 version = "0.4.2"
 dependencies = [
+ "async-trait",
+ "rcgen",
  "reqwest",
  "rustls",
  "thiserror 2.0.21",

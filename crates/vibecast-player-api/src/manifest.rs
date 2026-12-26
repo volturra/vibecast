@@ -82,11 +82,18 @@ pub fn normalize_manifest_bytes(
 
     let text = String::from_utf8_lossy(body).into_owned();
     let transformed = match kind {
-        ManifestKind::Dash => transform_dash(&text, upstream_url),
+        ManifestKind::Dash => transform_dash(&text, upstream_url, ""),
         ManifestKind::Hls => transform_hls(&text, upstream_url),
         ManifestKind::Unknown => text,
     };
     (transformed.into_bytes(), resolved_content_type)
+}
+
+/// [`normalize_manifest_bytes`] and [`append_segment_query`] for a DASH manifest,
+/// parsing it only once.
+#[must_use]
+pub fn normalize_dash_with_query(body: &[u8], upstream_url: &str, query: &str) -> Vec<u8> {
+    transform_dash(&String::from_utf8_lossy(body), upstream_url, query).into_bytes()
 }
 
 /// Append `query` (`name=value[&...]`, already URL-encoded) to every media
@@ -136,7 +143,14 @@ fn append_dash_segment_query(manifest: &str, query: &str) -> String {
     let Some((mut xot, doc_el)) = parse_dash_doc(manifest) else {
         return manifest.to_string();
     };
+    if !add_dash_segment_query(&mut xot, doc_el, query) {
+        return manifest.to_string();
+    }
+    xot.to_string(doc_el)
+        .unwrap_or_else(|_| manifest.to_string())
+}
 
+fn add_dash_segment_query(xot: &mut Xot, doc_el: Node, query: &str) -> bool {
     let targets = [
         ("SegmentTemplate", "media"),
         ("SegmentTemplate", "initialization"),
@@ -148,7 +162,7 @@ fn append_dash_segment_query(manifest: &str, query: &str) -> String {
     for (element, attribute) in targets {
         let attribute = xot.add_name(attribute);
         let mut nodes = Vec::new();
-        collect_by_local(&xot, doc_el, element, &mut nodes);
+        collect_by_local(xot, doc_el, element, &mut nodes);
         for node in nodes {
             let Some(value) = xot.attributes(node).get(attribute).cloned() else {
                 continue;
@@ -163,7 +177,7 @@ fn append_dash_segment_query(manifest: &str, query: &str) -> String {
     }
 
     let mut base_urls = Vec::new();
-    collect_by_local(&xot, doc_el, "BaseURL", &mut base_urls);
+    collect_by_local(xot, doc_el, "BaseURL", &mut base_urls);
     for node in base_urls {
         let text = xot
             .text_content_str(node)
@@ -173,15 +187,10 @@ fn append_dash_segment_query(manifest: &str, query: &str) -> String {
         if text.is_empty() || text.ends_with('/') {
             continue;
         }
-        set_element_text(&mut xot, node, &with_query(&text, query));
+        set_element_text(xot, node, &with_query(&text, query));
         changed = true;
     }
-
-    if !changed {
-        return manifest.to_string();
-    }
-    xot.to_string(doc_el)
-        .unwrap_or_else(|_| manifest.to_string())
+    changed
 }
 
 fn append_hls_segment_query(manifest: &str, query: &str) -> String {
@@ -281,14 +290,15 @@ fn map_hls_uri_attrs(line: &str, mut map: impl FnMut(&str) -> String) -> String 
 
 // -- DASH ------------------------------------------------------------------
 
-fn transform_dash(manifest: &str, upstream_url: &str) -> String {
+fn transform_dash(manifest: &str, upstream_url: &str, query: &str) -> String {
     let Some((mut xot, doc_el)) = parse_dash_doc(manifest) else {
         return manifest.to_string();
     };
 
     let expanded = expand_dash_patterns(&mut xot, doc_el);
     let based = apply_dash_base_url(&mut xot, doc_el, upstream_url);
-    if !expanded && !based {
+    let queried = !query.is_empty() && add_dash_segment_query(&mut xot, doc_el, query);
+    if !expanded && !based && !queried {
         return manifest.to_string();
     }
     xot.to_string(doc_el)

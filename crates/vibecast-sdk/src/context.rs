@@ -38,12 +38,21 @@ impl SenderChannel for NoopSenderChannel {
 #[async_trait]
 pub trait PlaybackController: Send + Sync {
     /// Replace the current media and start loading it.
+    ///
+    /// Until the new media reaches the player, [`play`](Self::play),
+    /// [`pause`](Self::pause) and [`seek`](Self::seek) set how it will start
+    /// (see `seek` for the exception).
     async fn load(&self, media: PlaybackMedia);
     /// Resume playback.
     async fn play(&self);
     /// Pause playback.
     async fn pause(&self);
     /// Seek to a position in seconds.
+    ///
+    /// Awaited inside [`AppSession::on_playback_update`](crate::AppSession::on_playback_update),
+    /// this is about the media of that update and does nothing if other media was
+    /// loaded since, except by that callback itself. From anywhere else, such as a
+    /// task the callback spawned, it applies to the current media.
     async fn seek(&self, position: f64);
     /// Stop playback and clear the current media.
     async fn stop(&self);
@@ -73,7 +82,7 @@ pub struct ReceiverContext {
     pub device_model: String,
     /// Stable device id.
     pub device_id: String,
-    /// Per-app data directory.
+    /// Data directory of this app, shared by its sessions on every player.
     pub data_dir: PathBuf,
     /// User-agent header apps should send.
     pub user_agent: String,
@@ -181,6 +190,13 @@ impl AppContext {
             max_redirects,
             self.http_timeout,
         )
+    }
+
+    /// Bind this context to another custom-message sender channel.
+    #[must_use]
+    pub fn with_sender(mut self, sender: Arc<dyn SenderChannel>) -> Self {
+        self.sender = sender;
+        self
     }
 
     /// Bind this context to the app's live effective settings.

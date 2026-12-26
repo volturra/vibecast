@@ -2,8 +2,8 @@
 
 `src/challenge.rs` embeds these files with `include_str!` and runs them, with
 YouTube's player JavaScript, in a sandboxed QuickJS engine (`rquickjs`). The
-engine has no filesystem, network, or module loader. Its memory and run time
-are capped.
+engine has no filesystem, network, or module loader. `Limits` in `challenge.rs`
+caps its memory and run time; the module doc there names the one exception.
 
 | File | Upstream | Version | License |
 | --- | --- | --- | --- |
@@ -18,7 +18,7 @@ pins in `yt_dlp/extractor/youtube/jsc/_builtin/vendor/_info.py`
 The EJS solver parses the player with an ESTree parser, finds the signature
 and `n` transforms by their AST shape, and returns the player rewritten so that
 both transforms are callable. Upstream uses `meriyah` as the parser. Here,
-`acorn` is shimmed in as `meriyah.parse` (`challenge.rs`); both emit ESTree.
+`SHIM` in `challenge.rs` provides `acorn` as `meriyah.parse`; both emit ESTree.
 
 ## Updating
 
