@@ -28,7 +28,7 @@ pub use dlna::DlnaSink;
 pub use mpv::MpvSink;
 pub use sonos::SonosSink;
 pub use state::{
-    is_trusted_loopback_origin, normalize_ip, sanitize_http_headers, validate_sink_media_url,
-    validate_sink_media_url_with_origins, validate_target_host, AudioBackend, PlaybackSnapshot,
-    SinkDriver, SinkError, SinkMetadata,
+    is_trusted_loopback_origin, normalize_ip, sanitize_http_headers, sanitize_label,
+    validate_sink_media_url, validate_sink_media_url_with_origins, validate_target_host,
+    AudioBackend, PlaybackSnapshot, SinkDriver, SinkError, SinkMetadata,
 };

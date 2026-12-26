@@ -1,15 +1,12 @@
 //! Inline DASH MPD audio extraction using `xot`.
 
 use url::Url;
-use vibecast_audio_common::dash_xml_within_limits;
+use vibecast_audio_common::{dash_xml_within_limits, MAX_URL_BYTES};
 use vibecast_sdk::{
     base_mime, is_audio_mime, is_opus_mime, is_video_mime, validate_outbound_url,
     PlayerCapabilities,
 };
 use xot::{Node, Xot};
-
-/// Base URLs longer than this are not followed, because every Representation copies them.
-const MAX_URL_BYTES: usize = 8 * 1024;
 
 /// Pick a direct HTTP(S) audio rendition `(url, mime_type)` from an inline DASH MPD: `main`
 /// role first, then a codec in `capabilities`, then the highest bandwidth. The type names the

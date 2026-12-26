@@ -205,6 +205,20 @@ impl SinkProxySlot {
 }
 
 /// As much of `text` as fits into `max_bytes`.
+/// Trim `raw`, replace control characters with spaces, and truncate to at most `max_bytes`
+/// UTF-8 bytes without trailing whitespace.
+#[must_use]
+pub fn sanitize_label(raw: &str, max_bytes: usize) -> String {
+    let printable: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    truncated(printable.trim(), max_bytes)
+        .trim_end()
+        .to_string()
+}
+
 pub(crate) fn truncated(text: &str, max_bytes: usize) -> &str {
     let end = text
         .char_indices()

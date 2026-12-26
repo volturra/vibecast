@@ -42,7 +42,7 @@ pub enum ConfigError {
 }
 
 /// Describe a TOML error without the source line and values that its own text quotes.
-fn describe_toml_error(error: &toml::de::Error, text: &str) -> String {
+pub fn describe_toml_error(error: &toml::de::Error, text: &str) -> String {
     let start = error.span().map_or(0, |span| span.start);
     let line = text.bytes().take(start).filter(|&b| b == b'\n').count() + 1;
     let names_keys_only = ["missing field", "unknown field", "duplicate key"]

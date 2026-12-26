@@ -10,7 +10,6 @@
 mod config;
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -178,22 +177,13 @@ fn main() -> anyhow::Result<()> {
     #[cfg(unix)]
     vibecast_platform::raise_open_file_limit();
 
-    block_on_bounded(async {
+    vibecast_platform::block_on_bounded(async {
         match args.command {
             Some(Subcmd::Discover(ref disc)) => run_discover(disc).await,
             None => run_daemon(&args).await,
         }
     })
-}
-
-/// Run `fut` to completion, then wait at most [`vibecast_platform::BLOCKING_GRACE`] for
-/// leftover blocking work. A DNS lookup cannot be cancelled, and dropping the runtime
-/// would wait for it.
-fn block_on_bounded<T>(fut: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
-    let runtime = tokio::runtime::Runtime::new().context("starting the runtime")?;
-    let result = runtime.block_on(fut);
-    runtime.shutdown_timeout(vibecast_platform::BLOCKING_GRACE);
-    result
+    .context("starting the runtime")?
 }
 
 #[must_use]
@@ -724,15 +714,7 @@ fn next_unique_id(prefix: &str, name: &str, fallback: &str, used: &mut HashSet<S
 
 /// Fit a device-supplied label into what [`AudioDaemonConfig::validate`] accepts.
 fn clean_label(raw: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.trim().chars() {
-        let ch = if ch.is_control() { ' ' } else { ch };
-        if out.len() + ch.len_utf8() > MAX_PLAYER_LABEL_LEN {
-            break;
-        }
-        out.push(ch);
-    }
-    out.trim().to_string()
+    vibecast_sinks_audio::sanitize_label(raw, MAX_PLAYER_LABEL_LEN)
 }
 
 fn push_sink_header(out: &mut String, kind: &str, id: &str, name: &str, model: Option<&str>) {
@@ -1034,14 +1016,13 @@ mod tests {
     fn a_stuck_blocking_call_does_not_hold_up_the_exit() {
         let (release, stuck) = std::sync::mpsc::channel::<()>();
         let started = std::time::Instant::now();
-        block_on_bounded(async {
+        vibecast_platform::block_on_bounded(async {
             let (running, runs) = tokio::sync::oneshot::channel();
             tokio::task::spawn_blocking(move || {
                 let _ = running.send(());
                 let _ = stuck.recv_timeout(Duration::from_secs(30));
             });
-            runs.await?;
-            Ok(())
+            runs.await.unwrap();
         })
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(20));

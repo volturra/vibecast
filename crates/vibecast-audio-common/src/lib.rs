@@ -10,6 +10,7 @@ pub mod proxy;
 
 pub use artwork::{
     prepare_square_artwork_with_policy, write_square_artwork, ArtworkError, ArtworkHttpClient,
+    ARTWORK_MAX_PIXELS,
 };
 pub use http::{
     apply_headers, format_ffmpeg_headers, origin_key, parse_content_range, sanitize_http_headers,
@@ -22,11 +23,11 @@ pub use net::{
     GuardedListener, GuardedStream,
 };
 pub use process::{
-    collect_stderr, confine_http, drain_capped, drain_tail_capped, http_proxy_for, strip_proxy_env,
-    AUDIO_STREAM_DEMUXERS, PROXIED_PROTOCOLS,
+    collect_stderr, confine_http, drain_capped, drain_tail_capped, http_proxy_for, redact_urls,
+    strip_proxy_env, AUDIO_STREAM_DEMUXERS, PROXIED_PROTOCOLS, REDACTED_URL,
 };
 pub use proxy::{
     could_be_manifest_prefix, dash_xml_within_limits, manifest_header_or_ext, starts_like_manifest,
-    AudioStream, ManifestError, ProxyGrantGuard, SsrfSafeProxy, PROXY_READ_TIMEOUT,
-    SNIFF_WINDOW_BYTES,
+    strip_bom_and_ws, AudioStream, ManifestError, ProxyGrantGuard, SsrfSafeProxy, MAX_URL_BYTES,
+    PROXY_READ_TIMEOUT, SNIFF_WINDOW_BYTES,
 };

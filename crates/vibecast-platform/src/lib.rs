@@ -62,8 +62,8 @@ pub use auth::{
     ExternalAuthConfig, ExternalIdentityProvider, IdentityProvider, ManifestIdentityProvider,
 };
 pub use config::{
-    AuthConfig, AuthProviderKind, CastConfig, CastDeviceCapabilities, Config, ConfigError,
-    DeviceConfig, NetworkConfig, VolumeConfig,
+    describe_toml_error, AuthConfig, AuthProviderKind, CastConfig, CastDeviceCapabilities, Config,
+    ConfigError, DeviceConfig, NetworkConfig, VolumeConfig,
 };
 pub use manager::{PlayerObserver, PlayerStarted};
 pub use overrides::{default_data_dir, ConfigOverrides};
@@ -83,6 +83,16 @@ const STALE_TEMP_AGE: Duration = Duration::from_secs(60);
 /// How long a binding that shuts its runtime down waits for leftover blocking work, such
 /// as a file write.
 pub const BLOCKING_GRACE: Duration = Duration::from_secs(1);
+
+/// Run `fut` on a new Tokio runtime, then wait at most [`BLOCKING_GRACE`] for
+/// leftover blocking work. A DNS lookup cannot be cancelled, and dropping the
+/// runtime would wait for it.
+pub fn block_on_bounded<T>(fut: impl std::future::Future<Output = T>) -> std::io::Result<T> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(fut);
+    runtime.shutdown_timeout(BLOCKING_GRACE);
+    Ok(result)
+}
 /// A CRL is valid for a limited time only.
 const CRL_REFRESH: Duration = Duration::from_secs(24 * 3600);
 const FIRST_CRL_RETRY: Duration = Duration::from_secs(60);

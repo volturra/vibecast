@@ -16,7 +16,7 @@ use vibecast_audio_common::strip_host_brackets;
 use xot::{Node, Xot};
 
 use crate::airplay::{AirPlayProtocol, AirPlayTarget};
-use crate::state::{normalize_ip, truncated, SinkError};
+use crate::state::{normalize_ip, SinkError};
 use crate::upnp::{
     direct_child_text, fetch_description, visit_elements_named, MEDIA_RENDERER_PREFIX,
 };
@@ -392,9 +392,7 @@ fn printable(raw: &str) -> String {
 }
 
 fn label(raw: &str) -> String {
-    truncated(printable(raw).trim(), MAX_LABEL_BYTES)
-        .trim_end()
-        .to_string()
+    crate::state::sanitize_label(raw, MAX_LABEL_BYTES)
 }
 
 async fn discover_ssdp_common<T>(
