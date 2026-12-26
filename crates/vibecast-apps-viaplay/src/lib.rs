@@ -221,13 +221,12 @@ impl ViaplayState {
 
     /// The activation prompt, while a device code is pending.
     fn authorization_required(&self) -> Option<ViaplayResponse> {
+        self.pending_auth.as_ref()?;
         let receiver_state = self.receiver_state();
-        self.pending_auth
-            .as_ref()
-            .map(|_| ViaplayResponse::AuthorizationRequired {
-                authorization_url: receiver_state.authorization_url.clone(),
-                receiver_state,
-            })
+        Some(ViaplayResponse::AuthorizationRequired {
+            authorization_url: receiver_state.authorization_url.clone(),
+            receiver_state,
+        })
     }
 }
 
@@ -420,7 +419,7 @@ impl AppSession for ViaplaySession {
                 let auth = self.auth_task(ctx, self.cancel.lock().await.clone());
                 self.spawn_auth(auth, |auth| async move {
                     let _permit = permit;
-                    auth.complete_device_auth().await;
+                    auth.device_auth_account_mismatch().await;
                 });
             }
             ViaplayRequest::GotoIdle {} => {
@@ -780,7 +779,7 @@ impl AuthTask {
             }
             match self.api.poll_authorized(auth_info, params).await {
                 Ok(true) => {
-                    if self.complete_device_auth().await {
+                    if self.device_auth_account_mismatch().await {
                         mismatches += 1;
                     }
                     if mismatches == MAX_ACTIVATION_CHECKS {
@@ -802,7 +801,7 @@ impl AuthTask {
     /// the attempt pending; the next poll or `AUTHORIZATION_DONE` retries it.
     ///
     /// Returns whether another user turned out to be signed in.
-    async fn complete_device_auth(&self) -> bool {
+    async fn device_auth_account_mismatch(&self) -> bool {
         let params = {
             let state = self.state.lock().await;
             if state.authenticated {

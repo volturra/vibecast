@@ -152,6 +152,8 @@ impl Handover {
     }
 }
 
+const MAX_MOVED_POSITIONS: usize = 16;
+
 impl PlaybackSender {
     /// Expects the hub to start a video at `start_time`. Call this before the
     /// hub gets it.
@@ -170,7 +172,7 @@ impl PlaybackSender {
     pub(crate) fn expect_seek(&self, position: f64) {
         if let Some(next) = &mut self.inner.state.lock().unwrap().handover.next {
             if !next.moved.contains(&position) {
-                if next.moved.len() >= 16 {
+                if next.moved.len() >= MAX_MOVED_POSITIONS {
                     next.moved.remove(0);
                 }
                 next.moved.push(position);
@@ -1759,10 +1761,18 @@ impl PendingPost {
             lounge_device_id,
         );
         self.fields = form.finish();
-        // The list is the last field of its message.
-        let list = format!("&req{}_{QUEUE_LIST_FIELD}=", self.count);
-        if let Some(at) = self.fields[start..].find(&list) {
-            self.queue_list = Some(start + at..self.fields.len());
+        // Remove the previous queue list field without depending on its position in the message.
+        let list_prefix = format!("req{}_{QUEUE_LIST_FIELD}=", self.count);
+        let segment = &self.fields[start..];
+        let found = segment
+            .find(&format!("&{list_prefix}"))
+            .map(|at| (start + at, 1))
+            .or_else(|| segment.starts_with(&list_prefix).then_some((start, 0)));
+        if let Some((at, lead)) = found {
+            let end = self.fields[at + lead..]
+                .find('&')
+                .map_or(self.fields.len(), |offset| at + lead + offset);
+            self.queue_list = Some(at..end + usize::from(lead == 0 && end < self.fields.len()));
         }
         self.count += 1;
         self.has_previous_next |= matches!(outbound, Outbound::HasPreviousNext);
@@ -3463,42 +3473,25 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut connection = LoungeConnection {
-            http: reqwest::Client::new(),
-            headers: HeaderMap::new(),
-            base: Url::parse(&format!("{}/api/lounge", server.uri())).unwrap(),
-            bind_url: Url::parse(&format!(
-                "{}/api/lounge/bc/bind?device=LOUNGE_SCREEN&loungeIdToken=stale-token&VER=8",
-                server.uri()
-            ))
-            .unwrap(),
-            bound: BoundSession {
-                sid: "SID".to_string(),
-                gsession_id: "GSID".to_string(),
-                aid: 0,
-                rid: 1,
-                ofs: 0,
-            },
-            screen_id: "screen-id".to_string(),
-            device_id: "lounge-device".to_string(),
-            lounge_token: "stale-token".to_string(),
-            refresh_interval_ms: Some(1),
-            token_refresh_at: tokio::time::Instant::now(),
-            discovery_device_id: "CAST-ID".to_string(),
-            current: CurrentMedia::default(),
-            pending_incoming: Vec::new(),
-            volume: None,
-            pushed_volume: None,
-            pending_has_previous_next: false,
-            dropped_has_previous_next: false,
-            outbox: VecDeque::new(),
-            post_failures: 0,
-            screen_path: PathBuf::new(),
-            commands_sent: 0,
-            sent_cpn: String::new(),
-            stopping: false,
-            hub_has_media: false,
+        let mut connection = bound_connection(&server);
+        connection.bind_url = Url::parse(&format!(
+            "{}/api/lounge/bc/bind?device=LOUNGE_SCREEN&loungeIdToken=stale-token&VER=8",
+            server.uri()
+        ))
+        .unwrap();
+        connection.bound = BoundSession {
+            sid: "SID".to_string(),
+            gsession_id: "GSID".to_string(),
+            aid: 0,
+            rid: 1,
+            ofs: 0,
         };
+        connection.screen_id = "screen-id".to_string();
+        connection.device_id = "lounge-device".to_string();
+        connection.lounge_token = "stale-token".to_string();
+        connection.refresh_interval_ms = Some(1);
+        connection.token_refresh_at = tokio::time::Instant::now();
+        connection.discovery_device_id = "CAST-ID".to_string();
         let (command_tx, _command_rx) = mpsc::channel(1);
         let (_playback_tx, mut playback_rx) = playback_channel(1);
         let (_volume_tx, mut volume_rx) = watch::channel(None);
@@ -3824,38 +3817,18 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut connection = LoungeConnection {
-            http: reqwest::Client::new(),
-            headers: HeaderMap::new(),
-            base: Url::parse(&format!("{}/api/lounge", server.uri())).unwrap(),
-            bind_url: Url::parse(&format!("{}/api/lounge/bc/bind", server.uri())).unwrap(),
-            bound: BoundSession {
-                sid: "SID".to_string(),
-                gsession_id: "GSID".to_string(),
-                aid: 0,
-                rid: 1,
-                ofs: 0,
-            },
-            screen_id: "screen-id".to_string(),
-            device_id: "lounge-device".to_string(),
-            lounge_token: "lounge-token".to_string(),
-            refresh_interval_ms: None,
-            token_refresh_at: token_refresh_at(None),
-            discovery_device_id: "CAST-ID".to_string(),
-            current: CurrentMedia::default(),
-            pending_incoming: Vec::new(),
-            volume: None,
-            pushed_volume: None,
-            pending_has_previous_next: false,
-            dropped_has_previous_next: false,
-            outbox: VecDeque::new(),
-            post_failures: 0,
-            screen_path: PathBuf::new(),
-            commands_sent: 0,
-            sent_cpn: String::new(),
-            stopping: false,
-            hub_has_media: false,
+        let mut connection = bound_connection(&server);
+        connection.bound = BoundSession {
+            sid: "SID".to_string(),
+            gsession_id: "GSID".to_string(),
+            aid: 0,
+            rid: 1,
+            ofs: 0,
         };
+        connection.screen_id = "screen-id".to_string();
+        connection.device_id = "lounge-device".to_string();
+        connection.lounge_token = "lounge-token".to_string();
+        connection.discovery_device_id = "CAST-ID".to_string();
         let (command_tx, _command_rx) = mpsc::channel(1);
         let (_playback_tx, mut playback_rx) = playback_channel(1);
         let (_volume_tx, mut volume_rx) = watch::channel(None);
@@ -6298,7 +6271,7 @@ mod tests {
             .map(|post| {
                 let mut lists: Vec<_> = form(&post.body())
                     .into_iter()
-                    .filter(|(key, _)| key.ends_with("_mdxExpandedReceiverVideoIdList"))
+                    .filter(|(key, _)| key.ends_with(&format!("_{QUEUE_LIST_FIELD}")))
                     .collect();
                 lists.sort();
                 lists
@@ -6308,8 +6281,8 @@ mod tests {
         assert_eq!(
             lists,
             [
-                list("req0_mdxExpandedReceiverVideoIdList"),
-                list("req2_mdxExpandedReceiverVideoIdList")
+                list(&format!("req0_{QUEUE_LIST_FIELD}")),
+                list(&format!("req2_{QUEUE_LIST_FIELD}")),
             ]
         );
         let waiting = form(&connection.outbox[1].body());

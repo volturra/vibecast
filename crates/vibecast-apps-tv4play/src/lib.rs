@@ -152,21 +152,39 @@ impl AppSession for Tv4Session {
 
         // A login supplied with this LOAD wins over the session's stored one.
         let mut login_error = None;
-        let (token, renewable) = if let Some(refresh_token) = refresh_token {
-            match self.sign_in(refresh_token, profile_id).await {
+        let apply_refresh = |result: Result<(u64, Tv4AuthTokens), Tv4Error>,
+                             supplied_refresh: bool,
+                             custom_data: &mut Map<String, Value>,
+                             login_error: &mut Option<Tv4Error>,
+                             fallback: Option<String>,
+                             action: &str|
+         -> Result<(String, Option<u64>), MediaResolveError> {
+            match result {
                 Ok((id, tokens)) => {
-                    echo_refresh_token(&mut custom_data, &tokens);
-                    (tokens.access_token, Some(id))
-                }
-                Err(error) => match access_token.clone() {
-                    Some(access_token) => {
-                        tracing::warn!(%error, "TV4 refresh failed; using the LOAD's access token");
-                        login_error = Some(error);
-                        (access_token, None)
+                    if supplied_refresh {
+                        echo_refresh_token(custom_data, &tokens);
                     }
-                    None => return Err(map_refresh_error(error)),
+                    Ok((tokens.access_token, Some(id)))
+                }
+                Err(error) => match fallback {
+                    Some(access_token) => {
+                        tracing::warn!(%error, "TV4 {action} failed; using the LOAD's access token");
+                        *login_error = Some(error);
+                        Ok((access_token, None))
+                    }
+                    None => Err(map_refresh_error(error)),
                 },
             }
+        };
+        let (token, renewable) = if let Some(refresh_token) = refresh_token {
+            apply_refresh(
+                self.sign_in(refresh_token, profile_id).await,
+                true,
+                &mut custom_data,
+                &mut login_error,
+                access_token.clone(),
+                "refresh",
+            )?
         } else if let Some(access_token) = access_token.clone() {
             (access_token, None)
         } else {
@@ -184,20 +202,15 @@ impl AppSession for Tv4Session {
         if let Some(login_id) = renewable {
             if matches!(&resolved, Err(error) if error.is_unauthorized()) {
                 // The access token has expired; renew it once if still on the same login.
-                let token = match (self.renew(login_id, &token).await, access_token) {
-                    (Ok(tokens), _) => {
-                        if supplied_refresh {
-                            echo_refresh_token(&mut custom_data, &tokens);
-                        }
-                        tokens.access_token
-                    }
-                    (Err(error), Some(access_token)) => {
-                        tracing::warn!(%error, "TV4 renewal failed; using the LOAD's access token");
-                        login_error = Some(error);
-                        access_token
-                    }
-                    (Err(error), None) => return Err(map_refresh_error(error)),
-                };
+                let renewed = self.renew(login_id, &token).await.map(|t| (login_id, t));
+                let (token, _) = apply_refresh(
+                    renewed,
+                    supplied_refresh,
+                    &mut custom_data,
+                    &mut login_error,
+                    access_token,
+                    "renewal",
+                )?;
                 resolved = self
                     .api
                     .resolve_media(&asset_id, Some(&token), &custom_data)
