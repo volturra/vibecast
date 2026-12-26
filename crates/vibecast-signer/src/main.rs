@@ -286,12 +286,18 @@ async fn run() -> Result<(), RunError> {
             });
             let serve_res = tokio::select! {
                 res = server => res,
-                Ok(Err(err)) = async {
+                poller_err = async {
                     match poller.as_mut() {
-                        Some(poller) => poller.await,
-                        None => Ok(Ok(())),
+                        Some(poller) => match poller.await {
+                            Ok(Err(err)) => context("initial donor TLS cert sync failed")(err),
+                            Err(join_err) => RunError::Signer(SignerError::Donor(format!(
+                                "cert poller task failed: {join_err}"
+                            ))),
+                            Ok(Ok(())) => std::future::pending().await,
+                        },
+                        None => std::future::pending().await,
                     }
-                } => return Err(context("initial donor TLS cert sync failed")(err)),
+                } => return Err(poller_err),
             };
             let cut_off = handle.connection_count();
             if cut_off > 0 {
@@ -302,10 +308,13 @@ async fn run() -> Result<(), RunError> {
             }
 
             let _ = shutdown_tx.send(true);
-            if let Some(poller) = poller.filter(|poller| !poller.is_finished()) {
+            if let Some(poller) = poller {
                 // A certificate write stuck on a hung mount must not hold up the exit.
-                if tokio::time::timeout(BLOCKING_GRACE, poller).await.is_err() {
-                    tracing::warn!("cert poller did not stop in time");
+                match tokio::time::timeout(BLOCKING_GRACE, poller).await {
+                    Ok(Err(join_err)) => tracing::warn!(%join_err, "cert poller task failed"),
+                    Ok(Ok(Err(err))) => tracing::warn!(%err, "cert poller stopped with error"),
+                    Ok(Ok(Ok(()))) => {}
+                    Err(_) => tracing::warn!("cert poller did not stop in time"),
                 }
             }
             serve_res.map_err(context("HTTP server error"))

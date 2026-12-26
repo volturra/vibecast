@@ -54,17 +54,20 @@ impl Drop for TempFileGuard<'_> {
     }
 }
 
+const TEMP_PREFIX: &[u8] = b".";
+const TEMP_SUFFIX: &[u8] = b".tmp";
+
 fn unique_temp_name(target: &OsStr) -> Result<OsString, SignerError> {
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut rnd = [0u8; 6];
     aws_lc_rs::rand::fill(&mut rnd)
         .map_err(|_| SignerError::Donor("CSPRNG failure creating temp file".into()))?;
-    Ok(OsString::from(format!(
-        ".{}.{}.{seq}.{}.tmp",
-        target.to_string_lossy(),
-        std::process::id(),
-        hex::encode(rnd)
-    )))
+    let suffix = format!(".{}.{seq}.{}.tmp", std::process::id(), hex::encode(rnd));
+    let mut name = OsString::with_capacity(TEMP_PREFIX.len() + target.len() + suffix.len());
+    name.push(".");
+    name.push(target);
+    name.push(suffix);
+    Ok(name)
 }
 
 /// How old a temporary file must be before it counts as left behind by a killed process.
@@ -82,19 +85,25 @@ fn remove_stale_temp_files(target: &OutFile) {
 
 /// Whether `file_name` is a name that `unique_temp_name` makes for a file named `target`.
 fn is_temp_file_name(file_name: &OsStr, target: &OsStr) -> bool {
-    let id = || {
-        let name = file_name.to_str()?.strip_prefix('.')?;
-        let name = name.strip_prefix(target.to_str()?)?;
-        name.strip_prefix('.')?.strip_suffix(".tmp")
-    };
+    let bytes = file_name.as_encoded_bytes();
+    let target_bytes = target.as_encoded_bytes();
+    let id = bytes
+        .strip_prefix(TEMP_PREFIX)
+        .and_then(|rest| rest.strip_prefix(target_bytes))
+        .and_then(|rest| rest.strip_prefix(b"."))
+        .and_then(|rest| rest.strip_suffix(TEMP_SUFFIX));
     // `<pid>.<seq>.<random>`
-    id().is_some_and(|id| {
-        let parts: Vec<&str> = id.split('.').collect();
-        parts.len() == 3
-            && parts[2].len() == 12
-            && parts
-                .iter()
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    id.is_some_and(|id| {
+        let mut parts = id.split(|&b| b == b'.');
+        let (Some(pid), Some(seq), Some(rnd), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        rnd.len() == 12
+            && [pid, seq, rnd]
+                .into_iter()
+                .all(|p| !p.is_empty() && p.iter().all(u8::is_ascii_hexdigit))
     })
 }
 
@@ -252,15 +261,12 @@ fn read_token_file_inner(path: &Path) -> Result<Option<String>, SignerError> {
     let Some(mut file) = target.open_existing().map_err(read_err)? else {
         return Ok(None);
     };
+    let meta = file.metadata().map_err(read_err)?;
     #[cfg(unix)]
-    file.metadata()
-        .and_then(|metadata| ensure_token_owner(&metadata, is_own))
-        .map_err(read_err)?;
+    ensure_token_owner(&meta, is_own).map_err(read_err)?;
     let mut raw = String::new();
     file.read_to_string(&mut raw).map_err(read_err)?;
-    if let Ok(meta) = file.metadata() {
-        warn_if_permissive_mode(path, &meta);
-    }
+    warn_if_permissive_mode(path, &meta);
     normalize_bearer_token(&raw, format_args!("token file {}", path.display()))
         .map(Some)
         .map_err(|error| SignerError::BadRequest(error.to_string()))
@@ -291,7 +297,6 @@ fn is_replaceable_cert_file(bytes: &[u8]) -> bool {
     }
     const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
     const END: &[u8] = b"-----END CERTIFICATE-----";
-    let mut saw_cert = false;
     while !rest.is_empty() {
         if !rest.starts_with(BEGIN) {
             return false;
@@ -316,14 +321,13 @@ fn is_replaceable_cert_file(bytes: &[u8]) -> bool {
         {
             return false;
         }
-        saw_cert = true;
         let tail = &rest[block_end..];
         if !tail.is_empty() && !tail.starts_with(b"\n") && !tail.starts_with(b"\r\n") {
             return false;
         }
         rest = tail.trim_ascii();
     }
-    saw_cert
+    true
 }
 
 /// Validate a DER X.509 certificate, optionally compare its SPKI SHA-256
