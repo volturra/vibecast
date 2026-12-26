@@ -38,6 +38,8 @@ flowchart LR
 - TV4 Play
 - Viaplay
 - DAZN
+- Audible
+- Senders that use Google's Default Media Receiver
 
 ## Platforms
 
@@ -68,7 +70,10 @@ Prebuilt binaries, the Android APK, and Docker images are published with each
 brew install emilsvennesson/vibecast/vibecast
 
 # Docker (multi-arch). mDNS requires host networking.
+# The data directory must belong to the user the container runs as.
+mkdir -p "$HOME/.vibecast"
 docker run --rm --network host \
+  --user "$(id -u):$(id -g)" \
   -v "$HOME/.vibecast:/data" \
   ghcr.io/emilsvennesson/vibecast:latest --data-dir /data
 
@@ -111,7 +116,8 @@ switching automatically up to an hour before it expires. When no entry is valid,
 vibecast does not start; if the last one expires while it runs, senders reject the
 device.
 
-On Android, copy the same file into the app's private storage with adb. See
+On Android, copy the same file into the app's private storage with adb. This needs a
+debug build of the app; the release APK does not allow it. See
 [`android/README.md`](android/README.md#install-and-provision-certificates).
 
 ## Configuration

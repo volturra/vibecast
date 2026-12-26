@@ -94,6 +94,10 @@ pub trait PlaybackController: Send + Sync {
     /// Set the receiver output volume (`level` in `0.0..=1.0`) and mute state.
     async fn set_volume(&self, _level: f64, _muted: bool) {}
     /// Update the active media metadata title (e.g. chapter title updates).
+    ///
+    /// Does nothing while other media is being loaded, while idle, or with a
+    /// controller from a callback about earlier media. A controller from the
+    /// launch is about whatever plays.
     async fn update_title(&self, _title: String) {}
 }
 

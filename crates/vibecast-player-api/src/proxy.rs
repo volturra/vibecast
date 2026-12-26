@@ -2,7 +2,7 @@
 //!
 //! The bridge exposes `POST /license/{session}`,
 //! `GET/HEAD /manifest/{session}/{route}`, and
-//! `GET/HEAD /media/{session}/{route}` routes. It delegates resolution to
+//! `GET/HEAD /media/{token}/{route}` routes. It delegates resolution to
 //! session-scoped handlers that the receiver hub registers. Requests and
 //! responses carry validated [`HeaderMap`]s and typed [`RouteId`] selectors.
 
@@ -208,7 +208,7 @@ pub struct MediaProxyMeta {
     pub total_len: Option<u64>,
 }
 
-/// A byte-range media request received by the `/media/{session}/{route}` proxy
+/// A byte-range media request received by the `/media/{token}/{route}` proxy
 /// route. The bridge answers `HEAD` from [`MediaHandler::media_meta`] instead.
 #[derive(Debug, Clone)]
 pub struct MediaProxyRequest {
@@ -266,9 +266,9 @@ pub trait MediaHandler: Send + Sync {
 /// through this trait and receives back the proxy URLs to advertise in the
 /// media payload, so the hub never depends on a concrete player implementation.
 ///
-/// `session_id` is an opaque key here, in the URLs and in the requests. The hub
-/// uses a new one for every load, so it is not the Cast session id that a
-/// [`PlayerCommand`](crate::PlayerCommand) names.
+/// `session_id` is an opaque key here, in the requests and in the license and
+/// manifest URLs. The hub uses a new one for every load, so it is not the Cast
+/// session id that a [`PlayerCommand`](crate::PlayerCommand) names.
 pub trait ProxyRegistrar: Send + Sync {
     /// Register a session license handler; returns its proxy base URL. Append
     /// `?route={RouteId::license(index)}` to select a stream's license route.
@@ -279,7 +279,9 @@ pub trait ProxyRegistrar: Send + Sync {
     fn register_manifest(&self, session_id: &str, handler: Arc<dyn ManifestHandler>) -> String;
     /// Unregister a session manifest handler.
     fn unregister_manifest(&self, session_id: &str);
-    /// Register a session raw media byte-source handler; returns its proxy URL prefix.
+    /// Register a session raw media byte-source handler; returns its proxy URL
+    /// prefix. Whoever knows the URL can read the media, so it must have a random
+    /// token in place of `session_id`, and only the player may get it.
     fn register_media(&self, session_id: &str, handler: Arc<dyn MediaHandler>) -> String;
     /// Unregister a session raw media byte-source handler.
     fn unregister_media(&self, session_id: &str);

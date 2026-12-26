@@ -4,6 +4,7 @@
     <string name="channel_name">Receiver</string>
     <string name="title">vibecast receiver</string>
     <string name="connection_format">players connect to %1$s</string>
+    <string name="local_network_denied">local network access is off, so players and senders cannot connect; allow \"Nearby devices\" for vibecast in the system settings</string>
     <string name="log_title">receiver log</string>
     <string name="notification_starting">Cast receiver is starting</string>
     <string name="notification_running">Cast receiver is running</string>

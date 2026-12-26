@@ -94,7 +94,7 @@ app-specific settings branches outside the owning app crate.
 The compose/orchestration logic — assemble certs + shared bridge + the
 per-player orchestrator, then start/observe/stop — lives in `vibecast-platform`,
 shared by three platform bindings: `vibecast-cli` (binary name `vibecast`; the
-desktop Linux/macOS server, mDNS discovery, TOML config, Ctrl-C lifecycle),
+desktop Linux/macOS server, mDNS discovery, TOML config, Ctrl-C/SIGTERM lifecycle),
 `vibecast-audio-daemon` (headless audio receiver) and `vibecast-ffi` (a `cdylib` +
 UniFFI facade generating Kotlin/Swift/… bindings for native Android/iOS frontends;
 per-player discovery is delegated to the frontend via `PlayerObserver`, e.g.
@@ -115,11 +115,11 @@ vibecast-settings     Typed app schemas + persisted live settings         (leaf)
 vibecast-player-api   Player/proxy seams + wire protocol + manifest utils (messages, net, settings)
 vibecast-sdk          Stable app-author SDK (+ capabilities/settings)     (messages, net, settings)
 vibecast-apps-*       Bundled apps (SVT Play, TV4 Play, Viaplay, Prime, DAZN, …) (sdk ONLY)
-vibecast-bridge       Player bridge: registration + routing + proxy      (player-api, sdk, settings, audio-common)
+vibecast-bridge       Player bridge: registration + routing + proxy      (player-api, sdk, settings)
 vibecast-core         Receiver runtime: device hub + coordinator         (proto, cast, messages, player-api, sdk, settings)
 vibecast-receiver     Generic per-receiver composition (reusable)        (cast, core, discovery, security, messages, player-api, sdk, settings)
 vibecast-platform     Compose + per-player orchestrator + Config         (receiver, bridge, core, apps, …)
-vibecast-cli          Desktop binding: args + Ctrl-C lifecycle           (platform)
+vibecast-cli          Desktop binding: args + signal lifecycle           (platform)
 vibecast-signer       Device-auth signing service                        (net, proto, security)
 vibecast-audio-common SSRF-hardened proxy + helpers for audio            (player-api, sdk)
 vibecast-sinks-audio  Audio output sinks                                 (audio-common, messages, player-api, sdk)
@@ -168,7 +168,7 @@ cargo run -p vibecast-cli -- --model "Chromecast"  # override the reported model
 cargo build -p vibecast-cli --release              # release binary
 
 # Tests
-cargo nextest run --all-features --profile ci     # main suite (CI profile); needs node
+cargo nextest run --all-features --profile ci     # main suite (CI profile); needs node + ffmpeg
 cargo test --doc --all-features                   # doctests
 python3 -m unittest discover -s kodi/service.vibecast/tests   # Kodi add-on
 
@@ -185,8 +185,8 @@ CLI flags (override `config.toml`): `--certs`, `--data-dir`, `--model`,
 remote signer (see `--help`). Data dir defaults to
 `$HOME/.vibecast`; config lives at `{data_dir}/config.toml`; certs at
 `{data_dir}/certs.json`. The shared player bridge defaults to `:8010`; each
-per-player receiver binds **OS-assigned** CastV2/eureka ports (advertised via
-mDNS), so senders find them regardless of port.
+per-player receiver binds **OS-assigned** CastV2/eureka ports (the CastV2 one is
+advertised via mDNS), so senders find them regardless of port.
 
 ```sh
 # Android (Android TV) frontend — needs cargo-ndk + NDK r28+ + JDK 17.
@@ -201,21 +201,21 @@ See `android/README.md` for cert provisioning and on-device validation over adb.
 
 The two main workflows (all of them in `docs/ci-cd.md`):
 
-- **`ci.yml`** — PR + push-to-main. Path-filtered (`rust`/`android`/`docker`) so
-  unrelated changes skip; a single always-run `ci-success` job is the required
-  status check.
+- **`ci.yml`** — PR + push-to-main. Path-filtered
+  (`rust`/`android`/`kodi`/`tools`/`docker`) so unrelated changes skip; a single
+  always-run `ci-success` job is the required status check.
 - **`release.yml`** — release-please cuts a **draft** release on merge of its
-  release PR, then builds Linux (x86_64/aarch64) + macOS (arm64) binaries, a
-  signed APK, and a multi-arch GHCR image (assembled from the prebuilt binaries),
-  and only promotes (`:latest`, undraft, Homebrew tap) once every artifact
-  succeeds — atomic, no partial releases.
+  release PR, then builds Linux (x86_64/aarch64) binaries (macOS is turned off on
+  this fork), a signed APK, and a multi-arch GHCR image (assembled from the
+  prebuilt binaries), and only promotes (`:latest`, undraft, Homebrew tap) once
+  every artifact succeeds — atomic, no partial releases.
 
 Releasing is automatic: land Conventional Commits (`fix`→patch, `feat`→minor,
 `!`→major; on `0.x`, `feat`→patch and `!`→minor), then merge the release PR
 release-please opens. One version drives `[workspace.package].version` (toml
 updater), `Cargo.lock` (`cargo update --workspace`), and Android `versionName`.
 Third-party actions are SHA-pinned; don't unpin. Linux binaries need glibc ≥
-2.38 (aws-lc-rs), hence the distroless-debian13 runtime.
+2.38 (they are built on Ubuntu 24.04), hence the distroless-debian13 runtime.
 
 ## Invariants
 
@@ -299,6 +299,6 @@ mitmproxy CA must be trusted in the device's **system** store, and the tunnel's
 - `vibecast-bridge` uses `std::sync::Mutex::lock().unwrap()` in production paths
   (poison = panic). Deliberate for a server; revisit only if poison-panic becomes
   undesirable.
-- CI matrix is ubuntu + macos (no Windows).
+- CI matrix is ubuntu only (macOS is turned off on this fork; no Windows).
 - `cargo-deny` ignores two build-time-only advisories (see `deny.toml`); the shipped
   binary has no ignored vulnerabilities.

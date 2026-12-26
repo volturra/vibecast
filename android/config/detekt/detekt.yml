@@ -1,5 +1,5 @@
-# Detekt configuration (builds upon the default rule set). Mirrors the Rust
-# side's "lint clean / warnings-as-errors" ethos: the build fails on findings.
+# Detekt configuration (builds upon the default rule set). The build fails on any
+# finding.
 build:
   maxIssues: 0
 
@@ -20,7 +20,8 @@ style:
 
 exceptions:
   TooGenericExceptionCaught:
-    # The UniFFI observer boundary intentionally catches broadly and logs.
+    # The service catches any failure to start or stop the receiver, and reports it.
     active: false
   SwallowedException:
+    # Every catch block logs its exception instead of throwing it again.
     active: false

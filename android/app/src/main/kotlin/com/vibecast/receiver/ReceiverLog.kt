@@ -15,8 +15,11 @@ import java.time.format.DateTimeFormatter
  * bursts don't thrash the UI.
  */
 object ReceiverLog {
-    private const val MAX_LINES = 500
-    private const val RENDER_DEBOUNCE_MS = 250L
+    private const val MAX_LINES = 100
+
+    // Senders choose parts of some lines (up to 64 KB); the dashboard needs their start.
+    private const val MAX_LINE_CHARS = 300
+    private const val RENDER_DEBOUNCE_MS = 1_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val timeFormat = DateTimeFormatter.ofPattern("HH:mm:ss")
@@ -32,9 +35,12 @@ object ReceiverLog {
         listener = callback
     }
 
-    /** Append one line (already level-prefixed for mirrored Rust lines). */
+    /**
+     * Append one line (already level-prefixed for mirrored Rust lines). Keeps only
+     * the first [MAX_LINE_CHARS] characters of a long line.
+     */
     fun append(line: String) {
-        val stamped = "${LocalTime.now().format(timeFormat)} $line"
+        val stamped = "${LocalTime.now().format(timeFormat)} ${line.take(MAX_LINE_CHARS)}"
         synchronized(lock) {
             while (lines.size >= MAX_LINES) lines.removeFirst()
             lines.addLast(stamped)

@@ -72,7 +72,8 @@ pub struct PlaybackStreamPayload {
     /// - `/manifest/` and `/license/` are followed by a key starting with the
     ///   session id.
     /// - `/media/` is followed by a random 32-character lowercase hex token and
-    ///   `/b{n}` (not the session id).
+    ///   `/b{index}` (not the session id). The token is a secret between bridge
+    ///   and player.
     ///
     /// A player on another machine must replace their host and port with those it
     /// opened `/player` with, and use `http` (`https` if it opened `/player` with

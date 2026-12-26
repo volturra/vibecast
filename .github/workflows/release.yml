@@ -7,17 +7,14 @@ name: Release
 # made visible (undrafted, marked latest) + :latest / Homebrew updated once every
 # artifact succeeds — so a failed build never leaves a visible, partial release.
 #
-# To retry a failed release while the release PR is still open: delete the
-# draft release + tag (`gh release delete <tag> --yes --cleanup-tag`), then
-# re-run release-please (it re-opens the release PR); merging it rebuilds
-# with the current workflow.
+# To retry a failed release, run this workflow by hand, on the tag of the draft and
+# with `tag` set to it (see docs/ci-cd.md). The manual retry check refuses missing,
+# already-published, or older-than-published tags.
 #
-# If the release PR was already MERGED when a build failed, do NOT delete the
-# tag: release-please anchors its next scan on it, and without the tag it
-# rescans from bootstrap — resurrecting ancient breaking changes and cutting
-# a wrong-version ghost release PR. Instead reset main to the pre-merge SHA
-# (dropping the release commit), close the ghost release PR, and push;
-# release-please re-opens a clean release PR from the real last tag.
+# Do NOT delete the tag: release-please starts its next scan from it. Without
+# the tag it scans the whole history again and opens a release PR with a wrong
+# version. If the tagged code itself is broken, fix it on main and release the next
+# version.
 
 on:
   push:
@@ -61,12 +58,77 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
         env:
           MANUAL_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if ! [[ "$MANUAL_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag format: '$MANUAL_TAG' (expected vX.Y.Z)" >&2
             exit 1
           fi
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" | python3 -c '
+          import json, os, re, sys
+
+          SEMVER_RE = re.compile(
+              r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+          )
+
+          def parse_semver(tag):
+              m = SEMVER_RE.match(tag or "")
+              if not m:
+                  return None
+              major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+              pre = m.group(4).split(".") if m.group(4) is not None else None
+              return (major, minor, patch, pre)
+
+          def cmp_semver(a, b):
+              if a[:3] != b[:3]:
+                  return -1 if a[:3] < b[:3] else 1
+              pa, pb = a[3], b[3]
+              if pa is None and pb is None:
+                  return 0
+              if pa is None:
+                  return 1
+              if pb is None:
+                  return -1
+              for ia, ib in zip(pa, pb):
+                  if ia == ib:
+                      continue
+                  na, nb = ia.isdigit(), ib.isdigit()
+                  if na and nb:
+                      return -1 if int(ia) < int(ib) else 1
+                  if na != nb:
+                      return -1 if na else 1
+                  return -1 if ia < ib else 1
+              return -1 if len(pa) < len(pb) else (1 if len(pa) > len(pb) else 0)
+
+          tag = os.environ["MANUAL_TAG"]
+          candidate = parse_semver(tag)
+          if candidate is None:
+              print(f"Tag is not valid SemVer: {tag!r}", file=sys.stderr)
+              sys.exit(1)
+
+          releases = [r for page in json.load(sys.stdin) for r in page]
+          matches = [r for r in releases if r.get("tag_name") == tag]
+          if not matches:
+              print(f"No release found for tag {tag!r}", file=sys.stderr)
+              sys.exit(1)
+          if not all(r.get("draft") is True for r in matches):
+              print(f"Refusing to retry already-published release {tag!r}", file=sys.stderr)
+              sys.exit(1)
+
+          for r in releases:
+              if r.get("draft") is True:
+                  continue
+              pub_tag = r.get("tag_name", "")
+              pub_ver = parse_semver(pub_tag)
+              if pub_ver is not None and cmp_semver(candidate, pub_ver) <= 0:
+                  print(
+                      f"Refusing to retry {tag!r}: published release {pub_tag!r} is newer or equal",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          '
           {
             echo "release_created=true"
             echo "tag=$MANUAL_TAG"
@@ -96,6 +158,9 @@ jobs:
             echo "android_enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "android_enabled=false" >> "$GITHUB_OUTPUT"
+            if [[ "$HAS_ANDROID_KEYSTORE$HAS_ANDROID_STORE_PW$HAS_ANDROID_KEY_ALIAS$HAS_ANDROID_KEY_PW" == *true* ]]; then
+              echo "::warning::Only some ANDROID_* secrets are set, so this release gets no APK"
+            fi
           fi
           if [ "$HAS_HOMEBREW_KEY" = "true" ]; then
             echo "homebrew_enabled=true" >> "$GITHUB_OUTPUT"
@@ -135,10 +200,9 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        # aws-lc-rs requires glibc >= 2.38 to link (its objects reference
-        # __isoc23_* symbols), so we build on 24.04 and run on the matching
-        # distroless/cc-debian13 image (glibc 2.41). The binaries therefore need
-        # a glibc >= 2.38 host (Ubuntu 24.04+/Debian 13+).
+        # Built on Ubuntu 24.04, aws-lc-rs references __isoc23_* symbols, so the
+        # binaries need a host with glibc >= 2.38 (Ubuntu 24.04+/Debian 13+). The
+        # image runs them on distroless/cc-debian13 (glibc 2.41).
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
@@ -175,23 +239,20 @@ jobs:
             cp "target/$target/release/$bin" "dist/$name/$bin"
             cp LICENSE README.md "dist/$name/"
             tar -C dist -czf "dist/$name.tar.gz" "$name"
-            (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: linux-${{ matrix.arch }}
-          path: |
-            dist/*.tar.gz
-            dist/*.sha256
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   # --- Standalone macOS binary (disabled on this fork: hosted runner stalls) -
   build-macos:
     needs: release-please
     if: false
-    # Follow `macos-latest` like the CI test matrix: pinned minor images get
-    # retired from the runner fleet without notice (macos-14 died mid-release
-    # as "configuration not supported"), stalling every future release.
+    # Use `macos-latest`: pinned minor images get retired from the runner fleet
+    # without notice (macos-14 died mid-release as "configuration not supported"),
+    # stalling every future release.
     runs-on: macos-latest
     permissions:
       contents: read
@@ -219,14 +280,11 @@ jobs:
             cp "target/$target/release/$bin" "dist/$name/$bin"
             cp LICENSE README.md "dist/$name/"
             tar -C dist -czf "dist/$name.tar.gz" "$name"
-            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: macos-arm64
-          path: |
-            dist/*.tar.gz
-            dist/*.sha256
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   # --- Signed Android APK ---------------------------------------------------
@@ -245,6 +303,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      # ci.yml installs the same versions.
       - name: Install SDK packages (NDK r28 + platform 37/build-tools 36)
         run: |
           sdkmanager "ndk;28.2.13676358" "platforms;android-37.0" "build-tools;36.0.0"
@@ -258,21 +317,29 @@ jobs:
           key: release-android
       - uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5 # v2.87.19
         with:
-          tool: cargo-ndk
+          tool: cargo-ndk@4.1.2 # as in ci.yml
       - uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+      - name: Build Rust cdylib and UniFFI bindings
+        working-directory: android
+        run: ./gradlew :app:cargoBuildAndroid :app:generateUniffiKotlin --no-daemon --stacktrace
       - name: Decode signing keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
-          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
       - name: Build signed release APK
         working-directory: android
         env:
+          ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+        run: ./gradlew :app:assembleRelease -x :app:cargoBuildAndroid -x :app:cargoBuildHostFfi -x :app:generateUniffiKotlin --no-daemon --stacktrace
+      - name: Remove signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
       - name: Verify signature + package
         run: |
           apk=$(find android/app/build/outputs/apk/release -name '*.apk' | head -n1)
@@ -280,13 +347,10 @@ jobs:
           mkdir -p dist
           out="dist/vibecast-${{ needs.release-please.outputs.tag }}.apk"
           cp "$apk" "$out"
-          (cd dist && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: android
-          path: |
-            dist/*.apk
-            dist/*.sha256
+          path: dist/*.apk
           if-no-files-found: error
 
   # --- Multi-arch container image (assembled from prebuilt binaries) --------
@@ -414,7 +478,8 @@ jobs:
           gh release edit "$tag" --draft=false --latest
 
   # --- Update the public Homebrew tap ---------------------------------------
-  # Requires re-enabling build-macos if HOMEBREW_TAP_DEPLOY_KEY is ever configured.
+  # The formula needs the macOS tarball. Before HOMEBREW_TAP_DEPLOY_KEY is configured,
+  # re-enable build-macos and add it to `needs` and `if` of publish.
   homebrew:
     needs: [release-please, publish]
     if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.homebrew_enabled == 'true'
@@ -457,7 +522,8 @@ jobs:
           mkdir -p ~/.ssh
           echo "${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          # GitHub's published host key (https://api.github.com/meta).
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" >> ~/.ssh/known_hosts
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes"
           git clone git@github.com:${{ github.repository_owner }}/homebrew-vibecast.git tap
           mkdir -p tap/Formula
