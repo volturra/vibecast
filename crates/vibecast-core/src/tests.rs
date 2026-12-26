@@ -7922,28 +7922,18 @@ async fn shutdown_flushes_player_stop_even_when_on_stop_hangs() {
             ctx: &AppContext,
             _request: &LoadRequest,
         ) -> Result<PlaybackMedia, MediaResolveError> {
-            Ok(PlaybackMedia {
-                session_id: ctx.session_id.clone(),
-                streams: vec![PlaybackStream::url(
+            let mut media = PlaybackMedia::new(
+                ctx.session_id.clone(),
+                vec![PlaybackStream::url(
                     "https://93.184.216.34/video.mp4".to_string(),
                     "video/mp4".to_string(),
                 )],
-                stream_type: StreamType::Buffered,
-                content_id: Some("vid-1".to_string()),
-                title: Some("Video".to_string()),
-                subtitle: None,
-                artist: None,
-                album_artist: None,
-                album_name: None,
-                track_number: None,
-                disc_number: None,
-                images: vec![],
-                duration: Some(60.0),
-                autoplay: true,
-                start_time: 0.0,
-                playback_rate: None,
-                custom_data: None,
-            })
+                StreamType::Buffered,
+            );
+            media.content_id = Some("vid-1".to_string());
+            media.title = Some("Video".to_string());
+            media.duration = Some(60.0);
+            Ok(media)
         }
 
         async fn on_stop(&self, _ctx: &AppContext) {
@@ -8023,28 +8013,18 @@ async fn dropped_preload_playback_rate_does_not_stall_later_loads() {
             _request: &LoadRequest,
         ) -> Result<PlaybackMedia, MediaResolveError> {
             self.resolved.notify_one();
-            Ok(PlaybackMedia {
-                session_id: ctx.session_id.clone(),
-                streams: vec![PlaybackStream::url(
+            let mut media = PlaybackMedia::new(
+                ctx.session_id.clone(),
+                vec![PlaybackStream::url(
                     "https://93.184.216.34/book.mp3".to_string(),
                     "audio/mpeg".to_string(),
                 )],
-                stream_type: StreamType::Buffered,
-                content_id: Some("book-1".to_string()),
-                title: Some("Book".to_string()),
-                subtitle: None,
-                artist: None,
-                album_artist: None,
-                album_name: None,
-                track_number: None,
-                disc_number: None,
-                images: vec![],
-                duration: Some(60.0),
-                autoplay: true,
-                start_time: 0.0,
-                playback_rate: None,
-                custom_data: None,
-            })
+                StreamType::Buffered,
+            );
+            media.content_id = Some("book-1".to_string());
+            media.title = Some("Book".to_string());
+            media.duration = Some(60.0);
+            Ok(media)
         }
 
         async fn on_message(

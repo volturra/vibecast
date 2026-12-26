@@ -518,6 +518,11 @@ impl Session {
     fn next_load_id(&self) -> u64 {
         self.load_id + 1
     }
+
+    fn take_message_ticket(&mut self) -> MessageTicket {
+        self.messages_received += 1;
+        MessageTicket(self.messages_done.clone())
+    }
 }
 
 /// Play, pause and playback rate commands, and an app's seeks, that arrive while a
@@ -759,8 +764,7 @@ impl DeviceHub {
                 &message.source_id,
                 ns::CONNECTION,
                 &close,
-            )
-            .await;
+            );
         }
     }
 
@@ -795,15 +799,13 @@ impl DeviceHub {
                         self.identity.friendly_name.clone(),
                         !self.capabilities.is_audio_only(),
                     );
-                    self.send_to(conn_id, RECEIVER_0, &source, ns::DISCOVERY, &response)
-                        .await;
+                    self.send_to(conn_id, RECEIVER_0, &source, ns::DISCOVERY, &response);
                 }
             }
             ns::MULTIZONE => {
                 if let Ok(request) = serde_json::from_value::<MultizoneGetStatusRequest>(payload) {
                     let response = MultizoneStatusResponse::empty(request.request_id);
-                    self.send_to(conn_id, RECEIVER_0, &source, ns::MULTIZONE, &response)
-                        .await;
+                    self.send_to(conn_id, RECEIVER_0, &source, ns::MULTIZONE, &response);
                 }
             }
             ns::SETUP => {
@@ -814,8 +816,7 @@ impl DeviceHub {
                         self.identity.friendly_name.clone(),
                         self.identity.ssdp_udn.clone(),
                     );
-                    self.send_to(conn_id, RECEIVER_0, &source, ns::SETUP, &response)
-                        .await;
+                    self.send_to(conn_id, RECEIVER_0, &source, ns::SETUP, &response);
                 }
             }
             // At debug: a sender chooses the name and how many it sends.
@@ -831,8 +832,7 @@ impl DeviceHub {
                     extract_request_id(&payload),
                     "Invalid receiver request",
                 );
-                self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response)
-                    .await;
+                self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response);
                 return;
             }
         };
@@ -840,8 +840,7 @@ impl DeviceHub {
         match request {
             ReceiverRequest::GetStatus(r) => {
                 let response = self.receiver_status(r.request_id);
-                self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response)
-                    .await;
+                self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response);
             }
             ReceiverRequest::GetAppAvailability(r) => {
                 let registry = &self.registry;
@@ -850,8 +849,7 @@ impl DeviceHub {
                     &r.app_id,
                     |id| registry.get(id).is_some(),
                 );
-                self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response)
-                    .await;
+                self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response);
             }
             ReceiverRequest::Launch(r) => self.handle_launch(conn_id, source, r).await,
             ReceiverRequest::Stop(r) => {
@@ -893,7 +891,7 @@ impl DeviceHub {
                         "volume not sent to the player: no session has reported its level yet"
                     );
                 }
-                self.command_player_volume(targets).await;
+                self.command_player_volume(targets);
             }
         }
     }
@@ -908,8 +906,7 @@ impl DeviceHub {
             tracing::warn!(app_id = %request.app_id, "LAUNCH_ERROR: app not registered");
             let response =
                 LaunchErrorResponse::new(request.request_id, "Application not available");
-            self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response)
-                .await;
+            self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response);
             return;
         };
         let manifest = &registered.manifest;
@@ -924,8 +921,7 @@ impl DeviceHub {
                 );
                 let response =
                     LaunchErrorResponse::new(request.request_id, "Application launch failed");
-                self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response)
-                    .await;
+                self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response);
                 return;
             }
         };
@@ -1011,12 +1007,11 @@ impl DeviceHub {
                 tracing::warn!(%error, app_id = %request.app_id, "app launch failed");
                 let response =
                     LaunchErrorResponse::new(request.request_id, "Application launch failed");
-                self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response)
-                    .await;
+                self.send_to(conn_id, RECEIVER_0, source, ns::RECEIVER, &response);
                 if replaces_app {
                     // The app that was running is gone.
                     let status = self.receiver_status(0);
-                    self.broadcast(RECEIVER_0, ns::RECEIVER, &status).await;
+                    self.broadcast(RECEIVER_0, ns::RECEIVER, &status);
                 }
                 return;
             }
@@ -1104,8 +1099,7 @@ impl DeviceHub {
         subscribers.sort();
         let close = CloseMessage::new();
         for (conn_id, sender) in subscribers {
-            self.send_to(conn_id, session_id, &sender, ns::CONNECTION, &close)
-                .await;
+            self.send_to(conn_id, session_id, &sender, ns::CONNECTION, &close);
         }
         self.unsubscribe(|(_, _, transport)| transport == session_id);
     }
@@ -1128,8 +1122,7 @@ impl DeviceHub {
                 &sender.sender_id,
                 ns::MEDIA,
                 &cancelled,
-            )
-            .await;
+            );
         }
     }
 
@@ -1248,8 +1241,7 @@ impl DeviceHub {
                         }
                         None => return,
                     };
-                    self.send_to(conn_id, &transport, &source, ns::MEDIA, &response)
-                        .await;
+                    self.send_to(conn_id, &transport, &source, ns::MEDIA, &response);
                     jobs.push(AppJob::SenderConnected {
                         ctx,
                         sender_id: source,
@@ -1266,17 +1258,18 @@ impl DeviceHub {
                     .await
             }
             other => {
-                if let Some(session) = self.sessions.get_mut(&transport) {
-                    session.messages_received += 1;
-                }
-                let (ctx, jobs, ticket) = match self.sessions.get(&transport) {
-                    Some(session) => (
-                        self.callback_context(session, Some((handle.clone(), source.clone()))),
-                        session.jobs.clone(),
-                        MessageTicket(session.messages_done.clone()),
-                    ),
-                    None => return,
+                let Some(ticket) = self
+                    .sessions
+                    .get_mut(&transport)
+                    .map(Session::take_message_ticket)
+                else {
+                    return;
                 };
+                let Some(session) = self.sessions.get(&transport) else {
+                    return;
+                };
+                let ctx = self.callback_context(session, Some((handle.clone(), source.clone())));
+                let jobs = session.jobs.clone();
                 jobs.push(AppJob::Message {
                     ctx,
                     namespace: other.to_string(),
@@ -1301,8 +1294,7 @@ impl DeviceHub {
                     extract_request_id(&payload),
                     "Invalid media request",
                 );
-                self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                    .await;
+                self.send_to(conn_id, transport, source, ns::MEDIA, &response);
                 return;
             }
         };
@@ -1374,8 +1366,7 @@ impl DeviceHub {
                         r.request_id,
                         "SEEK needs currentTime or resumeState",
                     );
-                    self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                        .await;
+                    self.send_to(conn_id, transport, source, ns::MEDIA, &response);
                     return;
                 }
                 self.seek(
@@ -1438,8 +1429,7 @@ impl DeviceHub {
                     Some((conn_id, source)),
                 )
                 .await;
-                self.command_player_volume(vec![transport.to_string()])
-                    .await;
+                self.command_player_volume(vec![transport.to_string()]);
             }
             MediaRequest::SetPlaybackRate(r) => {
                 self.set_playback_rate(conn_id, transport, source, r).await;
@@ -1452,8 +1442,7 @@ impl DeviceHub {
             | MediaRequest::QueueLoad(vibecast_messages::QueueLoadRequest { request_id, .. }) => {
                 if let Some(session) = self.sessions.get(transport) {
                     let response = session.coordinator.status_response(request_id);
-                    self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                        .await;
+                    self.send_to(conn_id, transport, source, ns::MEDIA, &response);
                 }
             }
             MediaRequest::QueueGetItemIds(r) => {
@@ -1463,8 +1452,7 @@ impl DeviceHub {
                     .map(|session| session.coordinator.queue_item_ids(r.media_session_id))
                     .unwrap_or_default();
                 let response = QueueItemIdsResponse::new(r.request_id, item_ids);
-                self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                    .await;
+                self.send_to(conn_id, transport, source, ns::MEDIA, &response);
             }
             MediaRequest::QueueGetItems(r) => {
                 let items = self
@@ -1477,8 +1465,7 @@ impl DeviceHub {
                     })
                     .unwrap_or_default();
                 let response = QueueItemsResponse::new(r.request_id, items);
-                self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                    .await;
+                self.send_to(conn_id, transport, source, ns::MEDIA, &response);
             }
             MediaRequest::QueueUpdate(r) => {
                 let Some(session) = self.sessions.get(transport) else {
@@ -1516,8 +1503,7 @@ impl DeviceHub {
                         .await;
                 } else {
                     let response = session.coordinator.status_response(r.request_id);
-                    self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                        .await;
+                    self.send_to(conn_id, transport, source, ns::MEDIA, &response);
                 }
             }
         }
@@ -1538,14 +1524,12 @@ impl DeviceHub {
         let coordinator = &session.coordinator;
         if !coordinator.is_active() && !(allow_loading && coordinator.loading) {
             let response = MediaInvalidPlayerStateResponse::new(request_id, "No media loaded");
-            self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                .await;
+            self.send_to(conn_id, transport, source, ns::MEDIA, &response);
             return false;
         }
         if media_session_id != session.coordinator.media_session_id {
             let response = InvalidRequestResponse::new(request_id, "INVALID_MEDIA_SESSION_ID");
-            self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                .await;
+            self.send_to(conn_id, transport, source, ns::MEDIA, &response);
             return false;
         }
         true
@@ -1625,8 +1609,7 @@ impl DeviceHub {
         };
         if let Some(reason) = refusal {
             let response = InvalidRequestResponse::new(request_id, reason);
-            self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                .await;
+            self.send_to(conn_id, transport, source, ns::MEDIA, &response);
             return;
         }
         // While idle there is no media session that the id could name.
@@ -1661,8 +1644,7 @@ impl DeviceHub {
             }
             if let Some(session) = self.sessions.get(transport) {
                 let response = session.coordinator.status_response(request_id);
-                self.send_to(conn_id, transport, source, ns::MEDIA, &response)
-                    .await;
+                self.send_to(conn_id, transport, source, ns::MEDIA, &response);
             }
             return;
         }
@@ -2056,7 +2038,7 @@ impl DeviceHub {
                 volume.level = level;
                 volume.muted = muted;
                 self.set_device_volume(volume, 0, None, None).await;
-                self.command_player_volume(vec![session_id]).await;
+                self.command_player_volume(vec![session_id]);
             }
             AppPlaybackCommand::UpdateTitle { title, about } => {
                 self.update_title(&session_id, title, about).await;
@@ -2083,7 +2065,7 @@ impl DeviceHub {
             session_id: session_id.to_string(),
             title,
         });
-        self.broadcast(session_id, ns::MEDIA, &response).await;
+        self.broadcast(session_id, ns::MEDIA, &response);
     }
 
     /// Apply an app's play, pause or seek. While a load is being prepared it is
@@ -2228,8 +2210,7 @@ impl DeviceHub {
             session.volume_held.take().is_some()
         });
         if volume_held {
-            self.command_player_volume(vec![session_id.to_string()])
-                .await;
+            self.command_player_volume(vec![session_id.to_string()]);
         }
         if let Some((rate, bound)) = held_rate {
             self.notify_app_rate(session_id, rate, bound);
@@ -2309,8 +2290,7 @@ impl DeviceHub {
                 &sender.sender_id,
                 ns::MEDIA,
                 &failed,
-            )
-            .await;
+            );
         }
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
@@ -2592,7 +2572,7 @@ impl DeviceHub {
     /// Receiver SET_VOLUME targets only sessions whose player has reported its
     /// volume. Before that report the hub may hold only the configured default,
     /// and a volume-key step from it would jump the output (e.g. 30% to 95%).
-    async fn command_player_volume(&mut self, mut targets: Vec<String>) {
+    fn command_player_volume(&mut self, mut targets: Vec<String>) {
         let (level, muted) = (self.volume.level, self.volume.muted);
         if let Some(settle) = self.volume_settle.as_mut() {
             settle.held = None; // it answered an older command
@@ -2669,7 +2649,7 @@ impl DeviceHub {
                 self.unregister_proxies(session_id);
             }
         }
-        self.broadcast(session_id, ns::MEDIA, &response).await;
+        self.broadcast(session_id, ns::MEDIA, &response);
         self.notify_app(session_id);
     }
 
@@ -2784,14 +2764,18 @@ impl DeviceHub {
         rate: f64,
         bound: Option<(ConnectionHandle, String)>,
     ) {
-        if let Some(session) = self.sessions.get_mut(session_id) {
-            session.messages_received += 1;
-        }
+        let Some(ticket) = self
+            .sessions
+            .get_mut(session_id)
+            .map(Session::take_message_ticket)
+        else {
+            return;
+        };
         if let Some(session) = self.sessions.get(session_id) {
             session.jobs.push(AppJob::PlaybackRateChanged {
                 ctx: self.callback_context(session, bound),
                 rate,
-                ticket: MessageTicket(session.messages_done.clone()),
+                ticket,
             });
         }
     }
@@ -2850,7 +2834,7 @@ impl DeviceHub {
         self.unsubscribe(|(conn, _, _)| *conn == conn_id);
     }
 
-    async fn send_to<T: Serialize>(
+    fn send_to<T: Serialize>(
         &mut self,
         conn_id: u64,
         source: &str,
@@ -2869,7 +2853,7 @@ impl DeviceHub {
         }
     }
 
-    async fn broadcast<T: Serialize>(&mut self, transport: &str, namespace: &str, message: &T) {
+    fn broadcast<T: Serialize>(&mut self, transport: &str, namespace: &str, message: &T) {
         let Some(json) = to_json(transport, namespace, message) else {
             return;
         };
@@ -2924,7 +2908,7 @@ impl DeviceHub {
     ) {
         let Some((req_conn, req_sender)) = requester.filter(|_| request_id != 0) else {
             let msg = build(self, 0);
-            self.broadcast(transport, namespace, &msg).await;
+            self.broadcast(transport, namespace, &msg);
             return;
         };
 

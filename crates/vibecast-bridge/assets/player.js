@@ -330,6 +330,8 @@
     app.mediaReady = false;
     app.loading = false;
     app.shouldPlay = false;
+    app.seekWhenLoaded = null;
+    app.positionKnown = false;
     videoEl.pause();
     if (!canSend()) return;
     wsSend({ type: "error", sessionId, loadId: app.activeLoadId, code, message });
@@ -951,8 +953,7 @@
           drm.serverCertificate.trim()
         );
       } catch (shakaErr) {
-        const shakaMsg = shakaErr instanceof Error ? shakaErr.message : String(shakaErr);
-        pushLog("info", "  drm: Shaka base64 decode failed, trying atob: " + shakaMsg);
+        pushLog("info", "  drm: Shaka base64 decode failed, trying atob: " + errorMessage(shakaErr));
         try {
           const bin = atob(drm.serverCertificate.trim());
           const bytes = new Uint8Array(bin.length);
@@ -1049,7 +1050,9 @@
     if (app.rejectLoad !== null) app.rejectLoad(new Error("Superseded by a newer command."));
     videoEl.pause(); // Rejects a pending play().
     const run = app.lifecycle.then(() => job(() => generation !== app.generation));
-    app.lifecycle = run.catch(() => {});
+    app.lifecycle = run.catch((error) => {
+      pushLog("err", "Lifecycle job failed: " + errorMessage(error));
+    });
     return run;
   }
 
@@ -1281,6 +1284,8 @@
     app.activeSessionId = null;
     app.loading = false;
     app.shouldPlay = false;
+    app.seekWhenLoaded = null;
+    app.positionKnown = false;
     return runLifecycle(async () => {
       await stopPlayback(sessionId, loadId, "CANCELLED");
       if (app.activeSessionId === null) resetSessionUi();
@@ -1349,6 +1354,7 @@
       case "seek":
         pushLog("ws-recv", "<< seek position=" + command.position, command);
         if (command.sessionId !== app.activeSessionId) return;
+        if (!app.loading && !app.mediaReady) return;
         if (Number.isFinite(command.position)) {
           if (isOpening()) app.seekWhenLoaded = command.position;
           else seekElement(command.position);
