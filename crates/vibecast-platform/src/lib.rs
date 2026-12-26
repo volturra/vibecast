@@ -19,7 +19,7 @@ mod config;
 mod manager;
 mod overrides;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ pub use config::{
     describe_toml_error, AuthConfig, AuthProviderKind, CastConfig, CastDeviceCapabilities, Config,
     ConfigError, DeviceConfig, NetworkConfig, VolumeConfig,
 };
-pub use manager::{PlayerObserver, PlayerStarted};
+pub use manager::{PlayerDecorator, PlayerObserver, PlayerStarted};
 pub use overrides::{default_data_dir, ConfigOverrides};
 pub use vibecast_core::{
     base_mime, infer_container, is_audio_mime, is_video_mime, MediaPipeline, MediaProcessError,
@@ -135,6 +135,11 @@ pub struct PlatformInputs {
     /// Allow loopback targets in media: the stream and artwork URLs that apps
     /// return, and proxy/pipeline HTTP fetches (disabled by default).
     pub allow_loopback_proxy: bool,
+    /// Optional hook that wraps a WebSocket player's command sink and report
+    /// stream before its Cast receiver starts (e.g. external volume mirroring).
+    pub player_decorator: Option<Arc<dyn PlayerDecorator>>,
+    /// Player ids restricted to loopback `/player` WebSocket connections.
+    pub loopback_only_players: HashSet<String>,
 }
 
 impl std::fmt::Debug for PlatformInputs {
@@ -148,6 +153,8 @@ impl std::fmt::Debug for PlatformInputs {
             .field("extra_apps", &self.extra_apps.len())
             .field("media_processors", &self.media_processors.len())
             .field("allow_loopback_proxy", &self.allow_loopback_proxy)
+            .field("has_player_decorator", &self.player_decorator.is_some())
+            .field("loopback_only_players", &self.loopback_only_players.len())
             .finish()
     }
 }
@@ -504,6 +511,8 @@ pub async fn run(
         extra_apps,
         media_processors,
         allow_loopback_proxy,
+        player_decorator,
+        loopback_only_players,
     } = inputs;
 
     let model = config.device.model.clone();
@@ -562,12 +571,15 @@ pub async fn run(
     // --- shared player bridge (registration + proxy hosting) ---
     let (events_tx, events_rx) = mpsc::channel(64);
     let (inproc_tx, inproc_rx) = mpsc::unbounded_channel();
-    let bridge = Arc::new(PlayerBridge::new(
-        bind_host.clone(),
-        config.network.player_port,
-        events_tx,
-        settings.clone(),
-    ));
+    let bridge = Arc::new(
+        PlayerBridge::new(
+            bind_host.clone(),
+            config.network.player_port,
+            events_tx,
+            settings.clone(),
+        )
+        .with_loopback_only_players(loopback_only_players),
+    );
     bridge.start().await.map_err(|source| PlatformError::Bind {
         what: "player bridge",
         port: config.network.player_port,
@@ -620,6 +632,7 @@ pub async fn run(
         allow_loopback_proxy,
         cert_rotation_poll: config.network.cert_rotation_poll,
         observer,
+        player_decorator,
     };
     let shutdown = CancellationToken::new();
     let manager = PlayerManager::new(manager_config, bundle);
@@ -1774,6 +1787,8 @@ mod tests {
             extra_apps: Vec::new(),
             media_processors: Vec::new(),
             allow_loopback_proxy: false,
+            player_decorator: None,
+            loopback_only_players: HashSet::new(),
         };
         let error = run(Config::default(), inputs, None).await.err().unwrap();
         assert!(matches!(&error, PlatformError::Manifest { path, .. } if *path == certs_path));
