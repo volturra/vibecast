@@ -212,6 +212,13 @@ impl AppSession for FakeSession {
             )],
             StreamType::Buffered,
         );
+        if request.media.content_id == "stops-itself" {
+            let (hold, controller) = (self.hold.clone(), ctx.playback_controller());
+            tokio::spawn(async move {
+                hold.notified().await;
+                controller.stop_current().await;
+            });
+        }
         media.content_id =
             (request.media.content_id != "no-id").then(|| request.media.content_id.clone());
         media.title = Some("Fake Title".into());
@@ -259,6 +266,7 @@ impl AppSession for FakeSession {
                 Some("APP_PAUSE") => ctx.playback_controller().pause().await,
                 Some("APP_SEEK") => ctx.playback_controller().seek(33.0).await,
                 Some("APP_STOP") => ctx.playback_controller().stop().await,
+                Some("APP_STOP_CURRENT") => ctx.playback_controller().stop_current().await,
                 Some("APP_SET_VOLUME") => {
                     let level = data.get("level").and_then(Value::as_f64).unwrap_or(0.0);
                     let muted = data.get("muted").and_then(Value::as_bool).unwrap_or(false);
@@ -3846,6 +3854,68 @@ async fn app_controls_during_a_load_apply_to_the_media_being_loaded() {
         panic!("expected a pause and a load, got {commands:?}");
     };
     assert!(!media.autoplay);
+}
+
+/// Read messages until a media status reports `state`.
+async fn media_state(client: &mut Framed<DuplexStream, CastCodec>, state: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while next_json(client).await["status"][0]["playerState"] != state {}
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never reported {state}"));
+}
+
+#[tokio::test]
+async fn app_stop_current_spares_a_load_received_after_its_message() {
+    let mut harness = setup().await;
+    let transport = launch_and_load(&mut harness.client).await;
+    let client = &mut harness.client;
+
+    // The app reaches the stop only after the hub has accepted another LOAD.
+    send(client, FAKE_NS, &transport, r#"{"type":"APP_HOLD"}"#).await;
+    send(
+        client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"APP_STOP_CURRENT"}"#,
+    )
+    .await;
+    let load = r#"{"type":"LOAD","requestId":3,"media":{"contentId":"next"}}"#;
+    send(client, ns::MEDIA, &transport, load).await;
+    media_state(client, "BUFFERING").await;
+    harness.app_hold.notify_one();
+    send(client, FAKE_NS, &transport, r#"{"type":"PING"}"#).await;
+    while next_json(client).await["type"] != "PONG" {}
+    hub_barrier(client, 4).await;
+    let stopped = |player: &FakePlayer| {
+        let commands = player.commands();
+        commands
+            .iter()
+            .filter(|c| matches!(c, PlayerCommand::Stop { .. }))
+            .count()
+    };
+    assert_eq!(stopped(&harness.player), 0);
+
+    // With nothing newer, it stops the media.
+    send(
+        client,
+        FAKE_NS,
+        &transport,
+        r#"{"type":"APP_STOP_CURRENT"}"#,
+    )
+    .await;
+    media_state(client, "IDLE").await;
+    hub_barrier(client, 5).await;
+    assert_eq!(stopped(&harness.player), 1);
+
+    // A controller from `resolve_media` stops the media of that LOAD.
+    let load = r#"{"type":"LOAD","requestId":6,"media":{"contentId":"stops-itself"}}"#;
+    send(client, ns::MEDIA, &transport, load).await;
+    media_state(client, "BUFFERING").await;
+    harness.app_hold.notify_one();
+    media_state(client, "IDLE").await;
+    hub_barrier(client, 7).await;
+    assert_eq!(stopped(&harness.player), 2);
 }
 
 #[tokio::test]

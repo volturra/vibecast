@@ -1984,6 +1984,7 @@ mod tests {
             duration: Some(100.0),
             idle_reason: None,
             playback_rate: 1.0,
+            media_dropped: false,
         };
 
         session.on_playback_update(&ctx, paused.clone()).await;
@@ -1997,6 +1998,7 @@ mod tests {
             duration: Some(100.0),
             idle_reason: None,
             playback_rate: 1.0,
+            media_dropped: false,
         };
         let playing_inside = PlaybackState {
             current_time: 10.1,

@@ -23,4 +23,4 @@ url = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
-wiremock = "0.6"
+wiremock.workspace = true

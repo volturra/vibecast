@@ -1224,6 +1224,7 @@ mod tests {
                     duration: Some(5400.2),
                     idle_reason: None,
                     playback_rate: 1.0,
+                    media_dropped: false,
                 },
             )
             .await;
@@ -1237,6 +1238,7 @@ mod tests {
                     duration: None,
                     idle_reason: Some(IdleReason::Finished),
                     playback_rate: 1.0,
+                    media_dropped: false,
                 },
             )
             .await;

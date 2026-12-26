@@ -7,7 +7,7 @@
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::backend::{SpotifyAddUserRequest, SpotifyConnectError, SpotifyConnectInfo};
+use crate::backend::{SpotifyAddUserRequest, SpotifyConnectError, SpotifyConnectInfo, STATUS_OK};
 
 /// Cast application ID claimed by Spotify.
 pub const SPOTIFY_APP_ID: &str = "CC32E753";
@@ -27,9 +27,11 @@ pub(crate) enum InboundMessage {
 }
 
 /// Errors parsing an inbound Spotify Cast message envelope.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ParseError {
+    #[error("invalid message envelope")]
     InvalidEnvelope,
+    #[error("invalid addUser payload")]
     InvalidAddUserPayload,
 }
 
@@ -67,6 +69,7 @@ pub(crate) fn parse_inbound(data: &Value) -> Result<InboundMessage, ParseError> 
     let payload = match obj.get("payload") {
         None | Some(Value::Null) => None,
         Some(Value::Object(map)) => Some(map),
+        Some(_) if message_type == "addUser" => return Err(ParseError::InvalidAddUserPayload),
         Some(_) => return Err(ParseError::InvalidEnvelope),
     };
 
@@ -193,12 +196,12 @@ fn status_envelope(
 
 /// Build an `addUserResponse` envelope.
 pub(crate) fn add_user_response(interaction_ids: &[String]) -> Value {
-    status_envelope("addUserResponse", 101, "OK", 0, interaction_ids)
+    status_envelope("addUserResponse", STATUS_OK, "OK", 0, interaction_ids)
 }
 
 /// Build a `transferSuccess` envelope.
 pub(crate) fn transfer_success(interaction_ids: &[String]) -> Value {
-    status_envelope("transferSuccess", 101, "OK", 0, interaction_ids)
+    status_envelope("transferSuccess", STATUS_OK, "OK", 0, interaction_ids)
 }
 
 /// Build an `addUserError` envelope from a Connect backend error.

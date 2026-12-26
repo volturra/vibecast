@@ -1,9 +1,9 @@
 //! Pluggable Spotify Connect backend seam.
 //!
-//! This module defines the backend traits that let the Cast handshake adapter
-//! (`CC32E753` / `urn:x-cast:com.spotify.chromecast.secure.v1`) stay decoupled
-//! from any specific Spotify Connect implementation. No `librespot` or `rsa`
-//! dependency is pulled into the workspace by default.
+//! These traits decouple the Cast handshake adapter (`CC32E753` /
+//! `urn:x-cast:com.spotify.chromecast.secure.v1`) from any specific Spotify
+//! Connect implementation. The workspace
+//! depends on neither `librespot` nor `rsa`.
 
 use std::fmt;
 use std::sync::Arc;
@@ -32,6 +32,9 @@ pub enum SpotifyConnectError {
     Session(String),
 }
 
+/// The `status` of a success; no error code may equal it.
+pub(crate) const STATUS_OK: u32 = 101;
+
 impl SpotifyConnectError {
     /// Numeric `spotifyError` code returned on the Cast wire protocol.
     #[must_use]
@@ -40,7 +43,7 @@ impl SpotifyConnectError {
             Self::Unconfigured => 601,
             Self::AuthFailed(_) => 201,
             Self::TransferFailed(_) => 501,
-            Self::Session(_) => 101,
+            Self::Session(_) => 103,
         }
     }
 
@@ -125,7 +128,7 @@ impl SpotifyConnectInfo {
             availability: String::new(),
             group_status: "NONE".to_string(),
             device_api_is_group: false,
-            status: 101,
+            status: STATUS_OK,
             status_string: "OK".to_string(),
             spotify_error: 0,
         }
@@ -234,11 +237,18 @@ pub trait SpotifyConnectSession: Send + Sync {
     /// Mirror canonical receiver playback state back to Connect.
     async fn on_playback_update(&self, _state: PlaybackState) {}
 
-    /// Mirror receiver output volume changes back to Connect.
+    /// Mirror the receiver output volume back to Connect: once after login, if
+    /// it is known, then with the latest level after changes. The next call
+    /// waits for this one.
     async fn on_volume_update(&self, _volume: VolumeState) {}
 
-    /// Tear down this Connect session (called on session replacement, stop, or
-    /// shutdown race).
+    /// Tear down this Connect session. Called when a new login replaces it, when
+    /// the app session stops, or when login finishes after the app session has
+    /// stopped.
+    ///
+    /// By then the receiver no longer reads this session's events. When a new
+    /// login takes over, the receiver leaves the media playing: a backend that
+    /// wants it stopped sends [`SpotifyBackendEvent::Stop`] on the new session's channel.
     async fn on_stop(&self) {}
 }
 
@@ -254,12 +264,21 @@ pub trait SpotifyConnectBackend: Send + Sync {
     /// Return metadata to advertise in `getInfoResponse`.
     fn info(&self, receiver: &ReceiverContext) -> SpotifyConnectInfo;
 
-    /// Authenticate/transfer playback for the supplied `addUser` request.
+    /// Authenticate/transfer playback for an `addUser` request to `receiver`.
+    /// One backend serves every receiver.
     ///
     /// Implementations push playback and volume events on `events` and return
     /// an active [`SpotifyConnectSession`] to receive receiver state mirrors.
+    /// Nothing reads `events` (capacity 32) until this method returns. Dropping
+    /// `events` stops event delivery without stopping the session. A new login
+    /// stops the previous session only after this method returns.
+    ///
+    /// The receiver drops the returned future if a newer `addUser` or a session
+    /// stop supersedes it. No [`SpotifyConnectSession::on_stop`] follows in
+    /// that case, so release anything acquired so far on drop.
     async fn add_user(
         &self,
+        receiver: &ReceiverContext,
         request: SpotifyAddUserRequest,
         events: mpsc::Sender<SpotifyBackendEvent>,
     ) -> Result<Arc<dyn SpotifyConnectSession>, SpotifyConnectError>;
@@ -283,6 +302,7 @@ impl SpotifyConnectBackend for UnconfiguredConnectBackend {
 
     async fn add_user(
         &self,
+        _receiver: &ReceiverContext,
         _request: SpotifyAddUserRequest,
         _events: mpsc::Sender<SpotifyBackendEvent>,
     ) -> Result<Arc<dyn SpotifyConnectSession>, SpotifyConnectError> {

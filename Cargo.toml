@@ -88,6 +88,7 @@ async-trait = "0.1"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+std-uritemplate = "2"
 base64 = "0.22"
 
 # HTTP client for app API calls, CRL, and license/manifest proxy fetches
@@ -123,6 +124,7 @@ tracing-logcat = "0.1"
 proptest = "1"
 rcgen = "0.14"
 tower = "0.5"
+wiremock = "0.6"
 
 # Keep dev/test builds lean on disk: full debuginfo dominates `target/` size.
 # Line tables still give file:line in panics/backtraces; dependencies get none.

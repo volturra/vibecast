@@ -151,6 +151,7 @@ mod tests {
                 duration: None,
                 idle_reason,
                 playback_rate: 1.0,
+                media_dropped: false,
             },
             load_id: 1,
         }

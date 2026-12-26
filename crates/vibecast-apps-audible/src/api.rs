@@ -42,11 +42,8 @@ pub enum AudibleError {
 
 impl From<reqwest::Error> for AudibleError {
     fn from(error: reqwest::Error) -> Self {
-        match error.status() {
-            Some(status) => AudibleError::Status(status.as_u16()),
-            // Drop the URL so no query parameters or sensitive paths leak.
-            None => AudibleError::Http(error.without_url()),
-        }
+        // Drop the URL so no query parameters or sensitive paths leak.
+        AudibleError::Http(error.without_url())
     }
 }
 

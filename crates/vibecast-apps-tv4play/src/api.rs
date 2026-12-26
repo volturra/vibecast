@@ -1,11 +1,15 @@
 //! Async HTTP client for TV4 Play playback resolution.
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use regex::Regex;
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use url::{form_urlencoded, Url};
+use vibecast_sdk::mime_from_url_path;
+use vibecast_sdk::{read_body_bounded, validate_outbound_url};
 
 use crate::models::{Tv4AuthTokenResponse, Tv4GraphqlResponse, Tv4Media, Tv4PlaybackResponse};
 
@@ -17,7 +21,11 @@ const DEFAULT_AUTH_URL: &str = "https://auth.tv4.a2d.tv/v2/auth/token";
 const DEFAULT_GRAPHQL_URL: &str = "https://nordic-gateway.tv4.a2d.tv/graphql";
 const DEFAULT_PLAYBACK_BASE: &str = "https://playback2.a2d.tv";
 const DASH_CONTENT_TYPE: &str = "application/dash+xml";
-const HLS_CONTENT_TYPE: &str = "application/x-mpegurl";
+
+/// Upper bound on response bodies read from TV4 and Yospace.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// How long a LOAD waits for its optional metadata.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(3);
 
 const VIDEO_QUERY: &str = r"
       query Video($id: ID!) {
@@ -39,31 +47,65 @@ static YOSPACE_RELATIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Errors raised while resolving TV4 media.
-#[derive(Debug)]
+///
+/// Messages never include request URLs or response bodies.
+#[derive(Debug, thiserror::Error)]
 pub enum Tv4Error {
     /// The playback response contained no usable manifest URL.
+    #[error("no manifest URL in TV4 playback response")]
     NoManifestUrl,
-    /// The auth response omitted an access token.
+    /// A refresh yielded no access token, or there is no login to refresh.
+    #[error("no TV4 access token could be obtained")]
     NoAccessToken,
     /// An upstream HTTP request failed.
-    Http(reqwest::Error),
+    #[error("TV4 request failed: {0}")]
+    Http(#[source] reqwest::Error),
+    /// The Yospace access URL, or the manifest URL it gave, is not allowed, or
+    /// the request for it failed.
+    #[error("TV4 stream access URL failed")]
+    AccessUrl,
+    /// The response body exceeded limits or failed while reading.
+    #[error("TV4 response could not be read")]
+    BodyRead,
+    /// The response body could not be decoded.
+    #[error("TV4 response could not be decoded")]
+    Decode,
 }
 
 impl From<reqwest::Error> for Tv4Error {
     fn from(error: reqwest::Error) -> Self {
-        Tv4Error::Http(error)
+        Tv4Error::Http(error.without_url())
     }
 }
 
-/// A refreshed TV4 auth token pair.
-#[derive(Debug, Clone)]
+impl Tv4Error {
+    /// Whether TV4 rejected the access token.
+    #[must_use]
+    pub fn is_unauthorized(&self) -> bool {
+        self.has_status(&[401])
+    }
+
+    /// Whether the service refused the refresh token, as opposed to being
+    /// temporarily unable to answer.
+    #[must_use]
+    pub fn is_refresh_refused(&self) -> bool {
+        self.has_status(&[400, 401, 403])
+    }
+
+    fn has_status(&self, statuses: &[u16]) -> bool {
+        matches!(self, Tv4Error::Http(error)
+            if error.status().is_some_and(|status| statuses.contains(&status.as_u16())))
+    }
+}
+
+/// A refreshed TV4 auth token pair. Not `Debug`, so it cannot be logged.
+#[derive(Clone)]
 pub struct Tv4AuthTokens {
     pub access_token: String,
     pub refresh_token: String,
 }
 
 /// The TV4 API resolution result.
-#[derive(Debug, Clone)]
 pub struct Tv4ResolvedMedia {
     pub manifest_url: String,
     pub content_type: String,
@@ -77,6 +119,8 @@ pub struct Tv4ApiConfig {
     pub auth_url: String,
     pub graphql_url: String,
     pub playback_base: String,
+    /// Accept loopback access URLs (tests only).
+    pub allow_loopback: bool,
 }
 
 impl Default for Tv4ApiConfig {
@@ -85,22 +129,28 @@ impl Default for Tv4ApiConfig {
             auth_url: DEFAULT_AUTH_URL.to_string(),
             graphql_url: DEFAULT_GRAPHQL_URL.to_string(),
             playback_base: DEFAULT_PLAYBACK_BASE.to_string(),
+            allow_loopback: false,
         }
     }
 }
 
 /// Minimal TV4 Play API client.
+#[derive(Clone)]
 pub struct Tv4PlayApi {
+    /// For requests that carry tokens; must not follow redirects to other hosts.
     client: reqwest::Client,
+    /// For URLs that responses name; must refuse restricted addresses.
+    url_client: reqwest::Client,
     config: Tv4ApiConfig,
 }
 
 impl Tv4PlayApi {
     /// Build a client with the production endpoints.
     #[must_use]
-    pub fn new(client: reqwest::Client) -> Self {
+    pub fn new(client: reqwest::Client, url_client: reqwest::Client) -> Self {
         Self {
             client,
+            url_client,
             config: Tv4ApiConfig::default(),
         }
     }
@@ -109,7 +159,11 @@ impl Tv4PlayApi {
     #[cfg(test)]
     #[must_use]
     pub fn with_config(client: reqwest::Client, config: Tv4ApiConfig) -> Self {
-        Self { client, config }
+        Self {
+            url_client: client.clone(),
+            client,
+            config,
+        }
     }
 
     fn base(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -146,7 +200,7 @@ impl Tv4PlayApi {
             .send()
             .await?
             .error_for_status()?;
-        let token: Tv4AuthTokenResponse = response.json().await?;
+        let token: Tv4AuthTokenResponse = read_json(response).await?;
         if token.access_token.is_empty() {
             return Err(Tv4Error::NoAccessToken);
         }
@@ -177,7 +231,7 @@ impl Tv4PlayApi {
             .send()
             .await?
             .error_for_status()?;
-        let payload: Tv4GraphqlResponse = response.json().await?;
+        let payload: Tv4GraphqlResponse = read_json(response).await?;
         Ok(payload.data.and_then(|data| data.media))
     }
 
@@ -189,6 +243,14 @@ impl Tv4PlayApi {
     ) -> Result<Tv4PlaybackResponse, Tv4Error> {
         // Scope the (non-Send) serializer so it is dropped before the await.
         let url = {
+            let mut url =
+                Url::parse(&self.config.playback_base).map_err(|_| Tv4Error::NoManifestUrl)?;
+            // The asset id is the sender's: as a path segment it cannot change
+            // which resource this authenticated request asks for.
+            url.path_segments_mut()
+                .map_err(|()| Tv4Error::NoManifestUrl)?
+                .pop_if_empty()
+                .extend(["play", asset_id]);
             let mut query = form_urlencoded::Serializer::new(String::new());
             query.append_pair("preview", "false");
             query.append_pair("capabilities", "live-drm-adstitch-2,yospace3");
@@ -201,19 +263,15 @@ impl Tv4PlayApi {
             copy_query_param(&mut query, custom_data, "ifa", "ifa");
             copy_query_param(&mut query, custom_data, "ifaType", "ifa_type");
             copy_query_param(&mut query, custom_data, "orientation", "orientation");
-            format!(
-                "{}/play/{}?{}",
-                self.config.playback_base,
-                asset_id,
-                query.finish()
-            )
+            url.set_query(Some(&query.finish()));
+            url
         };
-        let mut builder = self.base(self.client.get(&url));
+        let mut builder = self.base(self.client.get(url));
         if let Some(token) = access_token {
             builder = builder.header("x-jwt", format!("Bearer {token}"));
         }
         let response = builder.send().await?.error_for_status()?;
-        Ok(response.json().await?)
+        read_json(response).await
     }
 
     /// Fetch metadata + playback and select the playable manifest.
@@ -223,48 +281,93 @@ impl Tv4PlayApi {
         access_token: Option<&str>,
         custom_data: &Map<String, Value>,
     ) -> Result<Tv4ResolvedMedia, Tv4Error> {
-        // Metadata is best-effort; playback resolution proceeds without it.
-        let metadata = self
-            .fetch_metadata(asset_id, access_token)
-            .await
-            .ok()
-            .flatten();
-        let playback = self
-            .fetch_playback(asset_id, access_token, custom_data)
-            .await?;
-
-        let manifest_url = match &playback.playback_item {
-            Some(item) if item.access_url_type.as_deref() == Some("yospace") => {
-                match &item.access_url {
-                    Some(access_url) => self.resolve_yospace_manifest(access_url).await?,
-                    None => String::new(),
-                }
-            }
-            Some(item) => item.manifest_url.clone().unwrap_or_default(),
-            None => String::new(),
-        };
-        if manifest_url.is_empty() {
-            return Err(Tv4Error::NoManifestUrl);
-        }
+        // Metadata is best-effort: it runs alongside the playback request and
+        // is dropped if it fails or outlasts METADATA_TIMEOUT.
+        let (metadata, (playback, manifest_url)) = tokio::try_join!(
+            async {
+                let fetch = self.fetch_metadata(asset_id, access_token);
+                Ok::<_, Tv4Error>(match tokio::time::timeout(METADATA_TIMEOUT, fetch).await {
+                    Ok(Ok(metadata)) => metadata,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "TV4 metadata unavailable");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!("TV4 metadata timed out");
+                        None
+                    }
+                })
+            },
+            async {
+                let playback = self
+                    .fetch_playback(asset_id, access_token, custom_data)
+                    .await?;
+                let manifest_url = self.manifest_url(&playback).await?;
+                Ok((playback, manifest_url))
+            },
+        )?;
 
         Ok(Tv4ResolvedMedia {
-            content_type: content_type_for_manifest(&manifest_url),
+            content_type: mime_from_url_path(&manifest_url)
+                .unwrap_or(DASH_CONTENT_TYPE)
+                .to_string(),
             manifest_url,
             playback,
             metadata,
         })
     }
 
-    async fn resolve_yospace_manifest(&self, access_url: &str) -> Result<String, Tv4Error> {
-        let response = self
-            .base(self.client.get(access_url))
-            .send()
-            .await?
-            .error_for_status()?;
-        let base_url = response.url().to_string();
-        let body = response.text().await?;
-        extract_yospace_builder_url(&body, &base_url).ok_or(Tv4Error::NoManifestUrl)
+    /// Return the Yospace manifest if the response names one and resolution
+    /// succeeds; otherwise return the plain manifest.
+    async fn manifest_url(&self, playback: &Tv4PlaybackResponse) -> Result<String, Tv4Error> {
+        let item = playback.playback_item.as_ref();
+        let item = item.ok_or(Tv4Error::NoManifestUrl)?;
+        let mut url = item.manifest_url.clone().unwrap_or_default();
+        if item.access_url_type.as_deref() == Some("yospace") {
+            let access_url = item.access_url.as_deref().unwrap_or_default();
+            match self.resolve_yospace_manifest(access_url).await {
+                Ok(manifest) => url = manifest,
+                Err(error) if url.is_empty() => return Err(error),
+                Err(error) => tracing::warn!(%error, "playing TV4 stream without Yospace"),
+            }
+        }
+        validate_outbound_url(&url, self.config.allow_loopback)
+            .map(|url| url.to_string())
+            .map_err(|_| Tv4Error::NoManifestUrl)
     }
+
+    async fn resolve_yospace_manifest(&self, access_url: &str) -> Result<String, Tv4Error> {
+        // The client's resolver never sees IP-literal hosts, so check here too.
+        let access_url = validate_outbound_url(access_url, self.config.allow_loopback)
+            .map_err(|_| Tv4Error::AccessUrl)?;
+        let response = self
+            .base(self.url_client.get(access_url))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| {
+                tracing::warn!(error = %error.without_url(), "TV4 stream access URL failed");
+                Tv4Error::AccessUrl
+            })?;
+        let base_url = response.url().to_string();
+        let body = read_body(response).await?;
+        let body = String::from_utf8_lossy(&body);
+        let manifest =
+            extract_yospace_builder_url(&body, &base_url).ok_or(Tv4Error::NoManifestUrl)?;
+        validate_outbound_url(&manifest, self.config.allow_loopback)
+            .map(|url| url.to_string())
+            .map_err(|_| Tv4Error::AccessUrl)
+    }
+}
+
+async fn read_body(response: reqwest::Response) -> Result<Vec<u8>, Tv4Error> {
+    read_body_bounded(response, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|_| Tv4Error::BodyRead)
+}
+
+async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, Tv4Error> {
+    serde_json::from_slice(&read_body(response).await?).map_err(|_| Tv4Error::Decode)
 }
 
 fn copy_query_param(
@@ -281,14 +384,6 @@ fn copy_query_param(
     };
     if let Some(value) = value {
         query.append_pair(target_key, &value);
-    }
-}
-
-fn content_type_for_manifest(url: &str) -> String {
-    if url.to_lowercase().contains(".m3u8") {
-        HLS_CONTENT_TYPE.to_string()
-    } else {
-        DASH_CONTENT_TYPE.to_string()
     }
 }
 
@@ -349,18 +444,6 @@ mod tests {
         assert_eq!(
             url,
             "https://yospace.example/csm/builder/proxy.1,proxy.2.mpd?yo.p.si=abc&ss.sig=sig"
-        );
-    }
-
-    #[test]
-    fn content_type_detects_hls_and_dash() {
-        assert_eq!(
-            content_type_for_manifest("https://x/a.m3u8"),
-            HLS_CONTENT_TYPE
-        );
-        assert_eq!(
-            content_type_for_manifest("https://x/a.mpd"),
-            DASH_CONTENT_TYPE
         );
     }
 }

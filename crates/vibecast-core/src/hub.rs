@@ -131,6 +131,8 @@ impl SenderChannel for HubSender {
 struct HubPlaybackController {
     tx: mpsc::Sender<HubEvent>,
     session_id: String,
+    /// The load to be resolved, for a `resolve_media` controller, else the
+    /// latest one when this controller was made.
     load_id: u64,
 }
 
@@ -154,7 +156,12 @@ impl PlaybackController for HubPlaybackController {
     }
 
     async fn stop(&self) {
-        self.send(AppPlaybackCommand::Stop).await;
+        self.send(AppPlaybackCommand::Stop { about: None }).await;
+    }
+
+    async fn stop_current(&self) {
+        let about = Some(self.load_id);
+        self.send(AppPlaybackCommand::Stop { about }).await;
     }
 
     async fn set_volume(&self, level: f64, muted: bool) {
@@ -222,7 +229,10 @@ enum AppPlaybackCommand {
         /// The load this answers a playback update about, if it does.
         about: Option<u64>,
     },
-    Stop,
+    Stop {
+        /// The only load this may stop, if it is about one.
+        about: Option<u64>,
+    },
     SetVolume {
         level: f64,
         muted: bool,
@@ -458,6 +468,12 @@ struct Session {
     /// ignore it then, so it is sent right after the next Load instead, unless
     /// the output's level changes after [`VOLUME_SETTLE`].
     volume_held: Option<Instant>,
+}
+
+impl Session {
+    fn next_load_id(&self) -> u64 {
+        self.load_id + 1
+    }
 }
 
 /// Play and pause commands, and an app's seeks, that arrive while a load is in the
@@ -917,11 +933,7 @@ impl DeviceHub {
         )
         .with_settings(settings)
         .with_http_timeout(self.http_timeout)
-        .with_playback_controller(Arc::new(HubPlaybackController {
-            tx: self.self_tx.clone(),
-            session_id: session_id.clone(),
-            load_id: 0,
-        }));
+        .with_playback_controller(self.playback_controller(&session_id, 0));
 
         let app: Arc<dyn AppSession> = match registered
             .provider
@@ -1707,11 +1719,14 @@ impl DeviceHub {
                     duration: None,
                     idle_reason: Some(IdleReason::Cancelled),
                     playback_rate: 0.0,
+                    media_dropped: false,
                 },
             );
         }
         if let Some(session) = self.sessions.get(session_id) {
-            self.push_playback_update(session_id, playback_state(&session.coordinator));
+            let mut state = playback_state(&session.coordinator);
+            state.media_dropped = true;
+            self.push_playback_update(session_id, state);
         }
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.coordinator.current_media = None;
@@ -1731,7 +1746,7 @@ impl DeviceHub {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
         };
-        session.load_id += 1;
+        session.load_id = session.next_load_id();
         session.held_controls = HeldControls::default();
         let load_id = session.load_id;
         let key = load_key(session_id, load_id);
@@ -1824,7 +1839,9 @@ impl DeviceHub {
             return;
         };
         let app = session.app.clone();
-        let ctx = self.callback_context(session, None);
+        let ctx = self
+            .callback_context(session, None)
+            .with_playback_controller(self.playback_controller(transport, session.next_load_id()));
         let target_rate_seq = session.rate_seq;
         let mut rate_done_rx = session.rate_done_rx.clone();
         let sender = SenderLoad {
@@ -1907,7 +1924,15 @@ impl DeviceHub {
             AppPlaybackCommand::Control { control, about } => {
                 self.app_control(&session_id, control, about).await;
             }
-            AppPlaybackCommand::Stop => {
+            AppPlaybackCommand::Stop { about } => {
+                let load_id = self
+                    .sessions
+                    .get(&session_id)
+                    .map(|session| session.load_id);
+                if about.is_some() && about != load_id {
+                    tracing::debug!(%session_id, "dropping an app stop of media that was replaced");
+                    return;
+                }
                 tracing::debug!(session_id = %session_id, "app requested STOP");
                 self.stop_playback(&session_id, None, 0).await;
             }
@@ -2584,6 +2609,14 @@ impl DeviceHub {
         }
     }
 
+    fn playback_controller(&self, session_id: &str, load_id: u64) -> Arc<dyn PlaybackController> {
+        Arc::new(HubPlaybackController {
+            tx: self.self_tx.clone(),
+            session_id: session_id.to_string(),
+            load_id,
+        })
+    }
+
     /// Build a per-callback app context whose custom-message sender writes to
     /// the bound sender (if any) or broadcasts to the transport's subscribers.
     fn callback_context(
@@ -2591,18 +2624,15 @@ impl DeviceHub {
         session: &Session,
         bound: Option<(ConnectionHandle, String)>,
     ) -> AppContext {
+        let controller = self.playback_controller(&session.ctx.session_id, session.load_id);
         session
             .ctx
             .clone()
+            .with_playback_controller(controller)
             .with_sender(Arc::new(HubSender {
                 transport_id: session.ctx.transport_id.clone(),
                 bound,
                 subscribers: session.subscribers.subscribe(),
-            }))
-            .with_playback_controller(Arc::new(HubPlaybackController {
-                tx: self.self_tx.clone(),
-                session_id: session.ctx.session_id.clone(),
-                load_id: session.load_id,
             }))
     }
 
@@ -2861,6 +2891,7 @@ fn playback_state(coordinator: &Coordinator) -> PlaybackState {
         duration: coordinator.current_media.as_ref().and_then(|m| m.duration),
         idle_reason: coordinator.idle_reason,
         playback_rate: coordinator.effective_playback_rate(),
+        media_dropped: false,
     }
 }
 
