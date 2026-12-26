@@ -453,7 +453,7 @@ impl AppSession for YouTubeSession {
             // The remote control treats this as a stop of whatever is selected.
             state.content_id = None;
         }
-        if !self.playback_tx.send(&mut state) {
+        if !self.playback_tx.send(&state) {
             return;
         }
         if let Some(target) = self.sponsorblock.skip_target(&state).await {
@@ -979,13 +979,21 @@ async fn run_commands(
 
         let load = match command {
             LoungeCommand::Play | LoungeCommand::Pause | LoungeCommand::Seek(_) => {
-                // The Cast LOAD of the current video may still resolve.
+                // Serialize with `resolve_media` between `take_start` and `expect_start`
+                // so a seek cannot miss registering on `handover.next`.
+                let selection_guard = selection_lock.lock().await;
                 let resolving = sender_load.send_if_modified(|latest| {
                     latest
                         .as_mut()
                         .filter(|latest| Some(latest.load) == selected_load)
                         .is_some_and(|latest| latest.start.change(&command))
                 });
+                if !resolving {
+                    if let LoungeCommand::Seek(position) = command {
+                        playback_tx.expect_seek(position);
+                    }
+                }
+                drop(selection_guard);
                 match command {
                     _ if resolving => {}
                     LoungeCommand::Play => playback.play().await,
@@ -2297,8 +2305,8 @@ mod tests {
         let media = media.unwrap();
         assert_eq!((media.start_time, media.autoplay), (60.0, false));
         // The hub has not started it yet.
-        let mut replaced = report_at(PlayerState::Playing, 5.0);
-        assert!(!session.playback_tx.send(&mut replaced));
+        let replaced = report_at(PlayerState::Playing, 5.0);
+        assert!(!session.playback_tx.send(&replaced));
         assert!(playback.operations.lock().unwrap().is_empty());
 
         // Once it resolved, commands go to the player again.
@@ -2330,8 +2338,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             // The hub has not started the selection yet.
-            let mut replaced = report_at(PlayerState::Playing, 5.0);
-            assert!(!session.playback_tx.send(&mut replaced));
+            let replaced = report_at(PlayerState::Playing, 5.0);
+            assert!(!session.playback_tx.send(&replaced));
             // The Cast LOAD's own resolve has long finished by then.
             tokio::time::sleep(Duration::from_secs(1)).await;
         };
@@ -2404,7 +2412,7 @@ mod tests {
             .sponsorblock
             .activate_for_test("dQw4w9WgXcQ", &[(0.0, 8.0)])
             .await;
-        session.playback_tx.send(&mut report_at(Playing, 100.0));
+        session.playback_tx.send(&report_at(Playing, 100.0));
         playback_rx.try_recv().unwrap();
 
         session.playback_tx.expect_start(0.0);
@@ -2413,10 +2421,6 @@ mod tests {
             (Playing, 101.0, None),
             (Idle, 102.0, None),
             (Buffering, 0.0, Some(0.0)),
-            // The player does not have the new video yet, and the hub repeats
-            // the position it reported.
-            (Buffering, 103.0, Some(0.0)),
-            (Playing, 103.0, Some(0.0)),
             (Playing, 0.4, Some(0.4)),
             // The user seeks to where the old video was.
             (Playing, 102.0, Some(102.0)),
@@ -2431,49 +2435,19 @@ mod tests {
         // The segment at the start was skipped.
         assert_eq!(*playback.operations.lock().unwrap(), ["seek:8"]);
 
-        // The hub can repeat the old duration until the player reports the new
-        // one, which counts even before the video plays.
-        let lasting = |state, position, duration| PlaybackState {
-            duration: Some(duration),
-            ..report_at(state, position)
-        };
-        session
-            .playback_tx
-            .send(&mut lasting(Playing, 102.0, 212.0));
-        playback_rx.try_recv().unwrap();
-        session.playback_tx.expect_start(30.0);
-        for (state, position, duration, expected) in [
-            (Buffering, 30.0, 60.0, 60.0),
-            (Paused, 30.0, 212.0, 60.0),
-            (Paused, 30.0, 61.0, 61.0),
-            (Playing, 30.4, 61.0, 61.0),
-        ] {
-            session
-                .playback_tx
-                .send(&mut lasting(state, position, duration));
-            let Some(PlaybackEvent::Report(sent)) = playback_rx.try_recv() else {
-                panic!("the report at {position} was dropped");
-            };
-            assert_eq!(sent.duration, Some(expected));
-        }
-
-        // Near the start, only a position the new video cannot have reached yet
-        // is the old one's.
-        session.playback_tx.send(&mut report_at(Playing, 4.0));
+        // Once the hub has started it, a seek to where the old video was counts.
+        session.playback_tx.send(&report_at(Playing, 4.0));
         session.playback_tx.expect_start(0.0);
-        for (state, position, current) in [
-            (Buffering, 0.0, true),
-            (Buffering, 4.3, false),
-            (Playing, 4.3, false),
-            (Playing, 0.1, true),
+        for (state, position) in [
+            (Buffering, 0.0),
+            (Buffering, 4.3),
+            (Playing, 4.3),
+            (Playing, 0.1),
         ] {
-            assert_eq!(
-                session.playback_tx.send(&mut report_at(state, position)),
-                current
-            );
+            assert!(session.playback_tx.send(&report_at(state, position)));
         }
         // A pause where the old video was last seen is not lost.
-        session.playback_tx.send(&mut report_at(Playing, 1.6));
+        session.playback_tx.send(&report_at(Playing, 1.6));
         session.playback_tx.expect_start(0.0);
         for (state, position) in [
             (Buffering, 0.0),
@@ -2481,7 +2455,7 @@ mod tests {
             (Playing, 1.0),
             (Paused, 2.0),
         ] {
-            assert!(session.playback_tx.send(&mut report_at(state, position)));
+            assert!(session.playback_tx.send(&report_at(state, position)));
         }
 
         // A load that fails or is stopped is reported without a video.
@@ -2490,8 +2464,8 @@ mod tests {
             content_id: None,
             ..report_at(Idle, 0.0)
         };
-        for mut report in [stopped, report_at(Playing, 103.0)] {
-            assert!(session.playback_tx.send(&mut report));
+        for report in [stopped, report_at(Playing, 103.0)] {
+            assert!(session.playback_tx.send(&report));
         }
     }
 
@@ -2499,7 +2473,7 @@ mod tests {
     async fn a_seek_while_the_hub_prepares_a_video_moves_its_start() {
         use PlayerState::{Buffering, Paused, Playing};
         let (tx, _rx) = playback_channel(8);
-        let send = |state, position| tx.send(&mut report_at(state, position));
+        let send = |state, position| tx.send(&report_at(state, position));
         assert!(send(Playing, 50.0));
         tx.expect_start(0.0);
         assert!(!send(Playing, 50.5), "still about the old video");
@@ -2518,59 +2492,123 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_position_the_player_had_before_a_video_loaded_is_not_its_own() {
+    async fn once_the_hub_starts_a_video_each_position_is_its_own() {
         use PlayerState::{Buffering, Paused, Playing};
-        let (tx, _rx) = playback_channel(8);
-        // Whether a report has its own position. If not, it gets the start's.
-        let send = |state, position| {
-            let mut report = report_at(state, position);
-            let own = tx.send(&mut report);
-            assert!(own || [0.0, 60.0].contains(&report.current_time));
-            own
+        let (tx, mut rx) = playback_channel(8);
+        let mut check = |reports: &[(PlayerState, f64)]| {
+            for &(state, position) in reports {
+                assert!(tx.send(&report_at(state, position)));
+                let expected = PlaybackEvent::Report(report_at(state, position));
+                assert_eq!(rx.try_recv(), Some(expected));
+            }
         };
-        // The browser player reports 0 until a first video that starts midway
-        // has loaded, and the hub repeats that when the remote sends Play.
         tx.expect_start(60.0);
-        assert!(send(Buffering, 60.0));
-        for state in [Buffering, Playing, Paused] {
-            assert!(!send(state, 0.0));
-        }
-        // It is replaced before it plays. A pause near where it was is the next
-        // video's own.
+        check(&[(Buffering, 60.0), (Buffering, 0.0), (Playing, 0.0)]);
+        check(&[(Paused, 0.0)]);
+        // It is replaced before it plays on.
         tx.expect_start(0.0);
-        for (state, position, own) in [
-            (Buffering, 0.0, true),
-            (Buffering, 60.0, false),
-            (Playing, 60.0, false),
-            (Paused, 61.0, true),
-        ] {
-            assert_eq!(send(state, position), own, "{state:?} at {position}");
+        check(&[(Buffering, 0.0), (Buffering, 60.0), (Playing, 60.0)]);
+        check(&[(Paused, 61.0)]);
+        // A seek moves a paused start, first in the hub's report and then in the player.
+        for first in [Paused, Buffering] {
+            tx.expect_start(60.0);
+            check(&[(Buffering, 60.0), (Paused, 60.0), (first, 0.0)]);
+            check(&[(Buffering, 0.0), (Paused, 0.0)]);
         }
-        // Once the player has loaded a video, 0 is where the user went.
+        // The remote can seek to where the replaced video was before the hub
+        // starts the next one.
+        check(&[(Playing, 100.0)]);
         tx.expect_start(60.0);
-        for (state, position, own) in [
-            (Buffering, 60.0, true),
-            (Buffering, 0.0, false),
-            (Paused, 60.0, true),
-            (Paused, 0.0, true),
-            (Buffering, 0.0, true),
-        ] {
-            assert_eq!(send(state, position), own, "{state:?} at {position}");
+        tx.expect_seek(100.0);
+        check(&[(Buffering, 100.0), (Paused, 100.0)]);
+        // The hub may have started it already, near where the replaced one was.
+        check(&[(Playing, 1.0)]);
+        tx.expect_start(0.0);
+        tx.expect_seek(100.0);
+        check(&[(Buffering, 0.0), (Paused, 0.0), (Paused, 100.0)]);
+        // Coalesced `Paused` at start or seek target still exits handover.
+        check(&[(Playing, 100.0)]);
+        tx.expect_start(60.0);
+        check(&[(Paused, 60.0)]);
+        check(&[(Playing, 100.0)]);
+        tx.expect_start(60.0);
+        tx.expect_seek(100.0);
+        tx.expect_seek(101.0);
+        check(&[(Buffering, 100.0), (Paused, 101.0)]);
+    }
+
+    #[tokio::test]
+    async fn a_cast_seek_while_the_player_loads_a_paused_start_is_shown() {
+        use PlayerState::{Buffering, Paused, Playing};
+        let (session, mut playback_rx, ctx) =
+            load_session(Resolver::new(reqwest::Client::new(), Arc::default()));
+        // The second target is near where the replaced video was.
+        for target in [0.0, 98.5] {
+            session.playback_tx.send(&report_at(Playing, 100.0));
+            playback_rx.try_recv().unwrap();
+            session.playback_tx.expect_start(60.0);
+            for (state, position) in [
+                (Buffering, 60.0),
+                // The hub reports the seek, then the player once it has loaded.
+                (Buffering, target),
+                (Paused, target),
+            ] {
+                let report = report_at(state, position);
+                session.on_playback_update(&ctx, report.clone()).await;
+                assert_eq!(playback_rx.try_recv(), Some(PlaybackEvent::Report(report)));
+            }
         }
     }
 
     #[tokio::test]
-    async fn the_replaced_video_can_play_on_unreported_until_the_next_starts() {
-        use PlayerState::{Buffering, Playing};
-        let (tx, _rx) = playback_channel(8);
-        assert!(tx.send(&mut report_at(Playing, 100.0)));
-        // The hub is silent while a Cast LOAD resolves.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        tx.expect_start(0.0);
-        assert!(tx.send(&mut report_at(Buffering, 0.0)));
-        let mut late = report_at(Buffering, 103.4);
-        assert!(!tx.send(&mut late));
-        assert_eq!(late.current_time, 0.0);
+    async fn a_remote_seek_during_a_paused_start_is_shown() {
+        use PlayerState::{Buffering, Paused, Playing};
+        let (playback_tx, mut playback_rx) = playback_channel(16);
+        let playback_tx = Arc::new(playback_tx);
+        let playback = Arc::new(RecordingPlayback::default());
+        let (tx, rx) = mpsc::channel(8);
+        let (_cancel, cancel_rx) = watch::channel(false);
+        tokio::spawn(run_commands(
+            rx,
+            watch::channel(None).1,
+            playback_tx.clone(),
+            Resolver::new(reqwest::Client::new(), Arc::default()),
+            playback.clone(),
+            audio_capabilities(),
+            sender_context(Arc::new(vibecast_sdk::NoopSenderChannel)).settings,
+            SponsorBlock::new(reqwest::Client::new()),
+            SenderLoads::default(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            cancel_rx,
+        ));
+        let mut check = |state, position| {
+            assert!(playback_tx.send(&report_at(state, position)));
+            let expected = PlaybackEvent::Report(report_at(state, position));
+            while playback_rx.try_recv().unwrap() != expected {}
+        };
+        let mut seeks = 0;
+        // 100 is where the replaced video was.
+        for target in [0.0, 100.0] {
+            for hub_started in [false, true] {
+                check(Playing, 100.0);
+                playback_tx.expect_start(60.0);
+                if hub_started {
+                    check(Buffering, 60.0);
+                }
+                tx.send(LoungeCommand::Seek(target)).await.unwrap();
+                seeks += 1;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while playback.operations.lock().unwrap().len() < seeks {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                for state in [Buffering, Paused] {
+                    check(state, target);
+                }
+            }
+        }
     }
 
     fn load_session(
