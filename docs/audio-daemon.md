@@ -9,7 +9,7 @@ The daemon registers each enabled `[[sinks]]` entry through `vibecast_platform::
 | Crate | Responsibility |
 | --- | --- |
 | `vibecast-audio-common` | Shared loopback SSRF-safe reverse proxy (`SsrfSafeProxy`), an HTTP helper that validates each redirect (`send_validated_request`), a check for configured speaker hosts (`validate_target_host`), `GuardedListener`/`GuardedStream`, subprocess proxy-env hygiene, and square cover artwork preparation. |
-| `vibecast-processor-ffmpeg` | Implements `vibecast_sdk::MediaProcessor` (`FfmpegAudioProcessor`). Extracts one `<BaseURL>` audio stream from YouTube inline DASH manifests (the main track first, then a codec the sink supports, then the highest bitrate), remuxes (`-c:a copy`) or transcodes (`libmp3lame` 192 kbps CBR) streams that the sink cannot fetch or play into bounded temporary files, serves `GET`/`HEAD` HTTP `Range` (`200`/`206`/`416`) requests from a LAN-reachable relay (`MediaRelayServer`), and cancels active `ffmpeg` jobs on session stop. |
+| `vibecast-processor-ffmpeg` | Implements `vibecast_sdk::MediaProcessor` (`FfmpegAudioProcessor`). Extracts one `<BaseURL>` audio file from YouTube inline DASH manifests (the main track first, then a codec the sink supports, then the highest bitrate), remuxes (`-c:a copy`) or transcodes (`libmp3lame` 192 kbps CBR) streams that the sink cannot fetch or play into bounded temporary files, serves `GET`/`HEAD` HTTP `Range` (`200`/`206`/`416`) requests from a LAN-reachable relay (`MediaRelayServer`), and cancels active `ffmpeg` jobs on session stop. |
 | `vibecast-sinks-audio` | Audio backends (`SonosSink`, `DlnaSink`, `MpvSink`, `CommandSink`), AirPlay backend (`AirPlaySink` driving `cliairplay` + `ffmpeg` s16le PCM pipe + `DacpServer`), async `SinkDriver` actor (`vibecast_player_api::Player`), and LAN speaker discovery (`discover_sonos`, `discover_dlna`, `discover_airplay`). |
 | `vibecast-audio-daemon` | Host binary assembling `vibecast_platform::run`, `FfmpegAudioProcessor`, configured `[[sinks]]`, signal handling (`SIGINT`/`SIGTERM`, and `SIGHUP` unless ignored, as under `nohup`), and the `discover` CLI subcommand. |
 
@@ -59,11 +59,13 @@ Cast apps often resolve streams that hardware speakers cannot fetch directly (in
 When `[processor].enabled = true`, `FfmpegAudioProcessor::process`:
 
 1. Extracts direct audio streams from inline DASH manifests when present.
-2. Checks whether the sink can play the stream directly. It cannot if it does not support the container, if a speaker that fetches the URL itself would need a loopback address or request headers, or if a DLNA renderer would need HTTPS.
+2. Checks whether the sink can play the stream directly. It cannot if it does not support the container or the codec, or if the stream is a buffered source without a URL. A speaker that fetches the URL itself (Sonos, DLNA) also cannot if the URL comes from an inline manifest, needs request headers or has a loopback address, and a DLNA renderer cannot if it has HTTPS.
 3. Otherwise downloads/remuxes (`-c:a copy`) or transcodes (`libmp3lame` 192 kbps) to a temporary file and rewrites `PlaybackStream` to `MediaRelayServer` over the routed LAN IP (or `[processor].public_host`).
 4. Removes temporary session media immediately when `on_session_stop` fires.
 
-The processor refuses (does not truncate) tracks larger than `max_media_bytes` (default 64 MiB, minimum 1024 bytes), tracks taking longer than `prepare_timeout_secs` (default 90, minimum 5), and live streams the sink cannot play directly.
+The processor refuses (does not cut) a track larger than `max_media_bytes` (default 64 MiB, at least 1024 bytes) after preparation. Its source may be twice as large, and all files together may take eight times as much, or 512 MiB if that is more. `prepare_timeout_secs` (default 90, at least 5) limits the download, and then again the conversion. If a buffered source cannot be prepared, a sink on this host that supports its format gets it unprepared. It refuses any live stream that the sink cannot play directly.
+
+`ffmpeg` gets the URL of a manifest as a loopback proxy URL with a token. Other local users can read it from `/proc`, but not the stream's own URL.
 
 ## Supported Sink Types (`[[sinks]]`)
 
