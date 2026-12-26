@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use reqwest::Url;
 use serde::de::DeserializeOwned;
-use vibecast_sdk::{read_body_bounded, validate_outbound_url, StreamType};
+use vibecast_sdk::{
+    read_body_bounded, validate_outbound_url, StreamType, DASH_CONTENT_TYPE,
+    HLS_LEGACY_CONTENT_TYPE as HLS_CONTENT_TYPE,
+};
 
 use crate::models::{
     LicenseLink, ViaplayAuthorizedPollResponse, ViaplayDeviceAuthResponse, ViaplaySessionResponse,
@@ -52,8 +55,6 @@ const MAX_REDIRECTS: usize = 10;
 const MIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Upper bound on response bodies read from Viaplay.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-const DASH_CONTENT_TYPE: &str = "application/dash+xml";
-const HLS_CONTENT_TYPE: &str = "application/x-mpegURL";
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -107,13 +108,17 @@ impl From<reqwest::Error> for ViaplayError {
     }
 }
 
+fn is_transient_status(status: u16) -> bool {
+    status == 429 || status >= 500
+}
+
 impl ViaplayError {
     /// Whether the same request may well succeed when repeated.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Http(_) | Self::BodyRead | Self::TimedOut => true,
-            Self::HttpStatus(status) => *status == 429 || *status >= 500,
+            Self::HttpStatus(status) => is_transient_status(*status),
             _ => false,
         }
     }
@@ -386,7 +391,7 @@ impl ViaplayApi {
         // the caller falls back to device authorization.
         let resp: ViaplaySessionResponse = if response.status == 200 {
             response.json()?
-        } else if response.status == 429 || response.status >= 500 {
+        } else if is_transient_status(response.status) {
             // An outage or rate limit says nothing about the login.
             return Err(ViaplayError::HttpStatus(response.status));
         } else {

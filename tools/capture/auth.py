@@ -166,7 +166,28 @@ def _read_bounded_response(resp: http.client.HTTPResponse) -> bytes:
     return data
 
 
-class ManifestAuthBundle:
+class _TwoSlotAuthBundle:
+    """Atomically swaps a ``(current, previous)`` identity pair so in-flight connections
+    opened just before a certificate rotation still get their matching signature."""
+
+    def __init__(self, initial: Any) -> None:
+        self._lock = threading.Lock()
+        self._identities: tuple[Any, Any] = (initial, initial)
+
+    def _swap_if_changed(self, candidate: Any, *, key: Callable[[Any], Any]) -> None:
+        with self._lock:
+            current = self._identities[0]
+            if key(candidate) != key(current):
+                self._identities = (candidate, current)
+
+    def _select_for_ctx(
+        self, ssl_ctx: ssl.SSLContext | None, *, ctx_of: Callable[[Any], ssl.SSLContext]
+    ) -> Any:
+        current, previous = self._identities
+        return previous if ctx_of(previous) is ssl_ctx else current
+
+
+class ManifestAuthBundle(_TwoSlotAuthBundle):
     """Device auth from a ``certs.json`` manifest that keeps up with certificate expiry.
 
     ``load`` reads the manifest and returns the certificate bundle to use now.
@@ -177,12 +198,7 @@ class ManifestAuthBundle:
 
     def __init__(self, load: Callable[[], Any]) -> None:
         self._load = load
-        self._lock = threading.Lock()
-        current = self._activate(load())
-        # The certificate in use and the one before it: connections opened just before
-        # a switch still need their own signature. Replace the tuple atomically so
-        # readers need no lock.
-        self._identities = (current, current)
+        super().__init__(self._activate(load()))
         self._loaded_at = time.time()
 
     @staticmethod
@@ -193,20 +209,23 @@ class ManifestAuthBundle:
         """Return the TLS context for a new connection. May read the manifest."""
         with self._lock:
             now = time.time()
-            if abs(now - self._loaded_at) >= self._RELOAD_SECONDS:
+            due = abs(now - self._loaded_at) >= self._RELOAD_SECONDS
+            if due:
                 self._loaded_at = now
-                current = self._identities[0]
-                try:
-                    bundle = self._load()
-                    if bundle.peer_cert_pem() != current[1].peer_cert_pem():
-                        self._identities = (self._activate(bundle), current)
-                except Exception as exc:  # noqa: BLE001 — keep serving the certificate in use
-                    print(
-                        f"warning: could not reload the certificate manifest: {exc}",
-                        file=sys.stderr,
-                        flush=True,
+        if due:
+            try:
+                bundle = self._load()
+                if bundle.peer_cert_pem() != self._identities[0][1].peer_cert_pem():
+                    self._swap_if_changed(
+                        self._activate(bundle), key=lambda entry: entry[1].peer_cert_pem()
                     )
-            return self._identities[0][0]
+            except Exception as exc:  # noqa: BLE001 — keep serving the certificate in use
+                print(
+                    f"warning: could not reload the certificate manifest: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return self._identities[0][0]
 
     def cert_digest_md5(self) -> str:
         return self._identities[0][1].cert_digest_md5()
@@ -215,8 +234,8 @@ class ManifestAuthBundle:
         self, challenge: Any, ssl_ctx: ssl.SSLContext | None, _vc: Any
     ) -> Any:
         """Answer ``challenge`` with the signature for the certificate of ``ssl_ctx``."""
-        (_, bundle), (previous_ctx, previous) = self._identities
-        return (previous if previous_ctx is ssl_ctx else bundle).device_auth_reply(challenge)
+        _, bundle = self._select_for_ctx(ssl_ctx, ctx_of=lambda entry: entry[0])
+        return bundle.device_auth_reply(challenge)
 
 
 class _SignerIdentity(NamedTuple):
@@ -232,7 +251,7 @@ class _SignerIdentity(NamedTuple):
         return hashlib.sha256(self.cert_der).hexdigest()
 
 
-class ExternalAuthBundle:
+class ExternalAuthBundle(_TwoSlotAuthBundle):
     """TLS identity and Cast ``DEVICE_AUTH`` client backed by ``vibecast-signer``."""
 
     # As often as vibecast itself asks its signer.
@@ -255,11 +274,8 @@ class ExternalAuthBundle:
         self._tls_key = tls_key
         self._token_file = token_file
         self._timeout = timeout
-        self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
-        identity = self._fetch_identity_with_retry()
-        # As in ManifestAuthBundle.
-        self._identities = (identity, identity)
+        super().__init__(self._fetch_identity_with_retry())
         self._checked_at = time.time()
 
     @classmethod
@@ -384,19 +400,14 @@ class ExternalAuthBundle:
         # Serialize refreshes so a slow fetch cannot revert a newer rotation.
         with self._refresh_lock:
             identity = self._fetch_identity_with_retry()
-            with self._lock:
-                current = self._identities[0]
-                if (identity.cert_der, identity.key_pem) != (
-                    current.cert_der,
-                    current.key_pem,
-                ):
-                    self._identities = (identity, current)
+            self._swap_if_changed(
+                identity, key=lambda entry: (entry.cert_der, entry.key_pem)
+            )
 
     def sign_challenge(self, challenge_payload: bytes, ssl_ctx: ssl.SSLContext | None) -> bytes:
         """Have ``POST /sign`` answer a Cast ``AuthChallenge`` payload for the certificate
         of ``ssl_ctx``. The signer refuses if that is not its certificate any more."""
-        current, previous = self._identities
-        identity = previous if previous.ssl_ctx is ssl_ctx else current
+        identity = self._select_for_ctx(ssl_ctx, ctx_of=lambda entry: entry.ssl_ctx)
         req_body: dict[str, str] = {
             "challenge_b64": base64.b64encode(challenge_payload).decode("ascii"),
             "expected_tls_cert_sha256": identity.cert_sha256,

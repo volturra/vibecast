@@ -122,6 +122,16 @@ def _zlib_decompress_bounded(
     return b"".join(chunks)[:limit], True
 
 
+def _load_zstd() -> Any:
+    """Return the installed zstd module (``backports.zstd`` or ``zstandard``)."""
+    # mitmproxy brings one of these two, depending on its version.
+    try:
+        import backports.zstd as zstd_mod
+    except ImportError:
+        import zstandard as zstd_mod
+    return zstd_mod
+
+
 def _decompress_single_bounded(raw: bytes, enc: str, limit: int) -> tuple[bytes, bool]:
     """Decompress one content-encoding stage up to ``limit`` bytes."""
     cap = limit + 1
@@ -151,11 +161,8 @@ def _decompress_single_bounded(raw: bytes, enc: str, limit: int) -> tuple[bytes,
         out = b"".join(chunks)
         return out[:limit], len(out) > limit or not dec.is_finished()
     if enc == "zstd":
-        # mitmproxy brings one of these two, depending on its version.
-        try:
-            from backports.zstd import ZstdFile as open_zstd
-        except ImportError:
-            from zstandard import open as open_zstd
+        zstd_mod = _load_zstd()
+        open_zstd = getattr(zstd_mod, "ZstdFile", None) or zstd_mod.open
 
         with open_zstd(io.BytesIO(raw)) as reader:
             out = reader.read(cap)

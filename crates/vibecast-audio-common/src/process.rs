@@ -145,15 +145,26 @@ fn sanitize_stderr_lines(text: &str, drop_last_line: bool) -> String {
     redact_urls(lines.join("\n").trim())
 }
 
-fn redact_urls(text: &str) -> String {
+/// Placeholder substituted for redacted HTTP(S) URLs in subprocess logs and errors.
+pub const REDACTED_URL: &str = "<url>";
+
+/// Replace every `http://` or `https://` URL (case-insensitive) in `text` with [`REDACTED_URL`].
+#[must_use]
+pub fn redact_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.match_indices("http").map(|(at, _)| at).find(|&at| {
-        let url = &rest[at..];
-        url.starts_with("http://") || url.starts_with("https://")
-    }) {
+    let is_scheme = |s: &str| {
+        s.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || s.get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    };
+    while let Some(start) = rest
+        .char_indices()
+        .find_map(|(at, c)| (matches!(c, 'h' | 'H') && is_scheme(&rest[at..])).then_some(at))
+    {
         out.push_str(&rest[..start]);
-        out.push_str("<url>");
+        out.push_str(REDACTED_URL);
         let url = &rest[start..];
         let end = url
             .find(|c: char| c.is_whitespace() || c == '\'')

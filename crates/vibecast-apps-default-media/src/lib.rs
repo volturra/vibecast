@@ -101,20 +101,7 @@ fn infer_mime_from_path(path: &str) -> Option<&'static str> {
         .next()
         .and_then(|file| file.rsplit_once('.'))
         .map(|(_, ext)| ext.to_ascii_lowercase())?;
-    match ext.as_str() {
-        "mp3" => Some("audio/mpeg"),
-        "wav" => Some("audio/wav"),
-        "flac" => Some("audio/flac"),
-        "m4a" => Some("audio/mp4"),
-        "aac" => Some("audio/aac"),
-        "ogg" | "oga" => Some("audio/ogg"),
-        "opus" => Some(OGG_OPUS),
-        "mp4" | "m4v" => Some("video/mp4"),
-        "webm" => Some("video/webm"),
-        "m3u8" => Some("application/vnd.apple.mpegurl"),
-        "mpd" => Some("application/dash+xml"),
-        _ => None,
-    }
+    vibecast_sdk::mime_from_extension(&ext)
 }
 
 #[async_trait]

@@ -530,7 +530,7 @@ class VibecastService:
         websocket.setdefaulttimeout(CONNECT_TIMEOUT_SECONDS)
         while not self._stop_event.is_set():
             ws_url = self._config.ws_url
-            self._ws_endpoint = ws_url.split("/")[2]
+            self._ws_endpoint = urlsplit(ws_url).netloc
             ws = websocket.WebSocketApp(
                 ws_url,
                 on_open=self._on_ws_open,
@@ -1367,15 +1367,12 @@ class VibecastService:
                 ready = False
             if not ready:
                 log("inputstream.adaptive cannot play this stream", xbmc.LOGWARNING)
-            self._command_queue.put(
-                {
-                    "type": INTERNAL_EVENT_TYPE,
-                    "event": "inputstream_checked",
-                    "check": check,
-                    "sessionId": session_id,
-                    "stream": stream,
-                    "ready": ready,
-                }
+            self._enqueue_internal_event(
+                "inputstream_checked",
+                check=check,
+                sessionId=session_id,
+                stream=stream,
+                ready=ready,
             )
 
         threading.Thread(target=run, name="vibecast-inputstream", daemon=True).start()

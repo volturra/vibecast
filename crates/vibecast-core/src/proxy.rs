@@ -132,9 +132,7 @@ impl ManifestRoute {
         if self.kind == ManifestKind::Hls && self.has_credentials() {
             if let Some(master) = proxy_hls_children(&body, route_file, query, |uri| {
                 if let Some(base) = base_url {
-                    if (self.has_credentials() && !same_origin(base, uri))
-                        || is_https_downgrade(base, uri)
-                    {
+                    if !is_safe_followup_url(base, uri, self.has_credentials()) {
                         tracing::warn!(
                             target = %redact_url(uri),
                             "not proxying cross-origin or downgraded HLS child playlist"
@@ -192,18 +190,17 @@ impl ManifestRoute {
     }
 }
 
-fn same_origin(a: &str, b: &str) -> bool {
-    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
-        (Ok(a), Ok(b)) => a.origin() == b.origin(),
-        _ => false,
+/// Whether `to` may receive a follow-up request derived from `from` (rejecting
+/// HTTPS-to-HTTP downgrades and, when `require_same_origin`, cross-origin targets).
+/// Parses each URL once.
+fn is_safe_followup_url(from: &str, to: &str, require_same_origin: bool) -> bool {
+    let (Ok(from), Ok(to)) = (reqwest::Url::parse(from), reqwest::Url::parse(to)) else {
+        return false;
+    };
+    if from.scheme() == "https" && to.scheme() == "http" {
+        return false;
     }
-}
-
-fn is_https_downgrade(from: &str, to: &str) -> bool {
-    match (reqwest::Url::parse(from), reqwest::Url::parse(to)) {
-        (Ok(from), Ok(to)) => from.scheme() == "https" && to.scheme() == "http",
-        _ => false,
-    }
+    !require_same_origin || from.origin() == to.origin()
 }
 
 /// The length of the `http(s)://` prefix of `text`, in any case and with any
@@ -260,9 +257,9 @@ pub(crate) fn redact_urls(text: &str) -> String {
 pub(crate) struct HardenedClients {
     /// For manifests and the media pipeline.
     pub outbound: reqwest::Client,
-    /// For licenses. The app's headers may hold a token, which must not follow a
-    /// redirect to another host.
-    license: reqwest::Client,
+    /// For licenses and credentialed manifest fetches. The app's headers may hold a
+    /// token, which must not follow a redirect to another host.
+    same_origin: reqwest::Client,
 }
 
 pub(crate) fn build_hardened_clients(
@@ -279,8 +276,11 @@ pub(crate) fn build_hardened_clients(
     };
     build(build_hardened_http_client)
         .and_then(|outbound| {
-            let license = build(build_same_host_http_client)?;
-            Ok(HardenedClients { outbound, license })
+            let same_origin = build(build_same_host_http_client)?;
+            Ok(HardenedClients {
+                outbound,
+                same_origin,
+            })
         })
         .inspect_err(|error: &reqwest::Error| {
             tracing::error!(%error, "failed to construct hardened HTTP clients; proxy requests and loads will fail closed");
@@ -456,7 +456,7 @@ impl LicenseHandler for SessionProxy {
             tracing::warn!(reason, route = %redact_url(&upstream_url), "blocked restricted license target");
             return Ok(error_license(502, "license target is not permitted"));
         }
-        let Some(http) = self.http.as_ref().map(|http| http.license.clone()) else {
+        let Some(http) = self.http.as_ref().map(|http| http.same_origin.clone()) else {
             return Ok(error_license(502, "hardened HTTP client unavailable"));
         };
         let system = route.system;
@@ -595,7 +595,7 @@ impl ManifestHandler for SessionProxy {
         }
         let Some(http) = self.http.as_ref().map(|http| {
             if route.has_credentials() {
-                &http.license
+                &http.same_origin
             } else {
                 &http.outbound
             }
@@ -673,9 +673,7 @@ impl ManifestHandler for SessionProxy {
             let mut refresh = route.refresh_url();
             refresh.unanswered = 0;
             if let Some(url) = normalized.refresh_url {
-                if (route.has_credentials() && !same_origin(&final_url, &url))
-                    || is_https_downgrade(&final_url, &url)
-                {
+                if !is_safe_followup_url(&final_url, &url, route.has_credentials()) {
                     tracing::warn!(
                         route = %redact_url(&url),
                         "ignoring cross-origin or downgraded manifest location"

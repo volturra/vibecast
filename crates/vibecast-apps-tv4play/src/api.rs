@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use url::{form_urlencoded, Url};
 use vibecast_sdk::mime_from_url_path;
-use vibecast_sdk::{read_body_bounded, validate_outbound_url};
+use vibecast_sdk::{read_body_bounded, validate_outbound_url, DASH_CONTENT_TYPE};
 
 use crate::models::{Tv4AuthTokenResponse, Tv4GraphqlResponse, Tv4Media, Tv4PlaybackResponse};
 
@@ -20,7 +20,6 @@ const CLIENT_VERSION: &str = "1.24.0";
 const DEFAULT_AUTH_URL: &str = "https://auth.tv4.a2d.tv/v2/auth/token";
 const DEFAULT_GRAPHQL_URL: &str = "https://nordic-gateway.tv4.a2d.tv/graphql";
 const DEFAULT_PLAYBACK_BASE: &str = "https://playback2.a2d.tv";
-const DASH_CONTENT_TYPE: &str = "application/dash+xml";
 
 /// Upper bound on response bodies read from TV4 and Yospace.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;

@@ -130,7 +130,9 @@ pub async fn validate_outbound_dns(parsed: &Url, allow_loopback: bool) -> Result
         })
 }
 
-fn parse_ascii_u64(raw: &str) -> Option<u64> {
+/// Parse a non-empty string of ASCII digits as `u64`.
+#[must_use]
+pub fn parse_ascii_u64(raw: &str) -> Option<u64> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

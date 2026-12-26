@@ -22,7 +22,8 @@ use crate::upnp::{
     parse_protocol_info_mimes, read_upnp_volume, set_upnp_volume, soap_action, start_upnp_polling,
     upnp_load_common, upnp_pause_common, upnp_play_common, upnp_seek_common, upnp_stop_common,
     visit_elements_named, xml_first_text, SoapError, UpnpState, UpnpTransportProfile,
-    CONNECTION_MANAGER_URN, MEDIA_RENDERER_PREFIX, MP3_PROTOCOL_INFO, OTHER_PROTOCOL_INFO,
+    AV_TRANSPORT_URN, CONNECTION_MANAGER_URN, MEDIA_RENDERER_PREFIX, MP3_PROTOCOL_INFO,
+    OTHER_PROTOCOL_INFO, RENDERING_CONTROL_URN,
 };
 
 /// Must stay well below the driver's `VOLUME_READ_TIMEOUT` and `VOLUME_WRITE_TIMEOUT`,
@@ -358,12 +359,24 @@ impl ServiceUrls {
             return false;
         };
         let kind = kind.trim();
-        if kind.starts_with("urn:schemas-upnp-org:service:AVTransport:") {
+        fn urn_prefix(urn: &str) -> &str {
+            urn.rsplit_once(':').map_or(urn, |(prefix, _)| prefix)
+        }
+        if kind
+            .strip_prefix(urn_prefix(AV_TRANSPORT_URN))
+            .is_some_and(|rest| rest.starts_with(':'))
+        {
             self.av_transport.get_or_insert(control);
-        } else if kind.starts_with("urn:schemas-upnp-org:service:RenderingControl:") {
+        } else if kind
+            .strip_prefix(urn_prefix(RENDERING_CONTROL_URN))
+            .is_some_and(|rest| rest.starts_with(':'))
+        {
             self.rendering_control
                 .get_or_insert_with(|| (control, url("SCPDURL")));
-        } else if kind.starts_with("urn:schemas-upnp-org:service:ConnectionManager:") {
+        } else if kind
+            .strip_prefix(urn_prefix(CONNECTION_MANAGER_URN))
+            .is_some_and(|rest| rest.starts_with(':'))
+        {
             self.connection_manager.get_or_insert(control);
         }
         true

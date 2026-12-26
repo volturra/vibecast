@@ -460,19 +460,7 @@ impl AudioDaemonConfig {
 /// secrets: the error's own text shows the source line, and some messages
 /// repeat the value.
 fn describe(err: &toml::de::Error, raw: &str) -> String {
-    let line = err
-        .span()
-        .and_then(|span| raw.get(..span.start))
-        .map_or(0, |before| before.matches('\n').count() + 1);
-    let names_keys_only = ["missing field", "unknown field", "duplicate key"]
-        .iter()
-        .any(|prefix| err.message().starts_with(prefix));
-    match (line, names_keys_only) {
-        (0, true) => err.message().to_string(),
-        (0, false) => "invalid TOML or value".to_string(),
-        (line, true) => format!("line {line}: {}", err.message()),
-        (line, false) => format!("line {line}: invalid TOML or value"),
-    }
+    vibecast_platform::describe_toml_error(err, raw)
 }
 
 fn has_control_chars(s: &str) -> bool {

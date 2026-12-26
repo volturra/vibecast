@@ -48,7 +48,7 @@ const MP3_BITS_PER_SECOND: u64 = 192_000;
 /// A sender that states a longer duration probably uses another unit than seconds.
 const MAX_PLAUSIBLE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 /// Limit for pictures embedded in audio, some of which `ffmpeg` decodes to learn about them.
-const MAX_PICTURE_PIXELS: &str = "25000000";
+use vibecast_audio_common::ARTWORK_MAX_PIXELS as MAX_PICTURE_PIXELS;
 const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
 /// Upper bound on range requests for one relay source download.
 const MAX_RANGE_REQUESTS: usize = 256;
@@ -1104,6 +1104,10 @@ async fn copied_unlisted_codec(path: &Path, capabilities: &PlayerCapabilities) -
     if let Ok(file) = tokio::fs::File::open(path).await {
         let _ = file.take(64 * 1024).read_to_end(&mut start).await;
     }
+    // Only inspect MP4/ISOBMFF files (skip raw AAC, FLAC, Ogg, MP3, WAV, etc.).
+    if start.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
     // The `stsd` box: type, version, number of entries, then the size and type of the first.
     let entry = start.windows(20).find(|bytes| bytes.starts_with(b"stsd"));
     let codec = match entry.map(|entry| &entry[16..]) {
@@ -1299,16 +1303,7 @@ async fn download_validated_audio(
             if starts_like_manifest(buf) {
                 return true;
             }
-            let mut trimmed = buf;
-            loop {
-                trimmed = trimmed.trim_ascii_start();
-                if let Some(rest) = trimmed.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-                    trimmed = rest;
-                } else {
-                    break;
-                }
-            }
-            trimmed
+            vibecast_audio_common::strip_bom_and_ws(buf)
                 .get(..4)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<MPD"))
         };

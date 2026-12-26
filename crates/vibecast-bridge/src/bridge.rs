@@ -1821,6 +1821,12 @@ mod tests {
         let protocol = include_str!("../../../kodi/service.vibecast/protocol.py");
         let limit = vibecast_player_api::protocol::MAX_PLAYER_LABEL_LEN;
         assert!(protocol.contains(&format!("MAX_NAME_BYTES = {limit}\n")));
+        assert!(kodi.contains(&format!(
+            "BRIDGE_PROXY_PATHS = (\"{LICENSE_PATH}/\", \"{MANIFEST_PATH}/\")"
+        )));
+        let hub_rs = include_str!("../../vibecast-core/src/hub.rs");
+        assert!(hub_rs.contains("const VOLUME_EPSILON: f64 = 1e-3;"));
+        assert!(PLAYER_JS.contains("const VOLUME_EPSILON = 0.001;"));
     }
 
     #[tokio::test]

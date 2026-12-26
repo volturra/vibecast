@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue, ACCEPT_ENCODING, LOCATION, RANGE};
 use vibecast_sdk::net::SsrfSafeResolver;
-use vibecast_sdk::{format_url_host, validate_outbound_url, with_missing_query};
+use vibecast_sdk::{format_url_host, parse_ascii_u64, validate_outbound_url, with_missing_query};
 
 use crate::net::is_trusted_parsed_origin;
 
@@ -100,17 +100,20 @@ pub struct ValidatedHttpClient {
     loopback: reqwest::Client,
 }
 
+pub(crate) fn ssrf_client_builder(allow_loopback: bool) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .user_agent(USER_AGENT)
+        .dns_resolver(Arc::new(SsrfSafeResolver { allow_loopback }))
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 impl ValidatedHttpClient {
     /// Build a client. `read_timeout` bounds the wait for response headers and then
     /// for each body read, so it suits long-lived streams.
     pub fn new(read_timeout: Option<Duration>) -> Result<Self, reqwest::Error> {
         let build = |allow_loopback| {
-            let mut builder = reqwest::Client::builder()
-                .no_proxy()
-                .user_agent(USER_AGENT)
-                .dns_resolver(Arc::new(SsrfSafeResolver { allow_loopback }))
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(CONNECT_TIMEOUT);
+            let mut builder = ssrf_client_builder(allow_loopback).connect_timeout(CONNECT_TIMEOUT);
             if let Some(limit) = read_timeout {
                 builder = builder.read_timeout(limit);
             }
@@ -354,13 +357,7 @@ pub fn with_query(mut url: url::Url, extra: &str) -> url::Url {
 /// where `total` is `None` only when the server sends `*`.
 #[must_use]
 pub fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
-    let parse_u64 = |raw: &str| -> Option<u64> {
-        let raw = raw.trim();
-        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        raw.parse().ok()
-    };
+    let parse_u64 = |raw: &str| parse_ascii_u64(raw.trim());
     let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
     let (first, last) = range.split_once('-')?;
     let first = parse_u64(first)?;

@@ -113,8 +113,7 @@ pub struct ApplySettingsMessage {
 
 /// The trimmed value, unless it is blank.
 pub(crate) fn non_empty(value: Option<String>) -> Option<String> {
-    let trimmed = value?.trim().to_string();
-    (!trimmed.is_empty()).then_some(trimmed)
+    vibecast_sdk::non_empty(value.as_deref())
 }
 
 /// A sender-provided playback envelope: the opaque envelope string plus the

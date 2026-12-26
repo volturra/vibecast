@@ -189,15 +189,52 @@ fn starts_with_ascii_ignore_case(value: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+/// Canonical DASH manifest MIME type.
+pub const DASH_CONTENT_TYPE: &str = "application/dash+xml";
+/// Canonical HLS manifest MIME type.
+pub const HLS_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
+/// Legacy HLS manifest MIME type accepted by Cast players and CDNs.
+pub const HLS_LEGACY_CONTENT_TYPE: &str = "application/x-mpegURL";
+/// Canonical MP3 audio MIME type.
+pub const MP3_CONTENT_TYPE: &str = "audio/mpeg";
+
+/// Trim `value` and return it if non-empty.
+#[must_use]
+pub fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Map a lowercase file extension (without leading `.`) to a MIME type.
+#[must_use]
+pub fn mime_from_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "mp3" => Some(MP3_CONTENT_TYPE),
+        "wav" => Some("audio/wav"),
+        "flac" => Some("audio/flac"),
+        "m4a" => Some("audio/mp4"),
+        "aac" => Some("audio/aac"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "opus" => Some("audio/ogg; codecs=opus"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "m3u8" => Some(HLS_CONTENT_TYPE),
+        "mpd" => Some(DASH_CONTENT_TYPE),
+        _ => None,
+    }
+}
+
 /// The MIME type that the path of an absolute URL names by its extension: `.mpd`,
 /// `.m3u8` or `.mp3`. Any other gives `None`.
 #[must_use]
 pub fn mime_from_url_path(url: &str) -> Option<&'static str> {
     let path = reqwest::Url::parse(url).ok()?.path().to_ascii_lowercase();
     match path.rsplit_once('.')?.1 {
-        "mpd" => Some("application/dash+xml"),
-        "m3u8" => Some("application/x-mpegURL"),
-        "mp3" => Some("audio/mpeg"),
+        "mpd" => Some(DASH_CONTENT_TYPE),
+        "m3u8" => Some(HLS_LEGACY_CONTENT_TYPE),
+        "mp3" => Some(MP3_CONTENT_TYPE),
         _ => None,
     }
 }
