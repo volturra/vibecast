@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.4.3](https://github.com/volturra/vibecast/compare/v0.4.2...v0.4.3) (2026-12-26)
+
+
+### Features
+
+* **audible:** add Audible Cast receiver app provider ([#40](https://github.com/volturra/vibecast/issues/40)) ([d85cd59](https://github.com/volturra/vibecast/commit/d85cd59482eb2da0836362ae93eaa70cd240ee28))
+* **capture:** add multi-target capture daemon, CLI, and device bundle export ([#42](https://github.com/volturra/vibecast/issues/42)) ([f6ad6f0](https://github.com/volturra/vibecast/commit/f6ad6f0e9a78ddd195f714c7db00d5a8045af13b))
+
+
+### Bug Fixes
+
+* address high-value hardening follow-ups ([#61](https://github.com/volturra/vibecast/issues/61)) ([8725f20](https://github.com/volturra/vibecast/commit/8725f204cb1de8289aacb7905d10d842c2dcd419))
+* **android,ffi,ci,docs:** harden Android app, FFI facades, CI and docs ([#60](https://github.com/volturra/vibecast/issues/60)) ([b47e6e2](https://github.com/volturra/vibecast/commit/b47e6e266a18460884b84e61a5cdd4fd41bf7fb5))
+* **apps:** harden Viaplay, TV4 Play, Audible and Spotify sessions ([#50](https://github.com/volturra/vibecast/issues/50)) ([c664ac4](https://github.com/volturra/vibecast/commit/c664ac4686acb6bd0cb7a0dd38f5b2a2d9c591b2))
+* **audible:** align Audible receiver with Cast protocol and live capture ([#45](https://github.com/volturra/vibecast/issues/45)) ([1edf198](https://github.com/volturra/vibecast/commit/1edf19846296b709d2b51ca55c6f9282add6b0b4))
+* **audio,sinks:** harden the audio daemon, AirPlay, DLNA, Sonos and command sinks ([#56](https://github.com/volturra/vibecast/issues/56)) ([78c9c3c](https://github.com/volturra/vibecast/commit/78c9c3c5b48cfbc14af36511418ded95b78210c0))
+* **audio:** harden the media proxy, relay and ffmpeg processor ([#58](https://github.com/volturra/vibecast/issues/58)) ([4e642dd](https://github.com/volturra/vibecast/commit/4e642ddefeeab68cc42f54fb328f3d5c53b742e1))
+* **bridge:** harden the player bridge, proxies and browser player ([#52](https://github.com/volturra/vibecast/issues/52)) ([97f9133](https://github.com/volturra/vibecast/commit/97f9133cee884004230a36ae16eb97c63c6b2408))
+* **cast,discovery:** harden CastV2 transport, mDNS discovery and message parsing ([#53](https://github.com/volturra/vibecast/issues/53)) ([ba52b72](https://github.com/volturra/vibecast/commit/ba52b7282f6b85f6959f51638d3b206209fd1c88))
+* **core,youtube:** harden load handling, stream resolver and shutdown ([#49](https://github.com/volturra/vibecast/issues/49)) ([3d481c1](https://github.com/volturra/vibecast/commit/3d481c14b73e85fdc9a3f4b2632b26201070f24a))
+* keep Lounge commands on failed posts and protect the media route ([#44](https://github.com/volturra/vibecast/issues/44)) ([566f6b8](https://github.com/volturra/vibecast/commit/566f6b8b969005798d30d14ecf506fda4edb213d))
+* **kodi,tools:** harden the Kodi add-on and capture tools ([#57](https://github.com/volturra/vibecast/issues/57)) ([4642419](https://github.com/volturra/vibecast/commit/46424199c3881d5deb0196ac682efb585e0119b5))
+* **platform,cli,ffi:** harden player receivers, cert rotation and shutdown ([#55](https://github.com/volturra/vibecast/issues/55)) ([9d6be6c](https://github.com/volturra/vibecast/commit/9d6be6cb9115b8f0273443e444ad2948f5d1f913))
+* **sdk,apps:** harden SDK, settings, media checks, Prime Video and DAZN ([#54](https://github.com/volturra/vibecast/issues/54)) ([ca98ab1](https://github.com/volturra/vibecast/commit/ca98ab142cb6ed31e9c5f273a91ec5bedfba0d66))
+* **signer:** harden key, token and certificate handling ([#48](https://github.com/volturra/vibecast/issues/48)) ([4abb5e8](https://github.com/volturra/vibecast/commit/4abb5e8f1399a266c3da3046454bb64ebab97691))
+* **youtube,bridge:** keep paused-start seeks in sync with remote and player ([#59](https://github.com/volturra/vibecast/issues/59)) ([3cf1204](https://github.com/volturra/vibecast/commit/3cf1204cd57025525b4b22f0b99326b0f8ceb724))
+* **youtube:** harden the Lounge session, queue and SponsorBlock ([#51](https://github.com/volturra/vibecast/issues/51)) ([32fba73](https://github.com/volturra/vibecast/commit/32fba73d21f7d502f7f12df1e9441d98a442bc93))
+* **youtube:** respect paused playbackState, echo expanded playlist, and clean up Lounge parsing ([#46](https://github.com/volturra/vibecast/issues/46)) ([2704c73](https://github.com/volturra/vibecast/commit/2704c733e0969e7ffa07b8afd5b7a3953efa2596))
+* **youtube:** retain playlist ctt across auto-advanced tracks ([#39](https://github.com/volturra/vibecast/issues/39)) ([04af56d](https://github.com/volturra/vibecast/commit/04af56d3b52cda8fa64d2947e05aa5f5a80775ac))
+
+
+### Refactors
+
+* address actionable DRY hardening follow-ups ([#63](https://github.com/volturra/vibecast/issues/63)) ([c06d593](https://github.com/volturra/vibecast/commit/c06d5934b7a7da872e5bf9bd5662d6ef3315148a))
+
 ## [0.4.2](https://github.com/volturra/vibecast/compare/v0.4.1...v0.4.2) (2026-12-21)
 
 
