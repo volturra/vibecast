@@ -1,4 +1,4 @@
-//! Zero-dependency IP classification, loopback checks, URL host formatting, and
+//! Zero-dependency IP classification, loopback checks, URL host and query,
 //! connection eviction, and calendar date helpers shared across vibecast crates.
 
 #![forbid(unsafe_code)]
@@ -131,6 +131,41 @@ fn is_valid_dns_label(label: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
+/// Return `"dash"` or `"hls"` when `content_type` or `path` identifies an
+/// adaptive manifest, matching the proxy's classification rules.
+#[must_use]
+pub fn infer_manifest_token(content_type: Option<&str>, path: &str) -> Option<&'static str> {
+    let lowered_content_type = content_type.unwrap_or("").to_ascii_lowercase();
+    let lowered_path = path.to_ascii_lowercase();
+
+    if lowered_content_type.contains("dash") || lowered_path.ends_with(".mpd") {
+        Some("dash")
+    } else if lowered_content_type.contains("mpegurl") || lowered_path.ends_with(".m3u8") {
+        Some("hls")
+    } else {
+        None
+    }
+}
+
+/// Append the parameters of `query` that `url` does not already carry, so a URL
+/// the CDN tokenized itself keeps its own token.
+#[must_use]
+pub fn with_missing_query(url: &str, query: &str) -> String {
+    let (path, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let present = path.split_once('?').map_or("", |(_, present)| present);
+    let name = |pair: &str| pair.split('=').next().unwrap_or(pair).to_owned();
+    let present: Vec<String> = present.split('&').map(name).collect();
+    let missing: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !present.contains(&name(pair)))
+        .collect();
+    if missing.is_empty() {
+        return url.to_owned();
+    }
+    let separator = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{separator}{}{fragment}", missing.join("&"))
+}
+
 /// Format a host literal for interpolation into `http://{host}:{port}/...`
 /// URLs, bracketing IPv6 addresses when unbracketed. An IPv6 zone id (`%eth0`) is
 /// dropped: it names an interface of this host, and URLs cannot carry it.
@@ -146,24 +181,6 @@ pub fn format_url_host(host: &str) -> String {
     } else {
         host.to_string()
     }
-}
-
-/// Convert days since the Unix epoch (`1970-01-01`) to a proleptic Gregorian
-/// `(year, month, day)` triple using Howard Hinnant's `civil_from_days`
-/// algorithm.
-#[must_use]
-pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days.saturating_add(719_468);
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32; // [1, 12]
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m, d)
 }
 
 /// Connections a listener keeps open at once.
@@ -211,9 +228,39 @@ pub fn admit(open: &[OpenConnection], ip: IpAddr) -> Admission {
     Admission::Replace(victim)
 }
 
+/// Convert days since the Unix epoch (`1970-01-01`) to a proleptic Gregorian
+/// `(year, month, day)` triple using Howard Hinnant's `civil_from_days`
+/// algorithm.
+#[must_use]
+pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32; // [1, 12]
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_goes_before_a_fragment_and_after_an_existing_query() {
+        assert_eq!(
+            with_missing_query("https://c/m.mpd#t=1", "a=b"),
+            "https://c/m.mpd?a=b#t=1"
+        );
+        assert_eq!(
+            with_missing_query("https://c/m.mpd?x=1", "a=b"),
+            "https://c/m.mpd?x=1&a=b"
+        );
+    }
 
     #[test]
     fn loopback_ip_classification() {
@@ -369,16 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn civil_from_days_handles_epoch_leap_days_and_pre_epoch() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
-        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
-        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
-        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
-        assert_eq!(civil_from_days(20_810), (2026, 12, 23));
-    }
-
-    #[test]
     fn a_full_listener_replaces_a_connection_of_the_largest_holder() {
         let [a, b, new]: [IpAddr; 3] =
             ["10.0.0.1", "10.0.0.2", "10.0.0.3"].map(|ip| ip.parse().unwrap());
@@ -398,5 +435,15 @@ mod tests {
         let share = vec![peer(a, true); MAX_CONNECTIONS_PER_IP];
         assert_eq!(admit(&share, a), Admission::Refuse);
         assert_eq!(admit(&share, b), Admission::Accept);
+    }
+
+    #[test]
+    fn civil_from_days_handles_epoch_leap_days_and_pre_epoch() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_810), (2026, 12, 23));
     }
 }

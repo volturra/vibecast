@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use vibecast_sdk::{is_loopback_host_str, read_body_bounded, validate_outbound_url};
 
 use crate::models::{
     MpxLicenseChallenge, MpxLicenseRequest, MpxLicenseResponse, PlaybackResponse, RefreshResponse,
@@ -22,9 +24,11 @@ const PLAYER_ID: &str = "@dazn/peng-html5-core/tv-lite/chromecast";
 /// targeting rules; unknown models get the reduced `tv25f` ladder (720p30).
 const MODEL: &str = "Google TV Streamer";
 const BRAND: &str = "dazn";
+/// Upper bound on the size of a response, which is held in memory.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// A Chromecast (Linux) user agent. DAZN classifies the requesting device from
-/// the User-Agent as well as `Model`: an `Android` user agent (as in the
-/// receiver's default) is served the mobile `mob25f` ladder capped at 720p30,
+/// the User-Agent as well as `Model`: an `Android` user agent (as in
+/// vibecast's shared HTTP client default) is served the mobile `mob25f` ladder capped at 720p30,
 /// while a CrKey Linux one gets the full TV ladder (1080p60 and up).
 ///
 /// Some CDN tokens in the Playback response are bound to this User-Agent, so
@@ -42,9 +46,13 @@ pub enum DaznError {
     /// An upstream request returned a non-success status.
     #[error("DAZN returned HTTP {0}")]
     Status(u16),
-    /// The response lacked a required field.
-    #[error("DAZN response missing {0}")]
+    /// A response or the account's token lacked a required field.
+    #[error("DAZN response or token missing {0}")]
     MissingField(&'static str),
+    /// A response body was too large or could not be read. The reason has no
+    /// URL.
+    #[error("DAZN response body could not be read: {0}")]
+    BodyRead(String),
     /// A response body could not be decoded.
     #[error("DAZN response could not be decoded")]
     Decode,
@@ -57,6 +65,7 @@ impl From<reqwest::Error> for DaznError {
     fn from(error: reqwest::Error) -> Self {
         match error.status() {
             Some(status) => DaznError::Status(status.as_u16()),
+            None if error.is_decode() => DaznError::Decode,
             // Drop the URL: the legacy license URL carries a token.
             None => DaznError::Http(error.without_url()),
         }
@@ -68,8 +77,11 @@ impl DaznError {
     pub fn status(&self) -> Option<u16> {
         match self {
             DaznError::Status(status) => Some(*status),
-            DaznError::Http(error) => error.status().map(|status| status.as_u16()),
-            DaznError::MissingField(_) | DaznError::Decode | DaznError::InvalidUrl => None,
+            DaznError::Http(_)
+            | DaznError::MissingField(_)
+            | DaznError::BodyRead(_)
+            | DaznError::Decode
+            | DaznError::InvalidUrl => None,
         }
     }
 
@@ -85,7 +97,8 @@ impl DaznError {
 pub struct QualityParams {
     /// Sorted, comma-joined subset of `4k,dd,ddp,hdr,hevc,mta`.
     pub capabilities: String,
-    /// `Some("low")` when only low-security Widevine is available.
+    /// `Some("low")` when only low-security Widevine is available and
+    /// the quality is not `Highest`.
     pub drm_security_level: Option<&'static str>,
 }
 
@@ -118,9 +131,11 @@ impl Default for DaznApiConfig {
 }
 
 /// Minimal DAZN API client.
+#[derive(Clone)]
 pub struct DaznApi {
     client: reqwest::Client,
     config: DaznApiConfig,
+    allow_loopback: bool,
 }
 
 impl DaznApi {
@@ -130,6 +145,7 @@ impl DaznApi {
         Self {
             client,
             config: DaznApiConfig::default(),
+            allow_loopback: false,
         }
     }
 
@@ -137,7 +153,11 @@ impl DaznApi {
     #[cfg(test)]
     #[must_use]
     pub fn with_config(client: reqwest::Client, config: DaznApiConfig) -> Self {
-        Self { client, config }
+        Self {
+            client,
+            config,
+            allow_loopback: true,
+        }
     }
 
     /// Resolve an asset into CDN candidates, manifest URLs, and license URLs.
@@ -179,7 +199,7 @@ impl DaznApi {
             builder = builder.header("x-age-verification-pin", pin);
         }
         let response = builder.send().await?.error_for_status()?;
-        Ok(response.json().await?)
+        read_json(response).await
     }
 
     /// Exchange a (possibly near-expiry) access token for a fresh one.
@@ -194,7 +214,7 @@ impl DaznApi {
             .send()
             .await?
             .error_for_status()?;
-        let body: RefreshResponse = response.json().await?;
+        let body: RefreshResponse = read_json(response).await?;
         body.auth_token
             .and_then(|auth| auth.token)
             .filter(|token| !token.is_empty())
@@ -213,7 +233,7 @@ impl DaznApi {
         let mpx = jwt_claim(token, "mpx")
             .and_then(|value| value.as_str().map(str::to_string))
             .ok_or(DaznError::MissingField("mpx"))?;
-        let url = mpx_license_url(license_url, &mpx)?;
+        let url = mpx_license_url(license_url, &mpx, self.allow_loopback)?;
         let body = MpxLicenseRequest {
             get_widevine_license: MpxLicenseChallenge {
                 release_pid,
@@ -227,25 +247,41 @@ impl DaznApi {
             .send()
             .await?
             .error_for_status()?;
-        let body: MpxLicenseResponse = response.json().await?;
+        let body: MpxLicenseResponse = read_json(response).await?;
         STANDARD
             .decode(body.get_widevine_license_response.license)
             .map_err(|_| DaznError::Decode)
     }
 }
 
-/// The MPX JSON endpoint for a `getWidevineLicense` URL, carrying `mpx` as
-/// the `token` query parameter.
-fn mpx_license_url(license_url: &str, mpx: &str) -> Result<reqwest::Url, DaznError> {
-    let mut url = reqwest::Url::parse(license_url).map_err(|_| DaznError::InvalidUrl)?;
+async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, DaznError> {
+    let body = read_body_bounded(response, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(DaznError::BodyRead)?;
+    serde_json::from_slice(&body).map_err(|_| DaznError::Decode)
+}
+
+/// The MPX JSON endpoint for a `getWidevineLicense` URL, carrying `mpx` as the
+/// `token` query parameter. Validates the first-hop URL (honoring
+/// `allow_loopback`) and refuses cleartext HTTP for non-loopback hosts so the
+/// token never leaves this host in the clear.
+fn mpx_license_url(
+    license_url: &str,
+    mpx: &str,
+    allow_loopback: bool,
+) -> Result<reqwest::Url, DaznError> {
+    let mut url =
+        validate_outbound_url(license_url, allow_loopback).map_err(|_| DaznError::InvalidUrl)?;
+    if url.scheme() != "https" && !url.host_str().is_some_and(is_loopback_host_str) {
+        return Err(DaznError::InvalidUrl);
+    }
     let path = url.path().replace("/getWidevineLicense", "");
     url.set_path(&path);
     url.query_pairs_mut().append_pair("token", mpx);
     Ok(url)
 }
 
-/// Decode one claim from a JWT payload without verifying it. The token itself
-/// is never logged.
+/// Decode one claim from a JWT payload without verifying the signature.
 pub fn jwt_claim(token: &str, claim: &str) -> Option<Value> {
     let payload = token.split('.').nth(1)?;
     let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
@@ -253,7 +289,7 @@ pub fn jwt_claim(token: &str, claim: &str) -> Option<Value> {
     value.get(claim).cloned()
 }
 
-/// Whether a JWT expires within `margin_secs` (or has no readable `exp`).
+/// Whether a JWT expires within `margin_secs`; `false` without a readable `exp`.
 pub fn token_expires_within(token: &str, margin_secs: u64) -> bool {
     let Some(exp) = jwt_claim(token, "exp").and_then(|value| value.as_u64()) else {
         return false;
@@ -285,14 +321,34 @@ mod tests {
 
     #[test]
     fn mpx_license_url_appends_an_encoded_token() {
-        let url = mpx_license_url("https://mpx.example/wv/getWidevineLicense", "a&b=c").unwrap();
+        let url =
+            mpx_license_url("https://mpx.example/wv/getWidevineLicense", "a&b=c", false).unwrap();
         assert_eq!(url.as_str(), "https://mpx.example/wv?token=a%26b%3Dc");
-        let url = mpx_license_url("https://mpx.example/getWidevineLicense?form=json", "t").unwrap();
+        let url = mpx_license_url(
+            "https://mpx.example/getWidevineLicense?form=json",
+            "t",
+            false,
+        )
+        .unwrap();
         assert_eq!(url.as_str(), "https://mpx.example/?form=json&token=t");
-        assert!(matches!(
-            mpx_license_url("not a url", "t"),
-            Err(DaznError::InvalidUrl)
-        ));
+        let loopback =
+            mpx_license_url("http://127.0.0.1:8080/wv/getWidevineLicense", "t", true).unwrap();
+        assert_eq!(loopback.as_str(), "http://127.0.0.1:8080/wv?token=t");
+        for rejected in [
+            "not a url",
+            "http://mpx.example/getWidevineLicense",
+            "http://127.0.0.1:8080/wv/getWidevineLicense",
+            "https://169.254.169.254/wv/getWidevineLicense",
+            "https://user:pass@mpx.example/wv/getWidevineLicense",
+        ] {
+            assert!(
+                matches!(
+                    mpx_license_url(rejected, "t", false),
+                    Err(DaznError::InvalidUrl)
+                ),
+                "should reject {rejected}"
+            );
+        }
     }
 
     #[test]

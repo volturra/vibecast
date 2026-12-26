@@ -105,6 +105,12 @@ pub struct PlaybackMediaPayload {
     /// Display subtitle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
+    /// Track artist (music).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    /// Album name (music).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_name: Option<String>,
     /// Poster / artwork images.
     #[serde(default)]
     pub images: Vec<MediaImage>,
@@ -132,6 +138,8 @@ impl Default for PlaybackMediaPayload {
             stream_type: StreamType::default(),
             title: None,
             subtitle: None,
+            artist: None,
+            album_name: None,
             images: Vec::new(),
             duration: None,
             autoplay: true,
@@ -157,6 +165,7 @@ fn empty_object() -> Value {
     rename_all = "lowercase",
     rename_all_fields = "camelCase"
 )]
+#[allow(clippy::large_enum_variant)] // queues of commands are short, so the size doesn't matter
 pub enum PlayerCommand {
     /// Load and prepare media.
     Load {
@@ -327,7 +336,7 @@ fn clean_token_list(list: &mut Vec<String>, err: &'static str) -> Result<(), Inv
         if trimmed.len() > MAX_CAPABILITY_TOKEN_LEN || has_control_chars(trimmed) {
             return Err(InvalidRegistration(err));
         }
-        cleaned.push(trimmed.to_owned());
+        cleaned.push(trimmed.to_ascii_lowercase());
     }
     *list = cleaned;
     Ok(())
@@ -366,6 +375,9 @@ fn normalize_optional_field(
 /// Trim the texts of a [`PlayerRegistration`], drop blank optional ones, and check
 /// the rest: `player_id`, `name` and each DRM `system` must not be blank, no text may
 /// hold a control character, and the `MAX_*` limits of this module apply.
+///
+/// Codec, container, HDR and subtitle tokens become lower case, `h265` becomes
+/// `hevc`, and `avc` becomes `h264`.
 pub fn normalize_and_validate_registration(
     reg: &mut PlayerRegistration,
 ) -> Result<(), InvalidRegistration> {
@@ -401,6 +413,13 @@ pub fn normalize_and_validate_registration(
         return Err(InvalidRegistration("invalid capabilities.frameRates"));
     }
     clean_token_list(&mut reg.capabilities.video_codecs, "invalid videoCodecs")?;
+    for codec in &mut reg.capabilities.video_codecs {
+        match codec.as_str() {
+            "h265" => *codec = "hevc".to_owned(),
+            "avc" => *codec = "h264".to_owned(),
+            _ => {}
+        }
+    }
     clean_token_list(&mut reg.capabilities.audio_codecs, "invalid audioCodecs")?;
     clean_token_list(&mut reg.capabilities.containers, "invalid containers")?;
     clean_token_list(&mut reg.capabilities.hdr_formats, "invalid hdrFormats")?;
@@ -879,6 +898,7 @@ mod tests {
             model: Some("   ".into()),
             capabilities: PlayerCapabilitiesPayload {
                 containers: vec![" mp3 ".into(), "".into(), "flac".into()],
+                video_codecs: vec!["H265".into(), "avc".into(), "av1".into()],
                 ..PlayerCapabilitiesPayload::default()
             },
         };
@@ -887,6 +907,7 @@ mod tests {
         assert_eq!(reg.name, "Kitchen Speaker");
         assert_eq!(reg.model, None);
         assert_eq!(reg.capabilities.containers, ["mp3", "flac"]);
+        assert_eq!(reg.capabilities.video_codecs, ["hevc", "h264", "av1"]);
 
         let mut blank_id = reg.clone();
         blank_id.player_id = "   ".into();

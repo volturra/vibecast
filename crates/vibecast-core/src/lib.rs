@@ -14,6 +14,7 @@ mod coordinator;
 mod hub;
 mod identity;
 mod jobs;
+mod media_urls;
 mod outbox;
 mod pipeline;
 mod proxy;

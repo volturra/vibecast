@@ -15,10 +15,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use url::{form_urlencoded, Url};
 use uuid::Uuid;
-use vibecast_sdk::StreamType;
+use vibecast_sdk::{read_body_bounded, StreamType};
 
 use crate::models::{
-    AuthRegisterResponse, AuthTokenResponse, LiveLinearPlaybackResourcesResponse,
+    non_empty, AuthRegisterResponse, AuthTokenResponse, LiveLinearPlaybackResourcesResponse,
     LivePlaybackResourcesResponse, LivePlaybackUrlsSection, PlayerChromeResourcesResponse,
     PrimeServiceError, RefreshedEnvelopeResponse, SessionizationPayload,
     VodPlaybackResourcesResponse, WidevineLicenseResponse,
@@ -33,12 +33,18 @@ const FIRMWARE_VERSION: &str = "1.56.500000";
 const PLAYER_BUNDLE_VERSION: &str = "ATVGCastReceiver-1.0.7440.0";
 const API_FIRMWARE_VERSION: &str = "1";
 const API_VERSION: &str = "1";
+/// Upper bound on the size of a response, which is held in memory.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const ORIGIN: &str = "https://cloudfront.xp-assets.aiv-cdn.net";
 const REFERER: &str = "https://cloudfront.xp-assets.aiv-cdn.net/";
 
+/// Amazon's receiver pins this tier for live and linear titles on every
+/// device; the player's own limit goes in `displayResolution`, codecs, and HDCP.
+const LIVE_MAX_VIDEO_RESOLUTION: &str = "2160p";
+
 /// Amazon's default "terminator" affinity route for Chrome-class receivers;
 /// the web receiver resolves this from its startup config.
-const DEFAULT_PLAYBACK_BASE_URL: &str = "https://aby4wfamebrp.api.amazonvideo.com";
+pub const DEFAULT_PLAYBACK_BASE_URL: &str = "https://aby4wfamebrp.api.amazonvideo.com";
 
 // Marketplace ids and their auth endpoints, as selected by the receiver.
 pub const MARKETPLACE_DE: &str = "A1PA6795UKMFR9";
@@ -46,7 +52,6 @@ pub const MARKETPLACE_JP: &str = "A1VC38T7YXB528";
 pub const MARKETPLACE_UK: &str = "A1F83G8C2ARO7P";
 pub const MARKETPLACE_US: &str = "ATVPDKIKX0DER";
 pub const MARKETPLACE_ROE_EU: &str = "A3K6Y4MI8GDYMT";
-pub const MARKETPLACE_ROW_EU: &str = "A2MFUE2XK8ZSSY";
 pub const MARKETPLACE_ROW_FE: &str = "A15PK738MTQHSO";
 pub const MARKETPLACE_ROW_NA: &str = "ART4WZ8MWBX2Y";
 const AUTH_US: &str = "https://api.amazon.com";
@@ -63,8 +68,6 @@ pub fn auth_base_url_for(marketplace_id: &str) -> &'static str {
         MARKETPLACE_US | MARKETPLACE_ROW_NA => AUTH_US,
         MARKETPLACE_DE => AUTH_DE,
         MARKETPLACE_JP | MARKETPLACE_ROW_FE => AUTH_JP,
-        MARKETPLACE_UK | MARKETPLACE_ROE_EU | MARKETPLACE_ROW_EU => AUTH_UK,
-        // Unknown marketplaces default to the UK/ROW endpoint.
         _ => AUTH_UK,
     }
 }
@@ -82,10 +85,9 @@ pub fn gasc_enabled(marketplace_id: &str) -> bool {
 /// The Prime pipeline that serves a title. It selects the PRS API, the PRS
 /// request shape, and the Widevine license endpoint, mirroring the receiver's
 /// `selectPrsV2Api`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentKind {
     /// On-demand: `GetVodPlaybackResources`, `/playback/drm-vod/…`.
-    #[default]
     Vod,
     /// Live events: `GetLivePlaybackResources`, `/playback/drm/…`.
     Live,
@@ -96,9 +98,9 @@ pub enum ContentKind {
 
 impl ContentKind {
     /// Classify a load the way the receiver does: a `LINEAR` envelope forces
-    /// the linear pipeline; otherwise the sender's `videoMaterialType`
-    /// decides, with the Cast stream type as a fallback for senders that
-    /// predate `videoMaterialType`.
+    /// the linear pipeline; otherwise a `LiveStreaming` material type or a
+    /// `LIVE` Cast stream type (all that older senders set) selects live, and
+    /// everything else is VOD.
     #[must_use]
     pub fn classify(
         video_material_type: Option<&str>,
@@ -144,99 +146,104 @@ pub struct PrimeApiConfig {
     pub supported_frame_rates: Vec<String>,
 }
 
-impl Default for PrimeApiConfig {
-    fn default() -> Self {
-        Self {
-            auth_base_url: None,
-            playback_base_url: DEFAULT_PLAYBACK_BASE_URL.to_string(),
-            display_width: 1920,
-            display_height: 1080,
-            hdcp_level: "1.4".to_string(),
-            max_video_resolution: "1080p".to_string(),
-            supported_codecs: vec!["H265".to_string(), "H264".to_string()],
-            dynamic_range_formats: vec!["None".to_string()],
-            supported_frame_rates: vec!["Standard".to_string(), "High".to_string()],
-        }
-    }
-}
-
-/// Errors raised while calling Prime APIs.
-#[derive(Debug)]
+/// Errors raised while calling Prime APIs. Their text is logged and returned
+/// to senders, so it never quotes a request URL, a raw response body, or the
+/// free text of a service error.
+#[derive(Debug, thiserror::Error)]
 pub enum PrimeError {
+    #[error("prime register returned no refresh token")]
     NoRefreshToken,
+    #[error("prime token exchange returned no actor token")]
     NoActorToken,
+    #[error("prime playback response had no manifest URLs")]
     NoPlaybackUrls,
+    #[error("prime envelope refresh returned no envelope")]
     NoPlaybackEnvelope,
+    #[error("prime envelope refresh was refused")]
     EnvelopeUnavailable,
+    #[error("prime license response missing license")]
     NoWidevineLicense,
+    #[error("{0}")]
     Http(reqwest::Error),
-    Json(serde_json::Error),
-    HttpStatus {
-        status: u16,
-        message: String,
-    },
+    /// A response body was too large or could not be read. The reason has no
+    /// URL.
+    #[error("Prime response body could not be read: {0}")]
+    BodyRead(String),
+    /// The body did not have the expected shape. The `serde_json` error is
+    /// dropped because it quotes the offending value, which can be a token.
+    #[error("prime response could not be decoded")]
+    Decode,
+    #[error("HTTP {0}")]
+    HttpStatus(u16),
     /// A service-level error carried inside a response body (`globalError`,
-    /// a section `error`, or a 4xx error envelope): the code callers match on,
+    /// a section `error`, or a 4xx/5xx error envelope): the code callers match on,
     /// e.g. `PlaybackEnvelope.WrongApi.UseLiveLinear` or
     /// `PlaybackEnvelope.Expired`.
+    #[error("service error {code}")]
     Service {
+        /// The HTTP status, when the error came in a 4xx/5xx response.
+        status: Option<u16>,
         code: String,
-        message: String,
     },
 }
 
-impl std::fmt::Display for PrimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl PrimeError {
+    /// The pipeline a wrong-pipeline error says serves the title.
+    #[must_use]
+    pub fn demanded_kind(&self) -> Option<ContentKind> {
         match self {
-            Self::NoRefreshToken => write!(f, "prime register returned no refresh token"),
-            Self::NoActorToken => write!(f, "prime token exchange returned no actor token"),
-            Self::NoPlaybackUrls => write!(f, "prime playback response had no manifest URLs"),
-            Self::NoPlaybackEnvelope => write!(f, "prime envelope refresh returned no envelope"),
-            Self::EnvelopeUnavailable => write!(f, "prime envelope refresh was refused"),
-            Self::NoWidevineLicense => write!(f, "prime license response missing license"),
-            Self::Http(error) => write!(f, "{error}"),
-            Self::Json(error) => write!(f, "JSON: {error}"),
-            Self::HttpStatus { status, message } => write!(f, "HTTP {status}: {message}"),
-            Self::Service { code, message } => write!(f, "{code}: {message}"),
+            Self::Service { code, .. } => ContentKind::from_wrong_api_code(code),
+            _ => None,
         }
     }
-}
 
-impl std::error::Error for PrimeError {}
+    /// Whether the service rejected the playback envelope itself.
+    #[must_use]
+    pub fn rejects_envelope(&self) -> bool {
+        matches!(self, Self::Service { code, .. }
+            if code == "PlaybackEnvelope.Expired" || code == "PlaybackEnvelope.Invalid")
+    }
+
+    /// Whether the service rejected the actor access token.
+    #[must_use]
+    pub fn rejects_token(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus(401)
+                | Self::Service {
+                    status: Some(401),
+                    ..
+                }
+        )
+    }
+}
 
 impl From<reqwest::Error> for PrimeError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Http(error)
+        // The URL carries device and title ids.
+        Self::Http(error.without_url())
     }
 }
 
-impl From<serde_json::Error> for PrimeError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Json(error)
+/// The error for a service error object, with code `unknown` if it has none.
+fn service_error(error: &PrimeServiceError) -> PrimeError {
+    PrimeError::Service {
+        status: None,
+        code: error.code.clone().unwrap_or_else(|| "unknown".to_owned()),
     }
 }
 
-/// The PRS error code carried by an error object, if it has one.
-fn service_error(error: &PrimeServiceError) -> Option<PrimeError> {
-    let code = error.code.as_deref().unwrap_or("unknown");
-    Some(PrimeError::Service {
-        code: code.to_owned(),
-        message: error.message.clone().unwrap_or_default(),
-    })
-}
-
-/// Auth token tuple returned by Prime registration/token exchange.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Tokens returned by an actor token exchange or refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrimeAuthTokens {
-    pub account_refresh_token: String,
     pub actor_access_token: String,
     pub actor_refresh_token: Option<String>,
-    /// Seconds until the actor access token expires.
-    pub actor_access_token_expires_in: Option<u64>,
+    /// Epoch milliseconds when the actor access token expires, if reported.
+    pub actor_access_token_expires_at: Option<i64>,
 }
 
 /// Refreshed playback envelope fields for one title.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrimeEnvelopeData {
     pub playback_envelope: String,
     pub correlation_id: Option<String>,
@@ -269,7 +276,7 @@ pub struct PlaybackResourcesParams<'a> {
     pub title_id: &'a str,
     pub playback_envelope: &'a str,
     pub locale: &'a str,
-    /// Stable per-playback session id, sent with live/linear requests.
+    /// Watch session id, sent with live/linear requests.
     pub user_watch_session_id: &'a str,
 }
 
@@ -321,23 +328,19 @@ impl PrimeVideoApi {
             &self
                 .base_query(device_id, marketplace_id, locale)
                 .into_iter()
-                .chain([
-                    ("firmware", API_FIRMWARE_VERSION.to_string()),
-                    ("titleId", title_id.to_string()),
-                    ("nerid", new_nerid()),
-                ])
+                .chain([("titleId", title_id.to_string())])
                 .collect::<Vec<_>>(),
         )
     }
 
-    /// Run Prime's device registration API using a sender-provided link
-    /// code, against the auth endpoint of `marketplace_id`.
+    /// Register the device with a sender-provided link code at the auth
+    /// endpoint of `marketplace_id`, and return the account refresh token.
     pub async fn register_device(
         &self,
         link_code: &str,
         device_id: &str,
         marketplace_id: &str,
-    ) -> Result<PrimeAuthTokens, PrimeError> {
+    ) -> Result<String, PrimeError> {
         let url = format!("{}/auth/register", self.auth_base(marketplace_id));
         let payload = json!({
             "registration_data": {
@@ -358,19 +361,14 @@ impl PrimeVideoApi {
         let register: AuthRegisterResponse = self
             .post_json(&url, &payload, None, "application/json")
             .await?;
-        let refresh_token = register
+        register
             .response
             .and_then(|r| r.success)
             .and_then(|s| s.tokens)
             .and_then(|t| t.bearer)
             .map(|b| b.refresh_token)
             .filter(|token| !token.is_empty())
-            .ok_or(PrimeError::NoRefreshToken)?;
-
-        Ok(PrimeAuthTokens {
-            account_refresh_token: refresh_token,
-            ..PrimeAuthTokens::default()
-        })
+            .ok_or(PrimeError::NoRefreshToken)
     }
 
     /// Exchange an account refresh token for an actor access token.
@@ -391,8 +389,7 @@ impl PrimeVideoApi {
                 "device_type": API_DEVICE_TYPE_ID,
             }],
         });
-        self.actor_tokens(&url, &payload, account_refresh_token)
-            .await
+        self.actor_tokens(&url, &payload).await
     }
 
     /// Refresh an actor access token with its refresh token, as the receiver
@@ -415,8 +412,7 @@ impl PrimeVideoApi {
                 "actor_refresh_token": {"token": actor_refresh_token},
             }],
         });
-        self.actor_tokens(&url, &payload, account_refresh_token)
-            .await
+        self.actor_tokens(&url, &payload).await
     }
 
     /// Refresh a playback envelope using the sender's correlation id.
@@ -434,11 +430,7 @@ impl PrimeVideoApi {
             &self
                 .base_query(device_id, marketplace_id, "")
                 .into_iter()
-                .chain([
-                    ("firmware", API_FIRMWARE_VERSION.to_string()),
-                    ("version", API_VERSION.to_string()),
-                    ("nerid", new_nerid()),
-                ])
+                .chain([("version", API_VERSION.to_string())])
                 .collect::<Vec<_>>(),
         );
         let payload = json!({
@@ -470,9 +462,7 @@ impl PrimeVideoApi {
         Ok(PrimeEnvelopeData {
             playback_envelope,
             correlation_id: experience.correlation_id.clone(),
-            expires_at: experience
-                .expiry_time
-                .map(|secs| now_ms() + (secs * 1000.0) as i64),
+            expires_at: experience.expiry_time.map(expires_at_ms),
         })
     }
 
@@ -499,11 +489,11 @@ impl PrimeVideoApi {
             ),
             ContentKind::Live => (
                 "/playback/prs/GetLivePlaybackResources",
-                self.live_request(title_id, playback_envelope, user_watch_session_id),
+                self.live_request(kind, title_id, playback_envelope, user_watch_session_id),
             ),
             ContentKind::Linear => (
                 "/playback/prs/GetLiveLinearPlaybackResources",
-                self.linear_request(title_id, playback_envelope, user_watch_session_id),
+                self.live_request(kind, title_id, playback_envelope, user_watch_session_id),
             ),
         };
         let url = build_url(
@@ -512,11 +502,7 @@ impl PrimeVideoApi {
             &self
                 .base_query(device_id, marketplace_id, locale)
                 .into_iter()
-                .chain([
-                    ("firmware", API_FIRMWARE_VERSION.to_string()),
-                    ("titleId", title_id.to_string()),
-                    ("nerid", new_nerid()),
-                ])
+                .chain([("titleId", title_id.to_string())])
                 .collect::<Vec<_>>(),
         );
 
@@ -568,9 +554,7 @@ impl PrimeVideoApi {
                 .chain([
                     ("desiredResources", "catalogMetadataV2".to_string()),
                     ("entityId", title_id.to_string()),
-                    ("firmware", API_FIRMWARE_VERSION.to_string()),
                     ("widgetScheme", "pvplayer-web-v2".to_string()),
-                    ("nerid", new_nerid()),
                 ])
                 .collect::<Vec<_>>(),
         );
@@ -620,6 +604,9 @@ impl PrimeVideoApi {
         let parsed: WidevineLicenseResponse = self
             .post_json(&url, &payload, Some(params.token), "text/plain")
             .await?;
+        if let Some(error) = parsed.global_error.as_ref().map(service_error) {
+            return Err(error);
+        }
         let license = parsed
             .widevine_license
             .map(|payload| payload.license)
@@ -651,7 +638,7 @@ impl PrimeVideoApi {
     }
 
     /// The receiver identity query for segment requests, appended by the
-    /// player bridge to every media URL a proxied manifest references.
+    /// manifest proxy to every media URL a manifest references.
     #[must_use]
     pub fn segment_query(&self) -> String {
         form_urlencoded::Serializer::new(String::new())
@@ -678,6 +665,8 @@ impl PrimeVideoApi {
             ("deviceTypeID", API_DEVICE_TYPE_ID.to_string()),
             ("gascEnabled", gasc_enabled(marketplace_id).to_string()),
             ("marketplaceID", marketplace_id.to_string()),
+            ("firmware", API_FIRMWARE_VERSION.to_string()),
+            ("nerid", new_nerid()),
         ];
         if !locale.is_empty() {
             query.push(("uxLocale", locale.to_string()));
@@ -689,7 +678,6 @@ impl PrimeVideoApi {
         &self,
         url: &str,
         payload: &Value,
-        account_refresh_token: &str,
     ) -> Result<PrimeAuthTokens, PrimeError> {
         let tokens: AuthTokenResponse = self
             .post_json(url, payload, None, "application/json")
@@ -708,10 +696,9 @@ impl PrimeVideoApi {
             .and_then(|t| non_empty(Some(t.token)));
 
         Ok(PrimeAuthTokens {
-            account_refresh_token: account_refresh_token.to_string(),
             actor_access_token,
             actor_refresh_token,
-            actor_access_token_expires_in: access.expires_in,
+            actor_access_token_expires_at: access.expires_in.map(|secs| expires_at_ms(secs as f64)),
         })
     }
 
@@ -735,52 +722,34 @@ impl PrimeVideoApi {
         })
     }
 
+    /// The request of both live pipelines.
     fn live_request(
         &self,
+        kind: ContentKind,
         title_id: &str,
         playback_envelope: &str,
         user_watch_session_id: &str,
     ) -> Value {
+        let mut device = json!({
+            "firmwareVersion": FIRMWARE_VERSION,
+            "hdcpLevel": self.config.hdcp_level,
+            "playableLiveManifestTypes": playable_live_manifest_types(),
+            "maxVideoResolution": LIVE_MAX_VIDEO_RESOLUTION,
+            "operatingSystem": "Android",
+            "supportedStreamingTechnologies": ["DASH"],
+            "streamingTechnologies": {"DASH": self.dash_capabilities(false)},
+        });
+        let section = if kind == ContentKind::Linear {
+            "liveLinearPlaybackUrlsRequest"
+        } else {
+            device["liveManifestTypes"] = json!(["Live"]);
+            "livePlaybackUrlsRequest"
+        };
         json!({
             "globalParameters": self.global_parameters(playback_envelope, Some(user_watch_session_id)),
             "playbackDataRequest": {},
-            "livePlaybackUrlsRequest": {
-                "device": {
-                    "firmwareVersion": FIRMWARE_VERSION,
-                    "hdcpLevel": self.config.hdcp_level,
-                    "liveManifestTypes": ["Live"],
-                    "playableLiveManifestTypes": playable_live_manifest_types(),
-                    "maxVideoResolution": "2160p",
-                    "operatingSystem": "Android",
-                    "supportedStreamingTechnologies": ["DASH"],
-                    "streamingTechnologies": {"DASH": self.dash_capabilities(false)},
-                },
-                "ads": minimal_ads(),
-                "playbackCustomizations": {},
-                "playbackSettingsRequest": self.playback_settings(title_id),
-            },
-        })
-    }
-
-    fn linear_request(
-        &self,
-        title_id: &str,
-        playback_envelope: &str,
-        user_watch_session_id: &str,
-    ) -> Value {
-        json!({
-            "globalParameters": self.global_parameters(playback_envelope, Some(user_watch_session_id)),
-            "playbackDataRequest": {},
-            "liveLinearPlaybackUrlsRequest": {
-                "device": {
-                    "firmwareVersion": FIRMWARE_VERSION,
-                    "hdcpLevel": self.config.hdcp_level,
-                    "playableLiveManifestTypes": playable_live_manifest_types(),
-                    "maxVideoResolution": "2160p",
-                    "operatingSystem": "Android",
-                    "supportedStreamingTechnologies": ["DASH"],
-                    "streamingTechnologies": {"DASH": self.dash_capabilities(false)},
-                },
+            section: {
+                "device": device,
                 "ads": minimal_ads(),
                 "playbackCustomizations": {},
                 "playbackSettingsRequest": self.playback_settings(title_id),
@@ -823,8 +792,8 @@ impl PrimeVideoApi {
     }
 
     /// DASH capabilities for the streaming-technology block of a device
-    /// descriptor. VOD additionally pins the manifest representations that
-    /// put subtitles and trickplay in the manifest.
+    /// descriptor. VOD additionally allows subtitles as separate streams in
+    /// the manifest and declares that trickplay is not in it.
     fn dash_capabilities(&self, vod: bool) -> Value {
         let mut value = json!({
             "bitrateAdaptations": ["CBR", "CVBR"],
@@ -896,12 +865,7 @@ impl PrimeVideoApi {
         T: DeserializeOwned,
     {
         let builder = self.headers(self.client.post(url), token, Some(content_type));
-        let builder = if content_type == "application/json" {
-            builder.json(payload)
-        } else {
-            builder.body(serde_json::to_string(payload)?)
-        };
-        let response = builder.send().await?;
+        let response = builder.body(payload.to_string()).send().await?;
         parse_json(response).await
     }
 
@@ -957,18 +921,22 @@ fn device_query_params() -> [(&'static str, &'static str); 3] {
     ]
 }
 
+/// An error of the whole response comes before one of its URLs section.
+fn check_errors(
+    global: Option<&PrimeServiceError>,
+    section: Option<&PrimeServiceError>,
+) -> Result<(), PrimeError> {
+    match global.or(section) {
+        Some(error) => Err(service_error(error)),
+        None => Ok(()),
+    }
+}
+
 fn vod_resources(
     response: VodPlaybackResourcesResponse,
 ) -> Result<PrimePlaybackResources, PrimeError> {
-    if let Some(error) = response.global_error.as_ref().and_then(service_error) {
-        return Err(error);
-    }
-    let section = response
-        .vod_playback_urls
-        .ok_or(PrimeError::NoPlaybackUrls)?;
-    if let Some(error) = section.error.as_ref().and_then(service_error) {
-        return Err(error);
-    }
+    let section = response.vod_playback_urls.unwrap_or_default();
+    check_errors(response.global_error.as_ref(), section.error.as_ref())?;
     let playback_urls = section
         .result
         .and_then(|result| result.playback_urls)
@@ -988,15 +956,10 @@ fn live_resources(
     section: Option<&LivePlaybackUrlsSection>,
     sessionization: Option<&SessionizationPayload>,
 ) -> Result<PrimePlaybackResources, PrimeError> {
-    if let Some(error) = global_error.and_then(service_error) {
-        return Err(error);
-    }
-    if let Some(error) = section
-        .and_then(|section| section.error.as_ref())
-        .and_then(service_error)
-    {
-        return Err(error);
-    }
+    check_errors(
+        global_error,
+        section.and_then(|section| section.error.as_ref()),
+    )?;
     let result = section
         .and_then(|section| section.result.as_ref())
         .ok_or(PrimeError::NoPlaybackUrls)?;
@@ -1005,12 +968,9 @@ fn live_resources(
         .iter()
         .filter_map(|url_set| {
             let url = url_set.urls.as_ref()?.manifest.as_ref()?.url.clone()?;
-            if url.is_empty() {
-                return None;
-            }
             Some(crate::models::PlaybackUrlSetPayload {
                 url_set_id: url_set.url_set_id.clone(),
-                url,
+                url: Some(url),
             })
         })
         .collect();
@@ -1030,42 +990,35 @@ where
     T: DeserializeOwned,
 {
     let status = response.status();
-    let text = response.text().await?;
+    let body = read_body_bounded(response, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(PrimeError::BodyRead)?;
     if status.as_u16() >= 400 {
-        if let Some(error) = service_error_from_body(&text) {
-            return Err(error);
-        }
-        return Err(PrimeError::HttpStatus {
-            status: status.as_u16(),
-            message: preview(&text),
-        });
+        let status = status.as_u16();
+        return Err(
+            service_error_from_body(status, &body).unwrap_or(PrimeError::HttpStatus(status))
+        );
     }
-    serde_json::from_str(&text).map_err(PrimeError::Json)
+    serde_json::from_slice(&body).map_err(|_| PrimeError::Decode)
 }
 
-/// Extract a service error from a non-2xx body, trying the shapes Prime's
-/// APIs use: `{"error": {…}}`, `{"globalError": {…}}`, and the CDP envelope
-/// `{"message": {"statusCode": "ERROR", "body": {…}}}`.
-fn service_error_from_body(text: &str) -> Option<PrimeError> {
-    let value: Value = serde_json::from_str(text).ok()?;
+/// Extract a service error from the body of a 4xx or 5xx response, trying the
+/// shapes Prime's APIs use: `{"error": {…}}`, `{"globalError": {…}}`, and the
+/// CDP envelope `{"message": {"statusCode": "ERROR", "body": {…}}}`.
+fn service_error_from_body(status: u16, body: &[u8]) -> Option<PrimeError> {
+    let value: Value = serde_json::from_slice(body).ok()?;
     let error_at = |value: &Value| -> Option<PrimeError> {
         let code = value.get("code")?.as_str()?;
-        let message = value
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         Some(PrimeError::Service {
+            status: Some(status),
             code: code.to_owned(),
-            message: message.to_owned(),
         })
     };
-    error_at(value.get("error")?)
+    value
+        .get("error")
+        .and_then(error_at)
         .or_else(|| error_at(value.get("globalError")?))
         .or_else(|| error_at(value.get("message")?.get("body")?))
-}
-
-fn preview(text: &str) -> String {
-    text.replace('\n', " ").chars().take(300).collect()
 }
 
 fn build_url(base: &str, path: &str, query: &[(&str, String)]) -> String {
@@ -1087,17 +1040,17 @@ fn new_nerid() -> String {
     format!("vibecast{}", &uuid[..16])
 }
 
+/// The epoch milliseconds `secs` seconds from now, saturating.
+fn expires_at_ms(secs: f64) -> i64 {
+    now_ms().saturating_add((secs * 1000.0) as i64)
+}
+
 /// Current wall-clock time in epoch milliseconds.
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or_default()
-}
-
-fn non_empty(value: Option<String>) -> Option<String> {
-    let trimmed = value?.trim().to_string();
-    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn decode_b64(value: &str) -> Result<Vec<u8>, base64::DecodeError> {

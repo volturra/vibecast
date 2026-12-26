@@ -12,6 +12,7 @@ use crate::queue::{Enqueue, Queue};
 /// only sessions started and stopped during the stall can add up to this.
 const MAX_QUEUED_PLAYER_COMMANDS: usize = 256;
 
+#[allow(clippy::large_enum_variant)] // nearly every entry is a command
 enum Outgoing {
     Command(PlayerCommand),
     /// Acknowledge once every earlier command has been sent.
@@ -133,6 +134,32 @@ mod tests {
             });
         }
         assert_eq!(waiting(&outbox), ["seek:a", "play:a"]);
+    }
+
+    #[test]
+    fn a_waiting_rate_and_title_are_replaced_and_do_not_outlive_their_media() {
+        let outbox = PlayerOutbox::default();
+        let send_both = || {
+            outbox.send(PlayerCommand::PlaybackRate {
+                session_id: "a".into(),
+                rate: 1.5,
+            });
+            outbox.send(PlayerCommand::UpdateTitle {
+                session_id: "a".into(),
+                title: "Chapter".into(),
+            });
+        };
+        send_both();
+        send_both();
+        assert_eq!(waiting(&outbox), ["playbackrate:a", "updatetitle:a"]);
+
+        send_both();
+        outbox.send(PlayerCommand::Load {
+            session_id: "a".into(),
+            load_id: 1,
+            media: Default::default(),
+        });
+        assert_eq!(waiting(&outbox), ["load:a"]);
     }
 
     #[test]

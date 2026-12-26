@@ -46,6 +46,8 @@ pub struct DlnaSink {
     http: reqwest::Client,
     cmd_lock: AsyncMutex<()>,
     endpoints: AsyncMutex<Option<DlnaEndpoints>>,
+    /// MIME types the renderer listed at registration.
+    listed: Mutex<BTreeSet<String>>,
     state: Arc<Mutex<UpnpState>>,
     poll_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -85,13 +87,15 @@ impl DlnaSink {
             http,
             cmd_lock: AsyncMutex::new(()),
             endpoints: AsyncMutex::new(None),
+            listed: Mutex::default(),
             state: Arc::new(Mutex::new(UpnpState::default())),
             poll_task: Mutex::new(None),
         })
     }
 
     /// Build a [`PlayerRegistration`] payload from the renderer's `GetProtocolInfo`
-    /// supported containers (falling back to conservative defaults if unreachable).
+    /// supported containers (falling back to conservative defaults if unreachable or
+    /// if it lists no audio type we know).
     pub async fn registration(
         &self,
         player_id: impl Into<String>,
@@ -100,18 +104,32 @@ impl DlnaSink {
     ) -> PlayerRegistration {
         let mimes = self.probe_sink_mimes().await;
         let mut containers = BTreeSet::new();
-        for mime in &mimes {
+        // `video/mp4` support says nothing about audio-only MP4.
+        for mime in mimes
+            .iter()
+            .filter(|mime| !vibecast_sdk::is_video_mime(mime))
+        {
             if let Some(token) = vibecast_sdk::infer_container(mime) {
-                if matches!(token, "mp3" | "mp4" | "flac" | "wav" | "ogg") {
+                if matches!(token, "mp3" | "mp4" | "aac" | "flac" | "wav" | "ogg") {
                     containers.insert(token.to_string());
                 }
             }
         }
         if containers.is_empty() {
-            for fallback in ["mp3", "mp4", "flac", "wav"] {
+            for fallback in ["mp3", "mp4", "aac", "flac", "wav"] {
                 containers.insert(fallback.to_string());
             }
         }
+        let mut audio_codecs: Vec<String> = ["flac", "mp3", "aac", "wav", "vorbis"]
+            .map(Into::into)
+            .into();
+        if mimes.contains("audio/opus") {
+            audio_codecs.push("opus".into());
+            if !mimes.contains("audio/ogg") && !mimes.contains("application/ogg") {
+                audio_codecs.retain(|codec| codec != "vorbis");
+            }
+        }
+        *self.listed.lock().unwrap() = mimes;
         PlayerRegistration {
             player_id: player_id.into(),
             name: name.into(),
@@ -119,13 +137,7 @@ impl DlnaSink {
             model: model.or_else(|| Some("DLNA Renderer".into())),
             capabilities: PlayerCapabilitiesPayload {
                 platform: Some("dlna".into()),
-                audio_codecs: vec![
-                    "flac".into(),
-                    "mp3".into(),
-                    "aac".into(),
-                    "wav".into(),
-                    "vorbis".into(),
-                ],
+                audio_codecs,
                 containers: containers.into_iter().collect(),
                 ..PlayerCapabilitiesPayload::default()
             },
@@ -186,6 +198,29 @@ impl DlnaSink {
         *guard = Some(parsed.clone());
         Ok(parsed)
     }
+}
+
+/// The name the renderer `listed` for the format of `content_type`, or
+/// `content_type` itself if it listed none. A renderer may refuse an alias it did
+/// not list.
+fn listed_type(content_type: &str, listed: &BTreeSet<String>) -> String {
+    let base = vibecast_sdk::base_mime(content_type).to_ascii_lowercase();
+    let container = vibecast_sdk::infer_container(&base);
+    if container.is_none() || listed.contains(&base) {
+        return content_type.to_string();
+    }
+    let is_opus = vibecast_sdk::is_opus_mime(content_type);
+    if is_opus && container == Some("ogg") && listed.contains("audio/opus") {
+        return "audio/opus".to_string();
+    }
+    let mut same_format = listed.iter().filter(|mime| {
+        vibecast_sdk::infer_container(mime) == container
+            && !vibecast_sdk::is_video_mime(mime)
+            && (is_opus || *mime != "audio/opus")
+    });
+    same_format
+        .next()
+        .map_or_else(|| content_type.to_string(), Clone::clone)
 }
 
 fn validate_same_origin_control_url(
@@ -302,7 +337,8 @@ impl AudioBackend for DlnaSink {
         cancel_upnp_polling(&self.poll_task).await;
 
         let ep = self.resolve_endpoints().await?;
-        let mime = vibecast_sdk::base_mime(content_type);
+        let content_type = listed_type(content_type, &self.listed.lock().unwrap());
+        let mime = vibecast_sdk::base_mime(&content_type);
         let dlna_extra = if mime.eq_ignore_ascii_case("audio/mpeg") {
             "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
         } else {
@@ -312,7 +348,7 @@ impl AudioBackend for DlnaSink {
             &self.http,
             &ep.av_transport,
             &valid_url,
-            content_type,
+            &content_type,
             autoplay,
             start_time,
             metadata,
@@ -407,7 +443,7 @@ mod tests {
             }
             if action.contains("#GetProtocolInfo") {
                 ResponseTemplate::new(200).set_body_string(
-                    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetProtocolInfoResponse xmlns:u="urn:schemas-upnp-org:service:ConnectionManager:1"><Source/><Sink>http-get:*:audio/flac:*,http-get:*:audio/mpeg:*,http-get:*:audio/m4a:*,http-get:*:audio/opus:*</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>"#,
+                    r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetProtocolInfoResponse xmlns:u="urn:schemas-upnp-org:service:ConnectionManager:1"><Source/><Sink>http-get:*:audio/flac:*,http-get:*:audio/mpeg:*,http-get:*:video/mp4:*,http-get:*:audio/opus:*</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>"#,
                 )
             } else if action.contains("#GetTransportInfo") {
                 ResponseTemplate::new(200).set_body_string(
@@ -420,6 +456,40 @@ mod tests {
             } else {
                 ResponseTemplate::new(200).set_body_string("<ok/>")
             }
+        }
+    }
+
+    #[test]
+    fn an_alias_is_announced_under_the_name_the_renderer_listed() {
+        let listed = |mimes: &[&str]| mimes.iter().map(|mime| mime.to_string()).collect();
+        for (given, list, announced) in [
+            ("audio/mp3", ["audio/mpeg", "audio/x-flac"], "audio/mpeg"),
+            ("audio/flac", ["audio/mpeg", "audio/x-flac"], "audio/x-flac"),
+            (
+                "audio/x-flac",
+                ["audio/flac", "audio/x-flac"],
+                "audio/x-flac",
+            ),
+            (
+                "audio/ogg; codecs=opus",
+                ["audio/mpeg", "audio/opus"],
+                "audio/opus",
+            ),
+            (
+                "audio/ogg; codecs=opus",
+                ["application/ogg", "audio/opus"],
+                "audio/opus",
+            ),
+            ("audio/ogg", ["audio/mpeg", "audio/opus"], "audio/ogg"),
+            ("audio/mp4", ["audio/mpeg", "video/mp4"], "audio/mp4"),
+            (
+                "audio/aacp",
+                ["audio/mpeg", "audio/vnd.dlna.adts"],
+                "audio/vnd.dlna.adts",
+            ),
+            ("", ["audio/mpeg", "audio/x-flac"], ""),
+        ] {
+            assert_eq!(listed_type(given, &listed(&list)), announced, "{given}");
         }
     }
 
@@ -502,8 +572,21 @@ mod tests {
             .await;
         assert!(reg.capabilities.containers.contains(&"flac".to_string()));
         assert!(reg.capabilities.containers.contains(&"mp3".to_string()));
-        assert!(reg.capabilities.containers.contains(&"mp4".to_string()));
         assert!(reg.capabilities.containers.contains(&"ogg".to_string()));
+        assert!(reg.capabilities.audio_codecs.contains(&"opus".to_string()));
+        // It lists no other Ogg type.
+        assert!(!reg
+            .capabilities
+            .audio_codecs
+            .contains(&"vorbis".to_string()));
+        // It lists only `video/mp4`.
+        assert!(!reg.capabilities.containers.contains(&"mp4".to_string()));
+
+        // An unreachable renderer is still offered raw AAC directly.
+        let unreachable =
+            DlnaSink::with_allow_loopback(format!("{}/missing.xml", server.uri()), true).unwrap();
+        let reg = unreachable.registration("dlna-2", "Bedroom", None).await;
+        assert!(reg.capabilities.containers.contains(&"aac".to_string()));
 
         sink.load(
             "http://192.168.1.10:8080/song.mp3",
@@ -515,6 +598,24 @@ mod tests {
         )
         .await
         .unwrap();
+        // It lists `audio/flac`.
+        sink.load(
+            "http://192.168.1.10:8080/song.flac",
+            "audio/x-flac",
+            &HashMap::new(),
+            true,
+            0.0,
+            SinkMetadata::default(),
+        )
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let bodies: String = requests
+            .iter()
+            .map(|request| String::from_utf8_lossy(&request.body))
+            .collect();
+        assert!(bodies.contains("http-get:*:audio/flac:"));
+        assert!(!bodies.contains("audio/x-flac"));
         // SetMute SOAP fault must NOT be swallowed!
         assert!(sink.set_volume(0.5, true).await.is_err());
         sink.stop().await.unwrap();

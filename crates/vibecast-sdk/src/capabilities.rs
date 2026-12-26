@@ -81,7 +81,7 @@ pub struct DrmCapability {
 }
 
 impl DrmCapability {
-    /// A capability with a known security level.
+    /// A capability for `system`; pass `None` if its level is unknown or does not apply.
     #[must_use]
     pub fn new(system: DrmSystem, security_level: Option<DrmSecurityLevel>) -> Self {
         Self {
@@ -134,7 +134,7 @@ pub struct PlayerCapabilities {
     /// Preferred container / manifest formats (e.g. `mp4`, `mp3`, `flac`,
     /// `dash`, `hls`); empty means unrestricted.
     pub containers: Vec<String>,
-    /// Maximum video output resolution.
+    /// Maximum video output resolution (0x0 for an audio sink).
     pub max_resolution: Resolution,
     /// HDR formats the player can output; empty means SDR only.
     pub hdr_formats: Vec<String>,
@@ -207,7 +207,7 @@ impl PlayerCapabilities {
     }
 
     /// Whether `container` is acceptable to the sink (`true` when no
-    /// non-empty containers are configured).
+    /// non-empty containers are configured). An empty `container` never is.
     #[must_use]
     pub fn supports_container(&self, container: &str) -> bool {
         let needle = container.trim();
@@ -231,7 +231,7 @@ impl PlayerCapabilities {
 
 impl Default for PlayerCapabilities {
     /// A conservative baseline: SDR 1080p, H.264/H.265 video, AAC audio, no DRM
-    /// asserted. Used as a fallback until a player reports its real profile.
+    /// asserted. Fills in what a player does not report.
     fn default() -> Self {
         Self {
             sink_kind: SinkKind::Video,
@@ -273,5 +273,13 @@ mod tests {
         assert!(audio.supports_audio_codec("mp3"));
         assert!(audio.supports_container("MP3"));
         assert!(!audio.supports_container("dash"));
+        assert!(!audio.supports_container("") && !video.supports_container(""));
+        assert!(!video.supports_hdr());
+        let hdr_formats = vec!["hdr10".into()];
+        assert!(PlayerCapabilities {
+            hdr_formats,
+            ..video
+        }
+        .supports_hdr());
     }
 }

@@ -67,7 +67,9 @@ pub struct ProcessorConfig {
     /// Preparation timeout in seconds (default 90).
     #[serde(default = "default_prepare_timeout_secs")]
     pub prepare_timeout_secs: u64,
-    /// Allow `ffmpeg` preparation against loopback URLs (default `false`).
+    /// Allow loopback URLs in media (default `false`): `ffmpeg` preparation, the
+    /// receiver's own check, its manifest and license proxies, and the local sinks.
+    /// Has no effect unless `enabled` is true.
     pub allow_loopback_sources: bool,
 }
 
@@ -87,6 +89,12 @@ impl Default for ProcessorConfig {
 }
 
 impl ProcessorConfig {
+    /// Whether the receiver and its sinks may use loopback media URLs.
+    #[must_use]
+    pub fn allows_loopback(&self) -> bool {
+        self.enabled && self.allow_loopback_sources
+    }
+
     /// Convert into [`FfmpegProcessorConfig`].
     #[must_use]
     pub fn to_ffmpeg_config(&self) -> FfmpegProcessorConfig {
@@ -493,6 +501,22 @@ pub async fn resolve_secret(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_needs_the_option_and_the_processor() {
+        for (enabled, allow_loopback_sources, allowed) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let config = ProcessorConfig {
+                enabled,
+                allow_loopback_sources,
+                ..ProcessorConfig::default()
+            };
+            assert_eq!(config.allows_loopback(), allowed);
+        }
+    }
 
     #[test]
     fn parses_all_sink_variants_and_redacts_secrets_in_debug() {

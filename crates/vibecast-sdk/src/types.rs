@@ -77,7 +77,8 @@ impl DrmInfo {
 /// Error returned by a [`MediaByteSource`] read.
 #[derive(Debug, thiserror::Error)]
 pub enum MediaByteError {
-    /// The requested byte range is invalid or outside the available media bounds.
+    /// The requested byte range is invalid. A read at or past EOF is not: see
+    /// [`MediaByteSource::read_range`].
     #[error("invalid or out-of-range byte request")]
     InvalidRange,
     /// The byte source is temporarily or permanently unavailable.
@@ -113,15 +114,16 @@ pub trait MediaByteSource: fmt::Debug + Send + Sync {
     ///
     /// Implementor contract:
     /// - Return at most `end_exclusive - start` bytes when `end_exclusive` is
-    ///   `Some`; callers reject oversized responses as errors (`502` on the
-    ///   HTTP bridge, `ProcessingFailed` in `vibecast-processor-ffmpeg`).
+    ///   `Some`. Callers treat more as an error: the HTTP bridge answers a
+    ///   ranged `GET` with `502` and cuts off the body of any other, and
+    ///   `vibecast-processor-ffmpeg` fails with `ProcessingFailed`.
     /// - Short reads are allowed: ranged HTTP `GET` returns a single shorter
     ///   `206 Partial Content` for the bytes read, while non-ranged HTTP `GET`
     ///   and `vibecast-processor-ffmpeg` loop until `len()` or EOF.
-    /// - At or past EOF, return `Ok(Bytes::new())` (especially for
-    ///   unknown-length sources, since callers treat
-    ///   `Err(MediaByteError::InvalidRange)` as a mid-stream error rather than
-    ///   EOF). Returning `Ok(Bytes::new())` before an advertised `len()` is
+    /// - At or past EOF, return `Ok(Bytes::new())`, especially for unknown-length
+    ///   sources: `Err(MediaByteError::InvalidRange)` answers a ranged `GET` with
+    ///   `416` and breaks off any other read.
+    /// - Returning `Ok(Bytes::new())` before an advertised `len()` is
     ///   treated as an unexpected EOF.
     async fn read_range(
         &self,
@@ -132,11 +134,12 @@ pub trait MediaByteSource: fmt::Debug + Send + Sync {
 
 /// Where a stream's manifest/media bytes come from.
 ///
-/// Most apps point at a [`Url`](StreamSource::Url) the proxy fetches (and, for
-/// DASH/HLS, normalizes). Apps that construct a manifest themselves (e.g.
-/// YouTube synthesizing a DASH MPD from adaptive formats) return an
+/// Most apps point at a [`Url`](StreamSource::Url). Apps that construct a
+/// manifest themselves (e.g. YouTube synthesizing a DASH MPD from adaptive formats) return an
 /// [`InlineManifest`](StreamSource::InlineManifest) body, which the bridge
-/// serves verbatim from the session manifest route — so any player (browser
+/// serves from the session manifest route, changed only as
+/// [`segment_query`](PlaybackStream::segment_query) and
+/// [`request_headers`](PlaybackStream::request_headers) need — so any player (browser
 /// Shaka, Kodi InputStream Adaptive, …) consumes it as an ordinary proxied
 /// manifest URL. Segment/media URLs inside an inline manifest must be absolute.
 ///
@@ -145,7 +148,13 @@ pub trait MediaByteSource: fmt::Debug + Send + Sync {
 /// bridge's HTTP range relay (`/media/{session}/{route}`).
 #[derive(Debug, Clone)]
 pub enum StreamSource {
-    /// Fetch (and normalize, for DASH/HLS) the manifest/media from this URL.
+    /// A DASH/HLS manifest URL, which the proxy fetches and normalizes, or a
+    /// progressive media URL, which the player fetches directly. The receiver
+    /// drops a stream whose URL fails
+    /// [`validate_outbound_url`](crate::validate_outbound_url) or, for a
+    /// progressive URL, [`validate_outbound_dns`](crate::validate_outbound_dns),
+    /// and rejects media with no stream left. The player looks the host up again
+    /// and follows redirects itself, so this does not bind where it connects.
     Url(String),
     /// Serve this app-generated manifest body directly. The `content_type`
     /// on the owning [`PlaybackStream`] selects the manifest kind.
@@ -183,7 +192,7 @@ impl StreamSource {
 pub struct PlaybackStream {
     /// Where the stream's manifest/media bytes come from.
     pub source: StreamSource,
-    /// MIME type.
+    /// MIME type. Empty if unknown: the player detects it.
     pub content_type: String,
     /// DRM configuration, if the stream is protected.
     pub drm: Option<DrmInfo>,
@@ -195,11 +204,14 @@ pub struct PlaybackStream {
     /// HTTP headers required on the stream's manifest and media requests (e.g.
     /// a `User-Agent` a CDN token is bound to). The manifest proxy sends them
     /// upstream, and they are forwarded to the player for its segment requests.
+    /// The bundled browser player ignores them. Where the CDN takes a query
+    /// token, use `segment_query` for a manifest and the URL itself for a
+    /// progressive file.
     pub request_headers: std::collections::HashMap<String, String>,
 }
 
 impl PlaybackStream {
-    /// A clear stream the proxy fetches from `url`.
+    /// A clear stream at `url` (see [`StreamSource::Url`]).
     #[must_use]
     pub fn url(url: impl Into<String>, content_type: impl Into<String>) -> Self {
         Self {
@@ -266,7 +278,8 @@ impl PlaybackStream {
 /// Canonical media description returned by an app's `resolve_media`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackMedia {
-    /// Owning session id.
+    /// Session id from the [`AppContext`](crate::AppContext). While the media
+    /// passes the pipeline, the receiver replaces it with a key for this load.
     pub session_id: String,
     /// Stream candidates in preference order.
     pub streams: Vec<PlaybackStream>,
@@ -289,13 +302,15 @@ pub struct PlaybackMedia {
     pub track_number: Option<u32>,
     /// Disc number (music).
     pub disc_number: Option<u32>,
-    /// Poster / artwork images.
+    /// Poster / artwork images. The receiver drops those whose URL is not
+    /// permitted, and all after the first few.
     pub images: Vec<MediaImage>,
     /// Duration in seconds, if known.
     pub duration: Option<f64>,
     /// Whether playback starts automatically.
     pub autoplay: bool,
-    /// Resume position in seconds.
+    /// Resume position in seconds. 0 starts at the beginning, or at the live
+    /// edge of a live stream.
     pub start_time: f64,
     /// Optional initial playback rate multiplier.
     ///
@@ -404,15 +419,13 @@ mod tests {
             end_exclusive: Option<u64>,
         ) -> Result<Bytes, MediaByteError> {
             let start = usize::try_from(start).map_err(|_| MediaByteError::InvalidRange)?;
-            if start > self.0.len() {
-                return Err(MediaByteError::InvalidRange);
-            }
             let end = match end_exclusive {
                 Some(end) => usize::try_from(end)
                     .map_err(|_| MediaByteError::InvalidRange)?
                     .min(self.0.len()),
                 None => self.0.len(),
             };
+            let start = start.min(self.0.len());
             if end < start {
                 return Err(MediaByteError::InvalidRange);
             }
@@ -438,6 +451,7 @@ mod tests {
             a.read_range(2, Some(5)).await.unwrap(),
             Bytes::from_static(b"cde")
         );
+        assert!(a.read_range(9, Some(12)).await.unwrap().is_empty());
     }
 
     #[test]

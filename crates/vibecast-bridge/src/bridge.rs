@@ -785,15 +785,7 @@ async fn apply_settings_update(
     let mutations = changes
         .into_iter()
         .map(|(key, value)| match value {
-            Some(value) => {
-                let value = match (schema.and_then(|schema| schema.setting(&key)), value) {
-                    (Some(SettingDescriptor::Number { .. }), SettingValue::Integer(value)) => {
-                        SettingValue::Number(value as f64)
-                    }
-                    (_, value) => value,
-                };
-                SettingMutation::Set { key, value }
-            }
+            Some(value) => SettingMutation::Set { key, value },
             None => SettingMutation::Reset { key },
         })
         .collect();

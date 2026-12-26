@@ -301,6 +301,8 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
         advertise_mdns: !args.no_mdns,
         local_ip: None,
         media_processors,
+        // The receiver checks media URLs before the processor sees them.
+        allow_loopback_proxy: cfg.processor.allows_loopback(),
         ..PlatformInputs::default()
     };
 
@@ -346,7 +348,15 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
             tracing::info!(sink_id = %entry.id(), "skipping disabled sink");
             continue;
         }
-        match register_configured_sink(&receiver, entry, &data_dir, &trusted_origins).await {
+        match register_configured_sink(
+            &receiver,
+            entry,
+            &data_dir,
+            &trusted_origins,
+            cfg.processor.allows_loopback(),
+        )
+        .await
+        {
             Ok(reg) => {
                 tracing::info!(sink_id = %reg.id, name = %entry.name(), "registered audio sink");
                 registered.push(reg);
@@ -401,6 +411,7 @@ async fn register_configured_sink(
     entry: &SinkEntry,
     data_dir: &Path,
     trusted_origins: &[(String, u16)],
+    allow_loopback: bool,
 ) -> anyhow::Result<RegisteredSink> {
     match entry {
         SinkEntry::Mpv {
@@ -415,6 +426,7 @@ async fn register_configured_sink(
             let backend = Arc::new(
                 MpvSink::new(mpv_bin)
                     .with_extra_args(extra_args.clone())
+                    .with_allow_loopback(allow_loopback)
                     .with_allowed_loopback_origins(trusted_origins.to_vec()),
             );
             spawn_and_register(receiver, id, reg, backend).await
@@ -430,6 +442,7 @@ async fn register_configured_sink(
             let backend = Arc::new(
                 CommandSink::new(command)
                     .map_err(|e| anyhow::anyhow!("command sink {id:?}: {e}"))?
+                    .with_allow_loopback(allow_loopback)
                     .with_allowed_loopback_origins(trusted_origins.to_vec()),
             );
             spawn_and_register(receiver, id, reg, backend).await
@@ -516,6 +529,7 @@ async fn register_configured_sink(
             let mut options = AirPlayOptions {
                 cliairplay_bin: cliairplay_bin.clone(),
                 ffmpeg_bin: ffmpeg_bin.clone(),
+                allow_loopback,
                 allowed_loopback_origins: trusted_origins.to_vec(),
                 ..AirPlayOptions::default()
             };

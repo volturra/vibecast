@@ -22,11 +22,12 @@
 //! 3. Optionally override the other [`AppSession`] callbacks:
 //!    - [`AppSession::on_message`] for custom-namespace messages (declared via
 //!      [`AppManifest::namespaces`]).
-//!    - [`AppSession::resolve_license`] to transform DRM challenges/responses
-//!      before they hit the license proxy (e.g. Prime Video's custom flow). The
-//!      default forwards unchanged.
+//!    - [`AppSession::resolve_license`] to transform DRM challenges and responses
+//!      inside the license proxy (e.g. Prime Video's custom flow). The default
+//!      forwards unchanged.
 //!    - [`AppSession::on_playback_update`] to react to canonical playback state
 //!      (e.g. broadcast progress on a custom namespace).
+//!    - [`AppSession::on_volume_update`] to react to volume changes.
 //!    - [`AppSession::on_sender_connected`] / [`AppSession::on_stop`] for
 //!      lifecycle hooks.
 //! 4. Register the provider in `vibecast-platform` (`build_app_providers` or `PlatformInputs::extra_apps`).
@@ -86,6 +87,8 @@ mod license;
 pub mod net;
 mod nulls;
 pub mod pipeline;
+mod quality;
+mod refresh;
 mod types;
 
 pub use capabilities::{
@@ -98,17 +101,20 @@ pub use context::{
 pub use error::{LaunchError, MediaResolveCode, MediaResolveError};
 pub use license::{LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRoute};
 pub use net::{
-    build_hardened_http_client, build_same_host_http_client, filter_resolved_addrs,
-    format_url_host, hardened_client_builder, is_loopback_host_str, is_loopback_ip,
-    is_restricted_ip, is_wildcard_host_str, parse_byte_range, read_body_bounded,
+    build_hardened_http_client, build_same_host_http_client, check_outbound_dns,
+    filter_resolved_addrs, format_url_host, hardened_client_builder, is_loopback_host_str,
+    is_loopback_ip, is_restricted_ip, is_wildcard_host_str, parse_byte_range, read_body_bounded,
     try_read_body_bounded, validate_outbound_dns, validate_outbound_parsed_url,
-    validate_outbound_url, BodyError, SsrfSafeResolver,
+    validate_outbound_url, with_missing_query, BodyError, OutboundDnsError, SsrfSafeResolver,
 };
 pub use nulls::null_as_default;
 pub use pipeline::{
-    base_mime, infer_container, is_audio_mime, is_video_mime, mime_from_url_path, MediaPipeline,
-    MediaProcessError, MediaProcessor, ProcessingContext, ProfileNegotiator,
+    base_mime, infer_container, infer_manifest_token, is_audio_mime, is_opus_mime, is_video_mime,
+    mime_from_url_path, MediaPipeline, MediaProcessError, MediaProcessor, ProcessingContext,
+    ProfileNegotiator,
 };
+pub use quality::StreamQuality;
+pub use refresh::{BoxFuture, Refreshable, EARLY_REFRESH_TIMEOUT};
 pub use types::{
     is_valid_playback_rate, DrmInfo, DrmSystem, LaunchCredentials, MediaByteError, MediaByteSource,
     PlaybackMedia, PlaybackState, PlaybackStream, StreamSource, VolumeState, MAX_PLAYBACK_RATE,
@@ -168,6 +174,10 @@ pub struct AppManifest {
 
 impl AppManifest {
     /// Build a manifest around an already validated settings schema.
+    ///
+    /// # Panics
+    ///
+    /// If `app_key` is not the app id of `settings`.
     #[must_use]
     pub fn new(
         app_key: &'static str,
@@ -192,6 +202,10 @@ impl AppManifest {
     }
 
     /// Build a manifest for an app with no configurable settings.
+    ///
+    /// # Panics
+    ///
+    /// If `app_key` or `display_name` is empty.
     #[must_use]
     pub fn without_settings(
         app_key: &'static str,
@@ -233,6 +247,11 @@ pub trait AppProvider: Send + Sync {
 
     /// Launch a session for one of the manifest's Cast application ids.
     ///
+    /// `ctx` cannot reach any sender: its [`send_custom`](AppContext::send_custom)
+    /// and [`broadcast_custom`](AppContext::broadcast_custom) drop the message,
+    /// even from a clone kept in the session. Send with the context given to each
+    /// session callback.
+    ///
     /// The receiver handles nothing else until this returns, so return
     /// promptly: leave network work to the session's callbacks. Do not await a
     /// [`PlaybackController`] call here: the receiver cannot take the command,
@@ -252,10 +271,10 @@ pub trait AppProvider: Send + Sync {
 pub trait AppSession: Send + Sync {
     /// Translate a Cast `LOAD` request into canonical playback media.
     ///
-    /// Runs beside the other callbacks, so it can overtake messages that arrived
-    /// before the `LOAD`. When another load or a stop supersedes it, the hub
-    /// drops its future at an `.await`; the hub starts the call for a newer
-    /// `LOAD` after that.
+    /// Runs beside the other callbacks, starting once the app has handled the
+    /// messages that arrived before the `LOAD`, or after 3 seconds. When
+    /// another load or a stop supersedes it, the hub drops its future at an
+    /// `.await`; the hub starts the call for a newer `LOAD` after that.
     async fn resolve_media(
         &self,
         ctx: &AppContext,
@@ -263,10 +282,11 @@ pub trait AppSession: Send + Sync {
     ) -> Result<PlaybackMedia, MediaResolveError>;
 
     /// Handle a custom-namespace message (namespaces other than media).
-    /// Messages, [`on_sender_connected`](Self::on_sender_connected),
-    /// [`on_sender_disconnected`](Self::on_sender_disconnected), and
-    /// [`on_playback_rate_changed`](Self::on_playback_rate_changed) calls are
-    /// dropped while hundreds of callbacks are already waiting.
+    /// Messages and [`on_sender_connected`](Self::on_sender_connected) calls
+    /// are dropped while hundreds of callbacks are already waiting.
+    /// [`on_sender_disconnected`](Self::on_sender_disconnected) and
+    /// [`on_playback_rate_changed`](Self::on_playback_rate_changed) replace
+    /// the newest waiting call of the same kind instead (see their docs).
     async fn on_message(
         &self,
         _ctx: &AppContext,
@@ -279,22 +299,27 @@ pub trait AppSession: Send + Sync {
     /// Called when a sender connects to this app transport.
     async fn on_sender_connected(&self, _ctx: &AppContext, _sender_id: &str) {}
 
-    /// Called when the last sender disconnects from this app transport. The hub
-    /// drops this callback while hundreds of callbacks are already waiting.
+    /// Called when the last sender disconnects from this app transport. When the
+    /// callback queue is full, the hub replaces the newest waiting disconnect
+    /// (or appends it if none is waiting).
     async fn on_sender_disconnected(&self, _ctx: &AppContext, _sender_id: &str) {}
 
     /// Called when a sender issues `SET_PLAYBACK_RATE` with a finite rate in
     /// (0.0, [`MAX_PLAYBACK_RATE`]].
     ///
     /// The hub rejects invalid rates before calling this method. During active
-    /// playback this runs after session validation. While a `LOAD` is in
-    /// flight, the hub keeps only the latest rate and delivers it when that
-    /// `LOAD` resolves or fails to idle (a `STOP` or superseding `LOAD`
-    /// discards it). Pre-`LOAD` and idle requests run in order, and the next
-    /// `LOAD` waits up to 2 seconds for pending callbacks before calling
-    /// `resolve_media`. The hub drops this callback while hundreds of callbacks
-    /// are already waiting; a dropped preload callback does not stall later
-    /// `LOAD`s.
+    /// playback this runs after session validation, including when a `LOAD` is
+    /// in flight (in which case it is also delivered when that `LOAD` resolves
+    /// or fails). While idle with a `LOAD` in flight, the hub keeps only the
+    /// latest rate and delivers it when that `LOAD` resolves or fails (carrying
+    /// it across a superseding `LOAD` unless that `LOAD` is app-initiated or
+    /// sets its own `playbackRate`, in which case it is flushed immediately,
+    /// and discarding it on `STOP`). Pre-`LOAD`
+    /// and idle requests run in order, and the next `LOAD` waits up to 3
+    /// seconds for pending callbacks before calling `resolve_media`. When the
+    /// callback queue is full, the hub replaces the newest waiting
+    /// `PlaybackRateChanged` (or appends it if none is waiting); replacing
+    /// drops the older job's wait ticket so it does not stall later `LOAD`s.
     async fn on_playback_rate_changed(&self, _ctx: &AppContext, _rate: f64) {}
 
     /// Resolve a proxied DRM license request. The default forwards it unchanged;
@@ -319,13 +344,12 @@ pub trait AppSession: Send + Sync {
     /// skip that one too, so do not wait for it without a time limit.
     async fn on_playback_update(&self, _ctx: &AppContext, _state: PlaybackState) {}
 
-    /// Called with the receiver's output volume once the hub knows it (a
-    /// player reported its level or was sent a volume command), at session
-    /// start if that already happened, then with the latest level after each
-    /// change that reaches the output (sender volume keys or slider, or the
-    /// player reporting its level). The hub keeps only the latest level, so
-    /// an app busy in another callback skips the levels in between; this
-    /// callback may run out of order with the session's other callbacks.
+    /// Called with the receiver's output volume once a player has reported its
+    /// level or been sent a volume command (at session start if that already
+    /// happened), then after each change that reaches the output. The hub keeps
+    /// only the latest level, so an app busy in another callback misses
+    /// intermediate levels. May run out of order with the session's other
+    /// callbacks.
     async fn on_volume_update(&self, _ctx: &AppContext, _volume: VolumeState) {}
 
     /// Called when the session ends. The hub may already have told senders that

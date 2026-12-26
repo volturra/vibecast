@@ -18,7 +18,9 @@ use crate::AppSettingsReader;
 /// hub mailbox that is awaiting the callback.
 #[async_trait]
 pub trait SenderChannel: Send + Sync {
-    /// Send to the sender that triggered the callback (broadcasts if unbound).
+    /// Send to the sender that triggered the callback. Without one, as in
+    /// [`AppSession::on_playback_update`](crate::AppSession::on_playback_update),
+    /// this broadcasts.
     async fn send_custom(&self, namespace: &str, data: Value);
     /// Broadcast to all senders subscribed to this transport.
     async fn broadcast_custom(&self, namespace: &str, data: Value);
@@ -28,7 +30,7 @@ pub trait SenderChannel: Send + Sync {
     }
 }
 
-/// A no-op channel for contexts without a live transport (tests, teardown).
+/// A no-op channel for contexts without a live transport, such as tests.
 pub struct NoopSenderChannel;
 
 #[async_trait]
@@ -160,14 +162,20 @@ pub struct AppContext {
     pub transport_id: String,
     /// Launched Cast app id.
     pub app_id: String,
-    /// Shared HTTP client for app API calls.
+    /// HTTP client for app API calls. All apps on this player share its
+    /// in-memory cookie jar. It persists while the player is away unless evicted
+    /// after more than 256 players connect. It has no SSRF checks: for a
+    /// sender-supplied URL use [`build_hardened_http_client`](Self::build_hardened_http_client).
     pub http: reqwest::Client,
     /// Receiver metadata.
     pub receiver: ReceiverContext,
-    /// Live effective settings for this app and player.
+    /// Live effective settings for this app and player. Until
+    /// [`with_settings`](Self::with_settings), an empty snapshot whose app id is the
+    /// Cast app id; a live one has the manifest's `app_key`.
     pub settings: AppSettingsReader,
     http_timeout: std::time::Duration,
     sender: Arc<dyn SenderChannel>,
+    connection_id: Option<u64>,
     playback: Arc<dyn PlaybackController>,
 }
 
@@ -196,6 +204,7 @@ impl AppContext {
             receiver,
             http_timeout: Self::DEFAULT_HTTP_TIMEOUT,
             sender,
+            connection_id: None,
             playback: Arc::new(NoopPlaybackController),
         }
     }
@@ -216,7 +225,8 @@ impl AppContext {
 
     /// Construct a dedicated hardened HTTP client (no shared cookie jar, SSRF
     /// DNS/redirect protection) inheriting this receiver's configured
-    /// `user_agent` and `http_timeout`.
+    /// `user_agent` and `http_timeout`. Check the first URL of each request with
+    /// [`validate_outbound_url`](crate::validate_outbound_url).
     pub fn build_hardened_http_client(
         &self,
         allow_loopback: bool,
@@ -254,6 +264,25 @@ impl AppContext {
             )
     }
 
+    /// Record the connection of the sender this callback is for.
+    #[must_use]
+    pub fn with_connection_id(mut self, connection_id: Option<u64>) -> Self {
+        self.connection_id = connection_id;
+        self
+    }
+
+    /// The connection of the sender this callback is for, so that an app can
+    /// tell apart sender devices that share its session. A device that
+    /// reconnects gets a new id. `None` if no sender caused the callback.
+    ///
+    /// An id does not mean that [`send_custom`](Self::send_custom) reaches only
+    /// that sender: in `resolve_media` it broadcasts, and in `launch` it sends
+    /// nothing.
+    #[must_use]
+    pub fn connection_id(&self) -> Option<u64> {
+        self.connection_id
+    }
+
     /// Bind this context to the app's live effective settings.
     #[must_use]
     pub fn with_settings(mut self, settings: AppSettingsReader) -> Self {
@@ -275,11 +304,12 @@ impl AppContext {
     }
 
     /// Send a custom-namespace message to the sender associated with this
-    /// callback (broadcasts if there is no bound sender).
+    /// callback (broadcasts if there is no bound sender). Does nothing on the
+    /// context given to [`AppProvider::launch`](crate::AppProvider::launch).
     ///
     /// Accepts any [`Serialize`] value, so apps can pass a typed message struct
-    /// or a `serde_json::Value`. A serialization failure is logged rather than
-    /// silently dropped.
+    /// or a `serde_json::Value`. If serialization fails, logs an error and sends
+    /// nothing.
     pub async fn send_custom<T: Serialize>(&self, namespace: &str, message: T) {
         match serde_json::to_value(&message) {
             Ok(value) => self.sender.send_custom(namespace, value).await,
@@ -290,6 +320,8 @@ impl AppContext {
     }
 
     /// Broadcast a custom-namespace message to all senders on this transport.
+    /// Does nothing on the context given to
+    /// [`AppProvider::launch`](crate::AppProvider::launch).
     ///
     /// Accepts any [`Serialize`] value; see [`send_custom`](Self::send_custom).
     pub async fn broadcast_custom<T: Serialize>(&self, namespace: &str, message: T) {

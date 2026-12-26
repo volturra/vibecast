@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 vibecast-messages = { path = "../vibecast-messages" }
+vibecast-net = { path = "../vibecast-net" }
 vibecast-settings = { path = "../vibecast-settings" }
 
 http = { workspace = true }

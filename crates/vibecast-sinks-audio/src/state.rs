@@ -157,17 +157,17 @@ impl SinkMetadata {
     #[must_use]
     pub fn from_payload(media: &PlaybackMediaPayload) -> Self {
         let title = media.title.clone().unwrap_or_default();
-        let artist = media
-            .custom_data
-            .get("artist")
-            .and_then(|v| v.as_str())
+        let custom = |key| {
+            let value = media.custom_data.get(key).and_then(|v| v.as_str());
+            value.filter(|text| !text.trim().is_empty())
+        };
+        let artist = (media.artist.as_deref())
+            .or_else(|| custom("artist"))
             .or(media.subtitle.as_deref())
             .unwrap_or("")
             .to_string();
-        let album = media
-            .custom_data
-            .get("albumName")
-            .and_then(|v| v.as_str())
+        let album = (media.album_name.as_deref())
+            .or_else(|| custom("albumName"))
             .unwrap_or("")
             .to_string();
         let artwork_url = media
@@ -1709,10 +1709,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn metadata_prefers_the_typed_artist_and_album() {
+        let mut media = make_media("https://a.example/x.mp3");
+        media.subtitle = Some("Subtitle".into());
+        media.custom_data = serde_json::json!({"artist": " "});
+        assert_eq!(SinkMetadata::from_payload(&media).artist, "Subtitle");
+        media.artist = Some("Artist".into());
+        media.album_name = Some("Album".into());
+        let metadata = SinkMetadata::from_payload(&media);
+        assert_eq!(metadata.artist, "Artist");
+        assert_eq!(metadata.album, "Album");
+    }
+
     fn make_media(url: &str) -> PlaybackMediaPayload {
         PlaybackMediaPayload {
             title: None,
             subtitle: None,
+            artist: None,
+            album_name: None,
             images: Vec::new(),
             duration: Some(120.0),
             stream_type: vibecast_messages::StreamType::Buffered,

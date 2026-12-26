@@ -75,6 +75,7 @@ pub struct LicenseRoute {
 /// behavior), given to `resolve_license` so apps can delegate to it.
 #[async_trait]
 pub trait LicenseForwarder: Send + Sync {
-    /// Forward the request to `route.upstream_url` and return the response.
+    /// Forward the request to `route.upstream_url` and return the response. If
+    /// forwarding fails, that is a response with status 502.
     async fn forward(&self, request: LicenseRequest, route: LicenseRoute) -> LicenseResponse;
 }
