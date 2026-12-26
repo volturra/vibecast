@@ -152,6 +152,7 @@ class CastReceiverService :
         return START_STICKY
     }
 
+    @Suppress("TooGenericExceptionCaught", "SwallowedException")
     private fun startReceiver() {
         if (handle != null || destroyed) {
             cancelRetry()
@@ -431,6 +432,7 @@ class CastReceiverService :
         mainHandler.postDelayed(retry, delayMs)
     }
 
+    @Suppress("SwallowedException")
     private fun unregisterPlayer(playerId: String) {
         registrations.remove(playerId)?.let { registration ->
             registration.retryTask?.let { mainHandler.removeCallbacks(it) }
@@ -452,6 +454,7 @@ class CastReceiverService :
      * fallback for the eureka `ip_address`. Returns `null` (letting the Rust core
      * fall back to its routed-interface heuristic) if none can be resolved.
      */
+    @Suppress("SwallowedException")
     private fun localIpAddress(): String? =
         try {
             NetworkInterface
@@ -530,6 +533,7 @@ class CastReceiverService :
             0
         }
 
+    @Suppress("TooGenericExceptionCaught", "SwallowedException")
     override fun onDestroy() {
         // Stop the worker and any late main-handler posts from touching a
         // torn-down service (new handles, notification updates, retries).

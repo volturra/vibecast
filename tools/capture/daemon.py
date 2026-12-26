@@ -387,7 +387,7 @@ def _shows_no_app(namespace: str, payload: Any) -> bool:
         and isinstance(payload, dict)
         and payload.get("type") == "RECEIVER_STATUS"
         and isinstance(payload.get("status"), dict)
-        and _extract_app_trigger(namespace, payload, 1)[0] is None
+        and _running_app(payload) is None
     )
 
 

@@ -20,8 +20,6 @@ style:
 
 exceptions:
   TooGenericExceptionCaught:
-    # The service catches any failure to start or stop the receiver, and reports it.
-    active: false
+    active: true
   SwallowedException:
-    # Every catch block logs its exception instead of throwing it again.
-    active: false
+    active: true

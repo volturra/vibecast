@@ -42,6 +42,7 @@ env:
 
 jobs:
   release-please:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -195,6 +196,7 @@ jobs:
 
   # --- Standalone Linux binaries (native runners; no cross-compile) ---------
   build-linux:
+    timeout-minutes: 60
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true'
     strategy:
@@ -248,6 +250,7 @@ jobs:
 
   # --- Standalone macOS binary (disabled on this fork: hosted runner stalls) -
   build-macos:
+    timeout-minutes: 60
     needs: release-please
     if: false
     # Use `macos-latest`: pinned minor images get retired from the runner fleet
@@ -289,6 +292,7 @@ jobs:
 
   # --- Signed Android APK ---------------------------------------------------
   build-android:
+    timeout-minutes: 60
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.android_enabled == 'true'
     runs-on: ubuntu-latest
@@ -355,6 +359,7 @@ jobs:
 
   # --- Multi-arch container image (assembled from prebuilt binaries) --------
   docker:
+    timeout-minutes: 30
     needs: [release-please, build-linux]
     if: needs.release-please.outputs.release_created == 'true' && needs.build-linux.result == 'success'
     runs-on: ubuntu-latest
@@ -411,6 +416,7 @@ jobs:
 
   # --- Attach assets, attest, then promote (visible release + :latest) ------
   publish:
+    timeout-minutes: 15
     needs: [release-please, build-linux, build-android, docker]
     # All enabled artifacts must exist before we touch the release — atomicity
     # gate: any build failure leaves the release a hidden draft.
@@ -481,6 +487,7 @@ jobs:
   # The formula needs the macOS tarball. Before HOMEBREW_TAP_DEPLOY_KEY is configured,
   # re-enable build-macos and add it to `needs` and `if` of publish.
   homebrew:
+    timeout-minutes: 15
     needs: [release-please, publish]
     if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.homebrew_enabled == 'true'
     runs-on: ubuntu-latest

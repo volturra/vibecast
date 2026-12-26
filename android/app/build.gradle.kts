@@ -56,7 +56,23 @@ fun resolveNdkHome(): String =
             "ndk",
         ).listFiles()
             ?.filter { it.isDirectory }
-            ?.maxWithOrNull(compareBy({ it.name.substringBefore('.').toIntOrNull() ?: 0 }, { it.name }))
+            ?.maxWithOrNull(
+                Comparator { a, b ->
+                    val pa = a.name.split('.').map { it.toIntOrNull() }
+                    val pb = b.name.split('.').map { it.toIntOrNull() }
+                    for (i in 0 until maxOf(pa.size, pb.size)) {
+                        val cmp =
+                            when {
+                                i >= pa.size -> -1
+                                i >= pb.size -> 1
+                                pa[i] != null && pb[i] != null -> pa[i]!!.compareTo(pb[i]!!)
+                                else -> a.name.split('.')[i].compareTo(b.name.split('.')[i])
+                            }
+                        if (cmp != 0) return@Comparator cmp
+                    }
+                    0
+                },
+            )
             ?.absolutePath
         ?: throw GradleException("NDK not found: set ANDROID_NDK_HOME or install one via sdkmanager")
 
