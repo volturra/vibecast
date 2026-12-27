@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Audio output sinks (`Sonos`, `DLNA`, `AirPlay`, `mpv`, `command`) and LAN
-//! discovery for `vibecast`.
+//! Audio output sinks (`Sonos`, `DLNA`, `AirPlay`, `mpv`, `command`, `browser`),
+//! external volume mirroring, and LAN discovery for `vibecast`.
 
 pub mod airplay;
 pub mod browser;
@@ -20,8 +20,8 @@ pub use airplay::{
     AirPlayOptions, AirPlayProtocol, AirPlaySink, AirPlayTarget,
 };
 pub use browser::{
-    build_chrome_args, build_player_url, default_profile_dir, resolve_chrome_bin, BrowserConfig,
-    BrowserSupervisor,
+    build_chrome_args, build_player_url, default_profile_dir, generate_auth_token,
+    resolve_chrome_bin, validate_browser_config, BrowserConfig, BrowserSupervisor,
 };
 pub use command::{split_argv, CommandSink};
 pub use dacp::{DacpAction, DacpServer};
@@ -34,12 +34,12 @@ pub use dlna::DlnaSink;
 pub use mpv::MpvSink;
 pub use sonos::SonosSink;
 pub use state::{
-    is_trusted_loopback_origin, normalize_ip, sanitize_http_headers, sanitize_label,
-    validate_clean_field, validate_sink_media_url, validate_sink_media_url_with_origins,
-    validate_target_host, AudioBackend, PlaybackSnapshot, SinkDriver, SinkError, SinkMetadata,
+    has_control_chars, is_trusted_loopback_origin, normalize_ip, sanitize_http_headers,
+    sanitize_label, validate_clean_field, validate_sink_media_url,
+    validate_sink_media_url_with_origins, validate_target_host, AudioBackend, PlaybackSnapshot,
+    SinkDriver, SinkError, SinkMetadata,
 };
 pub use volume_mirror::{
-    parse_pactl_mute, parse_pactl_volume, wrap_player_with_volume_mirror,
-    wrap_player_with_volume_mirror_cancellable, BackendVolumeTarget, PulseVolumeTarget,
-    VolumeTarget,
+    parse_pactl_mute, parse_pactl_volume, wrap_player_with_volume_mirror, BackendVolumeTarget,
+    PulseVolumeTarget, VolumeTarget,
 };

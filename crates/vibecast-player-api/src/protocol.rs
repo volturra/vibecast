@@ -306,6 +306,10 @@ pub enum PlayerReport {
 /// be refused.
 pub const CLOSE_CODE_SUPERSEDED: u16 = 4001;
 
+/// WebSocket close code sent when a registration is rejected by loopback or
+/// authentication-token policy. Clients should not reconnect automatically.
+pub const CLOSE_CODE_REJECTED: u16 = 4003;
+
 /// Maximum byte length for registration identifiers (`player_id`).
 pub const MAX_PLAYER_ID_LEN: usize = 128;
 /// Maximum byte length for display fields (`name`, `model`).
@@ -527,11 +531,16 @@ pub struct AppSettingsPayload {
 }
 
 /// Every frame accepted from a connected player.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum ClientMessage {
     #[serde(rename = "register")]
-    Register { player: Box<PlayerRegistration> },
+    Register {
+        player: Box<PlayerRegistration>,
+        /// Optional per-launch secret binding a managed player to its `player_id`.
+        #[serde(default)]
+        auth_token: Option<String>,
+    },
     #[serde(rename = "state")]
     State {
         session_id: String,
@@ -571,6 +580,69 @@ pub enum ClientMessage {
     /// sends it so that writing to a dead connection fails and closes the socket.
     #[serde(rename = "ping")]
     Ping,
+}
+
+impl std::fmt::Debug for ClientMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Register { player, auth_token } => f
+                .debug_struct("Register")
+                .field("player", player)
+                .field("has_auth_token", &auth_token.is_some())
+                .finish(),
+            Self::State {
+                session_id,
+                player_state,
+                current_time,
+                duration,
+                idle_reason,
+                load_id,
+            } => f
+                .debug_struct("State")
+                .field("session_id", session_id)
+                .field("player_state", player_state)
+                .field("current_time", current_time)
+                .field("duration", duration)
+                .field("idle_reason", idle_reason)
+                .field("load_id", load_id)
+                .finish(),
+            Self::Error {
+                session_id,
+                code,
+                message,
+                load_id,
+            } => f
+                .debug_struct("Error")
+                .field("session_id", session_id)
+                .field("code", code)
+                .field("message", message)
+                .field("load_id", load_id)
+                .finish(),
+            Self::Volume {
+                session_id,
+                level,
+                muted,
+            } => f
+                .debug_struct("Volume")
+                .field("session_id", session_id)
+                .field("level", level)
+                .field("muted", muted)
+                .finish(),
+            Self::SettingsUpdate {
+                request_id,
+                app_key,
+                expected_revision,
+                changes,
+            } => f
+                .debug_struct("SettingsUpdate")
+                .field("request_id", request_id)
+                .field("app_key", app_key)
+                .field("expected_revision", expected_revision)
+                .field("changes", changes)
+                .finish(),
+            Self::Ping => f.write_str("Ping"),
+        }
+    }
 }
 
 impl ClientMessage {
@@ -809,9 +881,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let ClientMessage::Register { player } = message else {
+        let ClientMessage::Register { player, auth_token } = message else {
             panic!("expected registration");
         };
+        assert_eq!(auth_token, None);
         assert_eq!(player.player_id, "p1");
         assert_eq!(player.kind, SinkKindPayload::Video);
         assert_eq!(player.model, None);
@@ -831,12 +904,32 @@ mod tests {
             }
         }))
         .unwrap();
-        let ClientMessage::Register { player: audio } = audio_msg else {
+        let ClientMessage::Register {
+            player: audio,
+            auth_token,
+        } = audio_msg
+        else {
             panic!("expected audio registration");
         };
+        assert_eq!(auth_token, None);
         assert_eq!(audio.kind, SinkKindPayload::Audio);
         assert_eq!(audio.model.as_deref(), Some("Cast Audio"));
         assert_eq!(audio.capabilities.containers, ["mp4", "mp3"]);
+
+        let token_msg: ClientMessage = serde_json::from_value(json!({
+            "type": "register",
+            "authToken": "abc123",
+            "player": {
+                "playerId": "b1",
+                "name": "Browser",
+                "capabilities": {}
+            }
+        }))
+        .unwrap();
+        let ClientMessage::Register { auth_token, .. } = token_msg else {
+            panic!("expected token registration");
+        };
+        assert_eq!(auth_token.as_deref(), Some("abc123"));
     }
 
     #[test]
@@ -949,5 +1042,22 @@ mod tests {
         let enabled: PlayerCapabilitiesPayload =
             serde_json::from_value(json!({"playbackRate": true})).unwrap();
         assert!(enabled.playback_rate);
+    }
+
+    #[test]
+    fn client_message_debug_redacts_auth_token() {
+        let msg: ClientMessage = serde_json::from_value(json!({
+            "type": "register",
+            "authToken": "super-secret-token-value",
+            "player": {
+                "playerId": "line-out",
+                "name": "Line Out",
+                "capabilities": {}
+            }
+        }))
+        .unwrap();
+        let dbg = format!("{msg:?}");
+        assert!(!dbg.contains("super-secret-token-value"), "{dbg}");
+        assert!(dbg.contains("has_auth_token: true"), "{dbg}");
     }
 }

@@ -42,6 +42,8 @@ INTERNAL_EVENT_TYPE = "__internal__"
 
 # Sent when a newer connection registered this player id (e.g. a copied profile).
 CLOSE_CODE_SUPERSEDED = 4001
+# Sent when registration was rejected (e.g. loopback-only or invalid auth token).
+CLOSE_CODE_REJECTED = 4003
 
 CONNECTION_STATE_STARTING = "starting"
 CONNECTION_STATE_WAITING = "waiting"
@@ -678,7 +680,7 @@ class VibecastService:
     ) -> None:
         with self._ws_lock:
             self._ws_connected = False
-        if status_code == CLOSE_CODE_SUPERSEDED:
+        if status_code in (CLOSE_CODE_SUPERSEDED, CLOSE_CODE_REJECTED):
             self._superseded = True
         if self._stop_event.is_set():
             return
@@ -861,6 +863,19 @@ class VibecastService:
             )
             self._notify(
                 "Another player uses this player's id. See the Kodi log.",
+                xbmcgui.NOTIFICATION_WARNING,
+            )
+            return
+
+        if status_code == CLOSE_CODE_REJECTED:
+            self._connection_state = CONNECTION_STATE_DISCONNECTED
+            reason = close_message or "player registration rejected"
+            log(
+                f"player registration rejected ({reason}); not reconnecting.",
+                xbmc.LOGERROR,
+            )
+            self._notify(
+                f"Player registration rejected: {reason}",
                 xbmcgui.NOTIFICATION_WARNING,
             )
             return

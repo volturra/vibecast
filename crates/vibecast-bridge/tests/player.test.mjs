@@ -119,6 +119,7 @@ async function openPage({
   scale = 1,
   outerWidth = 1200,
   innerWidth = 1200,
+  storedId = "tab-id",
 } = {}) {
   const elements = new Map();
   const element = (id) => {
@@ -253,8 +254,13 @@ async function openPage({
 
   const window = {
     location: new URL(origin),
+    history: {
+      replaceState: (_state, _title, nextUrl) => {
+        page.replacedUrl = nextUrl;
+      },
+    },
     localStorage: {
-      getItem: () => "tab-id",
+      getItem: () => storedId,
       setItem: (k, v) => {
         page.storageWrites = page.storageWrites || [];
         page.storageWrites.push([k, v]);
@@ -293,6 +299,7 @@ async function openPage({
       },
     },
     URL,
+    URLSearchParams,
     setTimeout,
     Date: class extends Date {
       static now = () => page.now;
@@ -1228,6 +1235,7 @@ test("query params configure registration identity and audio capabilities withou
     origin:
       "http://127.0.0.1:8010/?id=line-out&name=Living+Room&model=Chromecast+Audio&kind=audio",
     drm: { "com.widevine.alpha": true },
+    storedId: null,
   });
   const reg = page.reports("register")[0];
   assert.equal(reg.player.playerId, "line-out");
@@ -1275,7 +1283,7 @@ test("fixedVolume pins volume, ignores volume commands, suppresses reports, and 
 
 test("control characters in query params are ignored and fall back to defaults", async () => {
   const page = await openPage({
-    origin: "http://127.0.0.1:8010/?id=bad%0Aid&name=Bad%09Name&model=Bad%1FModel&kind=invalid",
+    origin: "http://127.0.0.1:8010/?id=line-out%0A&name=Bad%09Name&model=Bad%1FModel&kind=invalid",
   });
   const reg = page.reports("register")[0];
   assert.equal(reg.player.playerId, "tab-id");
@@ -1283,4 +1291,54 @@ test("control characters in query params are ignored and fall back to defaults",
   assert.equal("model" in reg.player, false);
   assert.equal("kind" in reg.player, false);
   assert.ok(Array.isArray(reg.player.capabilities.videoCodecs));
+});
+
+test("authToken and identity in URL fragment are sent on register and scrubbed from history", async () => {
+  const page = await openPage({
+    origin:
+      "http://127.0.0.1:8010/#id=line-out&name=Line+Out&kind=audio&fixedVolume=1&authToken=secret-token-123",
+  });
+  const reg = page.reports("register")[0];
+  assert.equal(reg.player.playerId, "line-out");
+  assert.equal(reg.player.name, "Line Out");
+  assert.equal(reg.player.kind, "audio");
+  assert.equal(reg.authToken, "secret-token-123");
+  assert.equal(page.replacedUrl, "/");
+
+  // fixedVolume=1 from the fragment must take effect on load and on volume commands.
+  page.video.volume = 0.25;
+  page.video.muted = true;
+  await page.command({ type: "volume", sessionId: "s1", level: 0.4, muted: true });
+  page.runTimeouts();
+  assert.equal(page.video.volume, 0.25);
+  assert.equal(page.reports("volume").length, 0);
+
+  await page.load("s1", ["https://cdn.example/a.mpd"], { autoplay: true }, 1);
+  page.loads.at(-1).resolve();
+  await settle();
+  assert.equal(page.video.volume, 1);
+  assert.equal(page.video.muted, false);
+
+  page.video.volume = 0.25;
+  page.video.muted = true;
+  await page.command({ type: "volume", sessionId: "s1", level: 0.2, muted: true });
+  page.runTimeouts();
+  assert.equal(page.video.volume, 1);
+  assert.equal(page.video.muted, false);
+  assert.equal(page.reports("volume").length, 0);
+});
+
+test("CLOSE_CODE_REJECTED stops reconnecting and displays the close reason", async () => {
+  const page = await openPage();
+  await page.playing("s1");
+  const sockets = page.sockets.length;
+  const rejected = new Event("close");
+  rejected.code = 4003;
+  rejected.reason = "invalid player auth token";
+  page.socket.dispatchEvent(rejected);
+  await settle();
+  page.runTimeouts();
+  assert.equal(page.sockets.length, sockets);
+  assert.equal(page.video.paused, true);
+  assert.equal(page.title.textContent, "invalid player auth token");
 });

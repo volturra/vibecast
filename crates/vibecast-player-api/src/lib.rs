@@ -31,7 +31,8 @@ pub use protocol::{
     DrmPayload, DrmSystem, InvalidRegistration, PlaybackMediaPayload, PlaybackStreamPayload,
     PlayerCapabilitiesPayload, PlayerCommand, PlayerRegistration, PlayerReport, ResolutionPayload,
     ServerMessage, SettingOptionPayload, SettingPayload, SettingsSnapshotMessage,
-    SettingsUpdateResultMessage, SettingsUpdateStatus, SinkKindPayload, CLOSE_CODE_SUPERSEDED,
+    SettingsUpdateResultMessage, SettingsUpdateStatus, SinkKindPayload, CLOSE_CODE_REJECTED,
+    CLOSE_CODE_SUPERSEDED,
 };
 pub use proxy::{
     LicenseHandler, LicenseRequest, LicenseResponse, ManifestHandler, ManifestProxyRequest,

@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from kodi_stubs import websocket, xbmc, xbmcgui
-from service import VibecastMonitor, VibecastPlayer, VibecastService
+from service import CLOSE_CODE_REJECTED, VibecastMonitor, VibecastPlayer, VibecastService
 
 
 class RecordingService:
@@ -110,6 +110,36 @@ class PlaybackCallbackTests(unittest.TestCase):
         self.assertEqual(closes, [1000])
         self.assertEqual(origins_suppressed, [True, True])
 
+    def test_rejected_connection_is_not_reopened(self):
+        svc = self._make_service(is_paused=False)
+        svc._stop_event = threading.Event()
+        svc._superseded = False
+        svc._config.ws_url = "ws://test/player"
+        svc._config.ping_interval = 20.0
+        svc._config.ping_timeout = 10.0
+        svc._config.reconnect_seconds = 0.0
+        closes = [CLOSE_CODE_REJECTED, 1000]
+
+        class ClosingApp:
+            def __init__(self, _url, on_close, **_callbacks):
+                self._on_close = on_close
+
+            def run_forever(self, **_options):
+                status = closes.pop(0)
+                if status == 1000:
+                    svc._stop_event.set()
+                self._on_close(self, status, "invalid player auth token")
+
+        original = websocket.WebSocketApp
+        websocket.WebSocketApp = ClosingApp
+        try:
+            svc._ws_loop()
+        finally:
+            websocket.WebSocketApp = original
+
+        self.assertEqual(closes, [1000])
+        self.assertTrue(svc._superseded)
+
     def _connected_service(self):
         svc = self._make_service(is_paused=False)
         svc._config.host = "tv.local"
@@ -119,6 +149,24 @@ class PlaybackCallbackTests(unittest.TestCase):
         svc._refresh_settings_dialog = lambda: None
         svc._player.stop = lambda: svc._player.calls.append(("stop",))
         return svc
+
+    def test_rejected_close_code_disconnects_and_notifies_reason(self):
+        svc = self._connected_service()
+        notices = []
+        svc._notify = lambda message, _icon: notices.append(message)
+        with (
+            mock.patch("service.log"),
+            mock.patch.object(xbmc, "LOGERROR", 4, create=True),
+        ):
+            svc._handle_ws_close_event(
+                CLOSE_CODE_REJECTED, "invalid player auth token", "tv.local:8010"
+            )
+        self.assertEqual(svc._connection_state, "disconnected")
+        self.assertIn(("stop",), svc._player.calls)
+        self.assertTrue(
+            any("invalid player auth token" in msg for msg in notices),
+            notices,
+        )
 
     def test_player_stops_when_its_receiver_is_gone(self):
         for status_code in (4001, 1006, None):

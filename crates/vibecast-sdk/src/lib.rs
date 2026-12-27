@@ -118,7 +118,9 @@ pub use types::{
     is_valid_playback_rate, DrmInfo, DrmSystem, LaunchCredentials, MediaByteError, MediaByteSource,
     PlaybackMedia, PlaybackState, PlaybackStream, StreamSource, VolumeState, MAX_PLAYBACK_RATE,
 };
-pub use vibecast_net::civil_from_days;
+pub use vibecast_net::{
+    civil_from_days, constant_time_eq, resolve_loopback_host, strip_host_brackets,
+};
 
 // Re-export the Cast protocol types apps need so they depend on this crate only.
 pub use vibecast_messages::{

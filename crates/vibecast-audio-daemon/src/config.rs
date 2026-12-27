@@ -1,7 +1,7 @@
 //! Configuration schema and secret/path resolution for `vibecast-audio-daemon`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
@@ -13,7 +13,8 @@ use vibecast_player_api::protocol::{MAX_PLAYER_ID_LEN, MAX_PLAYER_LABEL_LEN};
 use vibecast_player_api::SinkKindPayload;
 use vibecast_processor_ffmpeg::FfmpegProcessorConfig;
 use vibecast_sinks_audio::{
-    validate_clean_field, validate_target_host, AirPlayProtocol, CommandSink, PulseVolumeTarget,
+    has_control_chars, validate_clean_field, validate_target_host, AirPlayProtocol, CommandSink,
+    PulseVolumeTarget,
 };
 
 fn default_true() -> bool {
@@ -60,26 +61,34 @@ pub enum VolumeMirrorConfig {
     },
 }
 
+impl VolumeMirrorConfig {
+    /// Resolve the effective PulseAudio / PipeWire-Pulse sink name, preferring
+    /// an explicit `[sinks.volume].sink`, then the browser sink's `pulse_sink`,
+    /// then `"@DEFAULT_SINK@"`.
+    #[must_use]
+    pub fn resolve_pulse_sink<'a>(
+        sink: Option<&'a str>,
+        browser_pulse_sink: Option<&'a str>,
+    ) -> &'a str {
+        sink.or(browser_pulse_sink).unwrap_or("@DEFAULT_SINK@")
+    }
+}
+
 /// Return the loopback host Chromium should open for `bind_host`, or an error if
-/// `bind_host` is not wildcard/loopback (EME/Widevine requires a secure context).
+/// `bind_host` is empty/whitespace, bracketed wildcard (`"[::]"`), or not
+/// wildcard/loopback (EME/Widevine requires a secure context). Maps unbracketed `"::"`
+/// to `"::1"` and `"0.0.0.0"` to `"127.0.0.1"`, strips brackets from IPv6 loopback
+/// (`"[::1]"`), and normalizes IPv4-mapped loopback (`"::ffff:127.0.0.1"`) to its IPv4 form.
 pub fn browser_bridge_host(bind_host: &str) -> anyhow::Result<String> {
     let trimmed = bind_host.trim();
-    if vibecast_sdk::is_wildcard_host_str(trimmed) {
-        return Ok(if trimmed == "::" {
-            "::1".to_string()
-        } else {
-            "127.0.0.1".to_string()
-        });
+    if trimmed.is_empty() {
+        bail!("browser sink requires `[network].bind_host` to be non-empty wildcard or loopback");
     }
-    if vibecast_sdk::is_loopback_host_str(trimmed) {
-        return Ok(trimmed
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string());
-    }
-    bail!(
-        "browser sink requires `[network].bind_host` to be wildcard or loopback for Widevine EME secure context, got {trimmed:?}"
-    )
+    vibecast_sdk::resolve_loopback_host(trimmed).ok_or_else(|| {
+        anyhow::anyhow!(
+            "browser sink requires `[network].bind_host` to be wildcard or loopback for Widevine EME secure context, got {trimmed:?}"
+        )
+    })
 }
 
 /// `[processor]` configuration driving [`vibecast_processor_ffmpeg::FfmpegAudioProcessor`].
@@ -378,6 +387,52 @@ impl SinkEntry {
             | Self::Browser { enabled, .. } => *enabled,
         }
     }
+
+    /// Build a normalized [`vibecast_sinks_audio::BrowserConfig`] for a `browser`
+    /// sink entry, returning `None` for other sink types.
+    #[must_use]
+    pub(crate) fn to_browser_config(
+        &self,
+        bridge_host: String,
+        player_port: u16,
+        user_data_dir: PathBuf,
+        auth_token: Option<String>,
+    ) -> Option<vibecast_sinks_audio::BrowserConfig> {
+        let Self::Browser {
+            id,
+            name,
+            model,
+            kind,
+            chrome_bin,
+            pulse_sink,
+            alsa_device,
+            extra_args,
+            volume,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(vibecast_sinks_audio::BrowserConfig {
+            player_id: id.trim().to_string(),
+            name: name.trim().to_string(),
+            model: model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(ToOwned::to_owned),
+            kind: *kind,
+            bridge_host,
+            player_port,
+            chrome_bin: chrome_bin.as_deref().map(|s| s.trim().to_string()),
+            user_data_dir,
+            pulse_sink: pulse_sink.as_deref().map(|s| s.trim().to_string()),
+            alsa_device: alsa_device.as_deref().map(|s| s.trim().to_string()),
+            extra_args: extra_args.clone(),
+            fixed_volume: volume.is_some(),
+            auth_token,
+        })
+    }
 }
 
 /// Top-level TOML configuration for `vibecast-audio-daemon`.
@@ -394,6 +449,24 @@ pub struct AudioDaemonConfig {
     pub auth: AuthConfig,
     pub processor: ProcessorConfig,
     pub sinks: Vec<SinkEntry>,
+}
+
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 impl AudioDaemonConfig {
@@ -456,19 +529,30 @@ impl AudioDaemonConfig {
         }
     }
 
-    /// Validate sink IDs, metadata bounds, and active (`enabled = true`) target fields.
+    #[cfg(test)]
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.validate_with_bind_host(&self.network.bind_host)
+    }
+
+    /// Validate sink IDs, metadata bounds, and active (`enabled = true`) target
+    /// fields, checking browser sink loopback/wildcard constraints against the
+    /// effective post-CLI-override `bind_host`.
+    pub fn validate_with_bind_host(&self, bind_host: &str) -> anyhow::Result<()> {
         let mut seen_ids = HashSet::new();
+        let mut seen_profile_dirs = HashSet::new();
         for sink in &self.sinks {
             let id = sink.id().trim();
             let name = sink.name().trim();
-            if id.is_empty() || id.len() > MAX_PLAYER_ID_LEN || has_control_chars(id) {
+            if id.is_empty() || id.len() > MAX_PLAYER_ID_LEN || has_control_chars(sink.id()) {
                 bail!(
                     "invalid sink id {:?}: must be 1..={MAX_PLAYER_ID_LEN} bytes without control characters",
                     sink.id()
                 );
             }
-            if name.is_empty() || name.len() > MAX_PLAYER_LABEL_LEN || has_control_chars(name) {
+            if name.is_empty()
+                || name.len() > MAX_PLAYER_LABEL_LEN
+                || has_control_chars(sink.name())
+            {
                 bail!("invalid sink name for id {id:?}");
             }
             if let Some(m) = sink.model() {
@@ -541,33 +625,41 @@ impl AudioDaemonConfig {
                     user_data_dir,
                     pulse_sink,
                     alsa_device,
-                    extra_args,
                     volume,
                     ..
                 } => {
-                    browser_bridge_host(&self.network.bind_host)
+                    let bridge_host = browser_bridge_host(bind_host)
                         .with_context(|| format!("browser sink {id:?}"))?;
                     for (field, val) in [
                         ("chrome_bin", chrome_bin.as_deref()),
                         ("user_data_dir", user_data_dir.as_deref()),
-                        ("pulse_sink", pulse_sink.as_deref()),
-                        ("alsa_device", alsa_device.as_deref()),
                     ] {
                         if let Some(raw) = val {
                             validate_clean_field(field, raw)
                                 .map_err(|e| anyhow::anyhow!("browser sink {id:?}: {e}"))?;
                         }
                     }
-                    if let Some(dev) = alsa_device.as_deref() {
-                        if dev.trim().starts_with('-') {
-                            bail!("browser sink {id:?}: `alsa_device` must not start with '-'");
+                    if let Some(raw) = user_data_dir.as_deref() {
+                        let norm = normalize_lexical_path(Path::new(raw.trim()));
+                        if !seen_profile_dirs.insert(norm) {
+                            bail!("browser sink {id:?}: duplicate `user_data_dir` {raw:?}");
                         }
                     }
-                    for arg in extra_args {
-                        if has_control_chars(arg) {
-                            bail!("browser sink {id:?}: `extra_args` must not contain control characters");
+                    for (field, val) in [
+                        ("pulse_sink", pulse_sink.as_deref()),
+                        ("alsa_device", alsa_device.as_deref()),
+                    ] {
+                        if let Some(raw) = val {
+                            if has_control_chars(raw) {
+                                bail!("browser sink {id:?}: browser {field} must be non-empty without control characters");
+                            }
                         }
                     }
+                    let browser_cfg = sink
+                        .to_browser_config(bridge_host, 1, PathBuf::new(), None)
+                        .expect("browser sink variant");
+                    vibecast_sinks_audio::validate_browser_config(&browser_cfg)
+                        .map_err(|e| anyhow::anyhow!("browser sink {id:?}: {e}"))?;
                     if let Some(vol) = volume {
                         match vol {
                             VolumeMirrorConfig::Sonos { host } => {
@@ -584,10 +676,10 @@ impl AudioDaemonConfig {
                                     })?;
                             }
                             VolumeMirrorConfig::Pulse { sink, pactl_bin } => {
-                                let target_sink = sink
-                                    .as_deref()
-                                    .or(pulse_sink.as_deref())
-                                    .unwrap_or("@DEFAULT_SINK@");
+                                let target_sink = VolumeMirrorConfig::resolve_pulse_sink(
+                                    sink.as_deref(),
+                                    pulse_sink.as_deref(),
+                                );
                                 PulseVolumeTarget::new(pactl_bin, target_sink).map_err(|e| {
                                     anyhow::anyhow!("browser sink {id:?} volume pulse: {e}")
                                 })?;
@@ -606,10 +698,6 @@ impl AudioDaemonConfig {
 /// repeat the value.
 fn describe(err: &toml::de::Error, raw: &str) -> String {
     vibecast_platform::describe_toml_error(err, raw)
-}
-
-fn has_control_chars(s: &str) -> bool {
-    s.chars().any(char::is_control)
 }
 
 /// Resolve an optional inline secret or file-backed secret (relative paths resolve
@@ -869,6 +957,31 @@ sink = "line_out"
         assert_eq!(cfg.sinks.len(), 3);
         let debug_str = format!("{:?}", cfg.sinks[0]);
         assert!(debug_str.contains("has_volume_mirror: true"), "{debug_str}");
+
+        assert_eq!(
+            VolumeMirrorConfig::resolve_pulse_sink(Some("explicit"), Some("browser_sink")),
+            "explicit"
+        );
+        assert_eq!(
+            VolumeMirrorConfig::resolve_pulse_sink(None, Some("browser_sink")),
+            "browser_sink"
+        );
+        assert_eq!(
+            VolumeMirrorConfig::resolve_pulse_sink(None, None),
+            "@DEFAULT_SINK@"
+        );
+
+        assert!(browser_bridge_host("").is_err());
+        assert!(browser_bridge_host("   ").is_err());
+        assert_eq!(browser_bridge_host("0.0.0.0").unwrap(), "127.0.0.1");
+        assert_eq!(browser_bridge_host("::").unwrap(), "::1");
+        assert!(browser_bridge_host("[::]").is_err());
+        assert_eq!(browser_bridge_host("::1").unwrap(), "::1");
+        assert_eq!(browser_bridge_host("[::1]").unwrap(), "::1");
+        assert_eq!(
+            browser_bridge_host("::ffff:127.0.0.1").unwrap(),
+            "127.0.0.1"
+        );
     }
 
     #[test]
@@ -943,11 +1056,68 @@ alsa_device = "-evil"
             .unwrap()
             .validate()
             .is_err());
+
+        let blank_model = r#"
+[[sinks]]
+type = "browser"
+id = "b_blank_model"
+name = "BBlank"
+model = "   "
+"#;
+        toml::from_str::<AudioDaemonConfig>(blank_model)
+            .unwrap()
+            .validate()
+            .unwrap();
+
+        let dup_profile = r#"
+[[sinks]]
+type = "browser"
+id = "b6"
+name = "B6"
+user_data_dir = "./browser/shared"
+
+[[sinks]]
+type = "browser"
+id = "b7"
+name = "B7"
+user_data_dir = "browser/shared"
+"#;
+        assert!(toml::from_str::<AudioDaemonConfig>(dup_profile)
+            .unwrap()
+            .validate()
+            .is_err());
+
+        assert_ne!(
+            normalize_lexical_path(Path::new("../../a")),
+            normalize_lexical_path(Path::new("a"))
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("foo/../bar")),
+            normalize_lexical_path(Path::new("bar"))
+        );
+
+        for arg in [
+            "--user-data-dir=/tmp/override",
+            "--user-data-dir",
+            "--headless",
+            "--headless=old",
+        ] {
+            let raw = format!(
+                "[[sinks]]\ntype = \"browser\"\nid = \"b8\"\nname = \"B8\"\nextra_args = [{arg:?}]\n"
+            );
+            assert!(
+                toml::from_str::<AudioDaemonConfig>(&raw)
+                    .unwrap()
+                    .validate_with_bind_host("127.0.0.1")
+                    .is_err(),
+                "expected validate_with_bind_host to reject {arg:?}"
+            );
+        }
     }
 
     #[test]
     fn browser_bridge_host_accepts_only_wildcard_or_loopback() {
-        assert_eq!(browser_bridge_host("").unwrap(), "127.0.0.1");
+        assert!(browser_bridge_host("").is_err());
         assert_eq!(browser_bridge_host("0.0.0.0").unwrap(), "127.0.0.1");
         assert_eq!(browser_bridge_host("127.0.0.1").unwrap(), "127.0.0.1");
         assert_eq!(browser_bridge_host("127.0.0.2").unwrap(), "127.0.0.2");
@@ -962,6 +1132,23 @@ alsa_device = "-evil"
         assert!(browser_bridge_host("[::]").is_err());
         assert!(browser_bridge_host("192.168.1.10").is_err());
         assert!(browser_bridge_host("example.com").is_err());
+    }
+
+    #[test]
+    fn browser_sink_validate_with_bind_host_allows_cli_override() {
+        let raw = r#"
+[network]
+bind_host = "192.168.1.10"
+
+[[sinks]]
+type = "browser"
+id = "b1"
+name = "B1"
+"#;
+        let cfg: AudioDaemonConfig = toml::from_str(raw).unwrap();
+        assert!(cfg.validate().is_err());
+        cfg.validate_with_bind_host("127.0.0.1").unwrap();
+        cfg.validate_with_bind_host("0.0.0.0").unwrap();
     }
 
     #[test]
@@ -989,5 +1176,18 @@ pulse_sink = "dac\t"
             .unwrap()
             .validate()
             .is_err());
+
+        for bad in [
+            "[[sinks]]\ntype = \"browser\"\nid = \"browser\\n\"\nname = \"Browser\"\n",
+            "[[sinks]]\ntype = \"browser\"\nid = \"b-ctrl-3\"\nname = \"Living Room\\r\"\n",
+        ] {
+            assert!(
+                toml::from_str::<AudioDaemonConfig>(bad)
+                    .unwrap()
+                    .validate_with_bind_host("127.0.0.1")
+                    .is_err(),
+                "expected validate_with_bind_host to reject {bad:?}"
+            );
+        }
     }
 }

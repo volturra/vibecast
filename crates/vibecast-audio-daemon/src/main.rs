@@ -2,7 +2,7 @@
 //!
 //! Wires [`vibecast_platform::run`] together with
 //! [`vibecast_processor_ffmpeg::FfmpegAudioProcessor`] and configured audio
-//! sinks (`sonos`, `dlna`, `airplay`, `mpv`, `command`), plus a `discover` CLI
+//! sinks (`sonos`, `dlna`, `airplay`, `mpv`, `command`, `browser`), plus a `discover` CLI
 //! subcommand that emits `[[sinks]]` TOML entries.
 
 #![forbid(unsafe_code)]
@@ -22,7 +22,8 @@ use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
 use vibecast_platform::{
-    AuthProviderKind, ConfigOverrides, PlatformInputs, PlayerDecorator, RunningReceiver, SinkHandle,
+    AuthProviderKind, ConfigOverrides, ManagedPlayers, PlatformInputs, PlayerDecorator,
+    RunningReceiver, SinkHandle,
 };
 use vibecast_player_api::protocol::MAX_PLAYER_LABEL_LEN;
 use vibecast_player_api::{Player, PlayerRegistration, PlayerReport};
@@ -30,10 +31,10 @@ use vibecast_processor_ffmpeg::FfmpegAudioProcessor;
 use vibecast_sdk::MediaProcessor;
 use vibecast_sinks_audio::{
     default_profile_dir, discover_airplay, discover_dlna, discover_sonos, validate_target_host,
-    wrap_player_with_volume_mirror_cancellable, AirPlayOptions, AirPlaySink, AirPlayTarget,
-    AudioBackend, BackendVolumeTarget, BrowserConfig, BrowserSupervisor, CommandSink,
-    DiscoveredAirPlayDevice, DiscoveredDlnaDevice, DiscoveredSonosDevice, DlnaSink, MpvSink,
-    PulseVolumeTarget, SinkDriver, SinkError, SonosSink, VolumeTarget,
+    wrap_player_with_volume_mirror, AirPlayOptions, AirPlaySink, AirPlayTarget, AudioBackend,
+    BackendVolumeTarget, BrowserSupervisor, CommandSink, DiscoveredAirPlayDevice,
+    DiscoveredDlnaDevice, DiscoveredSonosDevice, DlnaSink, MpvSink, PulseVolumeTarget, SinkDriver,
+    SinkError, SonosSink, VolumeTarget,
 };
 
 use crate::config::{
@@ -194,8 +195,16 @@ impl VolumeTarget for SerializedVolumeTarget {
         let _guard = self.lock.lock().await;
         self.inner.set_volume(level, muted).await
     }
+
+    fn subscribe_changes(&self) -> Option<mpsc::Receiver<()>> {
+        self.inner.subscribe_changes()
+    }
 }
 
+/// [`PlayerDecorator`] attaching external volume mirroring to configured
+/// `browser` sinks.
+///
+/// Call from within a Tokio runtime (`decorate` spawns the mirror worker task).
 struct VolumeMirrorDecorator {
     targets: HashMap<String, Arc<dyn VolumeTarget>>,
     active_cancels: std::sync::Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -220,12 +229,42 @@ impl PlayerDecorator for VolumeMirrorDecorator {
         {
             let _ = prev.send(true);
         }
-        wrap_player_with_volume_mirror_cancellable(
-            Arc::clone(target),
-            player,
-            reports,
-            Some(cancel_rx),
-        )
+        wrap_player_with_volume_mirror(Arc::clone(target), player, reports, Some(cancel_rx))
+    }
+
+    fn on_player_disconnected(&self, player_id: &str) {
+        if let Some(cancel_tx) = self.active_cancels.lock().unwrap().remove(player_id) {
+            let _ = cancel_tx.send(true);
+        }
+    }
+}
+
+fn resolve_browser_profile_dir(
+    data_dir: &Path,
+    user_data_dir: Option<&str>,
+    player_id: &str,
+) -> PathBuf {
+    match user_data_dir {
+        Some(raw) => vibecast_platform::resolve_path(data_dir, Path::new(raw.trim())),
+        None => default_profile_dir(data_dir, player_id),
+    }
+}
+
+fn record_registration_result(
+    res: anyhow::Result<RegisteredSink>,
+    registered: &mut Vec<RegisteredSink>,
+    failed: &mut Option<anyhow::Error>,
+) {
+    match res {
+        Ok(sink) => {
+            tracing::info!(sink_id = %sink.id, "registered audio sink");
+            registered.push(sink);
+        }
+        Err(err) => {
+            if let Some(earlier) = failed.replace(err) {
+                tracing::error!("{earlier:#}");
+            }
+        }
     }
 }
 
@@ -359,11 +398,11 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
         .with_context(|| format!("creating data dir {}", data_dir.display()))?;
 
     let cfg = AudioDaemonConfig::load_async(args.config.as_deref(), &data_dir).await?;
-    cfg.validate()?;
 
     let mut platform_cfg = cfg.to_platform_config();
     apply_cli_overrides(args, &mut platform_cfg)?;
     let bind_host = platform_cfg.network.bind_host.clone();
+    cfg.validate_with_bind_host(&bind_host)?;
     let has_browser_sink = cfg
         .sinks
         .iter()
@@ -374,21 +413,35 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
         None
     };
 
-    let mut loopback_only_players = HashSet::new();
+    let mut managed_players = ManagedPlayers::default();
     let mut mirror_targets: HashMap<String, Arc<dyn VolumeTarget>> = HashMap::new();
+    let mut seen_profile_dirs: HashSet<PathBuf> = HashSet::new();
     for entry in &cfg.sinks {
         if !entry.enabled() {
             continue;
         }
         if let SinkEntry::Browser {
             id,
+            user_data_dir,
             pulse_sink,
             volume,
             ..
         } = entry
         {
             let player_id = id.trim().to_string();
-            loopback_only_players.insert(player_id.clone());
+            let profile_dir =
+                resolve_browser_profile_dir(&data_dir, user_data_dir.as_deref(), &player_id);
+            let abs_profile = config::normalize_lexical_path(
+                &std::path::absolute(&profile_dir).unwrap_or(profile_dir),
+            );
+            if !seen_profile_dirs.insert(abs_profile.clone()) {
+                anyhow::bail!(
+                    "browser sink {id:?}: resolved `user_data_dir` {} is already used by another browser sink",
+                    abs_profile.display()
+                );
+            }
+            let token = vibecast_sinks_audio::generate_auth_token();
+            managed_players.register_token(player_id.clone(), token);
             if let Some(vol_cfg) = volume {
                 let target: Arc<dyn VolumeTarget> = match vol_cfg {
                     VolumeMirrorConfig::Sonos { host } => Arc::new(BackendVolumeTarget(Arc::new(
@@ -397,15 +450,15 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
                         })?,
                     ))),
                     VolumeMirrorConfig::Dlna { description_url } => Arc::new(BackendVolumeTarget(
-                        Arc::new(DlnaSink::new(description_url).map_err(|e| {
+                        Arc::new(DlnaSink::new_volume_only(description_url).map_err(|e| {
                             anyhow::anyhow!("browser sink {id:?} volume dlna: {e}")
                         })?),
                     )),
                     VolumeMirrorConfig::Pulse { sink, pactl_bin } => {
-                        let target_sink = sink
-                            .as_deref()
-                            .or(pulse_sink.as_deref())
-                            .unwrap_or("@DEFAULT_SINK@");
+                        let target_sink = VolumeMirrorConfig::resolve_pulse_sink(
+                            sink.as_deref(),
+                            pulse_sink.as_deref(),
+                        );
                         Arc::new(PulseVolumeTarget::new(pactl_bin, target_sink).map_err(|e| {
                             anyhow::anyhow!("browser sink {id:?} volume pulse: {e}")
                         })?)
@@ -421,13 +474,13 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
             }
         }
     }
-    let player_decorator: Option<Arc<dyn PlayerDecorator>> =
-        (!mirror_targets.is_empty()).then(|| {
-            Arc::new(VolumeMirrorDecorator {
-                targets: mirror_targets,
-                active_cancels: std::sync::Mutex::new(HashMap::new()),
-            }) as Arc<dyn PlayerDecorator>
-        });
+    managed_players.decorator = (!mirror_targets.is_empty()).then(|| {
+        Arc::new(VolumeMirrorDecorator {
+            targets: mirror_targets,
+            active_cancels: std::sync::Mutex::new(HashMap::new()),
+        }) as Arc<dyn PlayerDecorator>
+    });
+    let player_tokens = managed_players.tokens.clone();
 
     let certs_raw = args
         .certs
@@ -457,8 +510,7 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
         media_processors,
         // The receiver checks media URLs before the processor sees them.
         allow_loopback_proxy: cfg.processor.allows_loopback(),
-        player_decorator,
-        loopback_only_players,
+        managed_players,
         ..PlatformInputs::default()
     };
 
@@ -500,48 +552,56 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
     // Register concurrently: a speaker that is offline takes seconds to probe
     // and must not hold up the others, nor a shutdown.
     let loopback = cfg.processor.allows_loopback();
-    let mut registering = FuturesUnordered::new();
-    for entry in &cfg.sinks {
-        if entry.enabled() {
-            let (receiver, data_dir, origins, browser_host) = (
-                &receiver,
-                &data_dir,
-                &trusted_origins,
-                browser_host.as_deref(),
-            );
-            registering.push(register_configured_sink(
-                receiver,
-                entry,
-                data_dir,
-                origins,
-                loopback,
-                browser_host,
-            ));
-        } else {
-            tracing::info!(sink_id = %entry.id(), "skipping disabled sink");
-        }
-    }
     let mut registered = Vec::new();
     let mut failed = None;
-    let mut stopped = false;
-    loop {
-        tokio::select! {
-            res = registering.next() => match res {
-                Some(Ok(sink)) => {
-                    tracing::info!(sink_id = %sink.id, "registered audio sink");
-                    registered.push(sink);
-                }
-                Some(Err(err)) => {
-                    // `main` reports the last one.
-                    if let Some(earlier) = failed.replace(err) {
-                        tracing::error!("{earlier:#}");
-                    }
-                }
-                None => break,
-            },
-            () = signals.recv() => {
-                stopped = true;
+    let mut registering = FuturesUnordered::new();
+    for entry in &cfg.sinks {
+        if !entry.enabled() {
+            tracing::info!(sink_id = %entry.id(), "skipping disabled sink");
+            continue;
+        }
+        let (receiver, data_dir, origins, browser_host) = (
+            &receiver,
+            &data_dir,
+            &trusted_origins,
+            browser_host.as_deref(),
+        );
+        let fut = register_configured_sink(
+            receiver,
+            entry,
+            data_dir,
+            origins,
+            loopback,
+            browser_host,
+            player_tokens.get(entry.id().trim()).map(String::as_str),
+        );
+        if matches!(entry, SinkEntry::Browser { .. }) {
+            // Start browser sinks directly so every started `BrowserSupervisor`
+            // is owned by `registered` and awaited by `teardown_daemon` even if
+            // a signal interrupts probing.
+            let res = fut.await;
+            let stop_on_err = res.is_err();
+            record_registration_result(res, &mut registered, &mut failed);
+            if stop_on_err {
                 break;
+            }
+        } else {
+            registering.push(fut);
+        }
+    }
+    let mut stopped = false;
+    if failed.is_none() {
+        loop {
+            tokio::select! {
+                biased;
+                () = signals.recv() => {
+                    stopped = true;
+                    break;
+                }
+                res = registering.next() => match res {
+                    Some(res) => record_registration_result(res, &mut registered, &mut failed),
+                    None => break,
+                },
             }
         }
     }
@@ -604,6 +664,7 @@ async fn register_configured_sink(
     trusted_origins: &[(String, u16)],
     allow_loopback: bool,
     browser_host: Option<&str>,
+    browser_auth_token: Option<&str>,
 ) -> anyhow::Result<RegisteredSink> {
     match entry {
         SinkEntry::Mpv {
@@ -737,41 +798,22 @@ async fn register_configured_sink(
             spawn_and_register(receiver, id, reg, backend).await
         }
         SinkEntry::Browser {
-            id,
-            name,
-            model,
-            kind,
-            chrome_bin,
-            user_data_dir,
-            pulse_sink,
-            alsa_device,
-            extra_args,
-            volume,
-            ..
+            id, user_data_dir, ..
         } => {
             let host = browser_host.context("missing loopback bridge host for browser sink")?;
-            let formatted = vibecast_platform::format_url_host(host);
-            let bridge_url =
-                url::Url::parse(&format!("http://{formatted}:{}/", receiver.player_port))
-                    .with_context(|| format!("building bridge URL for browser sink {id:?}"))?;
-            let profile_dir = match user_data_dir.as_deref() {
-                Some(raw) => vibecast_platform::resolve_path(data_dir, Path::new(raw.trim())),
-                None => default_profile_dir(data_dir, id.trim()),
-            };
-            let supervisor = BrowserSupervisor::start(BrowserConfig {
-                player_id: id.trim().to_string(),
-                name: name.trim().to_string(),
-                model: model.as_deref().map(|m| m.trim().to_string()),
-                kind: *kind,
-                bridge_url,
-                chrome_bin: chrome_bin.as_deref().map(|s| s.trim().to_string()),
-                user_data_dir: profile_dir,
-                pulse_sink: pulse_sink.as_deref().map(|s| s.trim().to_string()),
-                alsa_device: alsa_device.as_deref().map(|s| s.trim().to_string()),
-                extra_args: extra_args.clone(),
-                fixed_volume: volume.is_some(),
-            })
-            .map_err(|e| anyhow::anyhow!("browser sink {id:?}: {e}"))?;
+            let profile_dir =
+                resolve_browser_profile_dir(data_dir, user_data_dir.as_deref(), id.trim());
+            let browser_cfg = entry
+                .to_browser_config(
+                    host.to_string(),
+                    receiver.player_port,
+                    profile_dir,
+                    browser_auth_token.map(ToOwned::to_owned),
+                )
+                .expect("browser sink variant");
+            let supervisor = BrowserSupervisor::start(browser_cfg)
+                .await
+                .map_err(|e| anyhow::anyhow!("browser sink {id:?}: {e}"))?;
             Ok(RegisteredSink {
                 id: id.clone(),
                 handle: None,
@@ -899,7 +941,7 @@ fn next_unique_id(prefix: &str, name: &str, fallback: &str, used: &mut HashSet<S
     unreachable!()
 }
 
-/// Fit a device-supplied label into what [`AudioDaemonConfig::validate`] accepts.
+/// Fit a device-supplied label into what [`AudioDaemonConfig::validate_with_bind_host`] accepts.
 fn clean_label(raw: &str) -> String {
     vibecast_sinks_audio::sanitize_label(raw, MAX_PLAYER_LABEL_LEN)
 }
@@ -1248,5 +1290,100 @@ mod tests {
         cfg_toml.auth.provider = AuthProviderKind::External;
         apply_cli_overrides(&args, &mut cfg_toml).unwrap();
         assert_eq!(cfg_toml.auth.url.as_deref(), Some("http://127.0.0.1:8011"));
+    }
+
+    #[tokio::test]
+    async fn volume_mirror_decorator_passes_through_cancels_and_disconnects() {
+        struct NoopPlayer;
+        #[async_trait]
+        impl Player for NoopPlayer {
+            async fn send(&self, _command: vibecast_player_api::PlayerCommand) {}
+        }
+
+        struct FixedTarget;
+        #[async_trait]
+        impl VolumeTarget for FixedTarget {
+            async fn read_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
+                Ok(Some((0.4, false)))
+            }
+            async fn set_volume(&self, _level: f64, _muted: bool) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+
+        let mut targets: HashMap<String, Arc<dyn VolumeTarget>> = HashMap::new();
+        targets.insert("b1".into(), Arc::new(FixedTarget));
+        let decorator = VolumeMirrorDecorator {
+            targets,
+            active_cancels: std::sync::Mutex::new(HashMap::new()),
+        };
+
+        // Untargeted player passes its report channel straight through.
+        let (tx_other, rx_other) = mpsc::channel(4);
+        let reg_other = PlayerRegistration {
+            player_id: "other".into(),
+            name: "Other".into(),
+            kind: vibecast_player_api::SinkKindPayload::Audio,
+            model: None,
+            capabilities: vibecast_player_api::PlayerCapabilitiesPayload::default(),
+        };
+        let (_p, mut out_other) = decorator.decorate(&reg_other, Arc::new(NoopPlayer), rx_other);
+        tx_other
+            .send(PlayerReport::Volume {
+                session_id: None,
+                level: 0.9,
+                muted: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out_other.recv().await.unwrap(),
+            PlayerReport::Volume {
+                session_id: None,
+                level: 0.9,
+                muted: false,
+            }
+        );
+
+        // Targeted player gets mirrored; re-decorating cancels the first worker.
+        let reg_b1 = PlayerRegistration {
+            player_id: "b1".into(),
+            name: "Browser".into(),
+            kind: vibecast_player_api::SinkKindPayload::Audio,
+            model: None,
+            capabilities: vibecast_player_api::PlayerCapabilitiesPayload::default(),
+        };
+        let (_tx1, rx1) = mpsc::channel(4);
+        let (_p1, mut out1) = decorator.decorate(&reg_b1, Arc::new(NoopPlayer), rx1);
+        let (_tx2, rx2) = mpsc::channel(4);
+        let (_p2, mut out2) = decorator.decorate(&reg_b1, Arc::new(NoopPlayer), rx2);
+
+        let closed1 = tokio::time::timeout(Duration::from_secs(2), async {
+            while out1.recv().await.is_some() {}
+        })
+        .await;
+        assert!(closed1.is_ok(), "re-decorate should cancel previous worker");
+
+        // Disconnect removes and cancels the active worker.
+        decorator.on_player_disconnected("b1");
+        let closed2 = tokio::time::timeout(Duration::from_secs(2), async {
+            while out2.recv().await.is_some() {}
+        })
+        .await;
+        assert!(closed2.is_ok(), "disconnect should cancel active worker");
+        assert!(decorator.active_cancels.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolve_browser_profile_dir_matches_relative_and_default_paths() {
+        let data_dir = Path::new("/tmp/vibecast-data");
+        assert_eq!(
+            resolve_browser_profile_dir(data_dir, Some("browser/custom"), "b1"),
+            data_dir.join("browser/custom")
+        );
+        assert_eq!(
+            resolve_browser_profile_dir(data_dir, None, "b1"),
+            default_profile_dir(data_dir, "b1")
+        );
     }
 }
