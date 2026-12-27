@@ -53,18 +53,9 @@ pub struct BrowserConfig {
 /// Resolve the Chromium/Chrome executable path.
 pub fn resolve_chrome_bin(configured: Option<&str>) -> Result<PathBuf, SinkError> {
     if let Some(raw) = configured {
-        if raw.chars().any(char::is_control) {
-            return Err(SinkError::OutputUnavailable(
-                "browser chrome_bin must be non-empty without control characters".into(),
-            ));
-        }
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(SinkError::OutputUnavailable(
-                "browser chrome_bin must be non-empty without control characters".into(),
-            ));
-        }
-        return Ok(PathBuf::from(trimmed));
+        let cleaned = crate::state::validate_clean_field("browser chrome_bin", raw)
+            .map_err(|err| SinkError::OutputUnavailable(err.to_string()))?;
+        return Ok(PathBuf::from(cleaned));
     }
 
     let path_var = std::env::var_os("PATH").unwrap_or_default();
@@ -178,7 +169,12 @@ fn ensure_profile_dir(dir: &Path) -> Result<(), SinkError> {
             dir.display()
         ))
     })?;
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+        SinkError::OutputUnavailable(format!(
+            "setting permissions on browser profile dir {}: {err}",
+            dir.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -327,49 +323,27 @@ async fn supervise_loop(
             "managed headless browser exited; restarting after backoff"
         );
 
-        tokio::select! {
-            biased;
-            () = wait_shutdown(&mut shutdown_rx) => return,
-            () = tokio::time::sleep(backoff) => {}
-        }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
-
-        match spawn_chrome(&chrome_bin, &cfg, &args) {
-            Ok((next_child, next_stderr)) => {
-                child = next_child;
-                stderr_task = next_stderr;
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown_rx) => return,
+                () = tokio::time::sleep(backoff) => {}
             }
-            Err(err) => {
-                tracing::error!(
-                    player_id = %cfg.player_id,
-                    %err,
-                    retry_secs = backoff.as_secs(),
-                    "failed to restart managed headless browser"
-                );
-                // Re-enter wait loop with a fresh dummy wait by sleeping again
-                // until spawn succeeds or shutdown arrives.
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = wait_shutdown(&mut shutdown_rx) => return,
-                        () = tokio::time::sleep(backoff) => {}
-                    }
+            match spawn_chrome(&chrome_bin, &cfg, &args) {
+                Ok((next_child, next_stderr)) => {
                     backoff = (backoff * 2).min(MAX_BACKOFF);
-                    match spawn_chrome(&chrome_bin, &cfg, &args) {
-                        Ok((next_child, next_stderr)) => {
-                            child = next_child;
-                            stderr_task = next_stderr;
-                            break;
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                player_id = %cfg.player_id,
-                                %err,
-                                retry_secs = backoff.as_secs(),
-                                "failed to restart managed headless browser"
-                            );
-                        }
-                    }
+                    child = next_child;
+                    stderr_task = next_stderr;
+                    break;
+                }
+                Err(err) => {
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    tracing::error!(
+                        player_id = %cfg.player_id,
+                        %err,
+                        retry_secs = backoff.as_secs(),
+                        "failed to restart managed headless browser"
+                    );
                 }
             }
         }

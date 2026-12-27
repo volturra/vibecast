@@ -50,7 +50,8 @@ use vibecast_player_api::{
     SettingsUpdateResultMessage, SettingsUpdateStatus, CLOSE_CODE_SUPERSEDED,
 };
 use vibecast_sdk::{
-    base_mime, format_url_host, is_loopback_host_str, is_wildcard_host_str, parse_byte_range,
+    base_mime, format_url_host, is_loopback_host_str, is_loopback_ip, is_wildcard_host_str,
+    parse_byte_range,
 };
 use vibecast_settings::{
     AppSettingsReader, AppSettingsSchema, PlayerSettings, SettingDescriptor, SettingMutation,
@@ -666,7 +667,7 @@ async fn ws_handler(
         )
             .into_response();
     };
-    let peer_is_loopback = peer.addr.is_loopback();
+    let peer_is_loopback = is_loopback_ip(peer.addr);
     peer.mark_upgraded();
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
@@ -3816,6 +3817,9 @@ mod tests {
             "other",
             false
         ));
+        assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_loopback_ip("127.0.0.2".parse().unwrap()));
+        assert!(!is_loopback_ip("::ffff:192.168.1.10".parse().unwrap()));
 
         let (b, mut events) = bridge().await;
         let b = b.with_loopback_only_players(restricted);

@@ -12,7 +12,9 @@ use vibecast_platform::{
 use vibecast_player_api::protocol::{MAX_PLAYER_ID_LEN, MAX_PLAYER_LABEL_LEN};
 use vibecast_player_api::SinkKindPayload;
 use vibecast_processor_ffmpeg::FfmpegProcessorConfig;
-use vibecast_sinks_audio::{validate_target_host, AirPlayProtocol, CommandSink, PulseVolumeTarget};
+use vibecast_sinks_audio::{
+    validate_clean_field, validate_target_host, AirPlayProtocol, CommandSink, PulseVolumeTarget,
+};
 
 fn default_true() -> bool {
     true
@@ -62,14 +64,22 @@ pub enum VolumeMirrorConfig {
 /// `bind_host` is not wildcard/loopback (EME/Widevine requires a secure context).
 pub fn browser_bridge_host(bind_host: &str) -> anyhow::Result<String> {
     let trimmed = bind_host.trim();
-    match trimmed {
-        "" | "0.0.0.0" | "127.0.0.1" => Ok("127.0.0.1".to_string()),
-        "::" | "::1" | "[::]" | "[::1]" => Ok("::1".to_string()),
-        other if other.eq_ignore_ascii_case("localhost") => Ok("localhost".to_string()),
-        other => bail!(
-            "browser sink requires `[network].bind_host` to be wildcard or loopback for Widevine EME secure context, got {other:?}"
-        ),
+    if vibecast_sdk::is_wildcard_host_str(trimmed) {
+        return Ok(if trimmed == "::" {
+            "::1".to_string()
+        } else {
+            "127.0.0.1".to_string()
+        });
     }
+    if vibecast_sdk::is_loopback_host_str(trimmed) {
+        return Ok(trimmed
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string());
+    }
+    bail!(
+        "browser sink requires `[network].bind_host` to be wildcard or loopback for Widevine EME secure context, got {trimmed:?}"
+    )
 }
 
 /// `[processor]` configuration driving [`vibecast_processor_ffmpeg::FfmpegAudioProcessor`].
@@ -544,10 +554,8 @@ impl AudioDaemonConfig {
                         ("alsa_device", alsa_device.as_deref()),
                     ] {
                         if let Some(raw) = val {
-                            let trimmed = raw.trim();
-                            if trimmed.is_empty() || has_control_chars(trimmed) {
-                                bail!("browser sink {id:?}: `{field}` must be non-empty without control characters");
-                            }
+                            validate_clean_field(field, raw)
+                                .map_err(|e| anyhow::anyhow!("browser sink {id:?}: {e}"))?;
                         }
                     }
                     if let Some(dev) = alsa_device.as_deref() {
@@ -942,10 +950,44 @@ alsa_device = "-evil"
         assert_eq!(browser_bridge_host("").unwrap(), "127.0.0.1");
         assert_eq!(browser_bridge_host("0.0.0.0").unwrap(), "127.0.0.1");
         assert_eq!(browser_bridge_host("127.0.0.1").unwrap(), "127.0.0.1");
+        assert_eq!(browser_bridge_host("127.0.0.2").unwrap(), "127.0.0.2");
         assert_eq!(browser_bridge_host("::").unwrap(), "::1");
         assert_eq!(browser_bridge_host("::1").unwrap(), "::1");
-        assert_eq!(browser_bridge_host("LOCALHOST").unwrap(), "localhost");
+        assert_eq!(browser_bridge_host("[::1]").unwrap(), "::1");
+        assert_eq!(browser_bridge_host("LOCALHOST").unwrap(), "LOCALHOST");
+        assert_eq!(
+            browser_bridge_host("app.localhost").unwrap(),
+            "app.localhost"
+        );
+        assert!(browser_bridge_host("[::]").is_err());
         assert!(browser_bridge_host("192.168.1.10").is_err());
         assert!(browser_bridge_host("example.com").is_err());
+    }
+
+    #[test]
+    fn browser_sink_rejects_control_chars_before_trimming() {
+        let bad_bin = r#"
+[[sinks]]
+type = "browser"
+id = "b-ctrl"
+name = "Browser"
+chrome_bin = "chromium\n"
+"#;
+        assert!(toml::from_str::<AudioDaemonConfig>(bad_bin)
+            .unwrap()
+            .validate()
+            .is_err());
+
+        let bad_pulse_sink = r#"
+[[sinks]]
+type = "browser"
+id = "b-ctrl-2"
+name = "Browser"
+pulse_sink = "dac\t"
+"#;
+        assert!(toml::from_str::<AudioDaemonConfig>(bad_pulse_sink)
+            .unwrap()
+            .validate()
+            .is_err());
     }
 }

@@ -35,10 +35,11 @@ pub use mpv::MpvSink;
 pub use sonos::SonosSink;
 pub use state::{
     is_trusted_loopback_origin, normalize_ip, sanitize_http_headers, sanitize_label,
-    validate_sink_media_url, validate_sink_media_url_with_origins, validate_target_host,
-    AudioBackend, PlaybackSnapshot, SinkDriver, SinkError, SinkMetadata,
+    validate_clean_field, validate_sink_media_url, validate_sink_media_url_with_origins,
+    validate_target_host, AudioBackend, PlaybackSnapshot, SinkDriver, SinkError, SinkMetadata,
 };
 pub use volume_mirror::{
-    parse_pactl_mute, parse_pactl_volume, wrap_player_with_volume_mirror, BackendVolumeTarget,
-    PulseVolumeTarget, VolumeTarget,
+    parse_pactl_mute, parse_pactl_volume, wrap_player_with_volume_mirror,
+    wrap_player_with_volume_mirror_cancellable, BackendVolumeTarget, PulseVolumeTarget,
+    VolumeTarget,
 };

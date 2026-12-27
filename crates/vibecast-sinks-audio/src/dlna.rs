@@ -14,8 +14,8 @@ use xot::{Node, Xot};
 use vibecast_audio_common::same_origin_url;
 
 use crate::state::{
-    default_initialize_volume, validate_sink_media_url, AudioBackend, PlaybackSnapshot, SinkError,
-    SinkMetadata, StatusCallback,
+    validate_sink_media_url, AudioBackend, PlaybackSnapshot, SinkError, SinkMetadata,
+    StatusCallback, DEFAULT_VOLUME,
 };
 use crate::upnp::{
     cancel_upnp_polling, current_upnp_snapshot, direct_child_text, fetch_description,
@@ -405,25 +405,46 @@ impl AudioBackend for DlnaSink {
             return Ok(Some(crate::state::FIXED_VOLUME));
         };
         let max = self.volume_max(&ep).await;
-        Ok(Some(read_upnp_volume(&self.http, rc_url, max).await?))
+        match read_upnp_volume(&self.http, rc_url, max).await {
+            Ok(volume) => Ok(Some(volume)),
+            Err(err) => {
+                self.forget_endpoints().await;
+                Err(err)
+            }
+        }
     }
 
     async fn initialize_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
         let ep = self.resolve_endpoints().await?;
-        if ep.rendering_control.is_none() {
+        let Some(rc_url) = &ep.rendering_control else {
             return Ok(Some(crate::state::FIXED_VOLUME));
-        }
+        };
         // Before this sets a safe level, ask again for a range that was only assumed.
         self.volume_range
             .lock()
             .await
             .take_if(|range| range.retry_at.is_some());
-        let initialized = default_initialize_volume(self).await;
-        if initialized.is_err() {
-            // The driver does not go on to `load`, which would do this too.
-            self.forget_endpoints().await;
+        let max = self.volume_max(&ep).await;
+        // Use the resolved `ep` directly so a failed read doesn't trigger a second
+        // `/desc.xml` fetch before the safe-volume fallback below.
+        let current = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_upnp_volume(&self.http, rc_url, max),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let valid = current
+            .filter(|(level, muted)| level.is_finite() && *level > 0.0 && *level <= 1.0 && !muted);
+        if valid.is_none() {
+            if let Err(err) = set_upnp_volume(&self.http, rc_url, max, DEFAULT_VOLUME, false).await
+            {
+                // The driver does not go on to `load`, which would do this too.
+                self.forget_endpoints().await;
+                return Err(err);
+            }
         }
-        initialized
+        Ok(valid)
     }
 
     async fn set_volume(&self, level: f64, muted: bool) -> Result<(), SinkError> {
@@ -433,7 +454,11 @@ impl AudioBackend for DlnaSink {
             return Ok(());
         };
         let max = self.volume_max(&ep).await;
-        set_upnp_volume(&self.http, rc_url, max, level, muted).await
+        let result = set_upnp_volume(&self.http, rc_url, max, level, muted).await;
+        if result.is_err() {
+            self.forget_endpoints().await;
+        }
+        result
     }
 
     async fn load(
@@ -1487,6 +1512,27 @@ mod tests {
             wait_until("the position", || sink.status().current_time >= 7.0).await;
             assert_eq!(sink.status().duration, duration);
         }
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_and_set_volume_forget_cached_endpoints_on_error() {
+        let (_server, renderer, sink) = fake_renderer().await;
+        assert!(sink.read_volume().await.unwrap().is_some());
+        assert!(sink.endpoints.lock().await.is_some());
+
+        renderer.set(|r| r.refuse = vec![("GetVolume", "")]);
+        assert!(sink.read_volume().await.is_err());
+        assert!(sink.endpoints.lock().await.is_none());
+
+        renderer.set(|r| r.refuse.clear());
+        assert!(sink.read_volume().await.unwrap().is_some());
+        assert!(sink.endpoints.lock().await.is_some());
+
+        renderer.set(|r| r.refuse = vec![("SetVolume", "")]);
+        assert!(sink.set_volume(0.5, false).await.is_err());
+        assert!(sink.endpoints.lock().await.is_none());
+
         sink.shutdown().await;
     }
 }

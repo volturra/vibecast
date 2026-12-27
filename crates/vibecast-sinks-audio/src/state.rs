@@ -96,6 +96,22 @@ pub(crate) fn clamp_non_negative(val: f64) -> f64 {
     }
 }
 
+/// Reject control characters on the raw input, trim, and reject empty strings.
+pub fn validate_clean_field(field: &str, raw: &str) -> Result<String, SinkError> {
+    if raw.chars().any(char::is_control) {
+        return Err(SinkError::Failed(format!(
+            "{field} must be non-empty without control characters"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SinkError::Failed(format!(
+            "{field} must be non-empty without control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Validate a playback media URL before handing it to an external player/sink.
 pub fn validate_sink_media_url(url: &str, allow_loopback: bool) -> Result<String, String> {
     validate_sink_media_url_with_origins(url, allow_loopback, &[])
@@ -381,18 +397,18 @@ pub async fn default_initialize_volume<B: AudioBackend + ?Sized>(
 
 /// How often (in 1 s status ticks) the driver reads the output volume back
 /// while a session is active, to pick up changes made on the device itself.
-const VOLUME_POLL_TICKS: u32 = 2;
+pub(crate) const VOLUME_POLL_TICKS: u32 = 2;
 /// After this many status ticks (seconds) of playing, a failure of the stream
 /// is reported. Before that, the next stream is tried.
 const STARTED_TICKS: u32 = 5;
 /// Upper bound on one volume read-back, so a hung device never stalls polling.
-const VOLUME_READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const VOLUME_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on one volume write. The driver holds newer levels while a
 /// write is in flight, so a hung device must not hold them forever.
-const VOLUME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const VOLUME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Read-back levels closer than this to the last reported level are not
 /// changes (absorbs float noise between two reads of the same device level).
-const VOLUME_REPORT_EPSILON: f64 = 1e-6;
+pub(crate) const VOLUME_REPORT_EPSILON: f64 = 1e-6;
 
 /// The level reported for a backend without volume control: it never
 /// attenuates.
@@ -414,19 +430,19 @@ const VOLUME_BATCH_MAX: Duration = Duration::from_millis(500);
 
 /// An accepted volume command waiting to be written to the output.
 #[derive(Debug)]
-struct VolumeWrite {
-    session_id: String,
-    level: f64,
-    muted: bool,
+pub(crate) struct VolumeWrite {
+    pub(crate) session_id: String,
+    pub(crate) level: f64,
+    pub(crate) muted: bool,
     /// `DriverSession::volume_gen` after this command was accepted.
-    gen: u64,
+    pub(crate) gen: u64,
     /// How many commands this write stands for (it carries the newest level).
-    batched: u32,
+    pub(crate) batched: u32,
 }
 
 impl VolumeWrite {
     /// One volume command, accepted at `gen`.
-    fn new(session_id: String, level: f64, muted: bool, gen: u64) -> Self {
+    pub(crate) fn new(session_id: String, level: f64, muted: bool, gen: u64) -> Self {
         Self {
             session_id,
             level,
@@ -442,7 +458,7 @@ impl VolumeWrite {
 /// absolute levels, so a batch writes only the newest one. A write the output
 /// is still applying is never cancelled for a newer one: the newer one waits.
 #[derive(Default)]
-struct VolumeBatch {
+pub(crate) struct VolumeBatch {
     pending: Option<VolumeWrite>,
     last_command: Option<tokio::time::Instant>,
     last_write: Option<tokio::time::Instant>,
@@ -456,7 +472,11 @@ impl VolumeBatch {
     /// [`VOLUME_BATCH_MAX`] has passed since the last write. Otherwise holds
     /// it in place of any waiting command, and always while a write is in
     /// flight.
-    fn accept(&mut self, write: VolumeWrite, now: tokio::time::Instant) -> Option<VolumeWrite> {
+    pub(crate) fn accept(
+        &mut self,
+        write: VolumeWrite,
+        now: tokio::time::Instant,
+    ) -> Option<VolumeWrite> {
         let quiet = self
             .last_command
             .is_none_or(|last| now.duration_since(last) >= VOLUME_BATCH_QUIET);
@@ -478,7 +498,7 @@ impl VolumeBatch {
 
     /// When the waiting command is due, if one is waiting and no write is in
     /// flight.
-    fn deadline(&self) -> Option<tokio::time::Instant> {
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
         if self.writing.is_some() {
             return None;
         }
@@ -491,7 +511,7 @@ impl VolumeBatch {
     }
 
     /// The waiting command, if it is due at `now`.
-    fn take_due(&mut self, now: tokio::time::Instant) -> Option<VolumeWrite> {
+    pub(crate) fn take_due(&mut self, now: tokio::time::Instant) -> Option<VolumeWrite> {
         if self.deadline().is_some_and(|deadline| now >= deadline) {
             self.pending.take()
         } else {
@@ -499,22 +519,31 @@ impl VolumeBatch {
         }
     }
 
+    /// The waiting command, regardless of its deadline.
+    pub(crate) fn take_pending(&mut self) -> Option<VolumeWrite> {
+        self.pending.take()
+    }
+
     /// The output started applying `write` at `now`.
-    fn write_started(&mut self, write: VolumeWrite, now: tokio::time::Instant) {
+    pub(crate) fn write_started(&mut self, write: VolumeWrite, now: tokio::time::Instant) {
         self.last_write = Some(now);
         self.writing = Some(write);
     }
 
     /// The write accepted at `gen` finished (applied, failed or timed out) or
     /// its task was cancelled.
-    fn write_finished(&mut self, gen: u64) {
+    pub(crate) fn write_finished(&mut self, gen: u64) {
         if self.writing.as_ref().is_some_and(|write| write.gen == gen) {
             self.writing = None;
         }
     }
 
-    fn has_pending(&self) -> bool {
+    pub(crate) fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.writing.is_some() || self.pending.is_some()
     }
 
     /// The newest level for `session_id` that is waiting or in flight.
@@ -1614,7 +1643,7 @@ async fn report_volume(
         .await;
 }
 
-fn abort_task(task: &mut Option<JoinHandle<()>>) {
+pub(crate) fn abort_task(task: &mut Option<JoinHandle<()>>) {
     if let Some(t) = task.take() {
         t.abort();
     }

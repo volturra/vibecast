@@ -12,17 +12,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, watch};
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
 
-use crate::state::{clamp_volume, AudioBackend, SinkError};
+use crate::state::{
+    abort_task, clamp_volume, validate_clean_field, AbortOnDrop, AudioBackend, SinkError,
+    VolumeBatch, VolumeWrite, VOLUME_POLL_TICKS, VOLUME_READ_TIMEOUT, VOLUME_REPORT_EPSILON,
+    VOLUME_WRITE_TIMEOUT,
+};
 
-const VOLUME_OP_TIMEOUT: Duration = Duration::from_secs(5);
-const VOLUME_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const VOLUME_BATCH_QUIET: Duration = Duration::from_millis(100);
-const VOLUME_BATCH_MAX: Duration = Duration::from_millis(500);
-const VOLUME_REPORT_EPSILON: f64 = 1e-6;
 const MAX_PACTL_STDOUT_BYTES: usize = 64 * 1024;
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 const REPORT_CHANNEL_CAPACITY: usize = 64;
@@ -63,32 +61,8 @@ pub struct PulseVolumeTarget {
 impl PulseVolumeTarget {
     /// Validate and construct a `pactl`-backed volume target.
     pub fn new(pactl_bin: impl Into<String>, sink: impl Into<String>) -> Result<Self, SinkError> {
-        let pactl_bin = pactl_bin.into();
-        if pactl_bin.chars().any(char::is_control) {
-            return Err(
-                "pulse volume target: pactl_bin must be non-empty without control characters"
-                    .into(),
-            );
-        }
-        let pactl_bin = pactl_bin.trim().to_string();
-        if pactl_bin.is_empty() {
-            return Err(
-                "pulse volume target: pactl_bin must be non-empty without control characters"
-                    .into(),
-            );
-        }
-        let sink = sink.into();
-        if sink.chars().any(char::is_control) {
-            return Err(
-                "pulse volume target: sink must be non-empty without control characters".into(),
-            );
-        }
-        let sink = sink.trim().to_string();
-        if sink.is_empty() {
-            return Err(
-                "pulse volume target: sink must be non-empty without control characters".into(),
-            );
-        }
+        let pactl_bin = validate_clean_field("pulse volume target: pactl_bin", &pactl_bin.into())?;
+        let sink = validate_clean_field("pulse volume target: sink", &sink.into())?;
         if sink.starts_with('-') {
             return Err("pulse volume target: sink must not start with '-'".into());
         }
@@ -127,6 +101,7 @@ impl PulseVolumeTarget {
                     break;
                 }
             }
+            drop(stdout);
             let status = child
                 .wait()
                 .await
@@ -139,7 +114,7 @@ impl PulseVolumeTarget {
             Ok(String::from_utf8_lossy(&buf).into_owned())
         };
 
-        tokio::time::timeout(VOLUME_OP_TIMEOUT, read_fut)
+        tokio::time::timeout(VOLUME_READ_TIMEOUT, read_fut)
             .await
             .map_err(|_| SinkError::Failed("pactl command timed out".into()))?
     }
@@ -230,7 +205,7 @@ enum TaskResult {
     WriteDone {
         session_id: String,
         gen: u64,
-        confirmed: (f64, bool),
+        confirmed: Option<(f64, bool)>,
     },
 }
 
@@ -280,113 +255,17 @@ impl Player for ExternalVolumePlayer {
     }
 }
 
-#[derive(Debug, Clone)]
-struct PendingWrite {
-    session_id: String,
-    level: f64,
-    muted: bool,
-    gen: u64,
-}
-
-#[derive(Default)]
-struct WriteBatch {
-    pending: Option<PendingWrite>,
-    last_command: Option<tokio::time::Instant>,
-    last_write: Option<tokio::time::Instant>,
-    in_flight: Option<u64>,
-}
-
-impl WriteBatch {
-    fn accept(&mut self, write: PendingWrite, now: tokio::time::Instant) -> Option<PendingWrite> {
-        let quiet = self
-            .last_command
-            .is_none_or(|last| now.duration_since(last) >= VOLUME_BATCH_QUIET);
-        self.last_command = Some(now);
-        let had_pending = self.pending.is_some();
-        let overdue = self
-            .last_write
-            .is_some_and(|last| now.duration_since(last) >= VOLUME_BATCH_MAX);
-        if self.in_flight.is_none() && ((!had_pending && quiet) || overdue) {
-            self.pending = None;
-            return Some(write);
-        }
-        self.pending = Some(write);
-        None
-    }
-
-    fn deadline(&self) -> Option<tokio::time::Instant> {
-        if self.in_flight.is_some() {
-            return None;
-        }
-        self.pending.as_ref()?;
-        let quiet = self.last_command? + VOLUME_BATCH_QUIET;
-        Some(
-            self.last_write
-                .map_or(quiet, |last| quiet.min(last + VOLUME_BATCH_MAX)),
-        )
-    }
-
-    fn take_due(&mut self, now: tokio::time::Instant) -> Option<PendingWrite> {
-        if self.deadline().is_some_and(|deadline| now >= deadline) {
-            self.pending.take()
-        } else {
-            None
-        }
-    }
-
-    fn take_pending(&mut self) -> Option<PendingWrite> {
-        self.pending.take()
-    }
-
-    fn mark_started(&mut self, gen: u64, now: tokio::time::Instant) {
-        self.last_write = Some(now);
-        self.in_flight = Some(gen);
-    }
-
-    fn mark_finished(&mut self, gen: u64) {
-        if self.in_flight == Some(gen) {
-            self.in_flight = None;
-        }
-    }
-
-    fn is_busy(&self) -> bool {
-        self.in_flight.is_some() || self.pending.is_some()
-    }
-}
-
-struct MirrorTasks {
-    write: Option<JoinHandle<()>>,
-    poll: Option<JoinHandle<()>>,
-}
-
-impl Drop for MirrorTasks {
-    fn drop(&mut self) {
-        if let Some(t) = self.write.take() {
-            t.abort();
-        }
-        if let Some(t) = self.poll.take() {
-            t.abort();
-        }
-    }
-}
-
-fn abort_task(slot: &mut Option<JoinHandle<()>>) {
-    if let Some(task) = slot.take() {
-        task.abort();
-    }
-}
-
 fn volume_differs(prev: Option<(f64, bool)>, next: (f64, bool)) -> bool {
     match prev {
         None => true,
         Some((p_level, p_muted)) => {
-            p_muted != next.1 || (p_level - next.0).abs() > VOLUME_REPORT_EPSILON
+            p_muted != next.1 || (p_level - next.0).abs() >= VOLUME_REPORT_EPSILON
         }
     }
 }
 
 async fn read_target_volume(target: &Arc<dyn VolumeTarget>) -> Option<(f64, bool)> {
-    match tokio::time::timeout(VOLUME_OP_TIMEOUT, target.read_volume()).await {
+    match tokio::time::timeout(VOLUME_READ_TIMEOUT, target.read_volume()).await {
         Ok(Ok(Some((level, muted)))) if level.is_finite() => Some((clamp_volume(level), muted)),
         Ok(Ok(None)) => None,
         Ok(Ok(Some(_))) => None,
@@ -401,37 +280,84 @@ async fn read_target_volume(target: &Arc<dyn VolumeTarget>) -> Option<(f64, bool
     }
 }
 
+fn spawn_session_read(
+    target: &Arc<dyn VolumeTarget>,
+    results_tx: &mpsc::UnboundedSender<TaskResult>,
+    poll_task: &mut AbortOnDrop,
+    session_id: String,
+    gen: u64,
+) {
+    abort_task(&mut poll_task.0);
+    let target = Arc::clone(target);
+    let results_tx = results_tx.clone();
+    poll_task.0 = Some(tokio::spawn(async move {
+        let volume = read_target_volume(&target).await;
+        let _ = results_tx.send(TaskResult::SessionRead {
+            session_id,
+            gen,
+            volume,
+        });
+    }));
+}
+
+async fn emit_volume(
+    outer_reports_tx: &mpsc::Sender<PlayerReport>,
+    last_reported: &mut Option<(f64, bool)>,
+    session_id: Option<String>,
+    volume: (f64, bool),
+) -> bool {
+    *last_reported = Some(volume);
+    outer_reports_tx
+        .send(PlayerReport::Volume {
+            session_id,
+            level: volume.0,
+            muted: volume.1,
+        })
+        .await
+        .is_ok()
+}
+
 fn start_write_task(
     target: &Arc<dyn VolumeTarget>,
     results_tx: &mpsc::UnboundedSender<TaskResult>,
-    tasks: &mut MirrorTasks,
-    batch: &mut WriteBatch,
-    write: PendingWrite,
+    write_task: &mut AbortOnDrop,
+    batch: &mut VolumeBatch,
+    write: VolumeWrite,
     now: tokio::time::Instant,
 ) {
     let target = Arc::clone(target);
     let results_tx = results_tx.clone();
-    batch.mark_started(write.gen, now);
-    tasks.write = Some(tokio::spawn(async move {
-        match tokio::time::timeout(
-            VOLUME_OP_TIMEOUT,
-            target.set_volume(write.level, write.muted),
-        )
-        .await
-        {
+    let session_id = write.session_id.clone();
+    let (level, muted, gen) = (write.level, write.muted, write.gen);
+    batch.write_started(write, now);
+    write_task.0 = Some(tokio::spawn(async move {
+        match tokio::time::timeout(VOLUME_WRITE_TIMEOUT, target.set_volume(level, muted)).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => tracing::warn!(%err, "external volume set failed"),
             Err(_) => tracing::warn!("external volume set timed out"),
         }
-        let confirmed = read_target_volume(&target)
-            .await
-            .unwrap_or((write.level, write.muted));
+        let confirmed = read_target_volume(&target).await;
         let _ = results_tx.send(TaskResult::WriteDone {
-            session_id: write.session_id,
-            gen: write.gen,
+            session_id,
+            gen,
             confirmed,
         });
     }));
+}
+
+async fn wait_cancelled(rx: Option<&mut watch::Receiver<bool>>) {
+    let Some(rx) = rx else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
 
 /// Wrap an inner [`Player`] and its [`PlayerReport`] stream with external
@@ -447,6 +373,18 @@ pub fn wrap_player_with_volume_mirror(
     inner_player: Arc<dyn Player>,
     inner_reports: mpsc::Receiver<PlayerReport>,
 ) -> (Arc<dyn Player>, mpsc::Receiver<PlayerReport>) {
+    wrap_player_with_volume_mirror_cancellable(target, inner_player, inner_reports, None)
+}
+
+/// Same as [`wrap_player_with_volume_mirror`], except the worker also exits as
+/// soon as `cancel` transitions to `true` (or its sender is dropped).
+#[must_use]
+pub fn wrap_player_with_volume_mirror_cancellable(
+    target: Arc<dyn VolumeTarget>,
+    inner_player: Arc<dyn Player>,
+    inner_reports: mpsc::Receiver<PlayerReport>,
+    cancel: Option<watch::Receiver<bool>>,
+) -> (Arc<dyn Player>, mpsc::Receiver<PlayerReport>) {
     let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     let (outer_reports_tx, outer_reports_rx) = mpsc::channel(REPORT_CHANNEL_CAPACITY);
     tokio::spawn(run_mirror_worker(
@@ -454,6 +392,7 @@ pub fn wrap_player_with_volume_mirror(
         events_rx,
         inner_reports,
         outer_reports_tx,
+        cancel,
     ));
     let player: Arc<dyn Player> = Arc::new(ExternalVolumePlayer {
         inner: inner_player,
@@ -467,13 +406,12 @@ async fn run_mirror_worker(
     mut events_rx: mpsc::Receiver<MirrorEvent>,
     mut inner_reports: mpsc::Receiver<PlayerReport>,
     outer_reports_tx: mpsc::Sender<PlayerReport>,
+    mut cancel: Option<watch::Receiver<bool>>,
 ) {
     let (results_tx, mut results_rx) = mpsc::unbounded_channel();
-    let mut tasks = MirrorTasks {
-        write: None,
-        poll: None,
-    };
-    let mut batch = WriteBatch::default();
+    let mut write_task = AbortOnDrop(None);
+    let mut poll_task = AbortOnDrop(None);
+    let mut batch = VolumeBatch::default();
     let mut active_session: Option<String> = None;
     let mut last_reported: Option<(f64, bool)> = None;
     let mut session_gen: u64 = 0;
@@ -483,21 +421,22 @@ async fn run_mirror_worker(
     {
         let target = Arc::clone(&target);
         let results_tx = results_tx.clone();
-        tasks.poll = Some(tokio::spawn(async move {
+        poll_task.0 = Some(tokio::spawn(async move {
             let volume = read_target_volume(&target).await;
             let _ = results_tx.send(TaskResult::InitialRead(volume));
         }));
     }
 
-    let mut poll_ticker = tokio::time::interval_at(
-        tokio::time::Instant::now() + VOLUME_POLL_INTERVAL,
-        VOLUME_POLL_INTERVAL,
-    );
+    let poll_interval = Duration::from_secs(u64::from(VOLUME_POLL_TICKS));
+    let mut poll_ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + poll_interval, poll_interval);
     poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let batch_deadline = batch.deadline();
         tokio::select! {
+            biased;
+            () = wait_cancelled(cancel.as_mut()), if cancel.is_some() => break,
             () = outer_reports_tx.closed() => break,
             report = inner_reports.recv() => match report {
                 Some(PlayerReport::Volume { .. }) => {}
@@ -513,41 +452,26 @@ async fn run_mirror_worker(
                     session_gen = session_gen.wrapping_add(1);
                     active_session = Some(sid.clone());
                     last_reported = None;
-                    abort_task(&mut tasks.poll);
-                    let target = Arc::clone(&target);
-                    let results_tx = results_tx.clone();
-                    let gen = session_gen;
-                    tasks.poll = Some(tokio::spawn(async move {
-                        let volume = read_target_volume(&target).await;
-                        let _ = results_tx.send(TaskResult::SessionRead {
-                            session_id: sid,
-                            gen,
-                            volume,
-                        });
-                    }));
+                    spawn_session_read(&target, &results_tx, &mut poll_task, sid, session_gen);
                 }
                 MirrorEvent::SessionStopped(sid) => {
                     if active_session.as_deref() == Some(&sid) {
                         session_gen = session_gen.wrapping_add(1);
                         active_session = None;
-                        abort_task(&mut tasks.poll);
+                        last_reported = None;
+                        abort_task(&mut poll_task.0);
                     }
                 }
                 MirrorEvent::SetVolume { session_id, level, muted } => {
                     write_gen = write_gen.wrapping_add(1);
                     last_reported = None;
-                    abort_task(&mut tasks.poll);
+                    abort_task(&mut poll_task.0);
                     let now = tokio::time::Instant::now();
                     if let Some(write) = batch.accept(
-                        PendingWrite {
-                            session_id,
-                            level,
-                            muted,
-                            gen: write_gen,
-                        },
+                        VolumeWrite::new(session_id, level, muted, write_gen),
                         now,
                     ) {
-                        start_write_task(&target, &results_tx, &mut tasks, &mut batch, write, now);
+                        start_write_task(&target, &results_tx, &mut write_task, &mut batch, write, now);
                     }
                 }
             },
@@ -557,86 +481,82 @@ async fn run_mirror_worker(
             }, if batch_deadline.is_some() => {
                 let now = tokio::time::Instant::now();
                 if let Some(write) = batch.take_due(now) {
-                    start_write_task(&target, &results_tx, &mut tasks, &mut batch, write, now);
+                    start_write_task(&target, &results_tx, &mut write_task, &mut batch, write, now);
                 }
             },
             Some(result) = results_rx.recv() => match result {
-                TaskResult::InitialRead(Some((level, muted))) => {
-                    if active_session.is_none() && !batch.is_busy() {
-                        last_reported = Some((level, muted));
-                        if outer_reports_tx
-                            .send(PlayerReport::Volume {
-                                session_id: None,
-                                level,
-                                muted,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+                TaskResult::InitialRead(Some(volume)) => {
+                    if active_session.is_none()
+                        && !batch.is_busy()
+                        && !emit_volume(&outer_reports_tx, &mut last_reported, None, volume).await
+                    {
+                        break;
                     }
                 }
                 TaskResult::InitialRead(None) => {}
-                TaskResult::SessionRead { session_id, gen, volume: Some((level, muted)) } => {
+                TaskResult::SessionRead { session_id, gen, volume: Some(volume) } => {
                     if gen == session_gen
                         && active_session.as_deref() == Some(session_id.as_str())
                         && !batch.is_busy()
+                        && !emit_volume(
+                            &outer_reports_tx,
+                            &mut last_reported,
+                            Some(session_id),
+                            volume,
+                        )
+                        .await
                     {
-                        last_reported = Some((level, muted));
-                        if outer_reports_tx
-                            .send(PlayerReport::Volume {
-                                session_id: Some(session_id),
-                                level,
-                                muted,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+                        break;
                     }
                 }
                 TaskResult::SessionRead { .. } => {}
-                TaskResult::PollRead { session_id, gen, volume: Some((level, muted)) } => {
+                TaskResult::PollRead { session_id, gen, volume: Some(volume) } => {
                     if gen == session_gen
                         && active_session.as_deref() == Some(session_id.as_str())
                         && !batch.is_busy()
-                        && volume_differs(last_reported, (level, muted))
+                        && volume_differs(last_reported, volume)
+                        && !emit_volume(
+                            &outer_reports_tx,
+                            &mut last_reported,
+                            Some(session_id),
+                            volume,
+                        )
+                        .await
                     {
-                        last_reported = Some((level, muted));
-                        if outer_reports_tx
-                            .send(PlayerReport::Volume {
-                                session_id: Some(session_id),
-                                level,
-                                muted,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+                        break;
                     }
                 }
                 TaskResult::PollRead { .. } => {}
                 TaskResult::WriteDone { session_id, gen, confirmed } => {
-                    tasks.write = None;
-                    batch.mark_finished(gen);
+                    write_task.0 = None;
+                    batch.write_finished(gen);
                     if let Some(next) = batch.take_pending() {
                         let now = tokio::time::Instant::now();
-                        start_write_task(&target, &results_tx, &mut tasks, &mut batch, next, now);
-                    } else if gen == write_gen {
-                        last_reported = Some(confirmed);
-                        if outer_reports_tx
-                            .send(PlayerReport::Volume {
-                                session_id: Some(session_id),
-                                level: confirmed.0,
-                                muted: confirmed.1,
-                            })
+                        start_write_task(&target, &results_tx, &mut write_task, &mut batch, next, now);
+                    } else if gen == write_gen
+                        && active_session.as_deref() == Some(session_id.as_str())
+                    {
+                        if let Some(volume) = confirmed {
+                            if !emit_volume(
+                                &outer_reports_tx,
+                                &mut last_reported,
+                                Some(session_id),
+                                volume,
+                            )
                             .await
-                            .is_err()
-                        {
-                            break;
+                            {
+                                break;
+                            }
+                        }
+                    } else if let Some(new_sid) = active_session.clone() {
+                        if last_reported.is_none() {
+                            spawn_session_read(
+                                &target,
+                                &results_tx,
+                                &mut poll_task,
+                                new_sid,
+                                session_gen,
+                            );
                         }
                     }
                 }
@@ -645,13 +565,13 @@ async fn run_mirror_worker(
                 let Some(sid) = active_session.clone() else {
                     continue;
                 };
-                if batch.is_busy() || tasks.poll.as_ref().is_some_and(|t| !t.is_finished()) {
+                if batch.is_busy() || poll_task.0.as_ref().is_some_and(|t| !t.is_finished()) {
                     continue;
                 }
                 let target = Arc::clone(&target);
                 let results_tx = results_tx.clone();
                 let gen = session_gen;
-                tasks.poll = Some(tokio::spawn(async move {
+                poll_task.0 = Some(tokio::spawn(async move {
                     let volume = read_target_volume(&target).await;
                     let _ = results_tx.send(TaskResult::PollRead {
                         session_id: sid,
@@ -959,5 +879,160 @@ esac
         })
         .await;
         assert!(ended.is_ok());
+    }
+
+    #[tokio::test]
+    async fn failed_write_with_unreadable_target_emits_no_confirmation() {
+        struct FailingTarget;
+        #[async_trait]
+        impl VolumeTarget for FailingTarget {
+            async fn read_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
+                Err("unreachable".into())
+            }
+            async fn set_volume(&self, _level: f64, _muted: bool) -> Result<(), SinkError> {
+                Err("unreachable".into())
+            }
+        }
+
+        let inner = Arc::new(RecordingPlayer {
+            commands: Mutex::new(Vec::new()),
+        });
+        let (_inner_tx, inner_rx) = mpsc::channel(8);
+        let (player, mut reports) = wrap_player_with_volume_mirror(
+            Arc::new(FailingTarget),
+            Arc::clone(&inner) as Arc<dyn Player>,
+            inner_rx,
+        );
+
+        player
+            .send(PlayerCommand::Load {
+                session_id: "s1".into(),
+                load_id: 1,
+                media: PlaybackMediaPayload::default(),
+            })
+            .await;
+        player
+            .send(PlayerCommand::Volume {
+                session_id: "s1".into(),
+                level: 0.8,
+                muted: false,
+            })
+            .await;
+
+        let report = tokio::time::timeout(Duration::from_millis(400), reports.recv()).await;
+        assert!(
+            report.is_err(),
+            "must not emit fabricated volume confirmation: {report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_session_write_done_does_not_poison_new_session() {
+        let (write_started_tx, write_started_rx) = tokio::sync::oneshot::channel();
+        let (release_write_tx, release_write_rx) = tokio::sync::oneshot::channel();
+
+        struct SlowOnceTarget {
+            state: Mutex<(f64, bool)>,
+            started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+        #[async_trait]
+        impl VolumeTarget for SlowOnceTarget {
+            async fn read_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
+                Ok(Some(*self.state.lock().unwrap()))
+            }
+            async fn set_volume(&self, level: f64, muted: bool) -> Result<(), SinkError> {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().await.take() {
+                    let _ = rx.await;
+                }
+                *self.state.lock().unwrap() = (level, muted);
+                Ok(())
+            }
+        }
+
+        let target = Arc::new(SlowOnceTarget {
+            state: Mutex::new((0.3, false)),
+            started: Mutex::new(Some(write_started_tx)),
+            release: tokio::sync::Mutex::new(Some(release_write_rx)),
+        });
+        let inner = Arc::new(RecordingPlayer {
+            commands: Mutex::new(Vec::new()),
+        });
+        let (_inner_tx, inner_rx) = mpsc::channel(8);
+        let (player, mut reports) =
+            wrap_player_with_volume_mirror(target, Arc::clone(&inner) as Arc<dyn Player>, inner_rx);
+
+        // Drain initial connect report.
+        let _ = tokio::time::timeout(Duration::from_secs(2), reports.recv())
+            .await
+            .unwrap();
+
+        player
+            .send(PlayerCommand::Load {
+                session_id: "s1".into(),
+                load_id: 1,
+                media: PlaybackMediaPayload::default(),
+            })
+            .await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), reports.recv())
+            .await
+            .unwrap();
+
+        // Start a slow write for s1, wait until it's in flight, switch to s2, then release s1.
+        player
+            .send(PlayerCommand::Volume {
+                session_id: "s1".into(),
+                level: 0.7,
+                muted: false,
+            })
+            .await;
+        write_started_rx.await.unwrap();
+
+        player
+            .send(PlayerCommand::Load {
+                session_id: "s2".into(),
+                load_id: 1,
+                media: PlaybackMediaPayload::default(),
+            })
+            .await;
+        let _ = release_write_tx.send(());
+
+        // s2 must receive a session-scoped volume report, and s1 must not emit after s2 loaded.
+        let got = tokio::time::timeout(Duration::from_secs(2), reports.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got,
+            PlayerReport::Volume {
+                session_id: Some("s2".into()),
+                level: 0.7,
+                muted: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_mirror_worker_immediately() {
+        let target = MockVolumeTarget::new(0.4, false);
+        let inner = Arc::new(RecordingPlayer {
+            commands: Mutex::new(Vec::new()),
+        });
+        let (_inner_tx, inner_rx) = mpsc::channel(8);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (_player, mut reports) =
+            wrap_player_with_volume_mirror_cancellable(target, inner, inner_rx, Some(cancel_rx));
+        let _ = tokio::time::timeout(Duration::from_secs(2), reports.recv())
+            .await
+            .unwrap();
+        cancel_tx.send(true).unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while reports.recv().await.is_some() {}
+        })
+        .await;
+        assert!(closed.is_ok());
     }
 }

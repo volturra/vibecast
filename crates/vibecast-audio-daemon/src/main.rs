@@ -18,7 +18,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
 use vibecast_platform::{
@@ -30,10 +30,10 @@ use vibecast_processor_ffmpeg::FfmpegAudioProcessor;
 use vibecast_sdk::MediaProcessor;
 use vibecast_sinks_audio::{
     default_profile_dir, discover_airplay, discover_dlna, discover_sonos, validate_target_host,
-    wrap_player_with_volume_mirror, AirPlayOptions, AirPlaySink, AirPlayTarget, AudioBackend,
-    BackendVolumeTarget, BrowserConfig, BrowserSupervisor, CommandSink, DiscoveredAirPlayDevice,
-    DiscoveredDlnaDevice, DiscoveredSonosDevice, DlnaSink, MpvSink, PulseVolumeTarget, SinkDriver,
-    SinkError, SonosSink, VolumeTarget,
+    wrap_player_with_volume_mirror_cancellable, AirPlayOptions, AirPlaySink, AirPlayTarget,
+    AudioBackend, BackendVolumeTarget, BrowserConfig, BrowserSupervisor, CommandSink,
+    DiscoveredAirPlayDevice, DiscoveredDlnaDevice, DiscoveredSonosDevice, DlnaSink, MpvSink,
+    PulseVolumeTarget, SinkDriver, SinkError, SonosSink, VolumeTarget,
 };
 
 use crate::config::{
@@ -178,8 +178,27 @@ impl ManagedSink for ManagedBrowser {
     }
 }
 
+struct SerializedVolumeTarget {
+    inner: Arc<dyn VolumeTarget>,
+    lock: Mutex<()>,
+}
+
+#[async_trait]
+impl VolumeTarget for SerializedVolumeTarget {
+    async fn read_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
+        let _guard = self.lock.lock().await;
+        self.inner.read_volume().await
+    }
+
+    async fn set_volume(&self, level: f64, muted: bool) -> Result<(), SinkError> {
+        let _guard = self.lock.lock().await;
+        self.inner.set_volume(level, muted).await
+    }
+}
+
 struct VolumeMirrorDecorator {
     targets: HashMap<String, Arc<dyn VolumeTarget>>,
+    active_cancels: std::sync::Mutex<HashMap<String, watch::Sender<bool>>>,
 }
 
 impl PlayerDecorator for VolumeMirrorDecorator {
@@ -189,10 +208,24 @@ impl PlayerDecorator for VolumeMirrorDecorator {
         player: Arc<dyn Player>,
         reports: mpsc::Receiver<PlayerReport>,
     ) -> (Arc<dyn Player>, mpsc::Receiver<PlayerReport>) {
-        match self.targets.get(&registration.player_id) {
-            Some(target) => wrap_player_with_volume_mirror(Arc::clone(target), player, reports),
-            None => (player, reports),
+        let Some(target) = self.targets.get(&registration.player_id) else {
+            return (player, reports);
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        if let Some(prev) = self
+            .active_cancels
+            .lock()
+            .unwrap()
+            .insert(registration.player_id.clone(), cancel_tx)
+        {
+            let _ = prev.send(true);
         }
+        wrap_player_with_volume_mirror_cancellable(
+            Arc::clone(target),
+            player,
+            reports,
+            Some(cancel_rx),
+        )
     }
 }
 
@@ -378,7 +411,13 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
                         })?)
                     }
                 };
-                mirror_targets.insert(player_id, target);
+                mirror_targets.insert(
+                    player_id,
+                    Arc::new(SerializedVolumeTarget {
+                        inner: target,
+                        lock: Mutex::new(()),
+                    }),
+                );
             }
         }
     }
@@ -386,6 +425,7 @@ async fn run_daemon(args: &Args) -> anyhow::Result<()> {
         (!mirror_targets.is_empty()).then(|| {
             Arc::new(VolumeMirrorDecorator {
                 targets: mirror_targets,
+                active_cancels: std::sync::Mutex::new(HashMap::new()),
             }) as Arc<dyn PlayerDecorator>
         });
 
