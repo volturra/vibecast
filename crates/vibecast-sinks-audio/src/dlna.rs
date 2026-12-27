@@ -14,22 +14,26 @@ use xot::{Node, Xot};
 use vibecast_audio_common::same_origin_url;
 
 use crate::state::{
-    default_initialize_volume, validate_sink_media_url, AudioBackend, PlaybackSnapshot, SinkError,
-    SinkMetadata, StatusCallback,
+    is_valid_initial_volume, validate_sink_media_url, AudioBackend, PlaybackSnapshot, SinkError,
+    SinkMetadata, StatusCallback, DEFAULT_VOLUME, INIT_VOLUME_TIMEOUT,
 };
 use crate::upnp::{
     cancel_upnp_polling, current_upnp_snapshot, direct_child_text, fetch_description,
-    parse_protocol_info_mimes, read_upnp_volume, set_upnp_volume, soap_action, start_upnp_polling,
-    upnp_load_common, upnp_pause_common, upnp_play_common, upnp_seek_common, upnp_stop_common,
-    visit_elements_named, xml_first_text, SoapError, UpnpState, UpnpTransportProfile,
-    AV_TRANSPORT_URN, CONNECTION_MANAGER_URN, MEDIA_RENDERER_PREFIX, MP3_PROTOCOL_INFO,
-    OTHER_PROTOCOL_INFO, RENDERING_CONTROL_URN,
+    parse_protocol_info_mimes, read_upnp_volume_checked, read_upnp_volume_checked_with_budget,
+    set_upnp_volume_checked, soap_action, start_upnp_polling, upnp_load_common, upnp_pause_common,
+    upnp_play_common, upnp_seek_common, upnp_stop_common, visit_elements_named, xml_first_text,
+    SoapError, UpnpState, UpnpTransportProfile, AV_TRANSPORT_URN, CONNECTION_MANAGER_URN,
+    MEDIA_RENDERER_PREFIX, MP3_PROTOCOL_INFO, OTHER_PROTOCOL_INFO, RENDERING_CONTROL_URN,
 };
 
 /// Must stay well below the driver's `VOLUME_READ_TIMEOUT` and `VOLUME_WRITE_TIMEOUT`,
 /// because a volume command may wait for this before it is sent.
 const SCPD_TIMEOUT: Duration = Duration::from_secs(2);
 const SCPD_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Backoff after a failed device-description fetch so offline renderers are not
+/// hammered on every 2 s volume-mirror poll.
+const ENDPOINT_RETRY_DELAY: Duration = Duration::from_secs(10);
+const AV_TRANSPORT_MISSING: &str = "DLNA device description has no valid AVTransport service";
 
 const DLNA_PROFILE: UpnpTransportProfile = UpnpTransportProfile {
     seek_units: &["REL_TIME", "ABS_TIME"],
@@ -38,15 +42,24 @@ const DLNA_PROFILE: UpnpTransportProfile = UpnpTransportProfile {
 
 #[derive(Debug, Clone)]
 struct DlnaEndpoints {
-    av_transport: String,
+    av_transport: Option<String>,
     rendering_control: Option<String>,
     connection_manager: Option<String>,
     /// Description of the RenderingControl service, which states its range.
     rendering_control_scpd: Option<String>,
 }
 
+impl DlnaEndpoints {
+    fn av_transport_url(&self) -> Result<&str, SinkError> {
+        self.av_transport
+            .as_deref()
+            .ok_or_else(|| AV_TRANSPORT_MISSING.into())
+    }
+}
+
 /// The highest volume of a renderer.
 struct VolumeRange {
+    scpd_url: Option<String>,
     max: f64,
     /// Set if its description could not be fetched: `max` is then assumed, and
     /// worth another request from this time on.
@@ -58,9 +71,11 @@ struct VolumeRange {
 pub struct DlnaSink {
     description_url: String,
     allow_loopback: bool,
+    require_av_transport: bool,
     http: reqwest::Client,
     cmd_lock: Arc<AsyncMutex<()>>,
     endpoints: AsyncMutex<Option<DlnaEndpoints>>,
+    endpoint_retry_at: AsyncMutex<Option<Instant>>,
     /// MIME types the renderer listed at registration.
     listed: Mutex<BTreeSet<String>>,
     volume_range: AsyncMutex<Option<VolumeRange>>,
@@ -72,13 +87,27 @@ impl DlnaSink {
     /// Create a DLNA sink pointing at a renderer's UPnP device description URL,
     /// rejecting one with credentials or a restricted host, such as loopback or link-local.
     pub fn new(description_url: impl Into<String>) -> Result<Self, SinkError> {
-        Self::with_allow_loopback(description_url, false)
+        Self::with_options(description_url, false, true)
+    }
+
+    /// Create a DLNA handle used strictly for `RenderingControl` volume mirroring,
+    /// allowing descriptions that expose `RenderingControl` without `AVTransport`.
+    pub fn new_volume_only(description_url: impl Into<String>) -> Result<Self, SinkError> {
+        Self::with_options(description_url, false, false)
     }
 
     /// Construct with explicit loopback policy (intended for `wiremock` tests).
     pub fn with_allow_loopback(
         description_url: impl Into<String>,
         allow_loopback: bool,
+    ) -> Result<Self, SinkError> {
+        Self::with_options(description_url, allow_loopback, true)
+    }
+
+    fn with_options(
+        description_url: impl Into<String>,
+        allow_loopback: bool,
+        require_av_transport: bool,
     ) -> Result<Self, SinkError> {
         let raw = description_url.into();
         vibecast_sdk::validate_outbound_url(raw.trim(), allow_loopback)
@@ -93,9 +122,11 @@ impl DlnaSink {
         Ok(Self {
             description_url: raw.trim().to_string(),
             allow_loopback,
+            require_av_transport,
             http,
             cmd_lock: Arc::new(AsyncMutex::new(())),
             endpoints: AsyncMutex::new(None),
+            endpoint_retry_at: AsyncMutex::new(None),
             listed: Mutex::default(),
             volume_range: AsyncMutex::new(None),
             state: Arc::new(Mutex::new(UpnpState::default())),
@@ -180,22 +211,55 @@ impl DlnaSink {
             .unwrap_or_default())
     }
 
+    async fn clear_endpoint_backoff(&self) {
+        *self.endpoint_retry_at.lock().await = None;
+    }
+
+    async fn set_endpoint_backoff(&self) {
+        *self.endpoint_retry_at.lock().await = Some(Instant::now() + ENDPOINT_RETRY_DELAY);
+    }
+
     async fn resolve_endpoints(&self) -> Result<DlnaEndpoints, SinkError> {
         let mut guard = self.endpoints.lock().await;
         if let Some(ep) = guard.as_ref() {
             return Ok(ep.clone());
         }
-        let base_url =
-            vibecast_sdk::validate_outbound_url(&self.description_url, self.allow_loopback)
-                .map_err(|reason| format!("invalid description URL: {reason}"))?;
-        vibecast_sdk::validate_outbound_dns(&base_url, self.allow_loopback)
-            .await
-            .map_err(|reason| format!("blocked DLNA description host: {reason}"))?;
+        {
+            let retry_at = self.endpoint_retry_at.lock().await;
+            if retry_at.is_some_and(|at| Instant::now() < at) {
+                return Err(SinkError::OutputUnavailable(
+                    "DLNA device description fetch in backoff".into(),
+                ));
+            }
+        }
+        let result = async {
+            let base_url =
+                vibecast_sdk::validate_outbound_url(&self.description_url, self.allow_loopback)
+                    .map_err(|reason| format!("invalid description URL: {reason}"))?;
+            vibecast_sdk::validate_outbound_dns(&base_url, self.allow_loopback)
+                .await
+                .map_err(|reason| format!("blocked DLNA description host: {reason}"))?;
 
-        let xml = fetch_description(&self.http, base_url.as_str()).await?;
-        let parsed = parse_dlna_endpoints(&xml, &base_url, self.allow_loopback)?;
-        *guard = Some(parsed.clone());
-        Ok(parsed)
+            let xml = fetch_description(&self.http, base_url.as_str()).await?;
+            parse_dlna_endpoints(
+                &xml,
+                &base_url,
+                self.allow_loopback,
+                self.require_av_transport,
+            )
+        }
+        .await;
+        match result {
+            Ok(parsed) => {
+                self.clear_endpoint_backoff().await;
+                *guard = Some(parsed.clone());
+                Ok(parsed)
+            }
+            Err(err) => {
+                self.set_endpoint_backoff().await;
+                Err(err)
+            }
+        }
     }
 
     /// The renderer's highest volume: 100 if it states none or if its description
@@ -203,12 +267,20 @@ impl DlnaSink {
     /// next `initialize_volume`.
     async fn volume_max(&self, ep: &DlnaEndpoints) -> f64 {
         let mut range = self.volume_range.lock().await;
-        if let Some(VolumeRange { max, retry_at }) = &*range {
-            if retry_at.is_none_or(|at| Instant::now() < at) {
+        if let Some(VolumeRange {
+            scpd_url,
+            max,
+            retry_at,
+        }) = &*range
+        {
+            if scpd_url == &ep.rendering_control_scpd
+                && retry_at.is_none_or(|at| Instant::now() < at)
+            {
                 return *max;
             }
         }
         let mut found = VolumeRange {
+            scpd_url: ep.rendering_control_scpd.clone(),
             max: 100.0,
             retry_at: None,
         };
@@ -225,11 +297,109 @@ impl DlnaSink {
         range.insert(found).max
     }
 
+    /// Resolve endpoints and volume range within `deadline`.
+    ///
+    /// When `clear_scpd_backoff` is true, discard any backoff-only cached `volume_range`
+    /// before reading `volume_max` so `initialize_volume` probes an assumed range again.
+    async fn resolve_rc_and_max(
+        &self,
+        deadline: Instant,
+        clear_scpd_backoff: bool,
+    ) -> Result<Option<(String, f64)>, SinkError> {
+        let ep = match tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            self.resolve_endpoints(),
+        )
+        .await
+        {
+            Ok(Ok(ep)) => ep,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                self.set_endpoint_backoff().await;
+                return Err(SinkError::OutputUnavailable(
+                    "DLNA endpoint resolution timed out".into(),
+                ));
+            }
+        };
+        let Some(rc_url) = ep.rendering_control.clone() else {
+            return Ok(None);
+        };
+        if clear_scpd_backoff {
+            // Before this sets a safe level, ask again for a range that was only assumed.
+            self.volume_range
+                .lock()
+                .await
+                .take_if(|range| range.retry_at.is_some());
+        }
+        let max = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            self.volume_max(&ep),
+        )
+        .await
+        .map_err(|_| SinkError::OutputUnavailable("DLNA volume range lookup timed out".into()))?;
+        Ok(Some((rc_url, max)))
+    }
+
+    async fn initialize_volume_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<(f64, bool)>, SinkError> {
+        self.clear_endpoint_backoff().await;
+        let deadline = Instant::now() + timeout;
+        let Some((mut rc_url, mut max)) = self.resolve_rc_and_max(deadline, true).await? else {
+            return Ok(Some(crate::state::FIXED_VOLUME));
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let current = match tokio::time::timeout(
+            remaining,
+            read_upnp_volume_checked_with_budget(&self.http, &rc_url, max, remaining),
+        )
+        .await
+        {
+            Ok(Ok(vol)) => Some(vol),
+            Ok(Err(err)) if err.stale_endpoint && !err.timed_out => {
+                self.forget_endpoints().await;
+                let Some((fresh_rc, fresh_max)) = self.resolve_rc_and_max(deadline, false).await?
+                else {
+                    return Ok(Some(crate::state::FIXED_VOLUME));
+                };
+                rc_url = fresh_rc;
+                max = fresh_max;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                tokio::time::timeout(
+                    remaining,
+                    read_upnp_volume_checked_with_budget(&self.http, &rc_url, max, remaining),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+            }
+            Ok(Err(_)) | Err(_) => None,
+        };
+        let valid = current.filter(|&v| is_valid_initial_volume(v));
+        if valid.is_none() {
+            if let Err(err) =
+                set_upnp_volume_checked(&self.http, &rc_url, max, DEFAULT_VOLUME, false).await
+            {
+                // The driver does not go on to `load`, which would do this too.
+                self.forget_endpoints().await;
+                return Err(err.error);
+            }
+        }
+        Ok(valid)
+    }
+
     /// Read the control URLs anew at the next use: after an update of the renderer, they
-    /// may differ from the ones that just failed.
+    /// may differ from the ones that just failed. Clears any previously fetched
+    /// `volume_range` so a renderer update can advertise a new maximum, while keeping
+    /// an active failure backoff (`retry_at.is_some()`), which [`Self::volume_max`]
+    /// compares against the SCPD URL.
     async fn forget_endpoints(&self) {
         *self.endpoints.lock().await = None;
-        *self.volume_range.lock().await = None;
+        self.volume_range
+            .lock()
+            .await
+            .take_if(|range| range.retry_at.is_none());
     }
 }
 
@@ -300,6 +470,7 @@ fn parse_dlna_endpoints(
     xml: &str,
     description_url: &Url,
     allow_loopback: bool,
+    require_av_transport: bool,
 ) -> Result<DlnaEndpoints, SinkError> {
     let base_url = xml_first_text(xml, "URLBase")
         .and_then(|base| Url::parse(base.trim()).ok())
@@ -321,7 +492,7 @@ fn parse_dlna_endpoints(
                 read_service(xot, service, &mut found);
             }
         }
-        found.into_endpoints()
+        found.into_endpoints(require_av_transport)
     });
     let endpoints = renderer.or_else(|| {
         let mut found = ServiceUrls::default();
@@ -329,12 +500,18 @@ fn parse_dlna_endpoints(
             read_service(xot, service, &mut found);
             None
         });
-        found.into_endpoints()
+        found.into_endpoints(require_av_transport)
     });
     if !all_usable.get() {
         tracing::warn!("ignored DLNA services without a controlURL on the renderer's origin");
     }
-    endpoints.ok_or_else(|| "DLNA device description has no valid AVTransport service".into())
+    endpoints.ok_or_else(|| {
+        if require_av_transport {
+            AV_TRANSPORT_MISSING.into()
+        } else {
+            "DLNA device description has no valid RenderingControl service".into()
+        }
+    })
 }
 
 /// The first usable URLs of each service kind.
@@ -382,10 +559,15 @@ impl ServiceUrls {
         true
     }
 
-    fn into_endpoints(self) -> Option<DlnaEndpoints> {
+    fn into_endpoints(self, require_av_transport: bool) -> Option<DlnaEndpoints> {
         let (rendering_control, rendering_control_scpd) = self.rendering_control.unzip();
+        if require_av_transport {
+            self.av_transport.as_ref()?;
+        } else {
+            rendering_control.as_ref()?;
+        }
         Some(DlnaEndpoints {
-            av_transport: self.av_transport?,
+            av_transport: self.av_transport,
             rendering_control,
             connection_manager: self.connection_manager,
             rendering_control_scpd: rendering_control_scpd.flatten(),
@@ -405,35 +587,40 @@ impl AudioBackend for DlnaSink {
             return Ok(Some(crate::state::FIXED_VOLUME));
         };
         let max = self.volume_max(&ep).await;
-        Ok(Some(read_upnp_volume(&self.http, rc_url, max).await?))
+        match read_upnp_volume_checked(&self.http, rc_url, max).await {
+            Ok(volume) => Ok(Some(volume)),
+            Err(err) => {
+                if err.stale_endpoint {
+                    self.forget_endpoints().await;
+                    self.set_endpoint_backoff().await;
+                }
+                Err(err.error)
+            }
+        }
     }
 
     async fn initialize_volume(&self) -> Result<Option<(f64, bool)>, SinkError> {
-        let ep = self.resolve_endpoints().await?;
-        if ep.rendering_control.is_none() {
-            return Ok(Some(crate::state::FIXED_VOLUME));
-        }
-        // Before this sets a safe level, ask again for a range that was only assumed.
-        self.volume_range
-            .lock()
+        self.initialize_volume_with_timeout(INIT_VOLUME_TIMEOUT)
             .await
-            .take_if(|range| range.retry_at.is_some());
-        let initialized = default_initialize_volume(self).await;
-        if initialized.is_err() {
-            // The driver does not go on to `load`, which would do this too.
-            self.forget_endpoints().await;
-        }
-        initialized
     }
 
     async fn set_volume(&self, level: f64, muted: bool) -> Result<(), SinkError> {
+        self.clear_endpoint_backoff().await;
         let ep = self.resolve_endpoints().await?;
         let Some(rc_url) = &ep.rendering_control else {
             tracing::debug!("DLNA device has no RenderingControl service; ignoring volume command");
             return Ok(());
         };
         let max = self.volume_max(&ep).await;
-        set_upnp_volume(&self.http, rc_url, max, level, muted).await
+        match set_upnp_volume_checked(&self.http, rc_url, max, level, muted).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if err.stale_endpoint {
+                    self.forget_endpoints().await;
+                }
+                Err(err.error)
+            }
+        }
     }
 
     async fn load(
@@ -452,7 +639,9 @@ impl AudioBackend for DlnaSink {
         let _guard = self.cmd_lock.lock().await;
         cancel_upnp_polling(&self.poll_task).await;
 
+        self.clear_endpoint_backoff().await;
         let ep = self.resolve_endpoints().await?;
+        let av_transport = ep.av_transport_url()?.to_string();
         let content_type = listed_type(content_type, &self.listed.lock().unwrap());
         let dlna_extra = if vibecast_sdk::infer_container(&content_type) == Some("mp3") {
             MP3_PROTOCOL_INFO
@@ -461,7 +650,7 @@ impl AudioBackend for DlnaSink {
         };
         let loaded = upnp_load_common(
             &self.http,
-            &ep.av_transport,
+            &av_transport,
             &valid_url,
             &content_type,
             autoplay,
@@ -479,7 +668,7 @@ impl AudioBackend for DlnaSink {
         loaded?;
         start_upnp_polling(
             self.http.clone(),
-            ep.av_transport,
+            av_transport,
             Arc::clone(&self.state),
             &self.poll_task,
             Arc::clone(&self.cmd_lock),
@@ -490,10 +679,12 @@ impl AudioBackend for DlnaSink {
 
     async fn play(&self) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
+        self.clear_endpoint_backoff().await;
         let ep = self.resolve_endpoints().await?;
+        let av_transport = ep.av_transport_url()?;
         upnp_play_common(
             &self.http,
-            &ep.av_transport,
+            av_transport,
             &self.state,
             &self.poll_task,
             Arc::clone(&self.cmd_lock),
@@ -504,16 +695,18 @@ impl AudioBackend for DlnaSink {
 
     async fn pause(&self) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
+        self.clear_endpoint_backoff().await;
         let ep = self.resolve_endpoints().await?;
-        upnp_pause_common(&self.http, &ep.av_transport, &self.state).await
+        upnp_pause_common(&self.http, ep.av_transport_url()?, &self.state).await
     }
 
     async fn seek(&self, position: f64) -> Result<(), SinkError> {
         let _guard = self.cmd_lock.lock().await;
+        self.clear_endpoint_backoff().await;
         let ep = self.resolve_endpoints().await?;
         upnp_seek_common(
             &self.http,
-            &ep.av_transport,
+            ep.av_transport_url()?,
             position,
             &self.state,
             DLNA_PROFILE,
@@ -528,12 +721,13 @@ impl AudioBackend for DlnaSink {
         // Without media to stop, do not wait for a renderer that may be off.
         let loaded = self.state.lock().unwrap().loaded;
         let ep_res = if loaded {
+            self.clear_endpoint_backoff().await;
             self.resolve_endpoints().await.map(Some)
         } else {
             Ok(None)
         };
         let av_ref = match &ep_res {
-            Ok(Some(ep)) => Some(ep.av_transport.as_str()),
+            Ok(Some(ep)) => ep.av_transport.as_deref(),
             _ => None,
         };
         let stop_res = upnp_stop_common(&self.http, av_ref, &self.state, &self.poll_task).await;
@@ -644,7 +838,7 @@ mod tests {
     </serviceList>
   </device>
 </root>"#;
-        assert!(parse_dlna_endpoints(bad_xml, &base, false).is_err());
+        assert!(parse_dlna_endpoints(bad_xml, &base, false, true).is_err());
     }
 
     #[tokio::test]
@@ -898,6 +1092,10 @@ mod tests {
         media_uri: Option<&'static str>,
         /// Refuse an action whose name and body contain one of these pairs.
         refuse: Vec<(&'static str, &'static str)>,
+        /// Override HTTP status for an action (e.g. 404/410 stale endpoint).
+        status_override: Vec<(&'static str, u16)>,
+        /// Volume reported by `GetVolume` (`None` uses 15).
+        volume: Option<u32>,
         calls: Vec<String>,
         reply_delay: Duration,
     }
@@ -912,6 +1110,9 @@ mod tests {
             let body = String::from_utf8_lossy(&req.body);
             let mut r = self.0.lock().unwrap();
             r.calls.push(format!("{action} {body}"));
+            if let Some((_, status)) = r.status_override.iter().find(|(name, _)| *name == action) {
+                return ResponseTemplate::new(*status);
+            }
             if r.refuse
                 .iter()
                 .any(|(name, part)| *name == action && body.contains(part))
@@ -936,7 +1137,9 @@ mod tests {
                     let uri = r.media_uri.unwrap_or(r.uri);
                     format!("<CurrentURI>{uri}</CurrentURI>")
                 }
-                "GetVolume" => "<CurrentVolume>15</CurrentVolume>".to_string(),
+                "GetVolume" => {
+                    format!("<CurrentVolume>{}</CurrentVolume>", r.volume.unwrap_or(15))
+                }
                 "GetMute" => "<CurrentMute>0</CurrentMute>".to_string(),
                 _ => String::new(),
             };
@@ -1190,8 +1393,11 @@ mod tests {
             ),
         );
         let base = Url::parse("http://192.168.1.9:80/desc.xml").unwrap();
-        let ep = parse_dlna_endpoints(&xml, &base, false).unwrap();
-        assert_eq!(ep.av_transport, "http://192.168.1.9/dmr/zone1/av");
+        let ep = parse_dlna_endpoints(&xml, &base, false, true).unwrap();
+        assert_eq!(
+            ep.av_transport.as_deref(),
+            Some("http://192.168.1.9/dmr/zone1/av")
+        );
         assert_eq!(ep.rendering_control, None);
         assert_eq!(ep.connection_manager, None);
     }
@@ -1488,5 +1694,362 @@ mod tests {
             assert_eq!(sink.status().duration, duration);
         }
         sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_and_set_volume_forget_cached_endpoints_only_on_stale_errors() {
+        let (_server, renderer, sink) = fake_renderer().await;
+        assert!(sink.read_volume().await.unwrap().is_some());
+        assert!(sink.endpoints.lock().await.is_some());
+
+        // HTTP 500 UPnP refusal keeps cached endpoints and SCPD backoff intact.
+        renderer.set(|r| r.refuse = vec![("GetVolume", "")]);
+        assert!(sink.read_volume().await.is_err());
+        assert!(sink.endpoints.lock().await.is_some());
+
+        renderer.set(|r| r.refuse = vec![("SetVolume", "")]);
+        assert!(sink.set_volume(0.5, false).await.is_err());
+        assert!(sink.endpoints.lock().await.is_some());
+
+        // HTTP 404/410 on GetVolume/SetVolume invalidate cached endpoints.
+        for (action, status) in [
+            ("GetVolume", 404),
+            ("GetVolume", 410),
+            ("SetVolume", 404),
+            ("SetVolume", 410),
+        ] {
+            sink.clear_endpoint_backoff().await;
+            assert!(sink.resolve_endpoints().await.is_ok());
+            renderer.set(|r| {
+                r.refuse.clear();
+                r.status_override = vec![(action, status)];
+            });
+            let res = if action == "GetVolume" {
+                sink.read_volume().await.map(|_| ())
+            } else {
+                sink.set_volume(0.5, false).await
+            };
+            assert!(res.is_err(), "{action} HTTP {status} should fail");
+            assert!(
+                sink.endpoints.lock().await.is_none(),
+                "{action} HTTP {status} should forget cached endpoints"
+            );
+            renderer.set(|r| r.status_override.clear());
+        }
+
+        // Non-backoff cached `volume_range` is cleared on stale invalidation.
+        sink.clear_endpoint_backoff().await;
+        assert!(sink.resolve_endpoints().await.is_ok());
+        *sink.volume_range.lock().await = Some(VolumeRange {
+            scpd_url: Some("http://127.0.0.1/rc.xml".to_string()),
+            max: 30.0,
+            retry_at: None,
+        });
+        sink.forget_endpoints().await;
+        assert!(sink.volume_range.lock().await.is_none());
+
+        // Seed a future SCPD backoff matching the endpoint's SCPD URL and verify
+        // stale endpoint errors forget `endpoints` without discarding it.
+        let scpd_url = sink
+            .resolve_endpoints()
+            .await
+            .unwrap()
+            .rendering_control_scpd
+            .clone();
+        *sink.volume_range.lock().await = Some(VolumeRange {
+            scpd_url,
+            max: 100.0,
+            retry_at: Some(Instant::now() + SCPD_RETRY_DELAY),
+        });
+        {
+            let mut ep = sink.endpoints.lock().await;
+            ep.as_mut().unwrap().rendering_control = Some("http://127.0.0.1:1/rc".to_string());
+        }
+        assert!(sink.read_volume().await.is_err());
+        assert!(sink.endpoints.lock().await.is_none());
+        assert!(sink.volume_range.lock().await.is_some());
+
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stale_rendering_control_with_200_description_engages_poll_backoff() {
+        let server = MockServer::start().await;
+        let desc_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&desc_hits);
+        let uri = server.uri();
+        let desc_xml = format!(
+            "<root><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>\
+             <serviceList><service>\
+             <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>\
+             <controlURL>{uri}/rc</controlURL>\
+             </service></serviceList></device></root>"
+        );
+        Mock::given(method("GET"))
+            .and(path("/desc.xml"))
+            .respond_with(move |_req: &Request| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ResponseTemplate::new(200).set_body_string(desc_xml.clone())
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rc"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let sink =
+            DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
+        assert!(sink.read_volume().await.is_err());
+        assert!(sink.read_volume().await.is_err());
+        assert!(sink.read_volume().await.is_err());
+        assert_eq!(desc_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Explicit action clears the backoff and retries description resolution.
+        let _ = sink.set_volume(0.5, false).await;
+        assert_eq!(desc_hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn offline_description_fetch_backs_off_until_explicit_action() {
+        let server = MockServer::start().await;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        Mock::given(method("GET"))
+            .and(path("/desc.xml"))
+            .respond_with(move |_req: &Request| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ResponseTemplate::new(503)
+            })
+            .mount(&server)
+            .await;
+        let sink =
+            DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
+        assert!(sink.read_volume().await.is_err());
+        assert!(sink.read_volume().await.is_err());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // User-initiated actions clear the poll backoff and retry immediately.
+        let mut expected = 1;
+        for _ in 0..5 {
+            assert!(sink.read_volume().await.is_err());
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), expected);
+
+        let _ = sink.initialize_volume().await;
+        expected += 1;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), expected);
+
+        let _ = sink.set_volume(0.5, false).await;
+        expected += 1;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), expected);
+
+        let _ = sink.pause().await;
+        expected += 1;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), expected);
+
+        let _ = sink.seek(1.0).await;
+        expected += 1;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), expected);
+
+        let _ = sink.play().await;
+        expected += 1;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), expected);
+
+        let _ = sink
+            .load(
+                "http://192.168.1.10:8080/song.mp3",
+                "audio/mpeg",
+                &HashMap::new(),
+                false,
+                0.0,
+                SinkMetadata::default(),
+            )
+            .await;
+        expected += 1;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), expected);
+
+        sink.state.lock().unwrap().loaded = true;
+        let _ = sink.stop().await;
+        expected += 1;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), expected);
+    }
+
+    #[test]
+    fn volume_only_dlna_accepts_rendering_control_without_av_transport() {
+        let xml = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+        <controlURL>/rc</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>"#;
+        let base = Url::parse("http://192.168.1.9:80/desc.xml").unwrap();
+        assert!(parse_dlna_endpoints(xml, &base, false, true).is_err());
+        let ep = parse_dlna_endpoints(xml, &base, false, false).unwrap();
+        assert_eq!(ep.av_transport, None);
+        assert_eq!(
+            ep.rendering_control.as_deref(),
+            Some("http://192.168.1.9/rc")
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_refreshes_stale_control_url_before_fallback_set() {
+        let (_server, renderer, sink) = fake_renderer().await;
+        renderer.set(|r| r.volume = Some(0));
+        // Populate endpoints, then point rendering_control at an unreachable URL.
+        assert!(sink.read_volume().await.unwrap().is_some());
+        {
+            let mut ep = sink.endpoints.lock().await;
+            ep.as_mut().unwrap().rendering_control = Some("http://127.0.0.1:1/stale".to_string());
+        }
+        // `initialize_volume` should detect the stale read error, re-resolve
+        // the live description URL, see volume 0, and run fallback SetVolume.
+        assert_eq!(sink.initialize_volume().await.unwrap(), None);
+        assert_eq!(renderer.calls("SetVolume").len(), 1);
+        assert!(sink
+            .endpoints
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .rendering_control
+            .as_deref()
+            .is_some_and(|u| !u.contains("/stale")));
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn initialize_volume_returns_error_without_set_volume_when_refresh_times_out() {
+        fn media_renderer_desc(uri: &str, rc: &str, scpd: &str) -> String {
+            format!(
+                "<root><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>\
+                 <serviceList>\
+                 <service>\
+                 <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>\
+                 <controlURL>{uri}/avt</controlURL>\
+                 </service>\
+                 <service>\
+                 <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>\
+                 <controlURL>{uri}/{rc}</controlURL>\
+                 <SCPDURL>{uri}/{scpd}</SCPDURL>\
+                 </service></serviceList></device></root>"
+            )
+        }
+        fn counting_rc_handler(
+            counter: Arc<std::sync::atomic::AtomicUsize>,
+            status: u16,
+        ) -> impl Fn(&Request) -> ResponseTemplate + Send + Sync + 'static {
+            move |req: &Request| {
+                if req
+                    .headers
+                    .get("soapaction")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|a| a.contains("SetVolume"))
+                {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                ResponseTemplate::new(status)
+            }
+        }
+
+        for slow_scpd in [false, true] {
+            let server = MockServer::start().await;
+            let uri = server.uri();
+            let desc_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let desc_hits_c = Arc::clone(&desc_hits);
+            let set_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            let first_desc = media_renderer_desc(&uri, "stale", "scpd1.xml");
+            let fresh_desc = media_renderer_desc(&uri, "fresh", "scpd2.xml");
+
+            Mock::given(method("GET"))
+                .and(path("/desc.xml"))
+                .respond_with(move |_req: &Request| {
+                    let hit = desc_hits_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if hit == 0 {
+                        ResponseTemplate::new(200).set_body_string(first_desc.clone())
+                    } else if slow_scpd {
+                        ResponseTemplate::new(200).set_body_string(fresh_desc.clone())
+                    } else {
+                        ResponseTemplate::new(200)
+                            .set_delay(Duration::from_millis(500))
+                            .set_body_string(fresh_desc.clone())
+                    }
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/scpd1.xml"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(
+                    "<scpd><serviceStateTable><stateVariable><name>Volume</name>\
+                     <allowedValueRange><minimum>0</minimum><maximum>100</maximum>\
+                     </allowedValueRange></stateVariable></serviceStateTable></scpd>",
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/scpd2.xml"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(500))
+                        .set_body_string(
+                            "<scpd><serviceStateTable><stateVariable><name>Volume</name>\
+                             <allowedValueRange><minimum>0</minimum><maximum>30</maximum>\
+                             </allowedValueRange></stateVariable></serviceStateTable></scpd>",
+                        ),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/stale"))
+                .respond_with(counting_rc_handler(Arc::clone(&set_hits), 404))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/fresh"))
+                .respond_with(counting_rc_handler(Arc::clone(&set_hits), 200))
+                .mount(&server)
+                .await;
+
+            let sink =
+                DlnaSink::with_allow_loopback(format!("{}/desc.xml", server.uri()), true).unwrap();
+            let res = sink
+                .initialize_volume_with_timeout(Duration::from_millis(250))
+                .await;
+            let expected_msg = if slow_scpd {
+                "DLNA volume range lookup timed out"
+            } else {
+                "DLNA endpoint resolution timed out"
+            };
+            assert!(
+                matches!(res, Err(SinkError::OutputUnavailable(ref msg)) if msg == expected_msg),
+                "slow_scpd={slow_scpd}: expected {expected_msg:?}, got {res:?}"
+            );
+            assert_eq!(
+                desc_hits.load(std::sync::atomic::Ordering::Relaxed),
+                2,
+                "slow_scpd={slow_scpd}: must reach refresh description fetch"
+            );
+            assert_eq!(
+                sink.endpoint_retry_at.lock().await.is_some(),
+                !slow_scpd,
+                "slow_scpd={slow_scpd}: description timeout must engage endpoint backoff"
+            );
+            assert_eq!(
+                set_hits.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "slow_scpd={slow_scpd}: must not send SetVolume with stale or torn (rc_url, max)"
+            );
+            sink.shutdown().await;
+        }
     }
 }

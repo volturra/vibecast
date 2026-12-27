@@ -427,10 +427,6 @@ fn poll_ticker(period: Duration) -> tokio::time::Interval {
     ticker
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
-}
-
 fn is_valid_port(port: &str) -> bool {
     !port.is_empty()
         && !port.starts_with('0')
@@ -514,7 +510,11 @@ async fn security_middleware(
             .is_some_and(|(scheme, provided)| {
                 scheme.eq_ignore_ascii_case(b"Bearer ")
                     && !provided.is_empty()
-                    && constant_time_eq(provided, expected_token.as_bytes())
+                    && aws_lc_rs::constant_time::verify_slices_are_equal(
+                        provided,
+                        expected_token.as_bytes(),
+                    )
+                    .is_ok()
             });
         if !authorized {
             let mut resp = json_error(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -958,12 +958,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn constant_time_eq_works() {
-        assert!(constant_time_eq(b"secret", b"secret"));
-        assert!(!constant_time_eq(b"secret", b"secrex"));
-        assert!(!constant_time_eq(b"secret", b"secret2"));
-        assert!(!constant_time_eq(b"", b"a"));
+    #[tokio::test]
+    async fn security_middleware_enforces_bearer_token() {
+        let config = Arc::new(HttpAppConfig {
+            signer: Arc::new(RemoteDonorSigner::new(
+                "127.0.0.1",
+                1,
+                Duration::from_secs(1),
+            )),
+            auth_token: Some("secret-token".to_string()),
+            cert_sync: Arc::new(CertSync::new(None, None)),
+        });
+        let (addr, handle) = spawn_router(config);
+        for (auth, want) in [
+            ("", "401"),
+            ("Authorization: Bearer secret-tokeN\r\n", "401"),
+            ("Authorization: Bearer secret-token-extra\r\n", "401"),
+            ("Authorization: Bearer secret-token\r\n", "503"),
+        ] {
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth}Connection: close\r\n\r\n",
+                addr.port()
+            );
+            let resp = send_raw_http(addr, &req).await;
+            assert!(
+                resp.starts_with(&format!("HTTP/1.1 {want}")),
+                "auth={auth:?} got={resp:?}"
+            );
+        }
+        handle.shutdown();
     }
 
     #[tokio::test]

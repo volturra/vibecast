@@ -145,23 +145,31 @@ fn sanitize_stderr_lines(text: &str, drop_last_line: bool) -> String {
     redact_urls(lines.join("\n").trim())
 }
 
-/// Placeholder substituted for redacted HTTP(S) URLs in subprocess logs and errors.
+/// Placeholder substituted for redacted URLs in subprocess logs and errors.
 pub const REDACTED_URL: &str = "<url>";
 
-/// Replace every `http://` or `https://` URL (case-insensitive) in `text` with [`REDACTED_URL`].
+/// Replace every `http://`, `https://`, `ws://`, `wss://`, or `file://` URL
+/// (case-insensitive) in `text` with [`REDACTED_URL`].
 #[must_use]
 pub fn redact_urls(text: &str) -> String {
+    const SCHEMES: &[&str] = &["http://", "https://", "ws://", "wss://", "file://"];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let is_scheme = |s: &str| {
-        s.get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-            || s.get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        SCHEMES.iter().any(|scheme| {
+            s.get(..scheme.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+        })
+    };
+    let is_scheme_start = |c: char| {
+        c.is_ascii()
+            && SCHEMES
+                .iter()
+                .any(|s| s.as_bytes()[0].eq_ignore_ascii_case(&(c as u8)))
     };
     while let Some(start) = rest
         .char_indices()
-        .find_map(|(at, c)| (matches!(c, 'h' | 'H') && is_scheme(&rest[at..])).then_some(at))
+        .find_map(|(at, c)| (is_scheme_start(c) && is_scheme(&rest[at..])).then_some(at))
     {
         out.push_str(&rest[..start]);
         out.push_str(REDACTED_URL);
@@ -207,6 +215,13 @@ mod tests {
         let set =
             |(name, value)| name == "http_proxy" && value != Some("http://127.0.0.1:81".as_ref());
         assert!(cmd.as_std().get_envs().any(set));
+    }
+
+    #[test]
+    fn redact_urls_strips_http_ws_and_file_schemes() {
+        let input = "http://a.example/x HTTPS://b.example/y ws://127.0.0.1:8010/player WSS://c.example/s file:///tmp/vibecast-launch.html";
+        let got = redact_urls(input);
+        assert_eq!(got, "<url> <url> <url> <url> <url>");
     }
 
     #[tokio::test]

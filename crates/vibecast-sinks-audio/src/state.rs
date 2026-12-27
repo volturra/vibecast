@@ -96,6 +96,116 @@ pub(crate) fn clamp_non_negative(val: f64) -> f64 {
     }
 }
 
+/// Whether `raw` contains any Unicode control character.
+#[must_use]
+pub fn has_control_chars(raw: &str) -> bool {
+    raw.chars().any(char::is_control)
+}
+
+/// Escape text or attribute values for XML/HTML markup. Drops U+FFFE, U+FFFF,
+/// and all control characters except tab, LF, and CR.
+#[must_use]
+pub(crate) fn escape_markup_attr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\u{fffe}' | '\u{ffff}' => {}
+            c if c.is_control() && c != '\t' && c != '\n' && c != '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Bounded raw-byte line buffer for async pipe readers so neither invalid UTF-8
+/// nor arbitrarily long lines can exhaust memory or stall draining.
+pub(crate) struct BoundedLineBuffer {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    drop_on_overflow: bool,
+    overflowing: bool,
+}
+
+impl BoundedLineBuffer {
+    /// Keep up to `max_bytes` per line and emit the truncated prefix on `\n` or EOF.
+    pub(crate) fn truncating(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(max_bytes.min(512)),
+            max_bytes,
+            drop_on_overflow: false,
+            overflowing: false,
+        }
+    }
+
+    /// Clear the buffer on overflow and skip the entire overlong line on `\n` or EOF.
+    pub(crate) fn dropping(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(max_bytes.min(256)),
+            max_bytes,
+            drop_on_overflow: true,
+            overflowing: false,
+        }
+    }
+
+    /// Feed a chunk of raw bytes, invoking `on_line` for each completed non-empty line.
+    ///
+    /// When `capture` is `false`, discard bytes until the next newline without
+    /// buffering or invoking `on_line`.
+    pub(crate) fn push_chunk(
+        &mut self,
+        bytes: &[u8],
+        capture: bool,
+        mut on_line: impl FnMut(&[u8]),
+    ) {
+        for &b in bytes {
+            if b == b'\n' {
+                if capture && !self.buf.is_empty() {
+                    on_line(&self.buf);
+                }
+                self.buf.clear();
+                self.overflowing = false;
+            } else if capture && !self.overflowing {
+                if self.buf.len() < self.max_bytes {
+                    self.buf.push(b);
+                } else {
+                    self.overflowing = true;
+                    if self.drop_on_overflow {
+                        self.buf.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flush any unterminated trailing line at EOF.
+    pub(crate) fn finish(self, mut on_line: impl FnMut(&[u8])) {
+        if !self.buf.is_empty() {
+            on_line(&self.buf);
+        }
+    }
+}
+
+/// Reject control characters on the raw input, trim, and reject empty strings.
+pub fn validate_clean_field(field: &str, raw: &str) -> Result<String, SinkError> {
+    if has_control_chars(raw) {
+        return Err(SinkError::Failed(format!(
+            "{field} must be non-empty without control characters"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SinkError::Failed(format!(
+            "{field} must be non-empty without control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Validate a playback media URL before handing it to an external player/sink.
 pub fn validate_sink_media_url(url: &str, allow_loopback: bool) -> Result<String, String> {
     validate_sink_media_url_with_origins(url, allow_loopback, &[])
@@ -358,21 +468,37 @@ pub trait AudioBackend: Send + Sync {
     fn status(&self) -> PlaybackSnapshot;
 }
 
+/// Timeout for reading the renderer's current volume during `initialize_volume`.
+pub(crate) const INIT_VOLUME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether an initial volume reading is usable without applying [`DEFAULT_VOLUME`].
+pub(crate) fn is_valid_initial_volume((level, muted): (f64, bool)) -> bool {
+    level.is_finite() && level > 0.0 && level <= 1.0 && !muted
+}
+
+/// Wait until a `watch::Receiver<bool>` observes `true` (or its sender closes).
+pub(crate) async fn wait_watch_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Shared default for [`AudioBackend::initialize_volume`] (`read_volume` with
-/// a 10 s timeout, and `DEFAULT_VOLUME` unmuted when invalid/muted).
+/// `INIT_VOLUME_TIMEOUT`, and `DEFAULT_VOLUME` unmuted when invalid/muted).
 pub async fn default_initialize_volume<B: AudioBackend + ?Sized>(
     backend: &B,
 ) -> Result<Option<(f64, bool)>, SinkError> {
     if !backend.supports_volume() {
         return Ok(None);
     }
-    let current = tokio::time::timeout(Duration::from_secs(10), backend.read_volume())
+    let current = tokio::time::timeout(INIT_VOLUME_TIMEOUT, backend.read_volume())
         .await
         .ok()
         .and_then(|r| r.ok())
         .flatten();
-    let valid = current
-        .filter(|(level, muted)| level.is_finite() && *level > 0.0 && *level <= 1.0 && !muted);
+    let valid = current.filter(|&v| is_valid_initial_volume(v));
     if valid.is_none() {
         backend.set_volume(DEFAULT_VOLUME, false).await?;
     }
@@ -381,18 +507,18 @@ pub async fn default_initialize_volume<B: AudioBackend + ?Sized>(
 
 /// How often (in 1 s status ticks) the driver reads the output volume back
 /// while a session is active, to pick up changes made on the device itself.
-const VOLUME_POLL_TICKS: u32 = 2;
+pub(crate) const VOLUME_POLL_TICKS: u32 = 2;
 /// After this many status ticks (seconds) of playing, a failure of the stream
 /// is reported. Before that, the next stream is tried.
 const STARTED_TICKS: u32 = 5;
 /// Upper bound on one volume read-back, so a hung device never stalls polling.
-const VOLUME_READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const VOLUME_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on one volume write. The driver holds newer levels while a
 /// write is in flight, so a hung device must not hold them forever.
-const VOLUME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const VOLUME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Read-back levels closer than this to the last reported level are not
 /// changes (absorbs float noise between two reads of the same device level).
-const VOLUME_REPORT_EPSILON: f64 = 1e-6;
+pub(crate) const VOLUME_REPORT_EPSILON: f64 = 1e-6;
 
 /// The level reported for a backend without volume control: it never
 /// attenuates.
@@ -406,7 +532,7 @@ const STOP_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// write, whichever comes first. A command after a quiet spell is written at
 /// once. While a write is in flight, the newest level also waits for that
 /// write to finish.
-const VOLUME_BATCH_QUIET: Duration = Duration::from_millis(100);
+pub(crate) const VOLUME_BATCH_QUIET: Duration = Duration::from_millis(100);
 /// Longest a waiting volume command is held after the previous write, so a
 /// long drag still moves the output. While a write is in flight, the newest
 /// level instead waits for it to finish, at most [`VOLUME_WRITE_TIMEOUT`].
@@ -414,19 +540,19 @@ const VOLUME_BATCH_MAX: Duration = Duration::from_millis(500);
 
 /// An accepted volume command waiting to be written to the output.
 #[derive(Debug)]
-struct VolumeWrite {
-    session_id: String,
-    level: f64,
-    muted: bool,
+pub(crate) struct VolumeWrite {
+    pub(crate) session_id: String,
+    pub(crate) level: f64,
+    pub(crate) muted: bool,
     /// `DriverSession::volume_gen` after this command was accepted.
-    gen: u64,
+    pub(crate) gen: u64,
     /// How many commands this write stands for (it carries the newest level).
-    batched: u32,
+    pub(crate) batched: u32,
 }
 
 impl VolumeWrite {
     /// One volume command, accepted at `gen`.
-    fn new(session_id: String, level: f64, muted: bool, gen: u64) -> Self {
+    pub(crate) fn new(session_id: String, level: f64, muted: bool, gen: u64) -> Self {
         Self {
             session_id,
             level,
@@ -442,7 +568,7 @@ impl VolumeWrite {
 /// absolute levels, so a batch writes only the newest one. A write the output
 /// is still applying is never cancelled for a newer one: the newer one waits.
 #[derive(Default)]
-struct VolumeBatch {
+pub(crate) struct VolumeBatch {
     pending: Option<VolumeWrite>,
     last_command: Option<tokio::time::Instant>,
     last_write: Option<tokio::time::Instant>,
@@ -456,7 +582,11 @@ impl VolumeBatch {
     /// [`VOLUME_BATCH_MAX`] has passed since the last write. Otherwise holds
     /// it in place of any waiting command, and always while a write is in
     /// flight.
-    fn accept(&mut self, write: VolumeWrite, now: tokio::time::Instant) -> Option<VolumeWrite> {
+    pub(crate) fn accept(
+        &mut self,
+        write: VolumeWrite,
+        now: tokio::time::Instant,
+    ) -> Option<VolumeWrite> {
         let quiet = self
             .last_command
             .is_none_or(|last| now.duration_since(last) >= VOLUME_BATCH_QUIET);
@@ -478,7 +608,7 @@ impl VolumeBatch {
 
     /// When the waiting command is due, if one is waiting and no write is in
     /// flight.
-    fn deadline(&self) -> Option<tokio::time::Instant> {
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
         if self.writing.is_some() {
             return None;
         }
@@ -491,7 +621,7 @@ impl VolumeBatch {
     }
 
     /// The waiting command, if it is due at `now`.
-    fn take_due(&mut self, now: tokio::time::Instant) -> Option<VolumeWrite> {
+    pub(crate) fn take_due(&mut self, now: tokio::time::Instant) -> Option<VolumeWrite> {
         if self.deadline().is_some_and(|deadline| now >= deadline) {
             self.pending.take()
         } else {
@@ -499,22 +629,40 @@ impl VolumeBatch {
         }
     }
 
+    /// The waiting command, regardless of its deadline.
+    pub(crate) fn take_pending(&mut self) -> Option<VolumeWrite> {
+        self.pending.take()
+    }
+
+    /// Drop any waiting command and reset quiet/max-wait timers when a session
+    /// stops or switches, while keeping any in-flight `writing` guard tracked
+    /// until its task finishes.
+    pub(crate) fn reset_for_session(&mut self) -> Option<VolumeWrite> {
+        self.last_command = None;
+        self.last_write = None;
+        self.pending.take()
+    }
+
     /// The output started applying `write` at `now`.
-    fn write_started(&mut self, write: VolumeWrite, now: tokio::time::Instant) {
+    pub(crate) fn write_started(&mut self, write: VolumeWrite, now: tokio::time::Instant) {
         self.last_write = Some(now);
         self.writing = Some(write);
     }
 
     /// The write accepted at `gen` finished (applied, failed or timed out) or
     /// its task was cancelled.
-    fn write_finished(&mut self, gen: u64) {
+    pub(crate) fn write_finished(&mut self, gen: u64) {
         if self.writing.as_ref().is_some_and(|write| write.gen == gen) {
             self.writing = None;
         }
     }
 
-    fn has_pending(&self) -> bool {
+    pub(crate) fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.writing.is_some() || self.pending.is_some()
     }
 
     /// The newest level for `session_id` that is waiting or in flight.
@@ -1614,7 +1762,7 @@ async fn report_volume(
         .await;
 }
 
-fn abort_task(task: &mut Option<JoinHandle<()>>) {
+pub(crate) fn abort_task(task: &mut Option<JoinHandle<()>>) {
     if let Some(t) = task.take() {
         t.abort();
     }
@@ -4754,5 +4902,34 @@ mod tests {
         .expect("the next stream is tried");
         assert!(!backend.loads.lock().unwrap()[1].1);
         driver.shutdown().await;
+    }
+
+    #[test]
+    fn bounded_line_buffer_truncating_and_dropping_modes() {
+        let mut trunc = BoundedLineBuffer::truncating(4);
+        let mut lines = Vec::new();
+        trunc.push_chunk(b"ab", true, |l| lines.push(l.to_vec()));
+        trunc.push_chunk(b"cd\nabcdef\n", true, |l| lines.push(l.to_vec()));
+        trunc.push_chunk(b"ignored\n", false, |l| lines.push(l.to_vec()));
+        trunc.push_chunk(b"tail", true, |l| lines.push(l.to_vec()));
+        trunc.finish(|l| lines.push(l.to_vec()));
+        assert_eq!(
+            lines,
+            vec![b"abcd".to_vec(), b"abcd".to_vec(), b"tail".to_vec()]
+        );
+
+        let mut drop_buf = BoundedLineBuffer::dropping(4);
+        let mut dropped_lines = Vec::new();
+        drop_buf.push_chunk(b"abcd\nabcde\n", true, |l| dropped_lines.push(l.to_vec()));
+        drop_buf.push_chunk(b"wxy", true, |l| dropped_lines.push(l.to_vec()));
+        drop_buf.push_chunk(b"z", true, |l| dropped_lines.push(l.to_vec()));
+        drop_buf.finish(|l| dropped_lines.push(l.to_vec()));
+        assert_eq!(dropped_lines, vec![b"abcd".to_vec(), b"wxyz".to_vec()]);
+
+        let mut drop_eof = BoundedLineBuffer::dropping(4);
+        let mut eof_lines = Vec::new();
+        drop_eof.push_chunk(b"12345", true, |l| eof_lines.push(l.to_vec()));
+        drop_eof.finish(|l| eof_lines.push(l.to_vec()));
+        assert!(eof_lines.is_empty());
     }
 }

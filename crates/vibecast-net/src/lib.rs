@@ -76,6 +76,45 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Trim whitespace, then every leading `[` and trailing `]`, paired or not.
+#[must_use]
+pub fn strip_host_brackets(host: &str) -> &str {
+    host.trim().trim_start_matches('[').trim_end_matches(']')
+}
+
+/// Resolve a bind or bridge host literal to the loopback host a local client should
+/// connect to for a secure context, or `None` if it is empty or not wildcard/loopback.
+///
+/// Maps unbracketed `"::"` to `"::1"` and `"0.0.0.0"` to `"127.0.0.1"`, strips brackets
+/// from IPv6 loopback (`"[::1]"`), and normalizes IPv4-mapped loopback
+/// (`"::ffff:127.0.0.1"` / `"[::ffff:127.0.0.1]"`) to its IPv4 form.
+#[must_use]
+pub fn resolve_loopback_host(host: &str) -> Option<String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_wildcard_host_str(trimmed) {
+        return Some(if trimmed == "::" {
+            "::1".to_string()
+        } else {
+            "127.0.0.1".to_string()
+        });
+    }
+    if is_loopback_host_str(trimmed) {
+        let bare = strip_host_brackets(trimmed);
+        if let Some(v4) = bare
+            .parse::<Ipv6Addr>()
+            .ok()
+            .and_then(|v6| v6.to_ipv4_mapped())
+        {
+            return Some(v4.to_string());
+        }
+        return Some(bare.to_string());
+    }
+    None
+}
+
 /// Returns `true` when `host`, as a bind address, stands for every interface.
 #[must_use]
 pub fn is_wildcard_host_str(host: &str) -> bool {
@@ -180,7 +219,7 @@ pub fn with_missing_query(url: &str, query: &str) -> String {
 #[must_use]
 pub fn format_url_host(host: &str) -> String {
     let host = host.trim();
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let bare = strip_host_brackets(host);
     let address = bare
         .split_once('%')
         .map_or(bare, |(address, _zone)| address);
@@ -254,9 +293,34 @@ pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, m, d)
 }
 
+/// Constant-time byte-slice comparison for shared bearer/control tokens.
+///
+/// Uses `core::hint::black_box` barriers to discourage branch short-circuiting.
+/// Callers protecting high-value cryptographic/signing endpoints should prefer
+/// `aws_lc_rs::constant_time::verify_slices_are_equal` directly.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= core::hint::black_box(x ^ y);
+    }
+    core::hint::black_box(diff) == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_host_brackets_trims_whitespace_and_brackets() {
+        assert_eq!(strip_host_brackets("[::1]"), "::1");
+        assert_eq!(strip_host_brackets("  [::1]  "), "::1");
+        assert_eq!(strip_host_brackets("127.0.0.1"), "127.0.0.1");
+        assert_eq!(strip_host_brackets("[[::1]]"), "::1");
+    }
 
     #[test]
     fn a_query_goes_before_a_fragment_and_after_an_existing_query() {
@@ -477,5 +541,39 @@ mod tests {
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(20_810), (2026, 12, 23));
+    }
+
+    #[test]
+    fn constant_time_eq_compares_slices() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"short"));
+    }
+
+    #[test]
+    fn resolve_loopback_host_normalizes_wildcards_brackets_and_mapped_ipv4() {
+        assert_eq!(resolve_loopback_host(""), None);
+        assert_eq!(resolve_loopback_host("   "), None);
+        assert_eq!(
+            resolve_loopback_host("0.0.0.0").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(resolve_loopback_host("::").as_deref(), Some("::1"));
+        assert_eq!(resolve_loopback_host("[::]"), None);
+        assert_eq!(resolve_loopback_host("[0.0.0.0]"), None);
+        assert_eq!(resolve_loopback_host("[::1]").as_deref(), Some("::1"));
+        assert_eq!(
+            resolve_loopback_host("::ffff:127.0.0.1").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            resolve_loopback_host("[::ffff:127.0.0.2]").as_deref(),
+            Some("127.0.0.2")
+        );
+        assert_eq!(
+            resolve_loopback_host("localhost").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(resolve_loopback_host("192.168.1.5"), None);
     }
 }

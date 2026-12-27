@@ -13,7 +13,7 @@
 //! all players' receivers. Each receiver chooses a globally unique key, the
 //! `session_id` of a [`ProxyRegistrar`], for every load.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::IpAddr;
@@ -47,10 +47,11 @@ use vibecast_player_api::{
     LicenseRequest, ManifestHandler, ManifestProxyRequest, MediaHandler, MediaProxyRequest, Player,
     PlayerCommand, PlayerRegistration, PlayerReport, ProxyRegistrar, RouteId, RouteKind,
     ServerMessage, SettingOptionPayload, SettingPayload, SettingsSnapshotMessage,
-    SettingsUpdateResultMessage, SettingsUpdateStatus, CLOSE_CODE_SUPERSEDED,
+    SettingsUpdateResultMessage, SettingsUpdateStatus, CLOSE_CODE_REJECTED, CLOSE_CODE_SUPERSEDED,
 };
 use vibecast_sdk::{
-    base_mime, format_url_host, is_loopback_host_str, is_wildcard_host_str, parse_byte_range,
+    base_mime, constant_time_eq, format_url_host, is_loopback_host_str, is_loopback_ip,
+    parse_byte_range, resolve_loopback_host, strip_host_brackets,
 };
 use vibecast_settings::{
     AppSettingsReader, AppSettingsSchema, PlayerSettings, SettingDescriptor, SettingMutation,
@@ -162,6 +163,10 @@ const MANIFEST_DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
 const REPLACED_MANIFEST_GRACE: Duration = Duration::from_secs(5);
 /// Close reason for a player whose id an in-process sink owns.
 const OWNED_IN_PROCESS: &str = "player id owned by an in-process sink";
+/// Close reason for a player id restricted to loopback connections.
+const LOOPBACK_ONLY_PLAYER: &str = "player id is restricted to loopback connections";
+/// Close reason for a player id requiring a per-launch authentication token.
+const PLAYER_TOKEN_INVALID: &str = "player id requires a valid authentication token";
 const MANIFEST_PIECE_BYTES: usize = 64 * 1024;
 /// Upper bound on bytes read/buffered per HTTP media request or stream chunk. The
 /// client gets the first byte only when the whole chunk is there, and every open
@@ -214,6 +219,10 @@ struct BridgeState {
     /// Player ids currently owned by trusted in-process sinks (`register_sink`),
     /// mapped to their claimed epoch so WebSocket clients cannot hijack them.
     inproc_players: Arc<Mutex<HashMap<String, u64>>>,
+    /// Player ids restricted to loopback `/player` WebSocket connections.
+    loopback_only_players: Arc<HashSet<String>>,
+    /// Per-launch secret tokens required for specific player ids.
+    player_tokens: Arc<HashMap<String, String>>,
     /// Open `/player` sockets, limited to [`MAX_WS_CONNECTIONS`] and, per client
     /// address, to [`MAX_WS_CONNECTIONS_PER_PEER`].
     players: PeerUsage,
@@ -281,11 +290,10 @@ impl PlayerBridge {
         settings: SettingsService,
     ) -> Self {
         let host = host.into();
-        let resolved_host = if is_wildcard_host_str(&host) {
-            "127.0.0.1".to_string()
-        } else {
-            host.clone()
-        };
+        let bare = bare_host(&host);
+        // `bare_host` strips brackets so `"[::]"` reaches `resolve_loopback_host` as `"::"`
+        // (matching `start()`, which binds `bare_host(&self.bind_host)`).
+        let resolved_host = resolve_loopback_host(&bare).unwrap_or(bare);
 
         let state = BridgeState {
             events,
@@ -300,6 +308,8 @@ impl PlayerBridge {
             epochs: Arc::new(AtomicU64::new(0)),
             current_epochs: Arc::new(Mutex::new(HashMap::new())),
             inproc_players: Arc::new(Mutex::new(HashMap::new())),
+            loopback_only_players: Arc::new(HashSet::new()),
+            player_tokens: Arc::new(HashMap::new()),
             players: PeerUsage::default(),
             ping_interval: PING_INTERVAL,
             limits: ConnectionLimits::default(),
@@ -310,6 +320,23 @@ impl PlayerBridge {
             bind_host: Arc::from(host.as_str()),
             tasks: Mutex::new(None),
         }
+    }
+
+    /// Restrict the given player ids so only loopback `/player` WebSocket
+    /// connections may register them.
+    #[must_use]
+    pub fn with_loopback_only_players(mut self, players: HashSet<String>) -> Self {
+        self.state.loopback_only_players = Arc::new(players);
+        self
+    }
+
+    /// Require a matching per-launch authentication token when registering the
+    /// given player ids over `/player` WebSocket. Any unexpected `authToken`
+    /// presented for an unlisted `player_id` is also rejected.
+    #[must_use]
+    pub fn with_player_tokens(mut self, tokens: HashMap<String, String>) -> Self {
+        self.state.player_tokens = Arc::new(tokens);
+        self
     }
 
     /// Claim `player_id` for an in-process sink so `/player` WebSocket clients
@@ -356,7 +383,7 @@ impl PlayerBridge {
         }
 
         let listener =
-            tokio::net::TcpListener::bind((self.bind_host.as_ref(), self.state.configured_port))
+            tokio::net::TcpListener::bind((bare_host(&self.bind_host), self.state.configured_port))
                 .await?;
         let port = listener.local_addr()?.port();
         self.state.port.store(port, Ordering::SeqCst);
@@ -512,7 +539,26 @@ async fn refuse_http2(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-async fn serve_page(headers: HeaderMap, State(state): State<BridgeState>) -> Response {
+fn is_cross_site_query_navigation(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
+    if uri.query().is_none_or(str::is_empty) {
+        return false;
+    }
+    for value in headers.get_all("sec-fetch-site") {
+        let Ok(site) = value.to_str() else {
+            return true;
+        };
+        if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
+            return true;
+        }
+    }
+    false
+}
+
+async fn serve_page(
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    State(state): State<BridgeState>,
+) -> Response {
     // `/player` refuses a page opened by another name, so say so here.
     let requested = requested_url(&headers, "http");
     if let Some(host) = requested.as_ref().and_then(Url::host_str) {
@@ -524,6 +570,13 @@ async fn serve_page(headers: HeaderMap, State(state): State<BridgeState>) -> Res
             )
                 .into_response();
         }
+    }
+    if is_cross_site_query_navigation(&headers, &uri) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Cross-site navigation with player query parameters is rejected.\n",
+        )
+            .into_response();
     }
     // The page registers a player as soon as it loads, so another site must not
     // be able to load it in a frame.
@@ -549,11 +602,7 @@ fn requested_url(headers: &HeaderMap, scheme: &str) -> Option<Url> {
 }
 
 fn bare_host(host: &str) -> String {
-    host.trim()
-        .trim_end_matches('.')
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase()
+    strip_host_brackets(host.trim().trim_end_matches('.')).to_ascii_lowercase()
 }
 
 fn is_allowed_host_target(host_bare: &str, resolved_host: &str) -> bool {
@@ -653,10 +702,11 @@ async fn ws_handler(
         )
             .into_response();
     };
+    let peer_is_loopback = is_loopback_ip(peer.addr);
     peer.mark_upgraded();
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, slot))
+        .on_upgrade(move |socket| handle_socket(socket, state, slot, peer_is_loopback))
 }
 
 /// Send one frame; `false` when the socket failed or the player stopped reading.
@@ -667,13 +717,27 @@ async fn send_frame(sink: &mut SplitSink<WebSocket, Message>, frame: Message) ->
     )
 }
 
-/// Tell the player not to reconnect, because its id belongs to someone else.
-async fn close_superseded(sink: &mut SplitSink<WebSocket, Message>, reason: &'static str) {
+/// Send a terminal close frame so the player does not reconnect automatically.
+async fn close_with_code(
+    sink: &mut SplitSink<WebSocket, Message>,
+    code: u16,
+    reason: &'static str,
+) {
     let close = CloseFrame {
-        code: CLOSE_CODE_SUPERSEDED,
+        code,
         reason: reason.into(),
     };
     send_frame(sink, Message::Close(Some(close))).await;
+}
+
+/// Tell the player not to reconnect, because its id belongs to someone else.
+async fn close_superseded(sink: &mut SplitSink<WebSocket, Message>, reason: &'static str) {
+    close_with_code(sink, CLOSE_CODE_SUPERSEDED, reason).await;
+}
+
+/// Tell the player not to reconnect, because its registration was rejected by policy.
+async fn close_rejected(sink: &mut SplitSink<WebSocket, Message>, reason: &'static str) {
+    close_with_code(sink, CLOSE_CODE_REJECTED, reason).await;
 }
 
 /// The revision of each app's settings that the player has; `None` before it got
@@ -830,7 +894,31 @@ async fn apply_settings_update(
     ServerMessage::SettingsUpdateResult(SettingsUpdateResultMessage::new(request_id, status, app))
 }
 
-async fn handle_socket(socket: WebSocket, state: BridgeState, _slot: Slot) {
+fn is_player_token_invalid(
+    player_tokens: &HashMap<String, String>,
+    player_id: &str,
+    provided: Option<&str>,
+) -> bool {
+    let Some(expected) = player_tokens.get(player_id) else {
+        // Reject unexpected tokens for non-token player IDs to block cross-site
+        // URL fragment injection (`#id=...&authToken=x`).
+        return provided.is_some();
+    };
+    let Some(actual) = provided else {
+        return true;
+    };
+    !constant_time_eq(expected.as_bytes(), actual.as_bytes())
+}
+
+fn is_loopback_restriction_violated(
+    loopback_only_players: &HashSet<String>,
+    player_id: &str,
+    peer_is_loopback: bool,
+) -> bool {
+    !peer_is_loopback && loopback_only_players.contains(player_id)
+}
+
+async fn handle_socket(socket: WebSocket, state: BridgeState, _slot: Slot, peer_is_loopback: bool) {
     let (mut sink, mut stream) = socket.split();
 
     // The first frame must be a `register` client message within FIRST_FRAME_TIMEOUT.
@@ -841,6 +929,7 @@ async fn handle_socket(socket: WebSocket, state: BridgeState, _slot: Slot) {
     };
     let Ok(ClientMessage::Register {
         player: mut registration,
+        auth_token,
     }) = serde_json::from_str::<ClientMessage>(first_frame.as_str())
     else {
         tracing::warn!("first player frame was not a valid register message");
@@ -853,6 +942,23 @@ async fn handle_socket(socket: WebSocket, state: BridgeState, _slot: Slot) {
     }
 
     let player_id = registration.player_id.clone();
+    if is_loopback_restriction_violated(&state.loopback_only_players, &player_id, peer_is_loopback)
+    {
+        tracing::warn!(
+            player_id,
+            "rejecting non-loopback registration for loopback-only player id"
+        );
+        close_rejected(&mut sink, LOOPBACK_ONLY_PLAYER).await;
+        return;
+    }
+    if is_player_token_invalid(&state.player_tokens, &player_id, auth_token.as_deref()) {
+        tracing::warn!(
+            player_id,
+            "rejecting registration with missing or invalid player auth token"
+        );
+        close_rejected(&mut sink, PLAYER_TOKEN_INVALID).await;
+        return;
+    }
     let owned_in_process = |inproc: &HashMap<String, u64>| {
         let owned = inproc.contains_key(&player_id);
         if owned {
@@ -1817,6 +1923,9 @@ mod tests {
         let code = format!("CLOSE_CODE_SUPERSEDED = {CLOSE_CODE_SUPERSEDED}");
         assert!(PLAYER_JS.contains(&code));
         assert!(kodi.contains(&code));
+        let rejected = format!("CLOSE_CODE_REJECTED = {CLOSE_CODE_REJECTED}");
+        assert!(PLAYER_JS.contains(&rejected));
+        assert!(kodi.contains(&rejected));
         assert!(kodi.contains(&format!("\"{MEDIA_PATH}/[0-9a-f]{{32}}/b")));
         let protocol = include_str!("../../../kodi/service.vibecast/protocol.py");
         let limit = vibecast_player_api::protocol::MAX_PLAYER_LABEL_LEN;
@@ -3337,6 +3446,34 @@ mod tests {
             "http://[::1]:8010/manifest/s1"
         );
 
+        for (raw, expected) in [
+            ("::", "::1"),
+            ("[::]", "::1"),
+            (" 0.0.0.0 ", "127.0.0.1"),
+            ("::ffff:127.0.0.1", "127.0.0.1"),
+        ] {
+            let (tx, _rx) = mpsc::channel(4);
+            let b = PlayerBridge::new(raw, 8010, tx, base_bridge.state.settings.clone());
+            assert_eq!(b.state.resolved_host.as_ref(), expected, "raw={raw:?}");
+        }
+
+        let (tx, _rx) = mpsc::channel(4);
+        let bracketed = PlayerBridge::new("[::1]", 0, tx, base_bridge.state.settings.clone());
+        match bracketed.start().await {
+            Ok(()) => {
+                assert!(bracketed.serving_port().is_some_and(|p| p > 0));
+                let url = bracketed.register_license("s2", Arc::new(DummyHandler));
+                assert!(url.starts_with("http://[::1]:"), "{url}");
+                bracketed.stop().await;
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::PermissionDenied
+                ) => {}
+            Err(err) => panic!("unexpected IPv6 bind error: {err}"),
+        }
+
         for (origin, host, allowed) in [
             ("http://localhost", "localhost", true),
             // A TLS proxy on port 443 that keeps `Host`.
@@ -3764,6 +3901,214 @@ mod tests {
         );
         let event = tokio::time::timeout(Duration::from_millis(1500), events.recv()).await;
         assert!(event.is_err(), "quiet player was disconnected");
+        b.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_only_player_allows_loopback_and_rejects_non_loopback() {
+        let restricted: HashSet<String> = ["line-out".to_string()].into_iter().collect();
+        assert!(!is_loopback_restriction_violated(
+            &restricted,
+            "line-out",
+            true
+        ));
+        assert!(is_loopback_restriction_violated(
+            &restricted,
+            "line-out",
+            false
+        ));
+        assert!(!is_loopback_restriction_violated(
+            &restricted,
+            "other",
+            false
+        ));
+        assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_loopback_ip("127.0.0.2".parse().unwrap()));
+        assert!(!is_loopback_ip("::ffff:192.168.1.10".parse().unwrap()));
+
+        let (b, mut events) = bridge().await;
+        let b = b.with_loopback_only_players(restricted);
+        b.start().await.expect("start");
+        let mut ws = connect(&b).await;
+        ws.send(WsMessage::Text(register_frame_with_id("line-out").into()))
+            .await
+            .unwrap();
+        let event = recv_event(&mut events).await;
+        assert!(matches!(
+            event,
+            PlayerEvent::Registered { registration, .. } if registration.player_id == "line-out"
+        ));
+        b.stop().await;
+    }
+
+    #[tokio::test]
+    async fn handle_socket_rejects_non_loopback_and_invalid_player_token() {
+        let (b, mut events) = bridge().await;
+        let restricted: HashSet<String> = ["line-out".to_string()].into_iter().collect();
+        let tokens: HashMap<String, String> =
+            [("line-out".to_string(), "expected-secret-token".to_string())]
+                .into_iter()
+                .collect();
+        let b = b
+            .with_loopback_only_players(restricted)
+            .with_player_tokens(tokens);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let non_loopback_state = b.state.clone();
+        let app = Router::new()
+            .route(
+                "/non-loopback",
+                get(
+                    |ws: WebSocketUpgrade,
+                     ConnectInfo(peer): ConnectInfo<Peer>,
+                     State(state): State<BridgeState>| async move {
+                        let slot = Slot::claim(&state.players, peer.addr, 1, 8, 8).unwrap();
+                        peer.mark_upgraded();
+                        ws.on_upgrade(move |socket| handle_socket(socket, state, slot, false))
+                    },
+                ),
+            )
+            .route(
+                "/loopback",
+                get(
+                    |ws: WebSocketUpgrade,
+                     ConnectInfo(peer): ConnectInfo<Peer>,
+                     State(state): State<BridgeState>| async move {
+                        let slot = Slot::claim(&state.players, peer.addr, 1, 8, 8).unwrap();
+                        peer.mark_upgraded();
+                        ws.on_upgrade(move |socket| handle_socket(socket, state, slot, true))
+                    },
+                ),
+            )
+            .with_state(non_loopback_state);
+        let server = tokio::spawn(async move {
+            let listener = BoundedListener::new(listener, ConnectionLimits::default());
+            let service = app.into_make_service_with_connect_info::<Peer>();
+            axum::serve(listener, service).await.unwrap();
+        });
+
+        let assert_closed = |url: String, frame: String, expected_reason: &'static str| async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            ws.send(WsMessage::Text(frame.into())).await.unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let WsMessage::Close(Some(close)) = msg else {
+                panic!("expected close frame, got {msg:?}");
+            };
+            assert_eq!(
+                close.code,
+                tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(
+                    CLOSE_CODE_REJECTED
+                )
+            );
+            assert_eq!(close.reason.as_str(), expected_reason);
+        };
+
+        assert_closed(
+            format!("ws://{addr}/non-loopback"),
+            register_frame_with_id("line-out"),
+            LOOPBACK_ONLY_PLAYER,
+        )
+        .await;
+        assert_closed(
+            format!("ws://{addr}/loopback"),
+            register_frame_with_id("line-out"),
+            PLAYER_TOKEN_INVALID,
+        )
+        .await;
+        let bad_token_frame = serde_json::json!({
+            "type": "register",
+            "authToken": "wrong-token",
+            "player": { "playerId": "line-out", "name": "Line Out", "capabilities": {} }
+        })
+        .to_string();
+        assert_closed(
+            format!("ws://{addr}/loopback"),
+            bad_token_frame,
+            PLAYER_TOKEN_INVALID,
+        )
+        .await;
+        let unexpected_token_frame = serde_json::json!({
+            "type": "register",
+            "authToken": "forged-token",
+            "player": { "playerId": "unmanaged-tab", "name": "Spoofed", "capabilities": {} }
+        })
+        .to_string();
+        assert_closed(
+            format!("ws://{addr}/loopback"),
+            unexpected_token_frame,
+            PLAYER_TOKEN_INVALID,
+        )
+        .await;
+        assert!(events.try_recv().is_err());
+
+        let valid_token_frame = serde_json::json!({
+            "type": "register",
+            "authToken": "expected-secret-token",
+            "player": { "playerId": "line-out", "name": "Line Out", "capabilities": {} }
+        })
+        .to_string();
+        let (mut ok_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/loopback"))
+            .await
+            .unwrap();
+        ok_ws
+            .send(WsMessage::Text(valid_token_frame.into()))
+            .await
+            .unwrap();
+        let event = recv_event(&mut events).await;
+        assert!(matches!(
+            event,
+            PlayerEvent::Registered { registration, .. } if registration.player_id == "line-out"
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_page_blocks_cross_site_query_navigation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (b, _events) = bridge().await;
+        b.start().await.expect("start");
+        let port = b.serving_port().unwrap();
+
+        async fn status_for(port: u16, path: &str, site: Option<&str>) -> String {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let site_hdr = site
+                .map(|s| format!("Sec-Fetch-Site: {s}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{site_hdr}Connection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        }
+
+        for site in ["cross-site", "same-site"] {
+            let line = status_for(port, "/?id=line-out", Some(site)).await;
+            assert!(line.contains("403"), "site={site} line={line}");
+        }
+        for (path, site) in [
+            ("/?id=line-out", Some("none")),
+            ("/?id=line-out", Some("same-origin")),
+            ("/?id=line-out", None),
+            ("/", Some("cross-site")),
+        ] {
+            let line = status_for(port, path, site).await;
+            assert!(
+                line.contains("200"),
+                "path={path} site={site:?} line={line}"
+            );
+        }
         b.stop().await;
     }
 }

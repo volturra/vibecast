@@ -24,20 +24,10 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
 }
 
 /// Constant-time byte-slice comparison for shared bearer/control tokens.
-#[must_use]
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-            == 0
-}
+pub use vibecast_sdk::constant_time_eq;
 
 /// Trim whitespace, then every leading `[` and trailing `]`, paired or not.
-#[must_use]
-pub fn strip_host_brackets(host: &str) -> &str {
-    host.trim().trim_start_matches('[').trim_end_matches(']')
-}
+pub use vibecast_sdk::strip_host_brackets;
 
 /// Parse an IP address from a host string, stripping outer brackets and any `%zone` suffix.
 #[must_use]

@@ -13,8 +13,8 @@ use vibecast_player_api::manifest::xml_within_limits;
 use xot::{Node, Xot};
 
 use crate::state::{
-    clamp_non_negative, clamp_volume, PlaybackSnapshot, SinkError, SinkMetadata, StatusCallback,
-    WallclockPosition,
+    clamp_non_negative, clamp_volume, escape_markup_attr, PlaybackSnapshot, SinkError,
+    SinkMetadata, StatusCallback, WallclockPosition, VOLUME_READ_TIMEOUT, VOLUME_WRITE_TIMEOUT,
 };
 
 pub const AV_TRANSPORT_URN: &str = "urn:schemas-upnp-org:service:AVTransport:1";
@@ -45,7 +45,11 @@ pub enum SoapError {
     },
     /// No usable answer arrived.
     #[error("UPnP {action} failed: {reason}")]
-    NoAnswer { action: String, reason: String },
+    NoAnswer {
+        action: String,
+        reason: String,
+        timed_out: bool,
+    },
 }
 
 impl From<SoapError> for SinkError {
@@ -132,20 +136,7 @@ fn is_natural_finish(duration: Option<f64>, pos: f64, seen_playing: bool) -> boo
 /// all control characters but tab, LF and CR.
 #[must_use]
 pub fn xml_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            '\u{fffe}' | '\u{ffff}' => {}
-            c if c.is_control() && c != '\t' && c != '\n' && c != '\r' => {}
-            c => out.push(c),
-        }
-    }
-    out
+    escape_markup_attr(input)
 }
 
 /// Build DIDL-Lite track metadata for `SetAVTransportURI`.
@@ -220,9 +211,10 @@ pub async fn soap_action(
         r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{service_urn}">{inner}</u:{action}></s:Body></s:Envelope>"#,
     );
     let soap_header = format!("\"{service_urn}#{action}\"");
-    let no_answer = |reason: String| SoapError::NoAnswer {
+    let no_answer = |reason: String, timed_out: bool| SoapError::NoAnswer {
         action: action.to_string(),
         reason,
+        timed_out,
     };
     let resp = http
         .post(control_url)
@@ -231,11 +223,14 @@ pub async fn soap_action(
         .body(body)
         .send()
         .await
-        .map_err(|err| no_answer(err.to_string()))?;
+        .map_err(|err| no_answer(err.to_string(), err.is_timeout()))?;
     let status = resp.status();
-    let bytes = vibecast_sdk::read_body_bounded(resp, MAX_XML_BYTES)
+    let bytes = vibecast_sdk::try_read_body_bounded(resp, MAX_XML_BYTES)
         .await
-        .map_err(|err| no_answer(err.to_string()))?;
+        .map_err(|err| {
+            let timed_out = matches!(&err, vibecast_sdk::BodyError::Read(e) if e.is_timeout());
+            no_answer(err.to_string(), timed_out)
+        })?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if !status.is_success() {
         return Err(SoapError::Refused {
@@ -508,6 +503,7 @@ async fn transport_state(http: &reqwest::Client, av_url: &str) -> Result<String,
         .ok_or_else(|| SoapError::NoAnswer {
             action: action.to_string(),
             reason: "no CurrentTransportState in the answer".to_string(),
+            timed_out: false,
         })
 }
 
@@ -841,32 +837,237 @@ pub fn start_upnp_polling(
     }));
 }
 
-/// Read the level and mute state of a renderer whose highest volume is `max`.
-/// A renderer that refuses `GetMute` (an optional action) counts as unmuted.
-pub async fn read_upnp_volume(
+/// Error from a RenderingControl volume read or write, carrying whether the
+/// caller should invalidate its cached control endpoint URL and whether the
+/// underlying request timed out.
+#[derive(Debug)]
+pub(crate) struct UpnpVolumeError {
+    pub error: SinkError,
+    pub stale_endpoint: bool,
+    pub timed_out: bool,
+}
+
+impl UpnpVolumeError {
+    fn non_stale(error: SinkError) -> Self {
+        Self {
+            error,
+            stale_endpoint: false,
+            timed_out: false,
+        }
+    }
+}
+
+fn map_soap_err(err: SoapError) -> UpnpVolumeError {
+    let stale_endpoint = soap_error_stale_endpoint(&err);
+    let timed_out = matches!(
+        err,
+        SoapError::NoAnswer {
+            timed_out: true,
+            ..
+        }
+    );
+    UpnpVolumeError {
+        error: err.into(),
+        stale_endpoint,
+        timed_out,
+    }
+}
+
+/// Whether a SOAP error indicates the cached control URL may be stale (network/no-answer
+/// failure or HTTP 404/410), rather than a transient or semantic refusal.
+pub(crate) fn soap_error_stale_endpoint(err: &SoapError) -> bool {
+    matches!(
+        err,
+        SoapError::NoAnswer { .. }
+            | SoapError::Refused {
+                status: 404 | 410,
+                ..
+            }
+    )
+}
+
+async fn soap_action_with_timeout(
+    http: &reqwest::Client,
+    url: &str,
+    urn: &str,
+    action: &str,
+    args: &[(&str, &str)],
+    timeout: Duration,
+    exhausted_reason: &str,
+) -> Result<String, SoapError> {
+    if timeout.is_zero() {
+        return Err(SoapError::NoAnswer {
+            action: action.into(),
+            reason: exhausted_reason.into(),
+            timed_out: true,
+        });
+    }
+    tokio::time::timeout(timeout, soap_action(http, url, urn, action, args))
+        .await
+        .unwrap_or_else(|_| {
+            Err(SoapError::NoAnswer {
+                action: action.into(),
+                reason: "timed out".into(),
+                timed_out: true,
+            })
+        })
+}
+
+/// Same as [`read_upnp_volume_checked`], bounding sequential retries by `budget`.
+pub(crate) async fn read_upnp_volume_checked_with_budget(
     http: &reqwest::Client,
     rc_url: &str,
     max: f64,
-) -> Result<(f64, bool), SinkError> {
+    budget: Duration,
+) -> Result<(f64, bool), UpnpVolumeError> {
+    let read_start = Instant::now();
     let args = [("InstanceID", "0"), ("Channel", "Master")];
-    let vol_xml = soap_action(http, rc_url, RENDERING_CONTROL_URN, "GetVolume", &args).await?;
+    let (vol_res, mute_res) = tokio::join!(
+        soap_action(http, rc_url, RENDERING_CONTROL_URN, "GetVolume", &args),
+        soap_action(http, rc_url, RENDERING_CONTROL_URN, "GetMute", &args),
+    );
+    // Some connection-limited embedded renderers reset whichever concurrent socket
+    // arrives second (`GetVolume` or `GetMute`); retry a non-timeout `NoAnswer`
+    // once sequentially when the sibling proved the endpoint is alive and budget remains.
+    let vol_alive = matches!(&mute_res, Ok(_) | Err(SoapError::Refused { .. }));
+    let vol_res = match vol_res {
+        Err(SoapError::NoAnswer {
+            timed_out: false, ..
+        }) if vol_alive => {
+            soap_action_with_timeout(
+                http,
+                rc_url,
+                RENDERING_CONTROL_URN,
+                "GetVolume",
+                &args,
+                budget.saturating_sub(read_start.elapsed()),
+                "read timeout budget exhausted before retry",
+            )
+            .await
+        }
+        other => other,
+    };
+    let vol_xml = vol_res.map_err(map_soap_err)?;
     let raw_vol: f64 = xml_first_text(&vol_xml, "CurrentVolume")
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .ok_or_else(|| "UPnP GetVolume missing or invalid CurrentVolume".to_string())?;
-    let muted = match soap_action(http, rc_url, RENDERING_CONTROL_URN, "GetMute", &args).await {
-        Ok(mute_xml) => {
-            let raw_mute = xml_first_text(&mute_xml, "CurrentMute")
-                .ok_or_else(|| "UPnP GetMute missing CurrentMute".to_string())?;
+        .ok_or_else(|| {
+            UpnpVolumeError::non_stale(SinkError::from(
+                "UPnP GetVolume missing or invalid CurrentVolume".to_string(),
+            ))
+        })?;
+    let mute_res = match mute_res {
+        Err(SoapError::NoAnswer {
+            timed_out: false, ..
+        }) => {
+            soap_action_with_timeout(
+                http,
+                rc_url,
+                RENDERING_CONTROL_URN,
+                "GetMute",
+                &args,
+                budget.saturating_sub(read_start.elapsed()),
+                "read timeout budget exhausted before retry",
+            )
+            .await
+        }
+        other => other,
+    };
+    let muted = match mute_res {
+        Ok(xml) => {
+            let raw_mute = xml_first_text(&xml, "CurrentMute").ok_or_else(|| {
+                UpnpVolumeError::non_stale(SinkError::from(
+                    "UPnP GetMute missing CurrentMute".to_string(),
+                ))
+            })?;
             matches!(
                 raw_mute.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes"
             )
         }
         Err(SoapError::Refused { .. }) => false,
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(map_soap_err(err)),
     };
     Ok(((raw_vol / max).clamp(0.0, 1.0), muted))
+}
+
+/// Same as [`read_upnp_volume`], returning an [`UpnpVolumeError`] that flags
+/// when the caller should invalidate the cached control endpoint.
+pub(crate) async fn read_upnp_volume_checked(
+    http: &reqwest::Client,
+    rc_url: &str,
+    max: f64,
+) -> Result<(f64, bool), UpnpVolumeError> {
+    read_upnp_volume_checked_with_budget(http, rc_url, max, VOLUME_READ_TIMEOUT).await
+}
+
+/// Read the normalized level and mute state of a renderer whose highest volume is `max`.
+/// A renderer that refuses `GetMute` (an optional action) counts as unmuted.
+pub async fn read_upnp_volume(
+    http: &reqwest::Client,
+    rc_url: &str,
+    max: f64,
+) -> Result<(f64, bool), SinkError> {
+    read_upnp_volume_checked(http, rc_url, max)
+        .await
+        .map_err(|err| err.error)
+}
+
+/// Same as [`set_upnp_volume`], returning an [`UpnpVolumeError`] that flags
+/// when the caller should invalidate the cached control endpoint.
+pub(crate) async fn set_upnp_volume_checked(
+    http: &reqwest::Client,
+    rc_url: &str,
+    max: f64,
+    level: f64,
+    muted: bool,
+) -> Result<(), UpnpVolumeError> {
+    // Bound each sequential SOAP call to half of `VOLUME_WRITE_TIMEOUT` so a
+    // slow `SetVolume` cannot starve `SetMute` past the outer write timeout.
+    let per_call = VOLUME_WRITE_TIMEOUT / 2;
+    let volume = (clamp_volume(level) * max).round().to_string();
+    soap_action_with_timeout(
+        http,
+        rc_url,
+        RENDERING_CONTROL_URN,
+        "SetVolume",
+        &[
+            ("InstanceID", "0"),
+            ("Channel", "Master"),
+            ("DesiredVolume", &volume),
+        ],
+        per_call,
+        "timed out",
+    )
+    .await
+    .map_err(map_soap_err)?;
+    let mute = soap_action_with_timeout(
+        http,
+        rc_url,
+        RENDERING_CONTROL_URN,
+        "SetMute",
+        &[
+            ("InstanceID", "0"),
+            ("Channel", "Master"),
+            ("DesiredMute", if muted { "1" } else { "0" }),
+        ],
+        per_call,
+        "timed out",
+    )
+    .await;
+    match mute {
+        Err(err @ SoapError::Refused { .. }) if !muted => {
+            tracing::debug!(%err, "renderer cannot unmute");
+        }
+        // `SetVolume` just succeeded on `rc_url`, so a `Refused` (even 404/410)
+        // on the optional `SetMute` action does not mean `rc_url` is stale.
+        Err(err @ SoapError::Refused { .. }) => {
+            return Err(UpnpVolumeError::non_stale(err.into()));
+        }
+        Err(err) => return Err(map_soap_err(err)),
+        Ok(_) => {}
+    }
+    Ok(())
 }
 
 /// Set the level and mute state of a renderer whose highest volume is `max`. The mute
@@ -880,40 +1081,9 @@ pub async fn set_upnp_volume(
     level: f64,
     muted: bool,
 ) -> Result<(), SinkError> {
-    let volume = (clamp_volume(level) * max).round().to_string();
-    soap_action(
-        http,
-        rc_url,
-        RENDERING_CONTROL_URN,
-        "SetVolume",
-        &[
-            ("InstanceID", "0"),
-            ("Channel", "Master"),
-            ("DesiredVolume", &volume),
-        ],
-    )
-    .await?;
-    let mute = soap_action(
-        http,
-        rc_url,
-        RENDERING_CONTROL_URN,
-        "SetMute",
-        &[
-            ("InstanceID", "0"),
-            ("Channel", "Master"),
-            ("DesiredMute", if muted { "1" } else { "0" }),
-        ],
-    )
-    .await;
-    match mute {
-        Err(err @ SoapError::Refused { .. }) if !muted => {
-            tracing::debug!(%err, "renderer cannot unmute");
-        }
-        res => {
-            res?;
-        }
-    }
-    Ok(())
+    set_upnp_volume_checked(http, rc_url, max, level, muted)
+        .await
+        .map_err(|err| err.error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1527,6 +1697,164 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("500"), "{err}");
         assert!(!state.lock().unwrap().loaded);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_upnp_volume_checked_retries_either_reset_after_concurrent_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for drop_action in ["GetMute", "GetVolume"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let dropped_attempts = Arc::new(AtomicUsize::new(0));
+            let dropped_attempts_srv = Arc::clone(&dropped_attempts);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let dropped_attempts = Arc::clone(&dropped_attempts_srv);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains(drop_action)
+                            && dropped_attempts.fetch_add(1, Ordering::SeqCst) == 0
+                        {
+                            drop(sock);
+                            return;
+                        }
+                        if !req.contains(drop_action) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        let body = if req.contains("GetMute") {
+                            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:GetMuteResponse xmlns:u=\"urn:schemas-upnp-org:service:RenderingControl:1\"><CurrentMute>1</CurrentMute></u:GetMuteResponse></s:Body></s:Envelope>"
+                        } else {
+                            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:GetVolumeResponse xmlns:u=\"urn:schemas-upnp-org:service:RenderingControl:1\"><CurrentVolume>42</CurrentVolume></u:GetVolumeResponse></s:Body></s:Envelope>"
+                        };
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let rc_url = format!("http://127.0.0.1:{}/rc", addr.port());
+            let (level, muted) = read_upnp_volume_checked(&reqwest::Client::new(), &rc_url, 100.0)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("sequential retry after {drop_action} reset failed: {e:?}")
+                });
+            assert!((level - 0.42).abs() < 1e-6);
+            assert!(muted);
+            assert_eq!(dropped_attempts.load(Ordering::SeqCst), 2, "{drop_action}");
+            server.abort();
+        }
+    }
+
+    fn soap_ok_response(inner_body: &str) -> String {
+        let body = format!(
+            r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>{inner_body}</s:Body></s:Envelope>"#
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    #[tokio::test]
+    async fn set_upnp_volume_checked_bounds_each_call_to_half_write_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for hang_action in ["SetVolume", "SetMute"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains(hang_action) {
+                            tokio::time::sleep(VOLUME_WRITE_TIMEOUT).await;
+                        } else {
+                            let resp = soap_ok_response(&format!(
+                                r#"<u:SetVolumeResponse xmlns:u="{RENDERING_CONTROL_URN}"/>"#
+                            ));
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+            let rc_url = format!("http://127.0.0.1:{}/rc", addr.port());
+            let started = Instant::now();
+            let err = set_upnp_volume_checked(&reqwest::Client::new(), &rc_url, 100.0, 0.5, false)
+                .await
+                .unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(err.timed_out, "{hang_action}");
+            assert!(err.stale_endpoint, "{hang_action}");
+            assert!(
+                elapsed < Duration::from_secs(4),
+                "{hang_action} should time out at VOLUME_WRITE_TIMEOUT / 2, took {elapsed:?}"
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn read_upnp_volume_checked_with_budget_caps_sequential_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_c = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let attempts_c = Arc::clone(&attempts_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("GetMute") {
+                        let attempt = attempts_c.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            return; // drop socket after consuming most of budget
+                        }
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        return;
+                    }
+                    let resp = soap_ok_response(&format!(
+                        r#"<u:GetVolumeResponse xmlns:u="{RENDERING_CONTROL_URN}"><CurrentVolume>40</CurrentVolume></u:GetVolumeResponse>"#
+                    ));
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let rc_url = format!("http://127.0.0.1:{}/rc", addr.port());
+        let started = Instant::now();
+        let err = read_upnp_volume_checked_with_budget(
+            &reqwest::Client::new(),
+            &rc_url,
+            100.0,
+            Duration::from_millis(250),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.timed_out);
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "retry should stop at remaining budget, took {elapsed:?}"
+        );
         server.abort();
     }
 }

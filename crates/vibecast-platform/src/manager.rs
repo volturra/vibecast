@@ -90,6 +90,35 @@ pub trait PlayerObserver: Send + Sync {
     fn on_error(&self, _message: &str) {}
 }
 
+/// Optional hook that wraps a WebSocket player's command sink and report
+/// stream before its Cast receiver starts (e.g. external volume mirroring).
+///
+/// Methods run on the player manager loop that serves all players, so return
+/// quickly and do not block.
+pub trait PlayerDecorator: Send + Sync {
+    /// Optionally decorate a newly accepted WebSocket player's command sink and
+    /// report stream.
+    ///
+    /// Called only for accepted WebSocket registrations (never for in-process
+    /// sinks or stale/superseded registrations). If the player reconnects,
+    /// `decorate` is called for the new registration before the old receiver
+    /// finishes retiring.
+    fn decorate(
+        &self,
+        registration: &PlayerRegistration,
+        player: Arc<dyn Player>,
+        reports: mpsc::Receiver<PlayerReport>,
+    ) -> (Arc<dyn Player>, mpsc::Receiver<PlayerReport>);
+
+    /// Called after a WebSocket player's receiver finishes retiring or its
+    /// spawn fails, when no active receiver, pending spawn, or retiring
+    /// receiver remains for `player_id`.
+    ///
+    /// Treat unknown ids as no-ops (for example, if `decorate` ignored
+    /// `player_id` and stored no state for it).
+    fn on_player_disconnected(&self, _player_id: &str) {}
+}
+
 /// Eureka identity fields shared across every per-player receiver.
 pub(crate) struct EurekaConfig {
     pub manufacturer: String,
@@ -124,6 +153,7 @@ pub(crate) struct ManagerConfig {
     pub allow_loopback_proxy: bool,
     pub cert_rotation_poll: f64,
     pub observer: Option<Arc<dyn PlayerObserver>>,
+    pub player_decorator: Option<Arc<dyn PlayerDecorator>>,
 }
 
 /// Lifecycle control requests from in-process [`crate::SinkHandle`]s.
@@ -386,6 +416,8 @@ pub(crate) struct PlayerManager {
     last_ws_epoch: HashMap<String, u64>,
     /// In-process sink ids waiting for `events` to drain before forgetting `last_ws_epoch`.
     deferred_forget: HashSet<String>,
+    /// Player ids that received `PlayerDecorator::decorate` and still await `on_player_disconnected`.
+    decorated_players: HashSet<String>,
     /// App sign-in cookies per player id, kept across reconnects.
     cookie_jars: HashMap<String, Arc<reqwest::cookie::Jar>>,
     retiring_players: HashMap<String, usize>,
@@ -416,6 +448,7 @@ impl PlayerManager {
             next_spawn_id: 1,
             last_ws_epoch: HashMap::new(),
             deferred_forget: HashSet::new(),
+            decorated_players: HashSet::new(),
             cookie_jars: HashMap::new(),
             retiring_players: HashMap::new(),
             player_barrier: HashMap::new(),
@@ -761,6 +794,16 @@ impl PlayerManager {
 
         let device_id = player_device_id(&self.config.installation_id, &player_id);
         let friendly_name = friendly_name(&registration.name);
+        let (player, reports) = match (!is_inproc)
+            .then_some(self.config.player_decorator.as_ref())
+            .flatten()
+        {
+            Some(decorator) => {
+                self.decorated_players.insert(player_id.clone());
+                decorator.decorate(&registration, player, reports)
+            }
+            None => (player, reports),
+        };
         let capabilities = player_capabilities(registration.kind, registration.capabilities);
         let supports_video = capabilities.supports_video();
         let model = registration
@@ -888,7 +931,20 @@ impl PlayerManager {
         if let Some(tx) = done_tx {
             let _ = tx.send(true);
         }
+        self.notify_decorator_if_disconnected(player_id);
         self.forget_or_defer(player_id, is_inproc, defer_inproc_forget);
+    }
+
+    fn notify_decorator_if_disconnected(&mut self, player_id: &str) {
+        if !self.receivers.contains_key(player_id)
+            && !self.pending_spawns.contains_key(player_id)
+            && !self.retiring_players.contains_key(player_id)
+            && self.decorated_players.remove(player_id)
+        {
+            if let Some(decorator) = &self.config.player_decorator {
+                decorator.on_player_disconnected(player_id);
+            }
+        }
     }
 
     fn forget_or_defer(&mut self, player_id: &str, is_inproc: bool, defer_inproc_forget: bool) {
@@ -910,6 +966,7 @@ impl PlayerManager {
             &mut self.retiring_players,
             res,
         );
+        self.notify_decorator_if_disconnected(&player_id);
         self.forget_or_defer(&player_id, release_inproc, defer_inproc_forget);
     }
 
@@ -1670,6 +1727,7 @@ pub(crate) mod tests {
                 allow_loopback_proxy: false,
                 cert_rotation_poll: 60.0,
                 observer,
+                player_decorator: None,
             },
             bundle.clone(),
         )
@@ -2224,5 +2282,128 @@ pub(crate) mod tests {
         assert!(rot.retry_backoff_secs.is_none());
         assert!(rot.retry_sleep.is_none());
         assert_eq!(manager.bundle.peer_cert_der, replacement.peer_cert_der);
+    }
+
+    #[tokio::test]
+    async fn player_decorator_runs_only_for_accepted_websocket_registrations() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingDecorator {
+            decorated: Arc<AtomicUsize>,
+            disconnected: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl PlayerDecorator for CountingDecorator {
+            fn decorate(
+                &self,
+                _registration: &PlayerRegistration,
+                player: Arc<dyn Player>,
+                reports: mpsc::Receiver<PlayerReport>,
+            ) -> (Arc<dyn Player>, mpsc::Receiver<PlayerReport>) {
+                self.decorated.fetch_add(1, Ordering::Relaxed);
+                (player, reports)
+            }
+
+            fn on_player_disconnected(&self, player_id: &str) {
+                self.disconnected
+                    .lock()
+                    .unwrap()
+                    .push(player_id.to_string());
+            }
+        }
+
+        let initial = valid_test_bundle();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let disconnected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut manager = test_manager(&initial, no_rotation(), None).await;
+        manager.config.player_decorator = Some(Arc::new(CountingDecorator {
+            decorated: Arc::clone(&calls),
+            disconnected: Arc::clone(&disconnected),
+        }));
+
+        // Accepted WebSocket registration -> decorated once.
+        register(&mut manager, registered("ws-1", 5).await);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
+        manager.on_spawn_done(outcome, false);
+
+        // Stale WebSocket registration -> rejected before decorating.
+        register(&mut manager, registered("ws-1", 4).await);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Disconnect retires the live receiver and notifies the decorator once.
+        manager.on_disconnected("ws-1", 5, None);
+        let retired = soon(manager.retire_rx.recv()).await.unwrap();
+        manager.on_retired(retired, false);
+        assert_eq!(*disconnected.lock().unwrap(), vec!["ws-1".to_string()]);
+
+        // In-process registration -> never decorated or notified on disconnect.
+        let (ack_tx, _ack_rx) = oneshot::channel();
+        let (_rtx, rrx) = mpsc::channel(1);
+        let settings = vibecast_settings::SettingsService::new(
+            vibecast_settings::SettingsCatalog::default(),
+            Arc::new(vibecast_settings::MemorySettingsPersistence::default()),
+        )
+        .await
+        .unwrap();
+        manager.start_registration(
+            true,
+            1 << 62,
+            5,
+            PlayerRegistration {
+                player_id: "inproc-1".into(),
+                name: "InProc".into(),
+                kind: SinkKindPayload::Audio,
+                model: None,
+                capabilities: PlayerCapabilitiesPayload::default(),
+            },
+            Arc::new(NoPlayer),
+            rrx,
+            settings.player("inproc-1".to_string()).unwrap(),
+            Some(ack_tx),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
+        manager.on_spawn_done(outcome, false);
+        manager.on_disconnected("inproc-1", 1 << 62, None);
+        let retired = soon(manager.retire_rx.recv()).await.unwrap();
+        manager.on_retired(retired, false);
+        assert_eq!(*disconnected.lock().unwrap(), vec!["ws-1".to_string()]);
+
+        // When an in-process sink replaces a decorated WebSocket player and later
+        // disconnects, the manager still calls `on_player_disconnected` once for the WS player.
+        register(&mut manager, registered("ws-2", 6).await);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
+        manager.on_spawn_done(outcome, false);
+        let (ack_tx2, _ack_rx2) = oneshot::channel();
+        let (_rtx2, rrx2) = mpsc::channel(1);
+        manager.start_registration(
+            true,
+            (1 << 62) + 1,
+            6,
+            PlayerRegistration {
+                player_id: "ws-2".into(),
+                name: "InProcReplace".into(),
+                kind: SinkKindPayload::Audio,
+                model: None,
+                capabilities: PlayerCapabilitiesPayload::default(),
+            },
+            Arc::new(NoPlayer),
+            rrx2,
+            settings.player("ws-2".to_string()).unwrap(),
+            Some(ack_tx2),
+        );
+        let retired_ws = soon(manager.retire_rx.recv()).await.unwrap();
+        manager.on_retired(retired_ws, false);
+        let outcome = soon(manager.spawn_rx.recv()).await.unwrap();
+        manager.on_spawn_done(outcome, false);
+        assert_eq!(*disconnected.lock().unwrap(), vec!["ws-1".to_string()]);
+        manager.on_disconnected("ws-2", (1 << 62) + 1, None);
+        let retired_inproc = soon(manager.retire_rx.recv()).await.unwrap();
+        manager.on_retired(retired_inproc, false);
+        assert_eq!(
+            *disconnected.lock().unwrap(),
+            vec!["ws-1".to_string(), "ws-2".to_string()]
+        );
     }
 }

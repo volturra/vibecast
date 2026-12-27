@@ -19,7 +19,7 @@ mod config;
 mod manager;
 mod overrides;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ pub use config::{
     describe_toml_error, AuthConfig, AuthProviderKind, CastConfig, CastDeviceCapabilities, Config,
     ConfigError, DeviceConfig, NetworkConfig, VolumeConfig,
 };
-pub use manager::{PlayerObserver, PlayerStarted};
+pub use manager::{PlayerDecorator, PlayerObserver, PlayerStarted};
 pub use overrides::{default_data_dir, ConfigOverrides};
 pub use vibecast_core::{
     base_mime, infer_container, is_audio_mime, is_video_mime, MediaPipeline, MediaProcessError,
@@ -103,6 +103,43 @@ const MAX_CRL_BYTES: usize = 1024 * 1024;
 /// Google endpoint for the Cast device CRL (opaque protobuf blob).
 const CRL_URL: &str = "https://clients3.google.com/cast/chromecast/device/crl";
 
+/// Policy and decoration bundle for host-managed WebSocket players (such as
+/// a local headless browser sink connecting back over `/player`).
+#[derive(Clone, Default)]
+pub struct ManagedPlayers {
+    /// Player ids restricted to loopback `/player` WebSocket connections.
+    pub loopback_only: HashSet<String>,
+    /// Per-launch authentication tokens required when registering the given
+    /// `player_id` over `/player` WebSocket (never logged).
+    ///
+    /// Any unlisted `player_id` that supplies an unexpected `authToken` is also
+    /// rejected.
+    pub tokens: std::collections::HashMap<String, String>,
+    /// Optional hook that wraps accepted WebSocket players' command sink and
+    /// report stream before their Cast receiver starts (e.g. external volume
+    /// mirroring).
+    pub decorator: Option<Arc<dyn PlayerDecorator>>,
+}
+
+impl ManagedPlayers {
+    /// Register a loopback-only managed player with a required launch token.
+    pub fn register_token(&mut self, player_id: impl Into<String>, token: impl Into<String>) {
+        let player_id = player_id.into();
+        self.loopback_only.insert(player_id.clone());
+        self.tokens.insert(player_id, token.into());
+    }
+}
+
+impl std::fmt::Debug for ManagedPlayers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedPlayers")
+            .field("loopback_only", &self.loopback_only.len())
+            .field("tokens", &self.tokens.len())
+            .field("has_decorator", &self.decorator.is_some())
+            .finish()
+    }
+}
+
 /// Platform-supplied inputs that the shared compose logic cannot derive on its own.
 #[derive(Clone, Default)]
 pub struct PlatformInputs {
@@ -135,6 +172,8 @@ pub struct PlatformInputs {
     /// Allow loopback targets in media: the stream and artwork URLs that apps
     /// return, and proxy/pipeline HTTP fetches (disabled by default).
     pub allow_loopback_proxy: bool,
+    /// Policies and lifecycle decoration for host-managed WebSocket players.
+    pub managed_players: ManagedPlayers,
 }
 
 impl std::fmt::Debug for PlatformInputs {
@@ -148,6 +187,7 @@ impl std::fmt::Debug for PlatformInputs {
             .field("extra_apps", &self.extra_apps.len())
             .field("media_processors", &self.media_processors.len())
             .field("allow_loopback_proxy", &self.allow_loopback_proxy)
+            .field("managed_players", &self.managed_players)
             .finish()
     }
 }
@@ -504,7 +544,13 @@ pub async fn run(
         extra_apps,
         media_processors,
         allow_loopback_proxy,
+        managed_players,
     } = inputs;
+    let ManagedPlayers {
+        loopback_only: loopback_only_players,
+        tokens: player_tokens,
+        decorator: player_decorator,
+    } = managed_players;
 
     let model = config.device.model.clone();
     let bind_host = config.network.bind_host.clone();
@@ -562,12 +608,16 @@ pub async fn run(
     // --- shared player bridge (registration + proxy hosting) ---
     let (events_tx, events_rx) = mpsc::channel(64);
     let (inproc_tx, inproc_rx) = mpsc::unbounded_channel();
-    let bridge = Arc::new(PlayerBridge::new(
-        bind_host.clone(),
-        config.network.player_port,
-        events_tx,
-        settings.clone(),
-    ));
+    let bridge = Arc::new(
+        PlayerBridge::new(
+            bind_host.clone(),
+            config.network.player_port,
+            events_tx,
+            settings.clone(),
+        )
+        .with_loopback_only_players(loopback_only_players)
+        .with_player_tokens(player_tokens),
+    );
     bridge.start().await.map_err(|source| PlatformError::Bind {
         what: "player bridge",
         port: config.network.player_port,
@@ -620,6 +670,7 @@ pub async fn run(
         allow_loopback_proxy,
         cert_rotation_poll: config.network.cert_rotation_poll,
         observer,
+        player_decorator,
     };
     let shutdown = CancellationToken::new();
     let manager = PlayerManager::new(manager_config, bundle);
@@ -1774,6 +1825,7 @@ mod tests {
             extra_apps: Vec::new(),
             media_processors: Vec::new(),
             allow_loopback_proxy: false,
+            managed_players: ManagedPlayers::default(),
         };
         let error = run(Config::default(), inputs, None).await.err().unwrap();
         assert!(matches!(&error, PlatformError::Manifest { path, .. } if *path == certs_path));

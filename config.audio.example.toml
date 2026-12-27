@@ -24,7 +24,9 @@ cert_rotation_poll = 60.0
 # speaker: `sonos` and `dlna` sinks keep the speaker's level, or start at 25% if
 # that is muted, 0 or unreadable. `airplay` and `mpv` sinks start at 25% when the
 # daemon starts, and when a new session finds them muted or at 0. `command` sinks
-# and `dlna` renderers without volume control always report 100%.
+# and `dlna` renderers without volume control report 100%. `browser` sinks without
+# `[sinks.volume]` adjust and report their own player element volume; `browser` sinks
+# with `[sinks.volume]` pin the browser at 100% and report the mirrored target's level.
 [volume]
 level = 0.5
 muted = false
@@ -109,3 +111,37 @@ enabled = false
 # is known, an exit before half of what was left when the command started counts
 # as an error too.
 command = "ffplay -nodisp -autoexit -protocol_whitelist http,tcp,crypto -format_whitelist aac,ac3,aiff,amr,ape,asf,au,caf,dash,eac3,flac,hls,matroska,mov,mp3,mpegts,ogg,tta,w64,wav,wv -ss {start_time} {url}"
+
+# Managed headless Chromium browser player for local OS audio output (line-out / DAC / HDMI /
+# PipeWire `PULSE_SINK` / ALSA). Loads the daemon's embedded Shaka Player page over the loopback
+# `/player` bridge (supports DRM/EME, DASH/HLS, and direct audio). Requires `[network].bind_host`
+# to be wildcard or loopback for a secure browser context.
+[[sinks]]
+type = "browser"
+id = "browser-line-out"
+name = "Line Out"
+enabled = false
+model = "Chromecast Audio"
+kind = "audio"
+# chrome_bin = "chromium"            # optional; searches PATH for Chrome/Chromium
+# user_data_dir = "browser/line-out" # optional; defaults under `{data_dir}/browser/`
+# pulse_sink = "alsa_output.pci-0000_00_1f.3.analog-stereo"
+# alsa_device = "default"
+# extra_args = []
+# Optional control-plane external volume mirroring (pins browser volume at 100%):
+# [sinks.volume]
+# type = "sonos"
+# host = "192.168.1.41"
+#
+# Or DLNA RenderingControl:
+# [sinks.volume]
+# type = "dlna"
+# description_url = "http://192.168.1.42:49152/description.xml"
+#
+# Or PulseAudio / PipeWire-Pulse via `pactl`:
+# [sinks.volume]
+# type = "pulse"
+# Omit `sink` to reuse `pulse_sink` above (or fall back to `@DEFAULT_SINK@` if unset).
+# Setting `sink` explicitly overrides `pulse_sink`.
+# sink = "@DEFAULT_SINK@"
+# pactl_bin = "pactl"

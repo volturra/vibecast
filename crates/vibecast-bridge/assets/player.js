@@ -41,6 +41,61 @@
     settingsRequestSequence: 0,
   };
 
+  function cleanParam(params, key) {
+    const raw = params.get(key);
+    if (typeof raw !== "string") return null;
+    for (let i = 0; i < raw.length; i += 1) {
+      const code = raw.charCodeAt(i);
+      if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return null;
+    }
+    const trimmed = raw.trim();
+    return trimmed || null;
+  }
+
+  function parsePageConfig() {
+    const config = {
+      id: null,
+      name: null,
+      model: null,
+      kind: null,
+      fixedVolume: false,
+      authToken: null,
+    };
+    let url;
+    try {
+      url = new URL(window.location.href);
+    } catch {
+      return config;
+    }
+    const searchParams = url.searchParams;
+    let hashParams = null;
+    if (url.hash && url.hash.length > 1) {
+      const parsedHash = new URLSearchParams(url.hash.slice(1));
+      const token = cleanParam(parsedHash, "authToken");
+      if (token !== null) {
+        config.authToken = token;
+        hashParams = parsedHash;
+        try {
+          window.history?.replaceState?.(null, "", url.pathname + url.search);
+        } catch {
+          /* ignore history errors */
+        }
+      }
+    }
+    const getParam = (key) =>
+      (hashParams ? cleanParam(hashParams, key) : null) ?? cleanParam(searchParams, key);
+    config.id = getParam("id");
+    config.name = getParam("name");
+    config.model = getParam("model");
+    const kind = getParam("kind")?.toLowerCase();
+    if (kind === "audio" || kind === "video") config.kind = kind;
+    const fixedVolume = getParam("fixedVolume")?.toLowerCase();
+    config.fixedVolume = fixedVolume === "1" || fixedVolume === "true";
+    return config;
+  }
+
+  const pageConfig = parsePageConfig();
+
   // Matches `MAX_PLAYBACK_RATE` in `crates/vibecast-sdk/src/types.rs`.
   const MAX_PLAYBACK_RATE = 4.0;
   function isValidPlaybackRate(rate) {
@@ -82,6 +137,9 @@
 
   // Close code the bridge sends when another connection took over this player id.
   const CLOSE_CODE_SUPERSEDED = 4001;
+
+  // Close code the bridge sends when registration is rejected by loopback or token policy.
+  const CLOSE_CODE_REJECTED = 4003;
 
   const PING_INTERVAL_MS = 15000;
 
@@ -215,6 +273,10 @@
   // ---------------------------------------------------------------------------
 
   function playerId() {
+    if (pageConfig.id !== null) {
+      app.playerId = pageConfig.id;
+      return app.playerId;
+    }
     if (app.playerId) return app.playerId;
 
     let id = null;
@@ -280,24 +342,32 @@
   }
 
   function buildRegisterFrame() {
-    return {
-      type: "register",
-      player: {
-        playerId: playerId(),
-        name: "Browser",
-        capabilities: {
-          platform: "browser",
-          drm: app.drmSystems.map((system) => ({ system })),
-          videoCodecs: detectVideoCodecs(),
-          audioCodecs: ["aac", "opus"],
-          maxResolution: screenResolution(),
-          hdrFormats: [],
-          frameRates: [24, 25, 30, 50, 60],
-          subtitleFormats: ["vtt", "ttml"],
-          playbackRate: true,
-        },
-      },
+    const capabilities = {
+      platform: "browser",
+      drm: app.drmSystems.map((system) => ({ system })),
+      audioCodecs: ["aac", "opus"],
+      playbackRate: true,
     };
+    if (pageConfig.kind !== "audio") {
+      capabilities.videoCodecs = detectVideoCodecs();
+      capabilities.maxResolution = screenResolution();
+      capabilities.hdrFormats = [];
+      capabilities.frameRates = [24, 25, 30, 50, 60];
+      capabilities.subtitleFormats = ["vtt", "ttml"];
+    }
+    const player = {
+      playerId: playerId(),
+      name: pageConfig.name || "Browser",
+      capabilities,
+    };
+    if (pageConfig.model !== null) player.model = pageConfig.model;
+    if (pageConfig.kind !== null) player.kind = pageConfig.kind;
+    const frame = {
+      type: "register",
+      player,
+    };
+    if (pageConfig.authToken !== null) frame.authToken = pageConfig.authToken;
+    return frame;
   }
 
   // ---------------------------------------------------------------------------
@@ -395,9 +465,16 @@
       idleReason === null ? playerState : playerState + " (" + idleReason + ")";
   }
 
+  function enforceFixedVolume() {
+    if (!pageConfig.fixedVolume) return;
+    if (videoEl.volume !== 1) videoEl.volume = 1;
+    if (videoEl.muted) videoEl.muted = false;
+  }
+
   // Report the element's volume, so the receiver shows the real level and
   // forwards receiver-level volume changes (phone keys, device slider) here.
   function sendVolumeReport() {
+    if (pageConfig.fixedVolume) return;
     if (!canSend() || app.activeSessionId === null) return;
     wsSend({
       type: "volume",
@@ -408,6 +485,7 @@
   }
 
   function scheduleVolumeReport() {
+    if (pageConfig.fixedVolume) return;
     if (app.volumeTimer !== null) return;
     app.volumeTimer = window.setTimeout(() => {
       app.volumeTimer = null;
@@ -870,6 +948,7 @@
       app.mediaReady &&
       isAutoplayBlocked(failure) &&
       !videoEl.muted &&
+      !pageConfig.fixedVolume &&
       app.shouldPlay
     ) {
       videoEl.muted = true;
@@ -1268,6 +1347,7 @@
     app.mediaReady = true;
     app.liveFailure = null;
     refreshTrackControls();
+    enforceFixedVolume();
     videoEl.playbackRate = app.playbackRate;
     applyHeldSeek();
 
@@ -1370,6 +1450,10 @@
       case "volume":
         pushLog("ws-recv", "<< volume level=" + command.level + " muted=" + command.muted, command);
         if (command.sessionId !== app.activeSessionId) return;
+        if (pageConfig.fixedVolume) {
+          enforceFixedVolume();
+          return;
+        }
         // The receiver repeats the mute state with every level change, so guess who
         // muted: a mute without a level change is probably a sender's choice. At
         // full volume it is probably a volume-up key, which changes nothing there.
@@ -1458,6 +1542,15 @@
         });
         return;
       }
+      if (event.code === CLOSE_CODE_REJECTED) {
+        const reason = event.reason || "Player registration rejected";
+        pushLog("err", reason);
+        void app.lifecycle.then(() => {
+          titleEl.textContent = reason;
+          subtitleEl.textContent = "Check receiver configuration and reload.";
+        });
+        return;
+      }
       pushLog("info", "WebSocket disconnected, reconnecting in 1.5s...");
 
       if (app.reconnectTimer !== null) return;
@@ -1495,6 +1588,7 @@
 
   async function init() {
     resetSessionUi();
+    enforceFixedVolume();
     bindVideoEvents();
 
     const isSecure = window.isSecureContext;
