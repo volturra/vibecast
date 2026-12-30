@@ -34,12 +34,13 @@ use vibecast_cast::{
 };
 use vibecast_messages::{
     extract_request_id, ApplicationStatus, CastNamespace, CloseMessage, ConnectionMessage,
-    DeviceInfoResponse, GetDeviceInfoRequest, IdleReason, InvalidRequestResponse,
-    LaunchErrorResponse, LaunchRequest, LoadCancelledResponse, LoadFailedResponse, LoadRequest,
-    MediaCategory, MediaInvalidPlayerStateResponse, MediaRequest, MediaStatusResponse,
-    MultizoneGetStatusRequest, MultizoneStatusResponse, PlayerState, QueueItemIdsResponse,
-    QueueItemsResponse, ReceiverRequest, ReceiverStatus, ReceiverStatusResponse,
-    SetPlaybackRateRequest, SetupRequest, SetupResponse, Volume,
+    DeviceInfoResponse, GetDeviceInfoRequest, IdleReason, InboundLoadRequest,
+    InvalidRequestResponse, LaunchErrorResponse, LaunchRequest, LoadCancelledResponse,
+    LoadFailedResponse, LoadQueueItem, LoadRequest, MediaCategory, MediaInvalidPlayerStateResponse,
+    MediaRequest, MediaStatusResponse, MultizoneGetStatusRequest, MultizoneStatusResponse,
+    PlayerState, QueueItemIdsResponse, QueueItemsResponse, QueueUpdateRequest, ReceiverRequest,
+    ReceiverStatus, ReceiverStatusResponse, SetPlaybackRateRequest, SetupRequest, SetupResponse,
+    Volume,
 };
 use vibecast_player_api::{Player, PlayerCommand, PlayerReport};
 use vibecast_proto::CastMessage;
@@ -50,7 +51,7 @@ use vibecast_sdk::{
 };
 use vibecast_settings::PlayerSettings;
 
-use crate::coordinator::{loading_media_info, media_info, Coordinator};
+use crate::coordinator::{loading_media_info, media_info, sanitize_public_content_id, Coordinator};
 use crate::identity::DeviceIdentity;
 use crate::jobs::{AppJob, MessageTicket};
 use crate::media_urls::check_media_urls;
@@ -311,8 +312,9 @@ struct MediaResolved {
 
 /// The sender LOAD request behind a load.
 struct SenderLoad {
-    connection_id: u64,
-    sender_id: String,
+    /// Requesting sender `(connection_id, sender_id)`, or `None` for automatic
+    /// queue transitions (auto-advance on `IdleReason::Finished`).
+    requester: Option<(u64, String)>,
     request_id: i64,
     /// The category the request named, if any.
     media_category: Option<MediaCategory>,
@@ -1115,14 +1117,10 @@ impl DeviceHub {
         };
         self.end_run(load.run);
         if let Some(sender) = load.sender {
-            let cancelled = LoadCancelledResponse::new(sender.request_id);
-            self.send_to(
-                sender.connection_id,
-                session_id,
-                &sender.sender_id,
-                ns::MEDIA,
-                &cancelled,
-            );
+            if let Some((connection_id, sender_id)) = sender.requester {
+                let cancelled = LoadCancelledResponse::new(sender.request_id);
+                self.send_to(connection_id, session_id, &sender_id, ns::MEDIA, &cancelled);
+            }
         }
     }
 
@@ -1434,14 +1432,20 @@ impl DeviceHub {
             MediaRequest::SetPlaybackRate(r) => {
                 self.set_playback_rate(conn_id, transport, source, r).await;
             }
-            // QUEUE_LOAD is not supported, so nothing changes.
             MediaRequest::GetStatus(vibecast_messages::MediaGetStatusRequest {
                 request_id,
                 ..
-            })
-            | MediaRequest::QueueLoad(vibecast_messages::QueueLoadRequest { request_id, .. }) => {
+            }) => {
                 if let Some(session) = self.sessions.get(transport) {
                     let response = session.coordinator.status_response(request_id);
+                    self.send_to(conn_id, transport, source, ns::MEDIA, &response);
+                }
+            }
+            MediaRequest::QueueLoad(q) => {
+                if let Some(inbound) = q.load {
+                    self.media_load(conn_id, transport, source, inbound).await;
+                } else if let Some(session) = self.sessions.get(transport) {
+                    let response = session.coordinator.status_response(q.request_id);
                     self.send_to(conn_id, transport, source, ns::MEDIA, &response);
                 }
             }
@@ -1468,43 +1472,7 @@ impl DeviceHub {
                 self.send_to(conn_id, transport, source, ns::MEDIA, &response);
             }
             MediaRequest::QueueUpdate(r) => {
-                let Some(session) = self.sessions.get(transport) else {
-                    return;
-                };
-                let has_media = session.coordinator.is_active();
-                let jump = r.jump.unwrap_or(0);
-                tracing::debug!(
-                    session_id = %transport,
-                    request_id = r.request_id,
-                    jump,
-                    has_media,
-                    has_current_time = r.current_time.is_some(),
-                    "QUEUE_UPDATE"
-                );
-                if let Some(pos) = r
-                    .current_time
-                    .filter(|pos| pos.is_finite() && jump == 0 && has_media)
-                {
-                    if !self
-                        .validate_media_session(
-                            conn_id,
-                            transport,
-                            source,
-                            r.request_id,
-                            r.media_session_id,
-                            false,
-                        )
-                        .await
-                    {
-                        return;
-                    }
-                    let requester = Some((conn_id, source));
-                    self.seek(transport, requester, r.request_id, Some(pos), None)
-                        .await;
-                } else {
-                    let response = session.coordinator.status_response(r.request_id);
-                    self.send_to(conn_id, transport, source, ns::MEDIA, &response);
-                }
+                self.queue_update(conn_id, transport, source, r).await;
             }
         }
     }
@@ -1786,6 +1754,7 @@ impl DeviceHub {
         }
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.coordinator.current_media = None;
+            session.coordinator.clear_queue();
         }
     }
 
@@ -1864,13 +1833,259 @@ impl DeviceHub {
         });
     }
 
+    async fn queue_update(
+        &mut self,
+        conn_id: u64,
+        transport: &str,
+        source: &str,
+        r: QueueUpdateRequest,
+    ) {
+        let Some(session) = self.sessions.get(transport) else {
+            return;
+        };
+        let has_media = session.coordinator.is_active();
+        let is_loading = session.coordinator.loading;
+        let jump = r.jump.unwrap_or(0);
+        let current_index = session.coordinator.current_index();
+        tracing::debug!(
+            session_id = %transport,
+            request_id = r.request_id,
+            jump,
+            current_item_id = ?r.current_item_id,
+            repeat_mode = ?r.repeat_mode,
+            has_media,
+            has_current_time = r.current_time.is_some(),
+            "QUEUE_UPDATE"
+        );
+
+        if !has_media && !is_loading {
+            let response = session.coordinator.status_response(r.request_id);
+            self.send_to(conn_id, transport, source, ns::MEDIA, &response);
+            return;
+        }
+
+        let needs_session_check = r.current_item_id.is_some()
+            || r.repeat_mode.is_some()
+            || (r.current_time.is_some_and(f64::is_finite) && jump == 0 && has_media)
+            || (jump != 0
+                && session
+                    .coordinator
+                    .resolve_jump_from(current_index, jump)
+                    .is_some());
+        if needs_session_check
+            && !self
+                .validate_media_session(
+                    conn_id,
+                    transport,
+                    source,
+                    r.request_id,
+                    r.media_session_id,
+                    true,
+                )
+                .await
+        {
+            return;
+        }
+
+        // Validate currentItemId before mutating repeatMode so an invalid item
+        // id leaves session state untouched.
+        let base_index = if let Some(item_id) = r.current_item_id {
+            let Some(session) = self.sessions.get(transport) else {
+                return;
+            };
+            let Some(idx) = session.coordinator.find_item_index(item_id) else {
+                let response = InvalidRequestResponse::new(r.request_id, "INVALID_ITEM_ID");
+                self.send_to(conn_id, transport, source, ns::MEDIA, &response);
+                return;
+            };
+            idx
+        } else {
+            current_index
+        };
+
+        // Apply repeatMode before resolving jump so a combined request uses the
+        // updated repeat mode.
+        let mut repeat_changed = false;
+        if let Some(mode) = r.repeat_mode {
+            if let Some(session) = self.sessions.get_mut(transport) {
+                repeat_changed = session.coordinator.set_repeat_mode(mode);
+            }
+        }
+
+        let resolved_target = if jump != 0 {
+            self.sessions
+                .get(transport)
+                .and_then(|session| session.coordinator.resolve_jump_from(base_index, jump))
+        } else {
+            Some(base_index)
+        };
+        let target_index = resolved_target.filter(|&idx| idx != current_index);
+
+        if let Some(target_idx) = target_index {
+            let override_time = r
+                .current_time
+                .filter(|pos| pos.is_finite())
+                .map(|pos| pos.max(0.0));
+            self.load_queue_entry(
+                transport,
+                Some((conn_id, source.to_string())),
+                r.request_id,
+                target_idx,
+                override_time,
+            )
+            .await;
+            return;
+        }
+
+        if let Some(pos) = r
+            .current_time
+            .filter(|pos| pos.is_finite() && resolved_target == Some(current_index) && has_media)
+        {
+            let requester = Some((conn_id, source));
+            self.seek(transport, requester, r.request_id, Some(pos), None)
+                .await;
+            return;
+        }
+
+        if repeat_changed {
+            let requester = Some((conn_id, source));
+            if let Some(response) = self
+                .sessions
+                .get(transport)
+                .map(|session| session.coordinator.status_response(0))
+            {
+                self.broadcast_media_status(transport, requester, r.request_id, response)
+                    .await;
+            }
+            return;
+        }
+
+        if let Some(session) = self.sessions.get(transport) {
+            let response = session.coordinator.status_response(r.request_id);
+            self.send_to(conn_id, transport, source, ns::MEDIA, &response);
+        }
+    }
+
+    async fn load_queue_entry(
+        &mut self,
+        session_id: &str,
+        requester: Option<(u64, String)>,
+        request_id: i64,
+        target_index: usize,
+        override_start_time: Option<f64>,
+    ) {
+        self.cancel_load(session_id).await;
+        let (entry, playback_rate) = match self.sessions.get_mut(session_id) {
+            Some(session) => {
+                if !session.coordinator.loading {
+                    session.interrupted_content_id = session
+                        .coordinator
+                        .is_active()
+                        .then(|| session.coordinator.content_id())
+                        .flatten();
+                }
+                let rate = self
+                    .capabilities
+                    .playback_rate
+                    .then_some(session.coordinator.playback_rate)
+                    .filter(|r| is_valid_playback_rate(*r));
+                let Some(entry) = session.coordinator.select_index(target_index) else {
+                    return;
+                };
+                (entry, rate)
+            }
+            None => return,
+        };
+
+        let start_time = override_start_time
+            .or(entry.start_time)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let load = LoadRequest {
+            request_id,
+            media: entry.source_media,
+            autoplay: entry.autoplay,
+            current_time: start_time,
+            playback_rate,
+            custom_data: entry.custom_data,
+        };
+        tracing::info!(
+            session_id = %session_id,
+            request_id,
+            target_index,
+            item_id = entry.item_id,
+            content_id = %redact_url(&load.media.content_id),
+            "queue transition"
+        );
+
+        let loading = loading_media_info(&load, self.capabilities.is_audio_only());
+        let req_ref = requester.as_ref().map(|(id, src)| (*id, src.as_str()));
+        self.transition(session_id, req_ref, request_id, |coordinator| {
+            coordinator.current_media = Some(loading);
+            coordinator.player_state = PlayerState::Idle;
+            coordinator.idle_reason = None;
+            coordinator.current_time = 0.0;
+            coordinator.loading = true;
+        })
+        .await;
+
+        self.start_sender_resolve(session_id, requester, load, playback_rate)
+            .await;
+    }
+
+    /// Phase 2 of sender-initiated `LOAD` / queue transition: resolve media and
+    /// run `MediaPipeline` off the hub mailbox.
+    async fn start_sender_resolve(
+        &mut self,
+        session_id: &str,
+        requester: Option<(u64, String)>,
+        load: LoadRequest,
+        playback_rate: Option<f64>,
+    ) {
+        let Some(session) = self.sessions.get(session_id) else {
+            return;
+        };
+        let app = session.app.clone();
+        let resolving = session.resolving.clone();
+        let received = session.messages_received;
+        let mut messages_done = session.messages_done.subscribe();
+        let conn_id = requester.as_ref().map(|(id, _)| *id);
+        let ctx = self
+            .callback_context(session, None)
+            .with_connection_id(conn_id)
+            .with_playback_controller(self.playback_controller(session_id, session.next_load_id()));
+        let sender = SenderLoad {
+            requester,
+            request_id: load.request_id,
+            media_category: load.media.media_category,
+            playback_rate,
+        };
+        self.start_load(session_id, Some(sender), async move {
+            // The load may build on what the sender told the app just before.
+            let earlier = messages_done.wait_for(|done| *done >= received);
+            let _ = tokio::time::timeout(LOAD_MESSAGE_WAIT, earlier).await;
+            let _resolving = resolving.lock().await;
+            let mut media = app.resolve_media(&ctx, &load).await?;
+            if media.streams.is_empty() {
+                return Err(MediaResolveError::internal("INVALID_APP_MEDIA"));
+            }
+            let requested = load.media.content_id.trim();
+            if media.content_id.is_none() && !requested.is_empty() {
+                media.content_id = Some(requested.to_string());
+            }
+            Ok(media)
+        })
+        .await;
+    }
+
     async fn media_load(
         &mut self,
         conn_id: u64,
         transport: &str,
         source: &str,
-        mut load: Box<LoadRequest>,
+        inbound: Box<InboundLoadRequest>,
     ) {
+        let InboundLoadRequest { mut load, queue } = *inbound;
         if !self.capabilities.playback_rate {
             load.playback_rate = None;
         }
@@ -1882,6 +2097,7 @@ impl DeviceHub {
             request_id = load.request_id,
             content_id = %redact_url(&load.media.content_id),
             stream_type = ?load.media.stream_type,
+            queue_len = queue.as_ref().map_or(1, |q| q.items.len()),
             "LOAD"
         );
         // The load this one replaces is answered before it is announced.
@@ -1898,10 +2114,17 @@ impl DeviceHub {
         }
 
         // Phase 1: broadcast IDLE + LOADING with the request's media info.
+        let single_source = queue.is_none().then(|| LoadQueueItem {
+            media: load.media.clone(),
+            autoplay: true,
+            start_time: None,
+            custom_data: load.custom_data.clone(),
+        });
         let loading = loading_media_info(&load, self.capabilities.is_audio_only());
         let requester = Some((conn_id, source));
         self.transition(transport, requester, load.request_id, |coordinator| {
             coordinator.media_session_id += 1;
+            coordinator.set_queue(queue, single_source);
             coordinator.current_media = Some(loading);
             coordinator.player_state = PlayerState::Idle;
             coordinator.idle_reason = None;
@@ -1911,40 +2134,12 @@ impl DeviceHub {
         })
         .await;
 
-        // Phase 2: resolve media and run `MediaPipeline` off the hub mailbox.
-        let Some(session) = self.sessions.get(transport) else {
-            return;
-        };
-        let app = session.app.clone();
-        let resolving = session.resolving.clone();
-        let received = session.messages_received;
-        let mut messages_done = session.messages_done.subscribe();
-        let ctx = self
-            .callback_context(session, None)
-            .with_connection_id(Some(conn_id))
-            .with_playback_controller(self.playback_controller(transport, session.next_load_id()));
-        let sender = SenderLoad {
-            connection_id: conn_id,
-            sender_id: source.to_string(),
-            request_id: load.request_id,
-            media_category: load.media.media_category,
+        self.start_sender_resolve(
+            transport,
+            Some((conn_id, source.to_string())),
+            load,
             playback_rate,
-        };
-        self.start_load(transport, Some(sender), async move {
-            // The load may build on what the sender told the app just before.
-            let earlier = messages_done.wait_for(|done| *done >= received);
-            let _ = tokio::time::timeout(LOAD_MESSAGE_WAIT, earlier).await;
-            let _resolving = resolving.lock().await;
-            let mut media = app.resolve_media(&ctx, &load).await?;
-            if media.streams.is_empty() {
-                return Err(MediaResolveError::internal("INVALID_APP_MEDIA"));
-            }
-            let requested = load.media.content_id.trim();
-            if media.content_id.is_none() && !requested.is_empty() {
-                media.content_id = Some(requested.to_string());
-            }
-            Ok(media)
-        })
+        )
         .await;
     }
 
@@ -1968,6 +2163,7 @@ impl DeviceHub {
             Ok(media) => {
                 if sender.is_none() {
                     session.coordinator.media_session_id += 1;
+                    session.coordinator.clear_queue();
                 } else {
                     session.played_sender_load = Some(load_id);
                 }
@@ -2126,7 +2322,6 @@ impl DeviceHub {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
         };
-        let media_session_id = session.coordinator.media_session_id;
         if let Some(playing) = session.held_controls.playing {
             media.autoplay = playing;
         }
@@ -2153,11 +2348,14 @@ impl DeviceHub {
             .streams
             .first()
             .is_some_and(|stream| matches!(stream.source, StreamSource::ByteSource(_)));
-        let media = self.attach_proxies(session_id, load_id, media_session_id, media);
+        let media = self.attach_proxies(session_id, load_id, media);
         let audio_sink = self.capabilities.is_audio_only();
-        let requester = sender
-            .as_ref()
-            .map(|sender| (sender.connection_id, sender.sender_id.as_str()));
+        let requester = sender.as_ref().and_then(|sender| {
+            sender
+                .requester
+                .as_ref()
+                .map(|(id, src)| (*id, src.as_str()))
+        });
         let request_id = sender.as_ref().map_or(0, |sender| sender.request_id);
         let media_category = sender.as_ref().and_then(|sender| sender.media_category);
 
@@ -2178,7 +2376,11 @@ impl DeviceHub {
                     // The proxy URL is the only credential for the raw bytes;
                     // status goes to every sender, so keep it player-only.
                     info.content_url = None;
-                    info.content_id = media.content_id.clone().unwrap_or_default();
+                    info.content_id = media
+                        .content_id
+                        .as_deref()
+                        .map(|id| sanitize_public_content_id(id, None))
+                        .unwrap_or_default();
                 }
                 coordinator.player_load = Some(load_id);
                 coordinator.current_media = Some(info.clone());
@@ -2222,7 +2424,6 @@ impl DeviceHub {
         &mut self,
         session_id: &str,
         load_id: u64,
-        media_session_id: i64,
         mut media: PlaybackMedia,
     ) -> PlaybackMedia {
         // Clear any proxy handlers from a superseded load before attaching the new set.
@@ -2258,7 +2459,7 @@ impl DeviceHub {
             manifest_base.as_deref(),
             license_base.as_deref(),
             media_base.as_deref(),
-            media_session_id,
+            load_id as i64,
         );
         media
     }
@@ -2282,15 +2483,11 @@ impl DeviceHub {
         let mut request_id = 0;
         if let Some(sender) = &sender {
             request_id = sender.request_id;
-            let failed = LoadFailedResponse::new(request_id, failure.reason())
-                .with_detailed_error_code(Some(detailed_error_code(failure.code)));
-            self.send_to(
-                sender.connection_id,
-                session_id,
-                &sender.sender_id,
-                ns::MEDIA,
-                &failed,
-            );
+            if let Some((connection_id, sender_id)) = &sender.requester {
+                let failed = LoadFailedResponse::new(request_id, failure.reason())
+                    .with_detailed_error_code(Some(detailed_error_code(failure.code)));
+                self.send_to(*connection_id, session_id, sender_id, ns::MEDIA, &failed);
+            }
         }
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
@@ -2301,9 +2498,12 @@ impl DeviceHub {
             self.stop_player(session_id);
         }
         self.release_media(session_id);
-        let requester = sender
-            .as_ref()
-            .map(|sender| (sender.connection_id, sender.sender_id.as_str()));
+        let requester = sender.as_ref().and_then(|sender| {
+            sender
+                .requester
+                .as_ref()
+                .map(|(id, src)| (*id, src.as_str()))
+        });
         self.transition(session_id, requester, request_id, |coordinator| {
             coordinator.set_idle(Some(IdleReason::Error));
         })
@@ -2614,6 +2814,34 @@ impl DeviceHub {
         duration: Option<f64>,
         idle_reason: Option<IdleReason>,
     ) {
+        if player_state == PlayerState::Idle && idle_reason == Some(IdleReason::Finished) {
+            let next_index = self
+                .sessions
+                .get(session_id)
+                .filter(|session| session.pending_load.is_none())
+                .and_then(|session| session.coordinator.next_auto_advance_index());
+            if let Some(next_idx) = next_index {
+                // Record the finished state and notify the app so it learns the
+                // completed item finished (and is not recorded as interrupted),
+                // without broadcasting IDLE(FINISHED) to Cast senders.
+                if let Some(session) = self.sessions.get_mut(session_id) {
+                    let coordinator = &mut session.coordinator;
+                    coordinator.player_state = PlayerState::Idle;
+                    coordinator.current_time = current_time;
+                    coordinator.idle_reason = Some(IdleReason::Finished);
+                    if let Some(duration) = duration {
+                        if let Some(media) = &mut coordinator.current_media {
+                            media.duration = Some(duration);
+                        }
+                    }
+                }
+                self.notify_app(session_id);
+                self.end_loaded_run(session_id);
+                self.load_queue_entry(session_id, None, 0, next_idx, None)
+                    .await;
+                return;
+            }
+        }
         let response = match self.sessions.get_mut(session_id) {
             Some(session) => {
                 let coordinator = &mut session.coordinator;

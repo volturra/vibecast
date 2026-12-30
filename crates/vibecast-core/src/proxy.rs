@@ -205,7 +205,7 @@ fn is_safe_followup_url(from: &str, to: &str, require_same_origin: bool) -> bool
 
 /// The length of the `http(s)://` prefix of `text`, in any case and with any
 /// number of slashes, which URL parsers accept too.
-fn http_scheme_len(text: &str) -> Option<usize> {
+pub(crate) fn http_scheme_len(text: &str) -> Option<usize> {
     ["http:", "https:"].iter().find_map(|scheme| {
         text.get(..scheme.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(scheme))

@@ -423,9 +423,10 @@ fn load_treats_null_optionals_as_omitted() {
         }
     }))
     .unwrap();
-    let MediaRequest::Load(load) = request else {
+    let MediaRequest::Load(inbound) = request else {
         panic!("expected LOAD");
     };
+    let load = inbound.load;
     assert!(load.autoplay);
     assert_eq!(load.current_time, 0.0);
     assert_eq!(load.media.content_type, "");
