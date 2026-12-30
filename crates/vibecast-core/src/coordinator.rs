@@ -4,20 +4,104 @@
 //! The surrounding IO (sending to senders, driving the player, registering
 //! proxies) lives in the hub, which owns the transport registry.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 use vibecast_messages::{
-    media_command, ExtendedStatus, LoadRequest, MediaCategory, MediaInfo, MediaMetadata,
-    MediaStatus, MediaStatusResponse, PlayerState, QueueItem, RepeatMode, StreamType, Volume,
+    media_command, ExtendedStatus, LoadQueue, LoadQueueItem, LoadRequest, MediaCategory, MediaInfo,
+    MediaMetadata, MediaStatus, MediaStatusResponse, PlayerState, QueueItem, RepeatMode,
+    StreamType, Volume,
 };
 use vibecast_sdk::PlaybackMedia;
 
-use crate::proxy::manifest_kind_for;
+use crate::proxy::{http_scheme_len, manifest_kind_for};
 
 const LOADING_PLAYER_STATE: &str = "LOADING";
 const METADATA_TYPE_GENERIC: u8 = 0;
 const METADATA_TYPE_MUSIC_TRACK: u8 = 3;
 /// Queue item id reported for single-item playback.
 const SINGLE_ITEM_ID: i64 = 1;
+
+/// Strip userinfo, query, and fragment from URL-shaped identifiers so signed
+/// tokens and credentials never leak to other LAN senders via status or queue
+/// responses.
+pub(crate) fn sanitize_public_content_id(content_id: &str, content_url: Option<&str>) -> String {
+    let raw = if content_id.trim().is_empty() {
+        content_url.unwrap_or_default().trim()
+    } else {
+        content_id.trim()
+    };
+    let scheme_len = http_scheme_len(raw).or_else(|| {
+        if raw.starts_with("//") {
+            Some(2)
+        } else {
+            raw.find("://").and_then(|i| {
+                let mut bytes = raw[..i].bytes();
+                let first = bytes.next()?;
+                (first.is_ascii_alphabetic()
+                    && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+                .then_some(i + 3)
+            })
+        }
+    });
+    if let Some(scheme_len) = scheme_len {
+        let (scheme, rest) = raw.split_at(scheme_len);
+        let before_query = rest.split(['?', '#']).next().unwrap_or_default();
+        let auth_end = before_query.find(['/', '\\']).unwrap_or(before_query.len());
+        let (authority, path) = before_query.split_at(auth_end);
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        format!("{scheme}{host}{path}")
+    } else if content_id.trim().is_empty() {
+        String::new()
+    } else if let Some((before_query, _)) = content_id.split_once(['?', '#']) {
+        before_query.to_string()
+    } else {
+        content_id.to_string()
+    }
+}
+
+/// Produce a status-safe projection of an inbound queue item's `MediaInfo` for
+/// `QUEUE_GET_ITEMS` (never exposes `content_url`, `custom_data`, or URL query tokens).
+fn sanitize_queue_media_info(media: &MediaInfo) -> MediaInfo {
+    MediaInfo {
+        content_id: sanitize_public_content_id(&media.content_id, media.content_url.as_deref()),
+        content_type: media.content_type.clone(),
+        stream_type: media.stream_type,
+        metadata: media.metadata.clone(),
+        duration: media.duration,
+        custom_data: None,
+        content_url: None,
+        media_category: media.media_category,
+        start_absolute_time: media.start_absolute_time,
+        is_live_media: media.is_live_media,
+    }
+}
+
+/// One entry in a session's active playback queue.
+///
+/// Keeps the immutable inbound `source_media` for `AppSession::resolve_media`
+/// on replay or jump-back; `QUEUE_GET_ITEMS` sanitizes it on demand.
+#[derive(Debug, Clone)]
+pub(crate) struct QueueEntry {
+    pub item_id: i64,
+    pub source_media: MediaInfo,
+    pub autoplay: bool,
+    pub start_time: Option<f64>,
+    pub custom_data: Option<Value>,
+}
+
+/// Ordered queue state for a session.
+#[derive(Debug, Clone)]
+struct MediaQueue {
+    items: Vec<QueueEntry>,
+    current_index: usize,
+    repeat_mode: RepeatMode,
+    /// Top-level `customData` from the `LOAD`/`QUEUE_LOAD` request, stored once
+    /// and applied when resolving any item from this queue.
+    custom_data: Option<Value>,
+}
 
 /// Serialized playback state for one app session.
 pub(crate) struct Coordinator {
@@ -27,6 +111,11 @@ pub(crate) struct Coordinator {
     pub playback_rate: f64,
     pub idle_reason: Option<vibecast_messages::IdleReason>,
     pub current_media: Option<MediaInfo>,
+    queue: Option<MediaQueue>,
+    /// Original unsanitized item from a single-item sender `LOAD`, preserved so
+    /// enabling repeat via `QUEUE_UPDATE` replays the real source instead of
+    /// the status-sanitized `current_media`.
+    single_item_source: Option<LoadQueueItem>,
     /// Whether a sender-announced `LOAD` is currently resolving or running the
     /// pipeline, or was superseded by an app load that is still doing so.
     pub loading: bool,
@@ -46,11 +135,178 @@ impl Coordinator {
             playback_rate: 1.0,
             idle_reason: None,
             current_media: None,
+            queue: None,
+            single_item_source: None,
             loading: false,
             player_load: None,
             volume,
             supports_playback_rate,
         }
+    }
+
+    /// Replace the session's playback queue from a `LOAD` or `QUEUE_LOAD`.
+    /// When `queue` is `None`, records `single_source` so single-item repeat
+    /// can re-resolve the original inbound request.
+    pub(crate) fn set_queue(
+        &mut self,
+        queue: Option<LoadQueue>,
+        single_source: Option<LoadQueueItem>,
+    ) {
+        self.queue = queue
+            .filter(|q| !q.items.is_empty() && q.start_index < q.items.len())
+            .map(|q| MediaQueue {
+                items: q
+                    .items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, item)| QueueEntry {
+                        item_id: (i as i64) + 1,
+                        source_media: item.media,
+                        autoplay: item.autoplay,
+                        start_time: item.start_time,
+                        custom_data: item.custom_data,
+                    })
+                    .collect(),
+                current_index: q.start_index,
+                repeat_mode: q.repeat_mode,
+                custom_data: q.custom_data,
+            });
+        self.single_item_source = if self.queue.is_none() {
+            single_source
+        } else {
+            None
+        };
+    }
+
+    /// Clear any active queue state (multi-item or promoted single-item) and
+    /// `single_item_source` (e.g. on `STOP` or app-initiated load).
+    pub(crate) fn clear_queue(&mut self) {
+        self.queue = None;
+        self.single_item_source = None;
+    }
+
+    /// Active queue item id (`SINGLE_ITEM_ID` for single-item playback).
+    pub(crate) fn current_item_id(&self) -> i64 {
+        self.queue
+            .as_ref()
+            .and_then(|q| q.items.get(q.current_index))
+            .map_or(SINGLE_ITEM_ID, |entry| entry.item_id)
+    }
+
+    /// Active queue index (`0` for single-item playback).
+    pub(crate) fn current_index(&self) -> usize {
+        self.queue.as_ref().map_or(0, |q| q.current_index)
+    }
+
+    /// Active queue repeat mode (`RepeatOff` when no queue is set).
+    pub(crate) fn repeat_mode(&self) -> RepeatMode {
+        self.queue
+            .as_ref()
+            .map_or(RepeatMode::RepeatOff, |q| q.repeat_mode)
+    }
+
+    /// Update the active repeat mode. Returns `true` if it changed.
+    pub(crate) fn set_repeat_mode(&mut self, mode: RepeatMode) -> bool {
+        if let Some(q) = self.queue.as_mut() {
+            if q.repeat_mode == mode {
+                return false;
+            }
+            q.repeat_mode = mode;
+            return true;
+        }
+        if mode == RepeatMode::RepeatOff {
+            return false;
+        }
+        let Some(source) = self.single_item_source.take() else {
+            return false;
+        };
+        self.queue = Some(MediaQueue {
+            items: vec![QueueEntry {
+                item_id: SINGLE_ITEM_ID,
+                source_media: source.media,
+                autoplay: true,
+                start_time: source.start_time,
+                custom_data: source.custom_data,
+            }],
+            current_index: 0,
+            repeat_mode: mode,
+            custom_data: None,
+        });
+        true
+    }
+
+    /// Whether there is a next item reachable via `QUEUE_UPDATE { jump: 1 }`.
+    pub(crate) fn has_next(&self) -> bool {
+        let current = self.current_index();
+        self.resolve_jump_from(current, 1)
+            .is_some_and(|idx| idx != current)
+    }
+
+    /// Whether there is a previous item reachable via `QUEUE_UPDATE { jump: -1 }`.
+    pub(crate) fn has_prev(&self) -> bool {
+        let current = self.current_index();
+        self.resolve_jump_from(current, -1)
+            .is_some_and(|idx| idx != current)
+    }
+
+    /// Next queue index to auto-advance to when the active item finishes.
+    pub(crate) fn next_auto_advance_index(&self) -> Option<usize> {
+        let q = self.queue.as_ref()?;
+        if q.items.is_empty() {
+            return None;
+        }
+        match q.repeat_mode {
+            RepeatMode::RepeatOff => {
+                (q.current_index + 1 < q.items.len()).then_some(q.current_index + 1)
+            }
+            RepeatMode::RepeatSingle => Some(q.current_index),
+            RepeatMode::RepeatAll | RepeatMode::RepeatAllAndShuffle => {
+                Some((q.current_index + 1) % q.items.len())
+            }
+        }
+    }
+
+    /// Resolve a relative `QUEUE_UPDATE` jump (`delta != 0`) from `base_index`
+    /// to a queue index, returning `None` when out of bounds.
+    pub(crate) fn resolve_jump_from(&self, base_index: usize, delta: i64) -> Option<usize> {
+        let q = self.queue.as_ref()?;
+        let len = q.items.len();
+        if len == 0 || base_index >= len || delta == 0 {
+            return None;
+        }
+        let target = i128::from(base_index as u64) + i128::from(delta);
+        match q.repeat_mode {
+            RepeatMode::RepeatAll | RepeatMode::RepeatAllAndShuffle if len > 1 => {
+                Some(target.rem_euclid(len as i128) as usize)
+            }
+            _ => {
+                if target >= 0 && target < len as i128 {
+                    Some(target as usize)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Find the queue index for an explicit `currentItemId`.
+    pub(crate) fn find_item_index(&self, item_id: i64) -> Option<usize> {
+        if let Some(q) = self.queue.as_ref() {
+            return q.items.iter().position(|entry| entry.item_id == item_id);
+        }
+        (self.current_media.is_some() && item_id == SINGLE_ITEM_ID).then_some(0)
+    }
+
+    /// Move the active cursor to `index` and return a clone of that queue entry
+    /// with any queue-level `customData` applied.
+    pub(crate) fn select_index(&mut self, index: usize) -> Option<QueueEntry> {
+        let q = self.queue.as_mut()?;
+        let mut entry = q.items.get(index)?.clone();
+        q.current_index = index;
+        if let Some(top) = &q.custom_data {
+            entry.custom_data = Some(top.clone());
+        }
+        Some(entry)
     }
 
     /// Transition to a terminal IDLE state.
@@ -102,23 +358,22 @@ impl Coordinator {
             .map(str::to_string)
     }
 
-    /// Active or loading single-item media matching the optional
-    /// `media_session_id` filter.
-    fn active_queue_media(&self, media_session_id: Option<i64>) -> Option<&MediaInfo> {
-        if (self.player_state == PlayerState::Idle && !self.loading)
-            || media_session_id.is_some_and(|id| id != self.media_session_id)
-        {
-            return None;
-        }
-        self.current_media.as_ref()
+    /// Whether active or loading media matches the optional `media_session_id` filter.
+    fn queue_visible(&self, media_session_id: Option<i64>) -> bool {
+        !(self.player_state == PlayerState::Idle && !self.loading)
+            && !media_session_id.is_some_and(|id| id != self.media_session_id)
+            && (self.queue.is_some() || self.current_media.is_some())
     }
 
     /// Queue item ids for the active media, optionally filtered by `media_session_id`.
     pub(crate) fn queue_item_ids(&self, media_session_id: Option<i64>) -> Vec<i64> {
-        if self.active_queue_media(media_session_id).is_some() {
-            vec![SINGLE_ITEM_ID]
+        if !self.queue_visible(media_session_id) {
+            return Vec::new();
+        }
+        if let Some(q) = self.queue.as_ref() {
+            q.items.iter().map(|entry| entry.item_id).collect()
         } else {
-            Vec::new()
+            vec![SINGLE_ITEM_ID]
         }
     }
 
@@ -129,14 +384,48 @@ impl Coordinator {
         media_session_id: Option<i64>,
         item_ids: &[i64],
     ) -> Vec<QueueItem> {
+        if !self.queue_visible(media_session_id) {
+            return Vec::new();
+        }
+        if let Some(q) = self.queue.as_ref() {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for &id in item_ids {
+                let Some(idx) = id.checked_sub(1).and_then(|n| usize::try_from(n).ok()) else {
+                    continue;
+                };
+                let Some(entry) = q.items.get(idx).filter(|entry| entry.item_id == id) else {
+                    continue;
+                };
+                if !seen.insert(id) {
+                    continue;
+                }
+                let media = if idx == q.current_index {
+                    self.current_media
+                        .as_ref()
+                        .map(sanitize_queue_media_info)
+                        .unwrap_or_else(|| sanitize_queue_media_info(&entry.source_media))
+                } else {
+                    sanitize_queue_media_info(&entry.source_media)
+                };
+                out.push(QueueItem {
+                    item_id: entry.item_id,
+                    media,
+                    autoplay: entry.autoplay,
+                    start_time: entry.start_time,
+                });
+            }
+            return out;
+        }
         if !item_ids.contains(&SINGLE_ITEM_ID) {
             return Vec::new();
         }
-        self.active_queue_media(media_session_id)
+        self.current_media
+            .as_ref()
             .map(|media| {
                 vec![QueueItem {
                     item_id: SINGLE_ITEM_ID,
-                    media: media.clone(),
+                    media: sanitize_queue_media_info(media),
                     autoplay: true,
                     start_time: None,
                 }]
@@ -175,6 +464,12 @@ impl Coordinator {
         if is_active && self.supports_playback_rate {
             commands |= media_command::PLAYBACK_RATE;
         }
+        if is_active && self.has_next() {
+            commands |= media_command::QUEUE_NEXT;
+        }
+        if is_active && self.has_prev() {
+            commands |= media_command::QUEUE_PREV;
+        }
         let playback_rate = self.effective_playback_rate();
         Some(MediaStatus {
             media_session_id: self.media_session_id,
@@ -190,9 +485,9 @@ impl Coordinator {
             idle_reason: self.idle_reason,
             custom_data: None,
             playback_rate: Some(playback_rate),
-            current_item_id: Some(SINGLE_ITEM_ID),
+            current_item_id: Some(self.current_item_id()),
             repeat_mode: if is_active {
-                Some(RepeatMode::RepeatOff)
+                Some(self.repeat_mode())
             } else {
                 None
             },
@@ -220,8 +515,8 @@ impl Coordinator {
             idle_reason: None,
             custom_data: None,
             playback_rate: Some(self.playback_rate),
-            current_item_id: Some(SINGLE_ITEM_ID),
-            repeat_mode: Some(RepeatMode::RepeatOff),
+            current_item_id: Some(self.current_item_id()),
+            repeat_mode: Some(self.repeat_mode()),
             extended_status: Some(ExtendedStatus {
                 player_state: LOADING_PLAYER_STATE.to_string(),
                 // The app's data can be large, and `status.media` has it already.
@@ -266,7 +561,10 @@ pub(crate) fn loading_media_info(request: &LoadRequest, audio_sink: bool) -> Med
     };
     let category = category_for_media(request.media.media_category, &content_type, audio_sink);
     MediaInfo {
-        content_id: request.media.content_id.clone(),
+        content_id: sanitize_public_content_id(
+            &request.media.content_id,
+            request.media.content_url.as_deref(),
+        ),
         content_type,
         stream_type: StreamType::None,
         metadata: request.media.metadata.clone(),
@@ -319,16 +617,12 @@ pub(crate) fn media_info(
     } else {
         None
     };
-    let content_id = media
+    let raw_content_id = media
         .content_id
-        .clone()
-        .or_else(|| {
-            primary
-                .and_then(|stream| stream.source.as_url())
-                .and_then(|url| url.split(['?', '#']).next())
-                .map(str::to_string)
-        })
+        .as_deref()
+        .or_else(|| primary.and_then(|stream| stream.source.as_url()))
         .unwrap_or_default();
+    let content_id = sanitize_public_content_id(raw_content_id, None);
     let is_live = media.stream_type == StreamType::Live;
     let content_type = primary
         .map(|stream| stream.content_type.clone())
@@ -525,6 +819,50 @@ mod tests {
                 .and_then(|m| m.metadata.as_ref())
                 .and_then(|m| m.title.as_deref()),
             Some("Chapter One")
+        );
+    }
+
+    #[test]
+    fn sanitize_public_content_id_handles_case_userinfo_and_slash_variants() {
+        assert_eq!(
+            sanitize_public_content_id("https://user:pass@example.com/a/b?token=1#f", None),
+            "https://example.com/a/b"
+        );
+        assert_eq!(
+            sanitize_public_content_id("HTTPS:/user:pass@example.com/a?token=1", None),
+            "HTTPS:/example.com/a"
+        );
+        assert_eq!(
+            sanitize_public_content_id(r"https:\\user:pass@example.com\a?token=1", None),
+            r"https:\\example.com\a"
+        );
+        assert_eq!(
+            sanitize_public_content_id("", Some("http://u:p@example.com/x?sig=2")),
+            "http://example.com/x"
+        );
+        assert_eq!(
+            sanitize_public_content_id("rtsp://user:pass@example.com/live?token=1", None),
+            "rtsp://example.com/live"
+        );
+        assert_eq!(
+            sanitize_public_content_id("//user:pass@example.com/live?token=1", None),
+            "//example.com/live"
+        );
+        assert_eq!(
+            sanitize_public_content_id("/stream?token=SECRET&next=https://cdn.example/a", None),
+            "/stream"
+        );
+        assert_eq!(
+            sanitize_public_content_id("item-1?sig=SECRET&cb=http://example.com", None),
+            "item-1"
+        );
+        assert_eq!(
+            sanitize_public_content_id("", Some("/rel?token=SECRET&next=https://cdn.example/a")),
+            ""
+        );
+        assert_eq!(
+            sanitize_public_content_id("opaque-id-1", None),
+            "opaque-id-1"
         );
     }
 }
