@@ -264,9 +264,88 @@ fn extract_request_id_handles_both_casings() {
 
 #[test]
 fn media_metadata_preserves_book_title_and_parses_set_playback_rate() {
-    let meta: MediaMetadata =
-        serde_json::from_value(json!({"metadataType": 3, "bookTitle": "Dune"})).unwrap();
+    let meta: MediaMetadata = serde_json::from_value(json!({
+        "metadataType": 5,
+        "bookTitle": "Dune",
+        "chapterTitle": "Chapter 1"
+    }))
+    .unwrap();
+    assert_eq!(meta.metadata_type, 5);
     assert_eq!(meta.book_title.as_deref(), Some("Dune"));
+    assert_eq!(meta.chapter_title.as_deref(), Some("Chapter 1"));
+
+    let queued: LoadRequest = serde_json::from_value(json!({
+        "requestId": 78,
+        "autoplay": true,
+        "currentTime": 26.206,
+        "queueData": {
+            "items": [{
+                "autoplay": true,
+                "media": {
+                    "contentId": "https://books.example/public/session/s1/track/1",
+                    "contentType": "audio/mp4",
+                    "duration": null,
+                    "metadata": {
+                        "metadataType": 5,
+                        "title": "Dune",
+                        "chapterTitle": "Chapter 1.m4b"
+                    },
+                    "streamType": "BUFFERED"
+                },
+                "playbackDuration": 17546.186
+            }],
+            "startIndex": 0,
+            "startTime": 26.206
+        }
+    }))
+    .unwrap();
+    assert_eq!(queued.media.duration, Some(17546.186));
+    assert_eq!(queued.current_time, 26.206);
+    assert_eq!(
+        queued
+            .media
+            .metadata
+            .as_ref()
+            .and_then(|m| m.chapter_title.as_deref()),
+        Some("Chapter 1.m4b")
+    );
+
+    // Explicit media.duration takes precedence over queue item playbackDuration.
+    let explicit: LoadRequest = serde_json::from_value(json!({
+        "requestId": 79,
+        "queueData": {
+            "items": [{
+                "media": {
+                    "contentId": "https://books.example/track/1",
+                    "duration": 120.0
+                },
+                "playbackDuration": 999.0
+            }]
+        }
+    }))
+    .unwrap();
+    assert_eq!(explicit.media.duration, Some(120.0));
+
+    // Non-positive playbackDuration values are ignored instead of yielding Some(0.0).
+    for invalid_duration in [0.0, -5.0] {
+        let filtered: LoadRequest = serde_json::from_value(json!({
+            "requestId": 80,
+            "queueData": {
+                "items": [{
+                    "media": {
+                        "contentId": "https://books.example/track/1",
+                        "duration": null
+                    },
+                    "playbackDuration": invalid_duration
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            filtered.media.duration, None,
+            "playbackDuration {invalid_duration} should not populate media.duration"
+        );
+    }
 
     let req: MediaRequest = serde_json::from_value(json!({
         "type": "SET_PLAYBACK_RATE",

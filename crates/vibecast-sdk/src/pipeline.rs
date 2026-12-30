@@ -214,7 +214,7 @@ pub fn mime_from_extension(ext: &str) -> Option<&'static str> {
         "mp3" => Some(MP3_CONTENT_TYPE),
         "wav" => Some("audio/wav"),
         "flac" => Some("audio/flac"),
-        "m4a" => Some("audio/mp4"),
+        "m4a" | "m4b" => Some("audio/mp4"),
         "aac" => Some("audio/aac"),
         "ogg" | "oga" => Some("audio/ogg"),
         "opus" => Some("audio/ogg; codecs=opus"),
@@ -245,7 +245,9 @@ pub fn infer_container(content_type: &str) -> Option<&'static str> {
     let base = base_mime(content_type);
     match base.to_ascii_lowercase().as_str() {
         "audio/mpeg" | "audio/mp3" => Some("mp3"),
-        "audio/mp4" | "video/mp4" | "audio/m4a" | "audio/x-m4a" => Some("mp4"),
+        "audio/mp4" | "video/mp4" | "audio/m4a" | "audio/x-m4a" | "audio/m4b" | "audio/x-m4b" => {
+            Some("mp4")
+        }
         // Raw ADTS frames, not an MP4 file.
         "audio/aac" | "audio/aacp" | "audio/x-aac" | "audio/vnd.dlna.adts" => Some("aac"),
         "audio/flac" | "audio/x-flac" => Some("flac"),
@@ -379,6 +381,8 @@ mod tests {
         assert!(!is_video_mime("audio/mp4; codecs=\"mp4a.40.2\""));
         assert!(is_video_mime("video/webm; codecs=vp9"));
         assert_eq!(infer_container("audio/m4a; codecs=aac"), Some("mp4"));
+        assert_eq!(infer_container("audio/m4b"), Some("mp4"));
+        assert_eq!(infer_container("audio/x-m4b"), Some("mp4"));
         assert_eq!(infer_container("audio/opus"), Some("ogg"));
         assert_eq!(infer_container("audio/aac"), Some("aac"));
         assert_eq!(infer_container("audio/aacp"), Some("aac"));

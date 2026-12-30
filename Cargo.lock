@@ -3480,6 +3480,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibecast-apps-audiobookshelf"
+version = "0.4.2"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "vibecast-sdk",
+]
+
+[[package]]
 name = "vibecast-apps-dazn"
 version = "0.4.2"
 dependencies = [
@@ -3807,6 +3818,7 @@ dependencies = [
  "url",
  "uuid",
  "vibecast-apps-audible",
+ "vibecast-apps-audiobookshelf",
  "vibecast-apps-dazn",
  "vibecast-apps-default-media",
  "vibecast-apps-primevideo",

@@ -33,6 +33,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use vibecast_apps_audible::AudibleApp;
+use vibecast_apps_audiobookshelf::Audiobookshelf;
 use vibecast_apps_dazn::Dazn;
 use vibecast_apps_default_media::DefaultMedia;
 use vibecast_apps_primevideo::PrimeVideo;
@@ -952,9 +953,14 @@ pub fn install_default_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-/// The compiled-in app providers. `allow_loopback` lets the default media app accept
-/// loopback URLs; it must match the hub's policy.
+/// The compiled-in app providers. `allow_loopback` lets URL-pass-through apps
+/// accept loopback URLs; it must match the hub's policy.
 fn build_app_providers(allow_loopback: bool) -> Vec<Arc<dyn AppProvider>> {
+    let audiobookshelf = if allow_loopback {
+        Audiobookshelf::allowing_loopback()
+    } else {
+        Audiobookshelf::new()
+    };
     let default_media = if allow_loopback {
         DefaultMedia::allowing_loopback()
     } else {
@@ -969,6 +975,7 @@ fn build_app_providers(allow_loopback: bool) -> Vec<Arc<dyn AppProvider>> {
         Arc::new(YouTube::new()),
         Arc::new(Dazn::new()),
         Arc::new(AudibleApp::default()),
+        Arc::new(audiobookshelf),
         Arc::new(default_media),
     ]
 }
@@ -1434,6 +1441,7 @@ mod tests {
         assert!(keys.contains(&"youtube"));
         assert!(keys.contains(&"dazn"));
         assert!(keys.contains(&"audible"));
+        assert!(keys.contains(&"audiobookshelf"));
         assert!(keys.contains(&"default_media"));
     }
 
@@ -1446,22 +1454,24 @@ mod tests {
         .unwrap();
         for allow_loopback in [false, true] {
             let registry = AppRegistry::new(build_app_providers(allow_loopback)).unwrap();
-            let app = registry.get("CC1AD845").unwrap();
-            let ctx = vibecast_sdk::AppContext::new(
-                "s",
-                "s",
-                "CC1AD845",
-                reqwest::Client::new(),
-                vibecast_sdk::ReceiverContext::new("Hall", "Cast Audio", "d", PathBuf::new()),
-                Arc::new(vibecast_sdk::NoopSenderChannel),
-            );
-            let session = app
-                .provider
-                .launch(&ctx, vibecast_sdk::LaunchCredentials::default())
-                .await
-                .unwrap();
-            let resolved = session.resolve_media(&ctx, &request).await;
-            assert_eq!(resolved.is_ok(), allow_loopback);
+            for app_id in ["CC1AD845", "FD1F76C5"] {
+                let app = registry.get(app_id).unwrap();
+                let ctx = vibecast_sdk::AppContext::new(
+                    "s",
+                    "s",
+                    app_id,
+                    reqwest::Client::new(),
+                    vibecast_sdk::ReceiverContext::new("Hall", "Cast Audio", "d", PathBuf::new()),
+                    Arc::new(vibecast_sdk::NoopSenderChannel),
+                );
+                let session = app
+                    .provider
+                    .launch(&ctx, vibecast_sdk::LaunchCredentials::default())
+                    .await
+                    .unwrap();
+                let resolved = session.resolve_media(&ctx, &request).await;
+                assert_eq!(resolved.is_ok(), allow_loopback, "{app_id}");
+            }
         }
     }
 
@@ -2030,5 +2040,20 @@ mod tests {
         assert!(lock_data_dir(&dir).is_none());
         assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audiobookshelf_app_is_registered_in_builtin_providers() {
+        let registry =
+            AppRegistry::new(build_app_providers(false)).expect("valid builtin registry");
+        let app = registry
+            .get("FD1F76C5")
+            .expect("Audiobookshelf app FD1F76C5 must be registered");
+        assert_eq!(app.manifest.app_key, "audiobookshelf");
+        assert_eq!(app.manifest.display_name, "Audiobookshelf");
+        assert_eq!(
+            app.manifest.namespaces,
+            &["urn:x-cast:com.audiobookshelf.cast"]
+        );
     }
 }

@@ -39,6 +39,7 @@ flowchart LR
 - Viaplay
 - DAZN
 - Audible
+- Audiobookshelf
 - Senders that use Google's Default Media Receiver
 
 ## Platforms

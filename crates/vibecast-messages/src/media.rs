@@ -62,6 +62,8 @@ struct RawLoadQueueItem {
     #[serde(default)]
     start_time: Option<f64>,
     #[serde(default)]
+    playback_duration: Option<f64>,
+    #[serde(default)]
     custom_data: Option<Value>,
 }
 
@@ -155,6 +157,12 @@ impl TryFrom<RawLoadRequest> for LoadRequest {
                 .ok_or("LOAD queueData missing item at startIndex")?;
             let item: RawLoadQueueItem =
                 serde_json::from_value(item_val).map_err(|_| "LOAD queueData item is invalid")?;
+            let mut media = item.media;
+            if media.duration.is_none() {
+                media.duration = item
+                    .playback_duration
+                    .filter(|duration| duration.is_finite() && *duration > 0.0);
+            }
             let current_time = raw
                 .current_time
                 .or(item.start_time)
@@ -166,7 +174,7 @@ impl TryFrom<RawLoadRequest> for LoadRequest {
                 .or(item.autoplay)
                 .is_none_or(is_set);
             let custom_data = raw.custom_data.or(item.custom_data);
-            (item.media, current_time, autoplay, custom_data)
+            (media, current_time, autoplay, custom_data)
         };
         Ok(Self {
             request_id: raw.request_id,
