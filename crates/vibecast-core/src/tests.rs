@@ -8425,3 +8425,809 @@ async fn stop_discards_held_rate_from_idle_pending_load() {
     };
     assert_eq!(media.playback_rate, Some(1.0));
 }
+
+#[tokio::test]
+async fn multi_item_queue_auto_advances_preserving_media_session_id_and_playback_rate() {
+    let (volumes_tx, _volumes_rx) = mpsc::unbounded_channel();
+    let (updates_tx, _updates_rx) = mpsc::unbounded_channel();
+    let provider: Arc<dyn AppProvider> = Arc::new(FakeApp {
+        launched_setting: Arc::new(Mutex::new(None)),
+        playback: Arc::new(Mutex::new(None)),
+        volumes: volumes_tx,
+        playback_updates: updates_tx,
+        hold: Arc::new(tokio::sync::Notify::new()),
+        stopped: Arc::new(AtomicBool::new(false)),
+    });
+    let (harness, mut clients) = TestHubHarness::spawn_with_capabilities(
+        provider,
+        "dev-queue",
+        "multi-queue",
+        1,
+        PlayerCapabilities {
+            playback_rate: true,
+            ..PlayerCapabilities::default()
+        },
+    )
+    .await;
+    let transport = connect_and_launch(&mut clients, "APP1").await;
+    let client = &mut clients[0];
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{
+            "type": "LOAD",
+            "requestId": 100,
+            "autoplay": true,
+            "currentTime": 12.0,
+            "playbackRate": 1.5,
+            "queueData": {
+                "queueType": "AUDIOBOOK",
+                "repeatMode": "REPEAT_OFF",
+                "startIndex": 0,
+                "items": [
+                    {"media": {"contentId": "track-1", "contentType": "audio/mp4", "streamType": "BUFFERED"}},
+                    {"media": {"contentId": "track-2", "contentType": "audio/mp4", "streamType": "BUFFERED"}},
+                    {"media": {"contentId": "track-3", "contentType": "audio/mp4", "streamType": "BUFFERED"}}
+                ]
+            }
+        }"#,
+    )
+    .await;
+
+    let _loading1 = next_json(client).await;
+    let _resolved1 = next_json(client).await;
+    let buffering1 = next_json(client).await;
+    assert_eq!(buffering1["status"][0]["playerState"], "BUFFERING");
+    let msid = buffering1["status"][0]["mediaSessionId"].as_i64().unwrap();
+    assert_eq!(buffering1["status"][0]["currentItemId"], 1);
+    assert_eq!(buffering1["status"][0]["media"]["contentId"], "track-1");
+    let cmds1 = buffering1["status"][0]["supportedMediaCommands"]
+        .as_i64()
+        .unwrap();
+    assert_ne!(cmds1 & vibecast_messages::media_command::QUEUE_NEXT, 0);
+    assert_eq!(cmds1 & vibecast_messages::media_command::QUEUE_PREV, 0);
+
+    // QUEUE_GET_ITEM_IDS returns all 3 items; QUEUE_GET_ITEMS deduplicates requested ids.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(r#"{{"type":"QUEUE_GET_ITEM_IDS","requestId":101,"mediaSessionId":{msid}}}"#),
+    )
+    .await;
+    let ids = next_json(client).await;
+    assert_eq!(ids["type"], "QUEUE_ITEM_IDS");
+    assert_eq!(ids["itemIds"], serde_json::json!([1, 2, 3]));
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_GET_ITEMS","requestId":102,"mediaSessionId":{msid},"itemIds":[2,2,3,99]}}"#
+        ),
+    )
+    .await;
+    let items = next_json(client).await;
+    assert_eq!(items["type"], "QUEUE_ITEMS");
+    assert_eq!(items["items"].as_array().unwrap().len(), 2);
+    assert_eq!(items["items"][0]["itemId"], 2);
+    assert_eq!(items["items"][0]["media"]["contentId"], "track-2");
+    assert_eq!(items["items"][1]["itemId"], 3);
+
+    // Finish track 1 -> auto-advances to track 2 without emitting IDLE(FINISHED).
+    let load1_id = harness
+        .player
+        .commands()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            PlayerCommand::Load { load_id, .. } => Some(load_id),
+            _ => None,
+        })
+        .unwrap();
+    harness
+        .handle
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 100.0,
+            duration: Some(100.0),
+            idle_reason: Some(vibecast_messages::IdleReason::Finished),
+            load_id: Some(load1_id),
+        })
+        .await
+        .unwrap();
+
+    let loading2 = next_json(client).await;
+    assert_eq!(
+        loading2["status"][0]["extendedStatus"]["playerState"],
+        "LOADING"
+    );
+    assert_eq!(loading2["status"][0]["mediaSessionId"], msid);
+    assert_eq!(loading2["status"][0]["currentItemId"], 2);
+    let _resolved2 = next_json(client).await;
+    let buffering2 = next_json(client).await;
+    assert_eq!(buffering2["status"][0]["playerState"], "BUFFERING");
+    assert_eq!(buffering2["status"][0]["mediaSessionId"], msid);
+    assert_eq!(buffering2["status"][0]["currentItemId"], 2);
+    assert_eq!(buffering2["status"][0]["media"]["contentId"], "track-2");
+    let cmds2 = buffering2["status"][0]["supportedMediaCommands"]
+        .as_i64()
+        .unwrap();
+    assert_ne!(cmds2 & vibecast_messages::media_command::QUEUE_NEXT, 0);
+    assert_ne!(cmds2 & vibecast_messages::media_command::QUEUE_PREV, 0);
+
+    let (load2_id, load2_media) = harness
+        .player
+        .commands()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            PlayerCommand::Load { load_id, media, .. } => Some((load_id, media)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(load2_media.playback_rate, Some(1.5));
+
+    // Finish track 2 -> auto-advances to track 3.
+    harness
+        .handle
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 100.0,
+            duration: Some(100.0),
+            idle_reason: Some(vibecast_messages::IdleReason::Finished),
+            load_id: Some(load2_id),
+        })
+        .await
+        .unwrap();
+    let _loading3 = next_json(client).await;
+    let _resolved3 = next_json(client).await;
+    let buffering3 = next_json(client).await;
+    assert_eq!(buffering3["status"][0]["mediaSessionId"], msid);
+    assert_eq!(buffering3["status"][0]["currentItemId"], 3);
+    assert_eq!(buffering3["status"][0]["media"]["contentId"], "track-3");
+    let cmds3 = buffering3["status"][0]["supportedMediaCommands"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(cmds3 & vibecast_messages::media_command::QUEUE_NEXT, 0);
+    assert_ne!(cmds3 & vibecast_messages::media_command::QUEUE_PREV, 0);
+
+    // Finish track 3 -> end of queue -> emits IDLE(FINISHED).
+    let load3_id = harness
+        .player
+        .commands()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            PlayerCommand::Load { load_id, .. } => Some(load_id),
+            _ => None,
+        })
+        .unwrap();
+    harness
+        .handle
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 100.0,
+            duration: Some(100.0),
+            idle_reason: Some(vibecast_messages::IdleReason::Finished),
+            load_id: Some(load3_id),
+        })
+        .await
+        .unwrap();
+    let finished = next_json(client).await;
+    assert_eq!(finished["status"][0]["playerState"], "IDLE");
+    assert_eq!(finished["status"][0]["idleReason"], "FINISHED");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn queue_update_jumps_by_item_id_offset_and_repeat_all_wrap() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await;
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{
+            "type": "LOAD",
+            "requestId": 1,
+            "queueData": {
+                "items": [
+                    {"media": {"contentId": "part-1", "contentType": "audio/mp4"}},
+                    {"media": {"contentId": "part-2", "contentType": "audio/mp4"}},
+                    {"media": {"contentId": "part-3", "contentType": "audio/mp4"}}
+                ]
+            }
+        }"#,
+    )
+    .await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let buf1 = next_json(client).await;
+    let msid = buf1["status"][0]["mediaSessionId"].as_i64().unwrap();
+    assert_eq!(buf1["status"][0]["currentItemId"], 1);
+
+    // Jump directly to item 3 at 45s.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_UPDATE","requestId":2,"mediaSessionId":{msid},"currentItemId":3,"currentTime":45.0}}"#
+        ),
+    )
+    .await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let buf3 = next_json(client).await;
+    assert_eq!(buf3["requestId"], 2);
+    assert_eq!(buf3["status"][0]["mediaSessionId"], msid);
+    assert_eq!(buf3["status"][0]["currentItemId"], 3);
+    assert_eq!(buf3["status"][0]["media"]["contentId"], "part-3");
+    assert_eq!(buf3["status"][0]["currentTime"], 45.0);
+
+    // Unknown currentItemId returns INVALID_REQUEST and must NOT mutate repeatMode.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_UPDATE","requestId":3,"mediaSessionId":{msid},"repeatMode":"REPEAT_SINGLE","currentItemId":99}}"#
+        ),
+    )
+    .await;
+    let invalid = next_json(client).await;
+    assert_eq!(invalid["type"], "INVALID_REQUEST");
+    assert_eq!(invalid["requestId"], 3);
+    assert_eq!(invalid["reason"], "INVALID_ITEM_ID");
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{"type":"GET_STATUS","requestId":30}"#,
+    )
+    .await;
+    let unchanged = next_json(client).await;
+    assert_eq!(unchanged["status"][0]["repeatMode"], "REPEAT_OFF");
+
+    // Relative jump -2 goes from item 3 to item 1.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(r#"{{"type":"QUEUE_UPDATE","requestId":4,"mediaSessionId":{msid},"jump":-2}}"#),
+    )
+    .await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let back1 = next_json(client).await;
+    assert_eq!(back1["status"][0]["currentItemId"], 1);
+    assert_eq!(back1["status"][0]["media"]["contentId"], "part-1");
+
+    // Enable REPEAT_ALL, then jump -1 wraps to item 3.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_UPDATE","requestId":5,"mediaSessionId":{msid},"repeatMode":"REPEAT_ALL"}}"#
+        ),
+    )
+    .await;
+    let repeat_status = next_json(client).await;
+    assert_eq!(repeat_status["requestId"], 5);
+    assert_eq!(repeat_status["status"][0]["repeatMode"], "REPEAT_ALL");
+    let cmds = repeat_status["status"][0]["supportedMediaCommands"]
+        .as_i64()
+        .unwrap();
+    assert_ne!(cmds & vibecast_messages::media_command::QUEUE_PREV, 0);
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(r#"{{"type":"QUEUE_UPDATE","requestId":6,"mediaSessionId":{msid},"jump":-1}}"#),
+    )
+    .await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let wrapped = next_json(client).await;
+    assert_eq!(wrapped["status"][0]["currentItemId"], 3);
+    assert_eq!(wrapped["status"][0]["media"]["contentId"], "part-3");
+
+    // Mismatched mediaSessionId on QUEUE_UPDATE is rejected without mutating repeatMode or item.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_UPDATE","requestId":7,"mediaSessionId":{},"currentItemId":1,"repeatMode":"REPEAT_OFF","jump":1}}"#,
+            msid + 99
+        ),
+    )
+    .await;
+    let bad_sess = next_json(client).await;
+    assert_eq!(bad_sess["type"], "INVALID_REQUEST");
+    assert_eq!(bad_sess["reason"], "INVALID_MEDIA_SESSION_ID");
+
+    // Combined currentItemId + jump landing back on the current item (3) still applies currentTime seek.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_UPDATE","requestId":8,"mediaSessionId":{msid},"currentItemId":2,"jump":1,"currentTime":42.0}}"#
+        ),
+    )
+    .await;
+    let seek_status = next_json(client).await;
+    assert_eq!(seek_status["requestId"], 8);
+    assert!(
+        harness.player.commands().iter().any(
+            |c| matches!(c, PlayerCommand::Seek { position, .. } if (*position - 42.0).abs() < 0.01)
+        ),
+        "expected Seek to 42.0 when currentItemId + jump lands on current item"
+    );
+
+    // REPEAT_ALL auto-advance on last item (item 3) wraps back to item 1.
+    let load_id_3 = harness
+        .player
+        .commands()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            PlayerCommand::Load { load_id, .. } => Some(load_id),
+            _ => None,
+        })
+        .unwrap();
+    harness
+        .hub
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 100.0,
+            duration: Some(100.0),
+            idle_reason: Some(vibecast_messages::IdleReason::Finished),
+            load_id: Some(load_id_3),
+        })
+        .await
+        .unwrap();
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let auto_wrapped = next_json(client).await;
+    assert_eq!(auto_wrapped["status"][0]["currentItemId"], 1);
+    assert_eq!(auto_wrapped["status"][0]["media"]["contentId"], "part-1");
+    assert_eq!(auto_wrapped["status"][0]["mediaSessionId"], msid);
+
+    harness.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn queue_load_with_items_and_repeat_single_replays_current_item() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await;
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{
+            "type": "QUEUE_LOAD",
+            "requestId": 10,
+            "startIndex": 1,
+            "repeatMode": "REPEAT_SINGLE",
+            "items": [
+                {"media": {"contentId": "a", "contentType": "audio/mpeg"}},
+                {"media": {"contentId": "b", "contentType": "audio/mpeg"}}
+            ]
+        }"#,
+    )
+    .await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let buf = next_json(client).await;
+    let msid = buf["status"][0]["mediaSessionId"].as_i64().unwrap();
+    assert_eq!(buf["status"][0]["currentItemId"], 2);
+    assert_eq!(buf["status"][0]["repeatMode"], "REPEAT_SINGLE");
+    assert_eq!(buf["status"][0]["media"]["contentId"], "b");
+
+    let load_id = harness
+        .player
+        .commands()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            PlayerCommand::Load { load_id, .. } => Some(load_id),
+            _ => None,
+        })
+        .unwrap();
+    harness
+        .hub
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 60.0,
+            duration: Some(60.0),
+            idle_reason: Some(vibecast_messages::IdleReason::Finished),
+            load_id: Some(load_id),
+        })
+        .await
+        .unwrap();
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let replayed = next_json(client).await;
+    assert_eq!(replayed["status"][0]["mediaSessionId"], msid);
+    assert_eq!(replayed["status"][0]["currentItemId"], 2);
+    assert_eq!(replayed["status"][0]["media"]["contentId"], "b");
+
+    harness.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn queue_items_sanitizes_secrets_while_replay_and_jump_preserve_source_media() {
+    type SeenMedia = Arc<
+        Mutex<
+            Vec<(
+                Option<String>,
+                Option<serde_json::Value>,
+                Option<serde_json::Value>,
+            )>,
+        >,
+    >;
+    struct UrlRequiredApp {
+        seen_urls: SeenMedia,
+    }
+    struct UrlRequiredSession {
+        seen_urls: SeenMedia,
+    }
+    #[async_trait]
+    impl AppProvider for UrlRequiredApp {
+        fn manifest(&self) -> AppManifest {
+            AppManifest::without_settings("urlreq", &["URLREQ"], "URL Req")
+        }
+        async fn launch(
+            &self,
+            _ctx: &AppContext,
+            _creds: LaunchCredentials,
+        ) -> Result<Arc<dyn AppSession>, LaunchError> {
+            Ok(Arc::new(UrlRequiredSession {
+                seen_urls: self.seen_urls.clone(),
+            }))
+        }
+    }
+    #[async_trait]
+    impl AppSession for UrlRequiredSession {
+        async fn resolve_media(
+            &self,
+            ctx: &AppContext,
+            request: &LoadRequest,
+        ) -> Result<PlaybackMedia, MediaResolveError> {
+            let url = request
+                .media
+                .content_url
+                .clone()
+                .ok_or_else(|| MediaResolveError::invalid_request("MISSING_CONTENT_URL"))?;
+            self.seen_urls.lock().unwrap().push((
+                Some(url.clone()),
+                request.media.custom_data.clone(),
+                request.custom_data.clone(),
+            ));
+            Ok(PlaybackMedia {
+                content_id: Some(request.media.content_id.clone()),
+                autoplay: request.autoplay,
+                start_time: request.current_time,
+                custom_data: request.media.custom_data.clone(),
+                ..PlaybackMedia::new(
+                    ctx.session_id.clone(),
+                    vec![PlaybackStream::url(url, "audio/mp4")],
+                    StreamType::Buffered,
+                )
+            })
+        }
+    }
+
+    let seen: SeenMedia = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn AppProvider> = Arc::new(UrlRequiredApp {
+        seen_urls: seen.clone(),
+    });
+    let (harness, mut clients) = TestHubHarness::spawn_with_capabilities(
+        provider,
+        "dev-sec-q",
+        "sec-queue",
+        1,
+        PlayerCapabilities::default(),
+    )
+    .await;
+    let transport = connect_and_launch(&mut clients, "URLREQ").await;
+    let client = &mut clients[0];
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{
+            "type": "LOAD",
+            "requestId": 1,
+            "customData": {"tenant": "shared"},
+            "queueData": {
+                "repeatMode": "REPEAT_OFF",
+                "items": [
+                    {
+                        "media": {
+                            "contentId": "https://user:pass@93.184.216.34/track/1?token=secret1",
+                            "contentUrl": "https://93.184.216.34/track/1?token=secret1",
+                            "contentType": "audio/mp4",
+                            "customData": {"auth": "cred1"}
+                        }
+                    },
+                    {
+                        "media": {
+                            "contentId": "HTTPS://user:pass@93.184.216.34/track/2?token=secret2#frag",
+                            "contentUrl": "HTTPS://93.184.216.34/track/2?token=secret2#frag",
+                            "contentType": "audio/mp4",
+                            "customData": {"auth": "cred2"}
+                        }
+                    }
+                ]
+            }
+        }"#,
+    )
+    .await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let buf1 = next_json(client).await;
+    let msid = buf1["status"][0]["mediaSessionId"].as_i64().unwrap();
+
+    // MEDIA_STATUS and QUEUE_GET_ITEMS must NOT leak contentUrl, customData, userinfo,
+    // or query tokens on either the active item (item 1) or unresolved item 2.
+    assert_eq!(
+        buf1["status"][0]["media"]["contentId"],
+        "https://93.184.216.34/track/1"
+    );
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_GET_ITEMS","requestId":2,"mediaSessionId":{msid},"itemIds":[1,2]}}"#
+        ),
+    )
+    .await;
+    let qitems = next_json(client).await;
+    assert_eq!(qitems["type"], "QUEUE_ITEMS");
+    assert!(qitems["items"][0]["media"].get("contentUrl").is_none());
+    assert!(qitems["items"][0]["media"].get("customData").is_none());
+    assert_eq!(
+        qitems["items"][0]["media"]["contentId"],
+        "https://93.184.216.34/track/1"
+    );
+    assert!(qitems["items"][1]["media"].get("contentUrl").is_none());
+    assert!(qitems["items"][1]["media"].get("customData").is_none());
+    assert_eq!(
+        qitems["items"][1]["media"]["contentId"],
+        "HTTPS://93.184.216.34/track/2"
+    );
+
+    // Combined repeatMode + jump: from item 1 with REPEAT_OFF, setting REPEAT_ALL + jump -1 wraps to item 2.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_UPDATE","requestId":3,"mediaSessionId":{msid},"repeatMode":"REPEAT_ALL","jump":-1}}"#
+        ),
+    )
+    .await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let buf2 = next_json(client).await;
+    assert_eq!(buf2["status"][0]["currentItemId"], 2);
+    assert_eq!(buf2["status"][0]["repeatMode"], "REPEAT_ALL");
+
+    // Combined currentItemId + jump: base item 2 + jump -1 jumps back to item 1,
+    // and item 1 STILL has its original contentUrl + customData!
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_UPDATE","requestId":4,"mediaSessionId":{msid},"currentItemId":2,"jump":-1}}"#
+        ),
+    )
+    .await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let buf1_again = next_json(client).await;
+    assert_eq!(buf1_again["status"][0]["currentItemId"], 1);
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        recorded[0],
+        (
+            Some("https://93.184.216.34/track/1?token=secret1".into()),
+            Some(serde_json::json!({"auth": "cred1"})),
+            Some(serde_json::json!({"tenant": "shared"}))
+        )
+    );
+    assert_eq!(
+        recorded[1],
+        (
+            Some("HTTPS://93.184.216.34/track/2?token=secret2#frag".into()),
+            Some(serde_json::json!({"auth": "cred2"})),
+            Some(serde_json::json!({"tenant": "shared"}))
+        )
+    );
+    assert_eq!(
+        recorded[2],
+        (
+            Some("https://93.184.216.34/track/1?token=secret1".into()),
+            Some(serde_json::json!({"auth": "cred1"})),
+            Some(serde_json::json!({"tenant": "shared"}))
+        )
+    );
+
+    // Single-item LOAD promoted to REPEAT_SINGLE also replays with original contentUrl + customData.
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{
+            "type": "LOAD",
+            "requestId": 5,
+            "media": {
+                "contentId": "single-1",
+                "contentUrl": "https://93.184.216.34/single.mp4?token=single",
+                "contentType": "audio/mp4",
+                "customData": {"auth": "single-cred"}
+            }
+        }"#,
+    )
+    .await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let single_buf = next_json(client).await;
+    let single_msid = single_buf["status"][0]["mediaSessionId"].as_i64().unwrap();
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        &format!(
+            r#"{{"type":"QUEUE_UPDATE","requestId":6,"mediaSessionId":{single_msid},"repeatMode":"REPEAT_SINGLE"}}"#
+        ),
+    )
+    .await;
+    let _ = next_json(client).await;
+
+    let single_load_id = harness
+        .player
+        .commands()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            PlayerCommand::Load { load_id, .. } => Some(load_id),
+            _ => None,
+        })
+        .unwrap();
+    harness
+        .handle
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 10.0,
+            duration: Some(10.0),
+            idle_reason: Some(vibecast_messages::IdleReason::Finished),
+            load_id: Some(single_load_id),
+        })
+        .await
+        .unwrap();
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let single_replay = next_json(client).await;
+    assert_eq!(single_replay["status"][0]["mediaSessionId"], single_msid);
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &(
+            Some("https://93.184.216.34/single.mp4?token=single".into()),
+            Some(serde_json::json!({"auth": "single-cred"})),
+            None
+        )
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_advance_notifies_app_of_finished_and_never_reports_cancelled_on_next_failure() {
+    let mut harness = setup().await;
+    let client = &mut harness.client;
+    let transport = launch(client).await;
+    send(client, ns::CONNECTION, &transport, r#"{"type":"CONNECT"}"#).await;
+    let _ = next_json(client).await;
+
+    send(
+        client,
+        ns::MEDIA,
+        &transport,
+        r#"{
+            "type": "LOAD",
+            "requestId": 1,
+            "queueData": {
+                "items": [
+                    {"media": {"contentId": "ok-track", "contentType": "audio/mp4"}},
+                    {"media": {"contentId": "fail", "contentType": "audio/mp4"}}
+                ]
+            }
+        }"#,
+    )
+    .await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+    let _ = next_json(client).await;
+
+    let load1_id = harness
+        .player
+        .commands()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            PlayerCommand::Load { load_id, .. } => Some(load_id),
+            _ => None,
+        })
+        .unwrap();
+    harness
+        .hub
+        .send_player_report(PlayerReport::State {
+            session_id: transport.clone(),
+            player_state: PlayerState::Idle,
+            current_time: 50.0,
+            duration: Some(50.0),
+            idle_reason: Some(vibecast_messages::IdleReason::Finished),
+            load_id: Some(load1_id),
+        })
+        .await
+        .unwrap();
+
+    // Item 2 ("fail") fails to resolve -> emits LOADING then IDLE(ERROR).
+    let _loading2 = next_json(client).await;
+    let failed2 = next_json(client).await;
+    assert_eq!(failed2["status"][0]["playerState"], "IDLE");
+    assert_eq!(failed2["status"][0]["idleReason"], "ERROR");
+
+    harness.hub.shutdown().await;
+
+    let mut updates = Vec::new();
+    while let Ok(u) = harness.app_playback_updates.try_recv() {
+        updates.push(u);
+    }
+    assert!(
+        updates.iter().any(|u| {
+            u.content_id.as_deref() == Some("ok-track")
+                && u.idle_reason == Some(vibecast_messages::IdleReason::Finished)
+        }),
+        "app must observe Idle(Finished) for ok-track; got {updates:?}"
+    );
+    assert!(
+        !updates.iter().any(|u| {
+            u.content_id.as_deref() == Some("ok-track")
+                && u.idle_reason == Some(vibecast_messages::IdleReason::Cancelled)
+        }),
+        "completed ok-track must not be reported as Cancelled; got {updates:?}"
+    );
+}
