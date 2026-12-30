@@ -10,9 +10,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use vibecast_sdk::{
-    base_mime, infer_container, infer_manifest_token, normalize_stream_type, validate_outbound_url,
-    AppContext, AppManifest, AppProvider, AppSession, LaunchCredentials, LaunchError, LoadRequest,
-    MediaResolveError, PlaybackMedia, PlaybackStream,
+    resolve_direct_media, AppContext, AppManifest, AppProvider, AppSession, LaunchCredentials,
+    LaunchError, LoadRequest, MediaResolveError, PlaybackMedia,
 };
 
 const APP_ID: &str = "CC1AD845";
@@ -65,45 +64,6 @@ struct DefaultMediaSession {
     allow_loopback: bool,
 }
 
-/// An `.opus` file is Ogg. Browsers do not play `audio/opus`, the type of the
-/// bare codec.
-const OGG_OPUS: &str = "audio/ogg; codecs=opus";
-
-/// The type to give the player for media a sender calls `given`. Empty if it is
-/// unknown, so the player detects it.
-fn content_type_for(given: &str, path: &str) -> String {
-    let inferred = infer_mime_from_path(path);
-    let base = base_mime(given).to_ascii_lowercase();
-    // Senders also send "music" or a generic type.
-    if !base.contains('/') || base.ends_with("/octet-stream") || base.ends_with("/*") {
-        return inferred.unwrap_or_default().to_string();
-    }
-    // The receiver proxies a playlist URL as a playlist whatever its type says.
-    let is_playlist = |mime: &str| infer_manifest_token(Some(mime), "").is_some();
-    if let Some(playlist) = inferred.filter(|mime| is_playlist(mime) && !is_playlist(&base)) {
-        return playlist.to_string();
-    }
-    // Senders often call an `.opus` file just Ogg, which hides the codec.
-    let names_no_codec =
-        infer_container(&base) == Some("ogg") && !given.to_ascii_lowercase().contains("codecs");
-    if base == "audio/opus" && inferred == Some("video/webm") {
-        return "audio/webm; codecs=opus".to_string();
-    }
-    if base == "audio/opus" || (inferred == Some(OGG_OPUS) && names_no_codec) {
-        return OGG_OPUS.to_string();
-    }
-    given.to_string()
-}
-
-fn infer_mime_from_path(path: &str) -> Option<&'static str> {
-    let ext = path
-        .rsplit('/')
-        .next()
-        .and_then(|file| file.rsplit_once('.'))
-        .map(|(_, ext)| ext.to_ascii_lowercase())?;
-    vibecast_sdk::mime_from_extension(&ext)
-}
-
 #[async_trait]
 impl AppSession for DefaultMediaSession {
     async fn resolve_media(
@@ -111,62 +71,7 @@ impl AppSession for DefaultMediaSession {
         ctx: &AppContext,
         request: &LoadRequest,
     ) -> Result<PlaybackMedia, MediaResolveError> {
-        let raw_url = request
-            .media
-            .content_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| request.media.content_id.trim());
-
-        if raw_url.is_empty() {
-            return Err(MediaResolveError::invalid_request(
-                "LOAD missing contentId and contentUrl",
-            ));
-        }
-
-        // The receiver also checks where the host name leads.
-        let url = validate_outbound_url(raw_url, self.allow_loopback)
-            .map_err(MediaResolveError::invalid_request)?;
-
-        let content_type = content_type_for(request.media.content_type.trim(), url.path());
-
-        let mut media = PlaybackMedia::new(
-            ctx.session_id.clone(),
-            vec![PlaybackStream::url(url.clone(), content_type)],
-            normalize_stream_type(request.media.stream_type),
-        );
-        let requested_id = request.media.content_id.trim();
-        media.content_id = if requested_id.is_empty() || requested_id == raw_url {
-            // Every sender sees the id, and the query may hold an access token.
-            let mut id = url;
-            id.set_query(None);
-            id.set_fragment(None);
-            Some(id.into())
-        } else if requested_id.contains("://") {
-            let id = requested_id
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(requested_id);
-            Some(id.to_string())
-        } else {
-            Some(request.media.content_id.clone())
-        };
-        media.duration = request.media.duration;
-        media.autoplay = request.autoplay;
-        media.start_time = request.current_time;
-        media.custom_data = request.media.custom_data.clone();
-        if let Some(meta) = &request.media.metadata {
-            media.title = meta.title.clone();
-            media.subtitle = meta.subtitle.clone();
-            media.artist = meta.artist.clone();
-            media.album_artist = meta.album_artist.clone();
-            media.album_name = meta.album_name.clone();
-            media.track_number = meta.track_number;
-            media.disc_number = meta.disc_number;
-            media.images = meta.images.clone();
-        }
-        Ok(media)
+        resolve_direct_media(ctx, request, self.allow_loopback)
     }
 }
 
@@ -319,6 +224,8 @@ mod tests {
             ("stream", "audio/aacp", "audio/aacp"),
             ("show.m3u8", "audio/mpeg", "application/vnd.apple.mpegurl"),
             ("show.m3u8", "audio/x-mpegurl", "audio/x-mpegurl"),
+            ("song.m4b", "audio/x-m4b", "audio/mp4"),
+            ("song.m4b", "application/octet-stream", "audio/mp4"),
             (
                 "radio.mp3",
                 "audio/ogg; codecs=opus",
@@ -402,10 +309,18 @@ mod tests {
         );
 
         // Non-standard DASH MIME types are preserved on `.m3u8` URLs, matching the proxy.
-        assert_eq!(
-            content_type_for("application/x-dash+xml", "/stream.m3u8"),
-            "application/x-dash+xml"
-        );
+        let dash = session
+            .resolve_media(
+                &ctx,
+                &req_with(
+                    "https://93.184.216.34/stream.m3u8",
+                    "application/x-dash+xml",
+                    Vec::new(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dash.streams[0].content_type, "application/x-dash+xml");
 
         let loopback_session = DefaultMedia::allowing_loopback()
             .launch(&ctx, LaunchCredentials::default())

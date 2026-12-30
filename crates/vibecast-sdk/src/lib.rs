@@ -82,6 +82,7 @@
 
 mod capabilities;
 mod context;
+mod direct_media;
 mod error;
 mod license;
 pub mod net;
@@ -97,6 +98,7 @@ pub use context::{
     AppContext, NoopSenderChannel, PlaybackController, ReceiverContext, SenderChannel,
     VOLUME_SETTLE,
 };
+pub use direct_media::resolve_direct_media;
 pub use error::{LaunchError, MediaResolveCode, MediaResolveError};
 pub use license::{LicenseForwarder, LicenseRequest, LicenseResponse, LicenseRoute};
 pub use net::{
